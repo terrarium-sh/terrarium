@@ -41,11 +41,11 @@ libc.workspace = true
 rustix.workspace = true
 tempfile.workspace = true
 sha2 = { version = "0.11", default-features = false }
-log = "0.4.34"
+log = "0.4.35"
 # wasmtime-wasi reports through tracing; forward its events to the box log.
 tracing = { version = "0.1", default-features = false, features = ["log"] }
 humantime = { version = "2.4.0", default-features = false }
-env_filter = { version = "2.0.0", default-features = false }
+env_filter = { version = "2.1.0", default-features = false }
 
 
 [target.'cfg(windows)'.dependencies]
@@ -55,10 +55,10 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 terra-build = { path = "../terra-build" }
 
 [dev-dependencies]
-sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
-notify = "8.2"
+sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
+notify = "9.0"
 clap_mangen = "0.3"
-wasmtime = { version = "=50.0.1", default-features = false }
+wasmtime = { version = "=51.0.0", default-features = false }
 
 [lints]
 workspace = true

@@ -1285,6 +1285,8 @@ pub fn fuzz_rx_sequence(mut bytes: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::{
         CONTROL_PORT, FLOW_UPSTREAM_BYTES, GUEST_CID, HOST_CID, MAX_QUEUED_REPLIES,
         OP_CREDIT_REQUEST, OP_CREDIT_UPDATE, OP_REQUEST, OP_RW, OP_SHUTDOWN,
@@ -1377,7 +1379,7 @@ mod tests {
             );
             stream.consume_upstream(0);
             stream.consume_upstream(1);
-            assert!(stream.replies.is_empty());
+            assert_eq!(stream.replies, VecDeque::new());
             stream.deliver(b"reply".to_vec()).unwrap();
             assert_eq!(stream.connection.unwrap().rx_credit_update_fwd_cnt, 0);
             stream.consume_upstream(2);
@@ -1464,7 +1466,7 @@ mod tests {
             b"d",
         );
         stream.consume_upstream(1);
-        assert!(stream.replies.is_empty());
+        assert_eq!(stream.replies, VecDeque::new());
         stream.rx(
             &VsockHeader {
                 op: OP_CREDIT_REQUEST,
@@ -1505,7 +1507,7 @@ mod tests {
                 stream.rx(&request, &[]);
             }
             assert!(stream.connection.is_none());
-            assert!(stream.upstream.is_empty());
+            assert_eq!(stream.upstream, VecDeque::new());
             assert_eq!(stream.replies.len(), MAX_QUEUED_REPLIES);
             stream.take_replies_up_to(usize::MAX, usize::MAX);
             stream.rx(&opening, &[]);
@@ -1537,7 +1539,7 @@ mod tests {
             },
             &[],
         );
-        assert!(stream.replies.is_empty());
+        assert_eq!(stream.replies, VecDeque::new());
         stream.consume_upstream(1);
         assert_eq!(stream.replies[0].header.op, OP_CREDIT_UPDATE);
         assert_eq!(stream.replies[0].header.fwd_cnt, 4);
@@ -1605,8 +1607,8 @@ mod tests {
             b"abc",
         );
         stream.consume_upstream(3);
-        assert!(stream.upstream.is_empty());
-        assert!(stream.replies.is_empty());
+        assert_eq!(stream.upstream, VecDeque::new());
+        assert_eq!(stream.replies, VecDeque::new());
         stream.rx(
             &VsockHeader {
                 op: OP_CREDIT_UPDATE,
@@ -1658,7 +1660,7 @@ mod tests {
             &[],
         );
         assert!(stream.connection.is_none());
-        assert!(stream.upstream.is_empty());
+        assert_eq!(stream.upstream, VecDeque::new());
         assert_eq!(stream.replies.len(), MAX_QUEUED_REPLIES);
     }
 
@@ -1675,7 +1677,7 @@ mod tests {
         );
         stream.consume_upstream(3);
         stream.deliver(b"".to_vec()).unwrap();
-        assert!(stream.replies.is_empty());
+        assert_eq!(stream.replies, VecDeque::new());
         for _ in 0..MAX_QUEUED_REPLIES {
             assert!(stream.rst(opening.src_port, opening.dst_port));
         }
@@ -1684,7 +1686,7 @@ mod tests {
         assert_eq!(stream.connection.unwrap().rx_credit_update_fwd_cnt, 0);
         stream.consume_upstream(1);
         assert!(stream.connection.is_none());
-        assert!(stream.upstream.is_empty());
+        assert_eq!(stream.upstream, VecDeque::new());
         assert_eq!(stream.replies.len(), MAX_QUEUED_REPLIES);
     }
 
@@ -1773,7 +1775,7 @@ mod tests {
             switch.consume_upstream(connection, 1),
             Err(VsockError::UnknownConnection)
         );
-        assert!(switch.endpoints[index].stream.upstream.is_empty());
+        assert_eq!(switch.endpoints[index].stream.upstream, VecDeque::new());
         assert_eq!(switch.endpoints[index].stream.upstream.capacity(), capacity);
         assert_eq!(
             switch.connection_for(other.src_port, other.dst_port),

@@ -310,12 +310,12 @@ mod tests {
             super::DeviceContext::new(4096).expect("RAM"),
             limits,
         );
-        let memory =
-            wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(256, None)).unwrap();
+        let pages = |count| wasmtime::MemoryType::new(count, None).unwrap();
+        let memory = wasmtime::Memory::new(&mut store, pages(256)).unwrap();
         assert!(memory.grow(&mut store, 1).is_err());
         assert_eq!(memory.size(&store), 256);
-        wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(256, None)).unwrap();
-        assert!(wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(257, None)).is_err());
+        wasmtime::Memory::new(&mut store, pages(256)).unwrap();
+        assert!(wasmtime::Memory::new(&mut store, pages(257)).is_err());
         let limits = &mut store.data_mut().limits;
         assert!(limits.table_growing(0, 1024, None).unwrap());
         assert!(!limits.table_growing(0, 1025, None).unwrap());

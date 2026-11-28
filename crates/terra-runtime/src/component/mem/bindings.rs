@@ -3,7 +3,6 @@
 wasmtime::component::bindgen!({
     world: "device",
     path: "../../components/mem/wit",
-    debug: false,
     exports: { default: async },
     with: {
         "terra:host/memory@0.1.0": crate::component::bindings::memory,

@@ -240,12 +240,12 @@ impl<D> StreamConsumer<D> for ByteSink {
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
         let mut source = source.as_direct(store);
-        let count = source.remaining().len().min(self.max_chunk);
+        let count = source.remaining()?.len().min(self.max_chunk);
         if count == 0 {
             self.sender.abort_send();
             return Poll::Ready(Ok(StreamResult::Completed));
         }
-        let chunk = Bytes::copy_from_slice(&source.remaining()[..count]);
+        let chunk = Bytes::copy_from_slice(&source.remaining()?[..count]);
         source.mark_read(count);
         Poll::Ready(Ok(if self.sender.send_item(chunk).is_ok() {
             StreamResult::Completed
@@ -399,11 +399,11 @@ impl<D, R: TryRead> StreamProducer<D> for DirectSource<R> {
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let this = &mut *self;
         let mut destination = destination.as_direct(store, this.max_read);
-        if destination.remaining().is_empty() {
+        if destination.remaining()?.is_empty() {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
         loop {
-            let Some(count) = this.buffer.try_read(destination.remaining()) else {
+            let Some(count) = this.buffer.try_read(destination.remaining()?) else {
                 return Poll::Ready(Ok(StreamResult::Dropped));
             };
             if count != 0 {
@@ -445,11 +445,11 @@ impl<D, W: TryWrite> StreamConsumer<D> for DirectSink<W> {
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let this = &mut *self;
         let mut source = source.as_direct(store);
-        if source.remaining().is_empty() {
+        if source.remaining()?.is_empty() {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
         loop {
-            let Some(count) = this.buffer.try_write(source.remaining()) else {
+            let Some(count) = this.buffer.try_write(source.remaining()?) else {
                 return Poll::Ready(Ok(StreamResult::Dropped));
             };
             if count != 0 {
@@ -506,7 +506,7 @@ fn produce<'a, D, I, T, B>(
     finish: bool,
     lower: impl FnOnce(&mut StoreContextMut<'a, D>, I) -> wasmtime::Result<Option<B>>,
 ) -> Poll<wasmtime::Result<StreamResult>> {
-    let is_readiness_probe = destination.remaining(&mut store) == Some(0);
+    let is_readiness_probe = destination.remaining(&mut store)? == Some(0);
     Poll::Ready(Ok(
         match ready!(poll_next(items, context, is_readiness_probe, finish)) {
             Next::Item(item) => match lower(&mut store, item)? {

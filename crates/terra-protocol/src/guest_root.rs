@@ -2,6 +2,9 @@
 
 /// tmpfs directory the agent fills from the plan on every boot.
 pub const PER_BOOT_DIR: &str = "/run/terra";
+/// Bind of [`PER_BOOT_DIR`] outside `/run` that [`PER_BOOT_LINKS`] point into;
+/// see `the_image_ships_the_identity_and_regenerates_per_boot_files`.
+pub const PER_BOOT_LINK_DIR: &str = "/etc/terra";
 // The per-boot files' names inside `PER_BOOT_DIR`.
 pub const PER_BOOT_RESOLV_CONF: &str = "resolv.conf";
 pub const PER_BOOT_DOAS_CONF: &str = "doas.conf";
@@ -9,7 +12,7 @@ pub const PER_BOOT_DOAS_DIR: &str = "doas.d";
 pub const PER_BOOT_LOCALTIME: &str = "localtime";
 pub const PER_BOOT_SANDBOX_INFO: &str = "README.md";
 
-/// Root paths linked to the per-boot file of that name in [`PER_BOOT_DIR`].
+/// Root paths linked to the per-boot file of that name in [`PER_BOOT_LINK_DIR`].
 pub const PER_BOOT_LINKS: [(&str, &str); 5] = [
     ("/etc/resolv.conf", PER_BOOT_RESOLV_CONF),
     ("/etc/doas.conf", PER_BOOT_DOAS_CONF),
@@ -21,6 +24,7 @@ pub const PER_BOOT_LINKS: [(&str, &str); 5] = [
 /// Restores [`PER_BOOT_LINKS`] after commands such as `sed -i` replace the symlinks.
 #[cfg(unix)]
 pub fn link_per_boot_files(root: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(root.join(PER_BOOT_LINK_DIR.trim_start_matches('/')))?;
     for (link, name) in PER_BOOT_LINKS {
         let link = root.join(link.trim_start_matches('/'));
         match std::fs::symlink_metadata(&link) {
@@ -32,7 +36,7 @@ pub fn link_per_boot_files(root: &std::path::Path) -> std::io::Result<()> {
         if let Some(parent) = link.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::os::unix::fs::symlink(std::path::Path::new(PER_BOOT_DIR).join(name), &link)?;
+        std::os::unix::fs::symlink(std::path::Path::new(PER_BOOT_LINK_DIR).join(name), &link)?;
     }
     Ok(())
 }
@@ -64,6 +68,7 @@ mod tests {
         for (link, name) in PER_BOOT_LINKS {
             assert!(!name.is_empty() && !name.contains('/'), "{link} -> {name}");
             assert!(link.starts_with('/') && !link.starts_with(PER_BOOT_DIR));
+            assert!(!link.starts_with(PER_BOOT_LINK_DIR), "{link}");
             assert!(links.insert(link), "{link} repeats");
         }
     }

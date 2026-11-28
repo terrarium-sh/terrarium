@@ -8,8 +8,8 @@ use std::os::unix::fs::{DirBuilderExt as _, FileExt, OpenOptionsExt as _, Permis
 use std::path::Path;
 use std::process::Command;
 use terra_protocol::guest_root::{
-    PER_BOOT_DIR, PER_BOOT_DOAS_CONF, PER_BOOT_DOAS_DIR, PER_BOOT_LOCALTIME, PER_BOOT_RESOLV_CONF,
-    PER_BOOT_SANDBOX_INFO,
+    PER_BOOT_DIR, PER_BOOT_DOAS_CONF, PER_BOOT_DOAS_DIR, PER_BOOT_LINK_DIR, PER_BOOT_LOCALTIME,
+    PER_BOOT_RESOLV_CONF, PER_BOOT_SANDBOX_INFO,
 };
 use terra_protocol::{
     HostState, HostTime, Plan, PlanMode, RESIZE2FS_GUEST_PATH, ROOT_DEVICE, RootfsMount,
@@ -82,7 +82,17 @@ pub(crate) fn enter_root() -> Result<(Plan, crate::mux::Streams)> {
         RootfsMount::Writable | RootfsMount::Overlay { .. } => {}
     }
     write_per_boot_files(Path::new(PER_BOOT_DIR), &plan)?;
+    bind_per_boot_link_dir()?;
     Ok((plan, streams))
+}
+
+/// Roots baked before [`PER_BOOT_LINK_DIR`] existed still link into
+/// [`PER_BOOT_DIR`] and lack the directory, so they boot without the bind.
+fn bind_per_boot_link_dir() -> Result<()> {
+    if !Path::new(PER_BOOT_LINK_DIR).is_dir() {
+        return Ok(());
+    }
+    mount(PER_BOOT_DIR, PER_BOOT_LINK_DIR, "", MountFlags::BIND)
 }
 
 fn mount_guest_root(rootfs: &RootfsMount, new_root: &str) -> Result<()> {

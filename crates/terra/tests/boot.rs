@@ -3425,7 +3425,10 @@ mod containers {
 /// sudo list is the whole doas policy, and a rule dropped into `/etc/doas.d`
 /// is gone after a restart instead of persisting in the image. Setup
 /// replaces two links with a regular file and a directory (a `sed -i` edit),
-/// and setup puts the links back, so neither rule outlives setup.
+/// and setup puts the links back, so neither rule outlives setup. The links
+/// point outside `/run`: CLI sandboxes such as Codex's and Claude Code's mount
+/// a private tmpfs over `/run`, and a link into it would leave every lookup
+/// inside them without `/etc/resolv.conf`.
 #[test]
 #[ignore = "boots a real VM and requires a native hypervisor"]
 fn the_image_ships_the_identity_and_regenerates_per_boot_files() {
@@ -3465,18 +3468,20 @@ fn the_image_ships_the_identity_and_regenerates_per_boot_files() {
          for f in /etc/resolv.conf /etc/doas.conf /etc/doas.d /etc/localtime /terra/README.md; do \
            echo LINK $f $(readlink $f); done; \
          echo SUDO_ID=$(sudo id -u); \
-         sudo true 2>/dev/null && echo SUDO_TRUE_ALLOWED || echo SUDO_TRUE_DENIED",
+         sudo true 2>/dev/null && echo SUDO_TRUE_ALLOWED || echo SUDO_TRUE_DENIED; \
+         unshare -rm sh -c 'mount -t tmpfs tmpfs /run && echo SANDBOXED_$(cat /etc/resolv.conf)'",
     );
     assert!(facts.contains("HOME_OWNER=1000:1000"), "{facts}");
     for (link, target) in [
-        ("/etc/resolv.conf", "/run/terra/resolv.conf"),
-        ("/etc/doas.conf", "/run/terra/doas.conf"),
-        ("/etc/doas.d", "/run/terra/doas.d"),
-        ("/etc/localtime", "/run/terra/localtime"),
-        ("/terra/README.md", "/run/terra/README.md"),
+        ("/etc/resolv.conf", "/etc/terra/resolv.conf"),
+        ("/etc/doas.conf", "/etc/terra/doas.conf"),
+        ("/etc/doas.d", "/etc/terra/doas.d"),
+        ("/etc/localtime", "/etc/terra/localtime"),
+        ("/terra/README.md", "/etc/terra/README.md"),
     ] {
         assert!(facts.contains(&format!("LINK {link} {target}")), "{facts}");
     }
+    assert!(facts.contains("SANDBOXED_nameserver "), "{facts}");
     assert!(facts.contains("SUDO_ID=0"), "{facts}");
     assert!(facts.contains("SUDO_TRUE_DENIED"), "{facts}");
     exec(true, "echo 'permit nopass 1000' > /etc/doas.d/extra.conf");

@@ -131,7 +131,7 @@ fn an_empty_store_cannot_resolve_another_stores_stream() {
         .try_into_stream_any(&mut other)
         .expect_err("stream belongs to owner");
     assert!(
-        error.to_string().contains("resource not present"),
+        error.to_string().contains("unknown handle index"),
         "{error:#}"
     );
 }

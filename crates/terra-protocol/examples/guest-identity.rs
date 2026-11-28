@@ -97,7 +97,7 @@ mod unix {
         use std::os::unix::fs::MetadataExt;
 
         use super::*;
-        use terra_protocol::guest_root::{PER_BOOT_DIR, PER_BOOT_LINKS};
+        use terra_protocol::guest_root::{PER_BOOT_LINK_DIR, PER_BOOT_LINKS};
 
         fn seeded_tree() -> tempfile::TempDir {
             let tree = tempfile::tempdir().unwrap();
@@ -149,9 +149,10 @@ mod unix {
             write_identity(tree.path(), &tree.path().join("owners")).unwrap();
             for (link, name) in PER_BOOT_LINKS {
                 let read = fs::read_link(join(tree.path(), link)).unwrap();
-                assert_eq!(read, Path::new(PER_BOOT_DIR).join(name), "{link}");
+                assert_eq!(read, Path::new(PER_BOOT_LINK_DIR).join(name), "{link}");
             }
             assert!(tree.path().join("terra").is_dir());
+            assert!(join(tree.path(), PER_BOOT_LINK_DIR).is_dir());
         }
 
         #[test]
