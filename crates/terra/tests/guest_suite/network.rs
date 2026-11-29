@@ -73,7 +73,12 @@ impl HostService {
             .map(UdpSocket::bind);
             match (ipv4, ipv6) {
                 (Ok(ipv4), Ok(ipv6)) => break (listener, [ipv4, ipv6]),
-                (Err(error), _) | (_, Err(error)) if error.kind() == io::ErrorKind::AddrInUse => {}
+                // Windows: see PublishedPortReservation::new.
+                (Err(error), _) | (_, Err(error))
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) => {}
                 (Err(error), _) | (_, Err(error)) => return Err(error.into()),
             }
         };

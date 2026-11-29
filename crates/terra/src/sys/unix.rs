@@ -90,6 +90,25 @@ pub fn restrict_new_files() {
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
 }
 
+/// Huge pages only where memory asks for them (guest RAM does), for this process and every box
+/// process it starts: under THP `always`, mimalloc's sparsely used regions fault in whole 2 MiB
+/// pages. Kernels before 6.18 refuse the flag and keep THP everywhere.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn limit_transparent_huge_pages_to_advised_memory() {
+    const PR_THP_DISABLE_EXCEPT_ADVISED: libc::c_ulong = 1 << 1;
+    // SAFETY: PR_SET_THP_DISABLE takes integer arguments only.
+    unsafe {
+        libc::prctl(
+            libc::PR_SET_THP_DISABLE,
+            1 as libc::c_ulong,
+            PR_THP_DISABLE_EXCEPT_ADVISED,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
+    }
+}
+
 /// Through the handle rather than the path: the path may have become a symlink
 /// since it was opened.
 pub fn set_open_file_mode(file: &File, mode: u32) -> Result<()> {

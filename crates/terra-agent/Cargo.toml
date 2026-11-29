@@ -24,6 +24,9 @@ rustix.workspace = true
 # with the current screen instead of missing history.
 vt100 = "0.18"
 
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc.workspace = true
+
 [dev-dependencies]
 terra-protocol = { path = "../terra-protocol", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }

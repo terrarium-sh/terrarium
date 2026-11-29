@@ -6,6 +6,11 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+/// In the library, not `main.rs`, so the role binaries `make policy` scans allocate the same way.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod approval;
 pub mod cli;
 mod cmd;
@@ -70,6 +75,8 @@ pub(crate) fn exit_status_byte(code: i32) -> u8 {
 
 pub async fn run() -> Result<ExitCode> {
     sys::restrict_new_files();
+    #[cfg(target_os = "linux")]
+    sys::limit_transparent_huge_pages_to_advised_memory();
 
     let is_at_a_terminal = sys::is_at_a_terminal();
 

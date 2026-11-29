@@ -34,6 +34,8 @@ pub fn register_stop_channel(channel: terra_platform::local_socket::LocalStream)
 }
 #[cfg(unix)]
 pub(crate) use imp::close_unrelated_descriptors;
+#[cfg(target_os = "linux")]
+pub(crate) use imp::limit_transparent_huge_pages_to_advised_memory;
 pub(crate) use imp::supervise_supervisor_child;
 pub(crate) use imp::{claim_listener, pass_listener};
 pub(crate) use terra_platform::process::{claim_ipc, pass_ipc};

@@ -918,7 +918,12 @@ fn published_udp_preserves_peers_datagrams_and_transport_isolation() {
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         match UdpSocket::bind(tcp.local_addr().unwrap()) {
             Ok(udp) => break (tcp, udp),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            // Windows reserves port ranges per transport, refusing a free TCP port's UDP twin.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) => {}
             Err(error) => panic!("reserve publication port: {error}"),
         }
     };

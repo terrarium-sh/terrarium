@@ -47,6 +47,8 @@ tracing = { version = "0.1", default-features = false, features = ["log"] }
 humantime = { version = "2.4.0", default-features = false }
 env_filter = { version = "2.1.0", default-features = false }
 
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemServices", "Win32_System_Threading"] }

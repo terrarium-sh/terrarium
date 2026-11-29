@@ -20,6 +20,9 @@ libc = "0.2"
 linux-raw-sys = { version = "0.12", default-features = false, features = ["general"] }
 rustix = { version = "1", default-features = false, features = ["std", "event", "fs", "mount", "net", "param", "pipe", "process", "rand", "runtime", "stdio", "system", "termios", "thread", "time"] }
 tempfile = "3"
+# Zig's libc malloc never returns freed memory to the kernel; static musl builds use this instead.
+# no_thp keeps mimalloc from advising its arenas into the huge pages terra reserves for guest RAM.
+mimalloc = { version = "0.1.52", default-features = false, features = ["secure", "no_thp"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

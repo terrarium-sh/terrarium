@@ -13,7 +13,30 @@ impl Backing {
             .iter()
             .map(|&(base, size)| (GuestAddress(base), size))
             .collect();
-        GuestMemoryMmap::from_ranges(&ranges).ok().map(Self)
+        let backing = Self(GuestMemoryMmap::from_ranges(&ranges).ok()?);
+        #[cfg(target_os = "linux")]
+        backing.advise_huge_pages();
+        Some(backing)
+    }
+
+    /// Opts guest RAM back into transparent huge pages where terra limits them to advised
+    /// memory; failure only costs TLB reach, so it is ignored.
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn advise_huge_pages(&self) {
+        for region in self.0.iter() {
+            let Ok(address) = region.get_host_address(MemoryRegionAddress(0)) else {
+                continue;
+            };
+            let Ok(len) = usize::try_from(region.len()) else {
+                continue;
+            };
+            // SAFETY: the range is exactly one region's live mapping, and MADV_HUGEPAGE changes
+            // only how the kernel backs it, never its contents.
+            unsafe {
+                libc::madvise(address.cast(), len, libc::MADV_HUGEPAGE);
+            }
+        }
     }
 
     pub(super) fn ranges(&self) -> impl Iterator<Item = MemoryRange> + '_ {
