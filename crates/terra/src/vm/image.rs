@@ -210,11 +210,20 @@ fn install_or_grow_image(path: &Path, size_mib: u32, gz: &[u8], field: &str) -> 
     let mut bounded = flate2::read::GzDecoder::new(gz).take(target + 1);
     install_sparse(path, &mut bounded, |out, baked| {
         if target < baked {
-            bail!("the prebaked filesystem does not fit {field} ({size_mib} MiB)");
+            bail!(
+                "{field} is {size_mib} MiB, but the prebaked filesystem needs at least {} MiB; raise {field}",
+                unpacked_size(gz).div_ceil(BYTES_PER_MIB)
+            );
         }
         out.set_len(target)
             .with_context(|| format!("sizing {}", path.display()))
     })
+}
+
+/// The gzip trailer's ISIZE: the unpacked length modulo 4 GiB, exact for the baked images.
+fn unpacked_size(gz: &[u8]) -> u64 {
+    gz.last_chunk::<4>()
+        .map_or(0, |isize| u64::from(u32::from_le_bytes(*isize)))
 }
 
 /// Growing a sparse image is free; shrinking would truncate the filesystem
@@ -379,6 +388,22 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert!(left.is_empty(), "a temporary was left behind: {left:?}");
+    }
+
+    /// The refusal names the smallest size that fits, and that size does fit.
+    #[test]
+    fn a_volume_too_small_for_the_prebaked_filesystem_names_the_minimum() {
+        let dir = tempfile::tempdir().unwrap();
+        let minimum = u32::try_from(unpacked_size(VOLUME_IMG_GZ).div_ceil(BYTES_PER_MIB)).unwrap();
+
+        let err = install_or_grow_volume_image(&dir.path().join("small.img"), minimum - 1)
+            .expect_err("one MiB under the prebaked filesystem");
+        assert!(
+            err.to_string()
+                .contains(&format!("needs at least {minimum} MiB")),
+            "{err}"
+        );
+        install_or_grow_volume_image(&dir.path().join("fits.img"), minimum).unwrap();
     }
 
     /// A staged write replaces its target only through the final rename: a

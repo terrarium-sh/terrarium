@@ -214,7 +214,7 @@ workload:
   case. It cannot end in a dot or be a Windows device name such as `CON`.
 - an absolute `guest` path other than `/`, or `rootfs_overlay: true` to take a
   read-only root's writes instead (see [overlay volume](#overlay-volume)).
-- a positive `size_mib`. Writes past it fail.
+- a `size_mib` of at least 8. Writes past it fail.
 
 `lifetime` says how long a volume's data lasts. The default, `box`, keeps it
 across restarts. `boot` gives the volume an empty filesystem of `size_mib` on
