@@ -129,6 +129,7 @@ pub async fn run_setup_vm(recipe: &Recipe, bx: &BoxRef, lock: &File) -> Result<(
                 Ok(())
             })
             .await?;
+        let _terminal = session::HostTerminal::stdio();
         session::pump_session_output(stream, &mut std::io::stdout()).await
     }
     .await;

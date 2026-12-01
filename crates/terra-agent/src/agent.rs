@@ -502,8 +502,6 @@ mod tests {
     /// exit sees end of output instead of waiting out the grace, so no write end leaks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn console_output_reaches_clients_in_order_before_the_exit() {
-        use crate::session::ClientConn;
-
         let (agent, _control_host, _diagnostic_host) = test_agent();
         let (_clients, clients) = mpsc::channel(1);
         let console = agent
@@ -511,7 +509,7 @@ mod tests {
             .await
             .unwrap();
         let (mut host, guest) = UnixStream::pair().unwrap();
-        let client = ClientConn::from_file(File::from(OwnedFd::from(guest))).unwrap();
+        let client = crate::session::tests::create_client_conn(guest);
         console.session.attach_client(&client).await.unwrap();
 
         let mut raw = rustix::termios::tcgetattr(&console.pts).unwrap();
@@ -564,8 +562,7 @@ mod tests {
         let session = Session::new(&tasks, into_async_file(input).unwrap(), &shutdown).unwrap();
         let (client, mut host) = UnixStream::pair().unwrap();
         host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let client =
-            crate::session::ClientConn::from_file(File::from(OwnedFd::from(client))).unwrap();
+        let client = crate::session::tests::create_client_conn(client);
         session.attach_client(&client).await.unwrap();
 
         let screen = vec![b'x'; 8 << 10];

@@ -203,6 +203,19 @@ impl Node {
         }
     }
 
+    /// see `relookup_keeps_only_a_shared_descriptor`.
+    pub fn refresh_keeping_shared_descriptor(&mut self, lookup: Self) {
+        if self
+            .descriptor
+            .as_ref()
+            .is_some_and(|descriptor| std::sync::Arc::strong_count(descriptor) > 1)
+        {
+            self.path = lookup.path;
+        } else {
+            *self = lookup;
+        }
+    }
+
     async fn expected_identity(&self) -> Result<Option<types::MetadataHashValue>, i32> {
         if let Some(descriptor) = &self.descriptor {
             Ok(Some(descriptor.metadata_hash().await.map_err(wasi_error)?))
@@ -781,9 +794,21 @@ pub async fn symlink(parent: &Node, name: Vec<u8>, target: Vec<u8>) -> Result<No
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::assert_matches;
+
+    pub(crate) fn build_node_holding(
+        descriptor: Descriptor,
+        parent: Descriptor,
+        name: &str,
+    ) -> Node {
+        Node {
+            descriptor: Some(descriptor),
+            path: Some((parent, name.to_owned())),
+            path_identity: None,
+        }
+    }
 
     #[test]
     fn fixed_owner_requests_do_not_need_host_mutation() {

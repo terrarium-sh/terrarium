@@ -1,8 +1,6 @@
 //! Terminal-multiplexer core: broadcast output to attached clients and forward input.
 
 use crate::AsyncFile;
-#[cfg(test)]
-use std::fs::File;
 use std::num::NonZeroU16;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Weak};
@@ -75,11 +73,6 @@ struct ClientConnInner {
 }
 
 impl ClientConn {
-    #[cfg(test)]
-    pub(crate) fn from_file(conn: File) -> std::io::Result<Self> {
-        Self::from_async(crate::into_async_file(conn)?)
-    }
-
     pub(crate) fn from_async(conn: AsyncFile) -> std::io::Result<Self> {
         let shutdown = conn.get_ref().as_fd().try_clone_to_owned()?;
         Ok(Self(Arc::new(ClientConnInner {
@@ -370,8 +363,12 @@ impl Inner {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn create_client_conn(conn: impl Into<OwnedFd>) -> ClientConn {
+        ClientConn::from_async(crate::into_async_file(conn).unwrap()).unwrap()
+    }
 
     #[tokio::test]
     async fn draining_ready_output_stops_at_pending_input_or_a_full_buffer() {
@@ -410,7 +407,7 @@ mod tests {
     fn client() -> (ClientConn, AsyncFile) {
         let (client, agent) = std::os::unix::net::UnixStream::pair().unwrap();
         (
-            ClientConn::from_file(File::from(std::os::fd::OwnedFd::from(agent))).unwrap(),
+            create_client_conn(agent),
             crate::into_async_file(client).unwrap(),
         )
     }
@@ -420,7 +417,7 @@ mod tests {
         let (client, agent) = std::os::unix::net::UnixStream::pair().unwrap();
         rustix::net::sockopt::set_socket_send_buffer_size(&agent, 4096).unwrap();
         (
-            ClientConn::from_file(File::from(std::os::fd::OwnedFd::from(agent))).unwrap(),
+            create_client_conn(agent),
             crate::into_async_file(client).unwrap(),
         )
     }

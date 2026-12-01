@@ -420,7 +420,11 @@ async fn pump_output(
 /// and turn Ctrl-C into a signal for terra itself. A piped exec keeps stderr
 /// in its own frame, so redirecting it away still works.
 pub async fn pump_exec(stream: AsyncLocalStream, tty: bool) -> Result<i32> {
-    let _raw = tty.then(RawTerminal::enable);
+    let _terminal = if tty {
+        HostTerminal::raw()
+    } else {
+        HostTerminal::stdio()
+    };
     let (reader, writer) = tokio::io::split(stream);
     match pump_output(
         reader,
@@ -440,29 +444,8 @@ pub async fn pump_exec(stream: AsyncLocalStream, tty: bool) -> Result<i32> {
     }
 }
 
-#[cfg(test)]
-async fn pump_exec_output(
-    mut reader: impl tokio::io::AsyncRead + Unpin,
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> Result<i32> {
-    match output_loop(
-        &mut reader,
-        out as &mut dyn Write,
-        Some(err as &mut dyn Write),
-        "reading the command's output",
-    )
-    .await?
-    {
-        PumpResult::Exit(c) => Ok(c),
-        PumpResult::Sigpipe => Ok(SHELL_SIGPIPE_STATUS),
-        PumpResult::Detached => anyhow::bail!("the box answered an exec with a detach"),
-        PumpResult::Closed => anyhow::bail!("the box stopped before the command finished"),
-    }
-}
-
 pub async fn pump_session(stream: AsyncLocalStream) -> Result<SessionOutcome> {
-    let _raw = RawTerminal::enable();
+    let _terminal = HostTerminal::raw();
     let (reader, writer) = tokio::io::split(stream);
     match pump_output(
         reader,
@@ -499,29 +482,100 @@ pub(crate) async fn pump_session_output(
     }
 }
 
-struct RawTerminal {
-    enabled: bool,
+/// Fixed because a mode query (DECRQM) needs a round trip that not every terminal answers. The
+/// reset may undo a user's own setting and pulls an enclosing full-screen program (`vim :!`) off
+/// its alternate screen; that is accepted so the shell is usable after a crashed TUI.
+const TERMINAL_RESET: &[u8] = concat!(
+    "\x1b[?2026l",
+    // Entering first gives the leave the current cursor to restore; on the main screen tmux would
+    // otherwise restore the cursor its last `?1049h` saved.
+    "\x1b[?1049h\x1b[?1049l",
+    "\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l",
+    "\x1b[?1004l\x1b[?2031l\x1b[?2048l",
+    "\x1b[?25h",
+    "\x1b[?2004l",
+    "\x1b[?1l\x1b>",
+    "\x1b[>4m\x1b[=0u",
+    "\x1b[?69l\x1b7\x1b[r\x1b8\x1b[?5l\x1b[?7h\x1b[4l\x1b(B\x0f\x1b[0m\x1b[0 q",
+)
+.as_bytes();
+
+/// The host terminal while it shows a box: reset when dropped.
+pub(crate) struct HostTerminal {
+    is_raw: bool,
+    can_reset_stdout: bool,
 }
-impl RawTerminal {
+
+impl HostTerminal {
     #[must_use]
-    fn enable() -> Self {
+    fn raw() -> Self {
+        let mut terminal = Self::stdio();
+        terminal.is_raw = crossterm::terminal::enable_raw_mode().is_ok();
+        terminal
+    }
+
+    /// Resets only a terminal stdout: a captured exec (`$(terra … exec …)`) would otherwise
+    /// reset a terminal stderr on every call.
+    #[must_use]
+    pub(crate) fn stdio() -> Self {
         Self {
-            enabled: crossterm::terminal::enable_raw_mode().is_ok(),
+            is_raw: false,
+            can_reset_stdout: interprets_escape_sequences(&std::io::stdout()),
         }
     }
 }
-impl Drop for RawTerminal {
+
+impl Drop for HostTerminal {
     fn drop(&mut self) {
-        if self.enabled {
+        if self.is_raw {
             let _ = crossterm::terminal::disable_raw_mode();
         }
+        if self.can_reset_stdout {
+            let mut stdout = std::io::stdout();
+            let _ = stdout
+                .write_all(TERMINAL_RESET)
+                .and_then(|()| stdout.flush());
+        }
     }
+}
+
+/// A `TERM=dumb` terminal (Emacs shell-mode) and a legacy Windows console print escape
+/// sequences as text. On Windows `supports_ansi` also enables VT processing, though its `TERM`
+/// fallback still passes a legacy console with `TERM` set.
+fn interprets_escape_sequences(stream: &impl std::io::IsTerminal) -> bool {
+    #[cfg(windows)]
+    let terminal_supports_ansi = crossterm::ansi_support::supports_ansi();
+    #[cfg(not(windows))]
+    let terminal_supports_ansi = true;
+    stream.is_terminal()
+        && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+        && terminal_supports_ansi
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use terra_platform::local_socket::LocalListener;
+
+    async fn pump_exec_output(
+        mut reader: impl tokio::io::AsyncRead + Unpin,
+        out: &mut impl Write,
+        err: &mut impl Write,
+    ) -> Result<i32> {
+        match output_loop(
+            &mut reader,
+            out as &mut dyn Write,
+            Some(err as &mut dyn Write),
+            "reading the command's output",
+        )
+        .await?
+        {
+            PumpResult::Exit(c) => Ok(c),
+            PumpResult::Sigpipe => Ok(SHELL_SIGPIPE_STATUS),
+            PumpResult::Detached => anyhow::bail!("the box answered an exec with a detach"),
+            PumpResult::Closed => anyhow::bail!("the box stopped before the command finished"),
+        }
+    }
 
     async fn frame_reader(bytes: Vec<u8>) -> tokio::io::DuplexStream {
         use tokio::io::AsyncWriteExt as _;

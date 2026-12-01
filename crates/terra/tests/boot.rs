@@ -1213,6 +1213,75 @@ fn sequential_execs_reuse_agent_client_slots() {
     }
 }
 
+/// A looked-up share file holds one host descriptor. The guest looks a directory up again on
+/// every path walk; if each fresh directory descriptor stayed pinned by the child found through
+/// it, every file would cost two, the share's descriptor budget would run out at half as many
+/// files as it is sized for, and from then on every new lookup on the share would fail with
+/// EMFILE from the node table or EIO from the host's descriptor budget. At least one descriptor
+/// per file shows the count is real.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "boots a real microVM - requires a native hypervisor: cargo test --test boot -- --ignored"]
+fn share_lookups_hold_one_host_descriptor_per_file() {
+    const FILES: usize = 40;
+    let suite = Suite::new();
+    let project = suite.create_project_dir("server");
+    let shared = suite.get_work_dir().join("shared");
+    std::fs::create_dir_all(shared.join("lib")).unwrap();
+    let shared = shared.canonicalize().unwrap();
+    for index in 0..FILES {
+        std::fs::write(shared.join(format!("lib/{index}")), "x").unwrap();
+    }
+    let recipe = suite.get_work_dir().join("server.yaml");
+    std::fs::write(
+        &recipe,
+        format!(
+            "workload:\n  mounts:\n    - {{host: {}, guest: /work}}\n  run: exec /bin/sleep infinity\n",
+            shared.display()
+        ),
+    )
+    .unwrap();
+    let project_arg = project.to_str().unwrap();
+    assert_eq!(
+        suite
+            .run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project_arg])
+            .1,
+        0
+    );
+    assert_eq!(
+        suite
+            .run_terra_status(&["server", "-d", "--project", project_arg])
+            .1,
+        0
+    );
+    let (output, code) = suite.exec_in(
+        "server",
+        &project,
+        false,
+        &["/bin/sh", "-ec", "cat /work/lib/* > /dev/null"],
+    );
+    assert_eq!(code, 0, "{output}");
+
+    let pid: u32 = std::fs::read_to_string(suite.get_box_files_path("server").join("terra.pid"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let held = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .flatten()
+        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with(&shared)))
+        .count();
+    // The share root is opened twice (preopen/grant and the file-event watch); the margin
+    // covers that but still fails a second handle per file.
+    assert!(
+        (FILES..=FILES + 16).contains(&held),
+        "the VM holds {held} host descriptors on the share after looking up {FILES} files"
+    );
+}
+
 /// One sequential run: later groups lean on the detached server VM the ports
 /// group boots, so the order is part of the suite.
 #[allow(clippy::too_many_lines)]
@@ -2202,30 +2271,271 @@ fn setup_reports_mount_and_workdir_failures_on_the_console_and_in_diagnostics() 
     }
 }
 
+/// Opens both pty ends through std, which sets `O_CLOEXEC` atomically, so a terra another test
+/// spawns meanwhile cannot inherit the console and keep it open after this test's terra exits.
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn console_input() -> (std::fs::File, std::fs::File) {
-    use std::os::fd::FromRawFd;
-    let mut master = -1;
-    let mut slave = -1;
-    // SAFETY: openpty writes two owned descriptors; optional output/configuration pointers are null.
-    let result = unsafe {
-        libc::openpty(
-            &raw mut master,
-            &raw mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    static PTSNAME_BUFFER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let open_console_end = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(path)
+            .unwrap()
     };
-    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-    // SAFETY: successful openpty returned distinct descriptors, each transferred exactly once.
-    unsafe {
-        (
-            std::fs::File::from_raw_fd(master),
-            std::fs::File::from_raw_fd(slave),
-        )
+    let master = open_console_end(Path::new("/dev/ptmx"));
+    let fd = master.as_raw_fd();
+    // SAFETY: `fd` is an open pty master.
+    let is_slave_unlocked = unsafe { libc::grantpt(fd) == 0 && libc::unlockpt(fd) == 0 };
+    assert!(is_slave_unlocked, "{}", std::io::Error::last_os_error());
+    let slave_path = {
+        let _buffer = PTSNAME_BUFFER.lock().unwrap();
+        // SAFETY: `fd` is an open pty master, and the lock keeps other callers from overwriting
+        // ptsname's static buffer before it is copied out.
+        unsafe {
+            let name = libc::ptsname(fd);
+            assert!(!name.is_null(), "{}", std::io::Error::last_os_error());
+            std::ffi::CStr::from_ptr(name).to_str().unwrap().to_owned()
+        }
+    };
+    (master, open_console_end(Path::new(&slave_path)))
+}
+
+#[cfg(unix)]
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum ConsoleStdout {
+    Console,
+    Pipe,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum ConsoleEnd {
+    DetachAtReady,
+    CommandExits,
+}
+
+/// Runs terra with stdin on a pty and stderr there too unless stdout is piped, waits for `ready`
+/// in the pipe or else on the pty, ends the run as `end` says, and returns the output up to and
+/// after `ready`.
+#[cfg(unix)]
+fn run_at_console(
+    suite: &Suite,
+    args: &[&str],
+    stdout: ConsoleStdout,
+    ready: &[u8],
+    end: ConsoleEnd,
+) -> (Vec<u8>, Vec<u8>, std::process::ExitStatus) {
+    use std::io::{Read as _, Write as _};
+    let (mut master, slave) = console_input();
+    let (stdout, stderr) = match stdout {
+        ConsoleStdout::Console => (
+            Stdio::from(slave.try_clone().unwrap()),
+            Stdio::from(slave.try_clone().unwrap()),
+        ),
+        ConsoleStdout::Pipe => (Stdio::piped(), Stdio::inherit()),
+    };
+    let mut child = Command::new(&suite.terra)
+        .args(args)
+        .env("HOME", &suite.home)
+        .env("USERPROFILE", &suite.home)
+        .env("TERM", "xterm-256color")
+        .env_remove("RUST_LOG")
+        .stdin(slave)
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    let mut source: Box<dyn std::io::Read + Send> = match child.stdout.take() {
+        Some(pipe) => Box::new(pipe),
+        None => Box::new(master.try_clone().unwrap()),
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = [0; 4096];
+        loop {
+            match source.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(len) => {
+                    if sender.send(bytes[..len].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
+    // Longer than terra's own 90 s boot budget, so a slow boot reports its own error instead of
+    // the harness timing out first.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut output = Vec::new();
+    let mut is_ready = false;
+    let status = loop {
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(bytes) => output.extend_from_slice(&bytes),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if !is_ready && find_bytes(&output, ready).is_some() {
+            is_ready = true;
+            if matches!(end, ConsoleEnd::DetachAtReady) {
+                // Ctrl-\, the detach key.
+                master
+                    .write_all(&[0x1c])
+                    .expect("pressing the detach key on the console");
+            }
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("{args:?} timed out: {:?}", String::from_utf8_lossy(&output));
+        }
+    };
+    // The reset is written just before exit; read until the console closes rather than for a
+    // fixed window a loaded host could outlast.
+    let drain_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < drain_deadline {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(bytes) => output.extend_from_slice(&bytes),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
     }
+    let split = find_bytes(&output, ready).unwrap_or_else(|| {
+        panic!(
+            "{args:?} never printed {:?}: {:?}",
+            String::from_utf8_lossy(ready),
+            String::from_utf8_lossy(&output)
+        )
+    }) + ready.len();
+    let after = output.split_off(split);
+    (output, after, status)
+}
+
+/// Part of the fixed reset terra writes when it hands the terminal back.
+#[cfg(unix)]
+const TERMINAL_RESET_PARTS: [&[u8]; 14] = [
+    b"\x1b[?2026l",
+    b"\x1b[?1049h\x1b[?1049l",
+    b"\x1b[?9l",
+    b"\x1b[?1000l",
+    b"\x1b[?1005l",
+    b"\x1b[?1006l",
+    b"\x1b[?1015l",
+    b"\x1b[?1016l",
+    b"\x1b[?1004l",
+    b"\x1b[?5l",
+    b"\x1b[?25h",
+    b"\x1b[?2004l",
+    b"\x1b[?7h",
+    b"\x1b[0 q",
+];
+
+#[cfg(unix)]
+fn assert_terminal_reset(output: &[u8], context: &str) {
+    for part in TERMINAL_RESET_PARTS {
+        assert!(
+            find_bytes(output, part).is_some(),
+            "{context}: {:?} missing from {:?}",
+            String::from_utf8_lossy(part),
+            String::from_utf8_lossy(output)
+        );
+    }
+}
+
+/// The exec half of `handing_back_the_terminal_resets_the_modes_the_box_switched_on`.
+#[cfg(unix)]
+fn assert_exec_resets_the_terminal(suite: &Suite, project: &str) {
+    for tty_flag in ["--tty", "--no-tty"] {
+        let exec = [
+            "modes",
+            "exec",
+            tty_flag,
+            "--project",
+            project,
+            "--",
+            "sh",
+            "-c",
+            "printf '\\033[?1000hEXEC_ON'",
+        ];
+        let (_, ended, status) = run_at_console(
+            suite,
+            &exec,
+            ConsoleStdout::Console,
+            b"EXEC_ON",
+            ConsoleEnd::CommandExits,
+        );
+        assert!(status.success(), "{tty_flag} exec exited {status}");
+        assert_terminal_reset(&ended, &format!("{tty_flag} exec"));
+    }
+}
+
+/// The host terminal is handed back with a fixed reset however the box's program switched it:
+/// detaching after the program entered the alternate screen with mouse reporting resets the
+/// terminal, a redirected stdout gets no reset, and exec resets the terminal whether or not the
+/// command had a tty.
+#[cfg(unix)]
+#[test]
+#[ignore = "boots a real VM and requires a native hypervisor"]
+fn handing_back_the_terminal_resets_the_modes_the_box_switched_on() {
+    let suite = Suite::new();
+    let project = suite.create_project_dir("server");
+    let project = project.to_str().unwrap();
+    let recipe = suite.get_work_dir().join("modes.yaml");
+    std::fs::write(
+        &recipe,
+        "hw: {cpus: 1, mem_mib: 512}\nworkload:\n  run: printf '\\033[?1049h\\033[?1000h\\033[?1006hMODES_ON'; sleep 600\n",
+    )
+    .unwrap();
+    let (_, setup_code) =
+        suite.run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project]);
+    assert_eq!(setup_code, 0);
+    let attach = ["modes", "--project", project];
+
+    let (_, detached, status) = run_at_console(
+        &suite,
+        &attach,
+        ConsoleStdout::Console,
+        b"MODES_ON",
+        ConsoleEnd::DetachAtReady,
+    );
+    assert!(status.success(), "first detach exited {status}");
+    assert_terminal_reset(&detached, "first detach");
+
+    let (_, detached, status) = run_at_console(
+        &suite,
+        &attach,
+        ConsoleStdout::Pipe,
+        b"MODES_ON",
+        ConsoleEnd::DetachAtReady,
+    );
+    assert!(status.success(), "piped detach exited {status}");
+    assert!(
+        find_bytes(&detached, b"\x1b[?1000l").is_none(),
+        "a redirected stdout got the reset: {:?}",
+        String::from_utf8_lossy(&detached)
+    );
+
+    assert_exec_resets_the_terminal(&suite, project);
+
+    let (_, stop_code) = suite.run_terra_status(&["modes", "stop", "--project", project]);
+    assert_eq!(stop_code, 0);
 }
 
 /// Foreground owns the VM process and lock, so killing the command cannot leave a detached VM.

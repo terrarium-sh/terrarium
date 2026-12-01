@@ -160,6 +160,11 @@ or it is already pinned elsewhere, the comment goes.
 *   **Derive facts from types and tests; hardcode only decisions.** A UI
     decision ("does `terra <verb> dev` get a hint") is written down, not
     computed at runtime.
+*   **Test-only code lives in test modules:** new or moved test-only code (a
+    helper, constructor, or accessor only tests use) goes in the owning
+    module's `#[cfg(test)] mod tests` (`pub(crate)` when other modules' tests
+    need it), never as a `#[cfg(test)]` item beside production code. Existing
+    helpers outside a test module move when they are next touched.
 
 ## User-facing text
 

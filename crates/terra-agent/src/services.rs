@@ -332,7 +332,7 @@ mod tests {
         )
         .unwrap();
         let (client, client_sink) = std::os::unix::net::UnixStream::pair().unwrap();
-        let client = ClientConn::from_file(File::from(OwnedFd::from(client))).unwrap();
+        let client = crate::session::tests::create_client_conn(client);
         session.attach_client(&client).await.unwrap();
         drop(client_sink);
 

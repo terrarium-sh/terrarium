@@ -189,7 +189,7 @@ fn node(state: &State, inode: u64) -> Option<&host::Node> {
 fn node_id(state: &mut State, node: host::Node, stat: &host::Stat) -> Result<u64, i32> {
     if let Some(&id) = state.node_id_by_identity.get(&(stat.dev, stat.ino)) {
         let record = state.nodes.get_mut(&id).ok_or(wire::EIO)?;
-        record.node = node;
+        record.node.refresh_keeping_shared_descriptor(node);
         record.lookups = record.lookups.saturating_add(1);
         state.unused_nodes.remove(&id);
         return Ok(id);
@@ -1434,8 +1434,69 @@ mod allocation_tests {
         assert_eq!(&out[16..24], &9_u64.to_le_bytes());
     }
 
+    #[allow(unsafe_code)]
+    fn create_inert_descriptor(handle: u32) -> host::Descriptor {
+        // SAFETY: no host call ever sees the handle: taking it back at once makes dropping the
+        // descriptor skip the resource-drop import, which native test builds stub out.
+        let descriptor = unsafe { crate::wasi::filesystem::types::Descriptor::from_handle(handle) };
+        descriptor.take_handle();
+        std::sync::Arc::new(descriptor)
+    }
+
+    /// A lookup of a node the guest already holds keeps the node's open descriptor while something
+    /// else holds it too, releases the lookup's, and takes the lookup's path. The guest looks a
+    /// directory up again on every path walk; if each fresh descriptor replaced the node's, the
+    /// children found through the old one would keep it open, and every file would cost two of
+    /// the share's host descriptors. A descriptor only the node holds gives way to the lookup's,
+    /// so a relookup drops the write handle `create` caches when a read-only open fails, which
+    /// would fail Windows host readers that share only reads.
     #[test]
-    fn relookup_changes_the_node_handle_not_the_stat_inode() {
+    fn relookup_keeps_only_a_shared_descriptor() {
+        let timestamp = Instant {
+            seconds: 0,
+            nanoseconds: 0,
+        };
+        let stat = host::Stat {
+            dev: 7,
+            ino: 99,
+            mode: 0o040_755,
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            blocks: 0,
+            atime: timestamp,
+            mtime: timestamp,
+            ctime: timestamp,
+        };
+        let [held, fresh, unshared_replacement, old_parent, new_parent] =
+            [1, 2, 3, 4, 5].map(create_inert_descriptor);
+        let mut state = State::new(MAX_NODES, None);
+        let id = node_id(
+            &mut state,
+            host::tests::build_node_holding(held.clone(), old_parent.clone(), "lib"),
+            &stat,
+        )
+        .unwrap();
+        let relookup = host::tests::build_node_holding(fresh.clone(), new_parent.clone(), "lib");
+        assert_eq!(node_id(&mut state, relookup, &stat), Ok(id));
+        assert_eq!(std::sync::Arc::strong_count(&held), 2);
+        assert_eq!(std::sync::Arc::strong_count(&fresh), 1);
+        assert_eq!(std::sync::Arc::strong_count(&old_parent), 1);
+        assert_eq!(std::sync::Arc::strong_count(&new_parent), 2);
+
+        drop(held);
+        let relookup = host::tests::build_node_holding(
+            unshared_replacement.clone(),
+            new_parent.clone(),
+            "lib",
+        );
+        assert_eq!(node_id(&mut state, relookup, &stat), Ok(id));
+        assert_eq!(std::sync::Arc::strong_count(&unshared_replacement), 2);
+    }
+
+    #[test]
+    fn entry_out_reports_the_node_handle_apart_from_the_stat_inode() {
         let timestamp = Instant {
             seconds: 0,
             nanoseconds: 0,
@@ -1453,13 +1514,12 @@ mod allocation_tests {
             mtime: timestamp,
             ctime: timestamp,
         };
-        let before_forget = entry_out(&stat, 2);
-        let after_relookup = entry_out(&stat, 3);
-        assert_eq!(&before_forget[..8], &2_u64.to_le_bytes());
-        assert_eq!(&after_relookup[..8], &3_u64.to_le_bytes());
-        assert_eq!(&before_forget[40..48], &99_u64.to_le_bytes());
-        assert_eq!(&after_relookup[40..48], &99_u64.to_le_bytes());
-        assert_eq!(stat.ino, 99);
+        let entry_for_node_2 = entry_out(&stat, 2);
+        let entry_for_node_3 = entry_out(&stat, 3);
+        assert_eq!(&entry_for_node_2[..8], &2_u64.to_le_bytes());
+        assert_eq!(&entry_for_node_3[..8], &3_u64.to_le_bytes());
+        assert_eq!(&entry_for_node_2[40..48], &99_u64.to_le_bytes());
+        assert_eq!(&entry_for_node_3[40..48], &99_u64.to_le_bytes());
     }
 
     /// A Windows host would turn `\` into a subdirectory and `:` into an alternate data stream;
