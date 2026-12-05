@@ -2,6 +2,7 @@
 //! place `terra.yaml` is read per resolution - it commonly sits in a share a
 //! guest can write, so a second read could see a different manifest.
 
+use super::vars::{Vars, render_vars};
 use super::{
     MANIFEST_FILE, Manifest, load_manifest_or_warn, read_recipe_text, resolve_recipe_path,
 };
@@ -25,7 +26,7 @@ impl BoxArg {
         }
         let recipe_path = Self::RecipePath(arg.to_string());
         crate::name::validate_box_name(&recipe_path.box_name())
-            .with_context(|| format!("resolving '{arg}'"))?;
+            .with_context(|| format!("resolving '{}'", crate::render::escape_printable(arg)))?;
         Ok(recipe_path)
     }
 
@@ -68,12 +69,15 @@ pub(crate) enum Existence {
 /// is refused.
 pub fn resolve_box(arg: Option<&str>, project_dir: &Path, existence: Existence) -> Result<BoxRef> {
     let manifest = load_manifest_or_warn(project_dir);
-    let name = match arg.map(BoxArg::parse).transpose()? {
-        Some(BoxArg::Name(name)) => name,
-        Some(BoxArg::RecipePath(path)) => return Err(refuse_recipe_path(&path)),
+    let arg = arg.map(BoxArg::parse).transpose()?;
+    let name = match &arg {
+        Some(arg) => arg.box_name(),
         None => choose_default_box_name(project_dir, manifest.as_ref())?,
     };
     let bx = BoxRef::resolve(project_dir, &name)?;
+    if let Some(BoxArg::RecipePath(path)) = &arg {
+        accept_recipe_path(path, bx.get_name(), manifest.as_ref(), None)?;
+    }
     match existence {
         Existence::MustExist if !bx.has_applied_recipe() => Err(build_missing_box_error(
             project_dir,
@@ -89,9 +93,11 @@ pub fn resolve_box(arg: Option<&str>, project_dir: &Path, existence: Existence) 
 pub(crate) enum Purpose<'a> {
     /// What a boot runs: the applied recipe of a box that must exist, named by name.
     Boot,
-    /// What `show` reads: a typed path, else the applied recipe, else the manifest's entry.
+    /// What `show` reads: a typed path where there is no manifest, else the applied
+    /// recipe, else the manifest's entry.
     Read { cwd: &'a Path },
-    /// What `setup` applies: a typed path, else the manifest's entry, else the applied recipe.
+    /// What `setup` applies: a typed path where there is no manifest, else the
+    /// manifest's entry, else the applied recipe.
     /// `setup` is the one verb that re-reads the manifest over an existing applied recipe,
     /// so an applied recipe never outlives a `terra.yaml` edit.
     Apply { cwd: &'a Path },
@@ -106,15 +112,49 @@ pub struct ResolvedRecipe {
 }
 
 impl ResolvedRecipe {
-    /// Find the manifest recipe when it says something the applied recipe does not.
+    /// Find the manifest recipe when it says something the applied recipe does not,
+    /// warning when that recipe is missing or unreadable, since `terra setup` would then fail.
     pub(crate) fn find_manifest_divergence(&self) -> Option<PathBuf> {
         if !matches!(self.source, Source::Applied) {
             return None;
         }
-        let reference = self.manifest.as_ref()?.boxes.get(self.bx.get_name())?;
-        let chosen = read_recipe(reference, self.bx.get_project_dir()).ok()??;
+        let box_name = self.bx.get_name();
+        let entry = self.manifest.as_ref()?.boxes.get(box_name)?;
+        let project_dir = self.bx.get_project_dir();
+        let chosen = read_recipe(&entry.recipe_path, &entry.vars, project_dir)
+            .and_then(|chosen| {
+                chosen.ok_or_else(|| {
+                    build_missing_recipe_error(box_name, &entry.recipe_path, project_dir)
+                })
+            })
+            .inspect_err(|error| {
+                eprintln!(
+                    "terra: warning: {error:#}\n\
+                     terra: `terra {box_name} setup` would refuse {MANIFEST_FILE}'s recipe"
+                );
+            })
+            .ok()?;
         (!self.bx.is_recipe_applied(&chosen.text)).then_some(chosen.from)
     }
+}
+
+/// How box `name` is set up from `recipe_path`: through its manifest entry, after
+/// adding one, or by the path itself in a project without a manifest.
+pub(crate) fn describe_setup(name: &str, recipe_path: &str, manifest: Option<&Manifest>) -> String {
+    match manifest {
+        Some(manifest) if manifest.boxes.contains_key(name) => format!("run `terra {name} setup`"),
+        Some(_) => format!(
+            "add `{name}: {recipe_path}` to {MANIFEST_FILE}'s boxes and run `terra {name} setup`"
+        ),
+        None => format!("run `terra {recipe_path} setup`"),
+    }
+}
+
+pub(crate) fn describe_manifest_entry(box_name: &str, recipe: &Path) -> String {
+    format!(
+        "{MANIFEST_FILE}'s {box_name} entry ({})",
+        crate::render::escape_printable_path(recipe)
+    )
 }
 
 /// The recipe a BOX argument - or none, for the directory's only box - resolves
@@ -132,7 +172,15 @@ pub fn resolve_recipe(
     };
     let bx = BoxRef::resolve(project_dir, &name)?;
     let source = match arg {
-        Some(BoxArg::RecipePath(path)) => Source::File(read_typed_recipe(&path, purpose)?),
+        Some(BoxArg::RecipePath(path)) => {
+            let cwd = match purpose {
+                Purpose::Read { cwd } | Purpose::Apply { cwd } => Some(cwd),
+                Purpose::Boot => None,
+            };
+            let cwd = accept_recipe_path(&path, bx.get_name(), manifest.as_ref(), cwd)?;
+            let recipe = read_recipe(&path, &Vars::new(), cwd)?;
+            Source::File(recipe.ok_or_else(|| build_missing_recipe_error(&path, &path, cwd))?)
+        }
         Some(BoxArg::Name(_)) | None => choose_named_source(&bx, manifest.as_ref(), purpose)?,
     };
     Ok(ResolvedRecipe {
@@ -142,12 +190,33 @@ pub fn resolve_recipe(
     })
 }
 
-fn read_typed_recipe(path: &str, purpose: Purpose<'_>) -> Result<RecipeFile> {
-    let cwd = match purpose {
-        Purpose::Boot => return Err(refuse_recipe_path(path)),
-        Purpose::Read { cwd } | Purpose::Apply { cwd } => cwd,
-    };
-    read_recipe(path, cwd)?.ok_or_else(|| build_missing_recipe_error(path, path, cwd))
+/// The directory a recipe path resolves from, `cwd` where the verb reads a path
+/// and `None` where it takes only a name. A project with a manifest names its
+/// boxes there, so a box has one source: a path beside an entry would apply the
+/// file without the entry's vars.
+fn accept_recipe_path<'a>(
+    path: &str,
+    name: &str,
+    manifest: Option<&Manifest>,
+    cwd: Option<&'a Path>,
+) -> Result<&'a Path> {
+    let path = crate::render::escape_printable(path);
+    let setup = describe_setup(name, &path, manifest);
+    match (manifest, cwd) {
+        (None, Some(cwd)) => Ok(cwd),
+        (None, None) => Err(anyhow!(
+            "'{path}' is a recipe path - this command takes a box name; to apply the file, {setup}"
+        )),
+        (Some(manifest), _) if manifest.boxes.is_empty() => Err(anyhow!(
+            "'{path}' is a recipe path, but this project has a {MANIFEST_FILE}, which declares \
+             no boxes yet - {setup}"
+        )),
+        (Some(manifest), _) => Err(anyhow!(
+            "'{path}' is a recipe path, but {MANIFEST_FILE} names this project's boxes ({}) - \
+             use one of those names, or {setup}",
+            manifest.join_box_names()
+        )),
+    }
 }
 
 fn choose_named_source(
@@ -166,21 +235,21 @@ fn choose_named_source(
         Purpose::Boot => Ok(Source::Applied),
         Purpose::Read { .. } if is_applied => Ok(Source::Applied),
         Purpose::Read { .. } | Purpose::Apply { .. } => {
-            let Some(reference) = manifest.and_then(|m| m.boxes.get(bx.get_name())) else {
-                return if is_applied {
-                    Ok(Source::Applied)
-                } else {
-                    Err(build_missing_recipe_error(
-                        bx.get_name(),
-                        bx.get_name(),
-                        project_dir,
-                    ))
+            let name = bx.get_name();
+            let Some(entry) = manifest.and_then(|m| m.boxes.get(name)) else {
+                return match (is_applied, manifest) {
+                    (true, _) => Ok(Source::Applied),
+                    (false, Some(_)) => {
+                        Err(build_missing_box_error(project_dir, Some(name), manifest))
+                    }
+                    (false, None) => Err(build_missing_recipe_error(name, name, project_dir)),
                 };
             };
-            if let Some(recipe) = read_recipe(reference, project_dir)? {
+            if let Some(recipe) = read_recipe(&entry.recipe_path, &entry.vars, project_dir)? {
                 return Ok(Source::Manifest(recipe));
             }
-            let missing = build_missing_recipe_error(bx.get_name(), reference, project_dir);
+            let missing =
+                build_missing_recipe_error(bx.get_name(), &entry.recipe_path, project_dir);
             if is_applied {
                 // The box is set up; only the manifest's reference is wrong, so the
                 // "never been set up" lead would lie.
@@ -192,13 +261,6 @@ fn choose_named_source(
             }
         }
     }
-}
-
-fn refuse_recipe_path(path: &str) -> anyhow::Error {
-    anyhow!(
-        "'{path}' is a recipe path - this command takes a box name \
-         (`terra {path} setup` is what reads and applies the file)"
-    )
 }
 
 pub(crate) fn choose_default_box_name(
@@ -247,30 +309,23 @@ fn build_missing_box_error(
     name: Option<&str>,
     manifest: Option<&Manifest>,
 ) -> anyhow::Error {
-    let default_hint =
-        || format!("`terra <box> setup` makes one, from {MANIFEST_FILE} or a recipe path");
+    let setup = |n| describe_setup(n, &format!("./{n}.yaml"), manifest);
     let hint = match (name, manifest) {
-        (Some(n), Some(m)) => {
-            if m.boxes.contains_key(n) {
-                format!(
-                    "{MANIFEST_FILE} declares it, but it has never been set up: `terra {n} setup`"
-                )
-            } else {
-                default_hint()
-            }
+        (Some(n), Some(m)) if m.boxes.contains_key(n) => format!(
+            "{MANIFEST_FILE} declares it, but it has never been set up - {}",
+            setup(n)
+        ),
+        (Some(n), _) => setup(n),
+        (None, Some(m)) if !m.boxes.is_empty() => format!(
+            "{MANIFEST_FILE} declares {}, and none is set up yet: `terra <box> setup`",
+            m.join_box_names()
+        ),
+        (None, Some(_)) => {
+            format!("add one to {MANIFEST_FILE}, then `terra <box> setup` makes it")
         }
-        (None, Some(m)) => {
-            if m.boxes.is_empty() {
-                default_hint()
-            } else {
-                format!(
-                    "{} declares {}, and none is set up yet: `terra <box> setup`",
-                    MANIFEST_FILE,
-                    m.boxes.keys().cloned().collect::<Vec<_>>().join(", ")
-                )
-            }
+        (None, None) => {
+            format!("`terra <box> setup` makes one, from {MANIFEST_FILE} or a recipe path")
         }
-        (Some(_) | None, None) => default_hint(),
     };
     match name {
         Some(n) => anyhow!("no box '{n}' in {} - {hint}", project_dir.display()),
@@ -278,7 +333,12 @@ fn build_missing_box_error(
     }
 }
 
-pub(crate) fn read_recipe(reference: &str, source_dir: &Path) -> Result<Option<RecipeFile>> {
+/// The recipe file `reference` names, with its placeholders filled from `vars`.
+pub(crate) fn read_recipe(
+    reference: &str,
+    vars: &Vars,
+    source_dir: &Path,
+) -> Result<Option<RecipeFile>> {
     if !is_path(reference) {
         return Ok(None);
     }
@@ -288,6 +348,12 @@ pub(crate) fn read_recipe(reference: &str, source_dir: &Path) -> Result<Option<R
         r => {
             let text = r.with_context(|| {
                 format!("reading {}", crate::render::escape_printable_path(&path))
+            })?;
+            let text = render_vars(&text, vars).with_context(|| {
+                format!(
+                    "failed to parse {}",
+                    crate::render::escape_printable_path(&path)
+                )
             })?;
             Ok(Some(RecipeFile { from: path, text }))
         }
@@ -342,6 +408,10 @@ mod tests {
         crate::recipe::resolve_recipe_path(Path::new(reference), source_dir)
     }
 
+    fn read_recipe(reference: &str, source_dir: &Path) -> Result<Option<RecipeFile>> {
+        super::read_recipe(reference, &Vars::new(), source_dir)
+    }
+
     /// A bare word is a box, never a file: there is no directory of profiles it
     /// could resolve into, so a recipe reaches terra by path alone.
     #[cfg(unix)]
@@ -352,6 +422,19 @@ mod tests {
         std::fs::create_dir(dir.path().join(name)).unwrap();
         let error = format!("{:#}", read_recipe(name, dir.path()).unwrap_err());
         assert!(!error.contains(['\x1b', '\x07']), "{error:?}");
+    }
+
+    #[test]
+    fn recipe_path_arguments_escape_terminal_controls() {
+        let error = accept_recipe_path("./\x1b[31m/dev.yaml", "dev", None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains('\x1b'), "{error:?}");
+        let error = format!(
+            "{:#}",
+            BoxArg::parse("./\x1b[31m/bad name.yaml").unwrap_err()
+        );
+        assert!(!error.contains('\x1b'), "{error:?}");
     }
 
     #[test]
@@ -455,7 +538,7 @@ mod tests {
 
         let e = resolve_recipe(Some("other"), dir.path(), Purpose::Read { cwd: dir.path() })
             .unwrap_err();
-        assert!(e.to_string().contains("bare word"), "{e}");
+        assert!(e.to_string().contains("other: ./other.yaml"), "{e}");
     }
 
     /// A `terra.yaml` reference is the manifest's, so it resolves beside the
@@ -630,28 +713,61 @@ mod tests {
             Some(dir.path().join("dev.yaml")),
             "the recipe `terra setup` would apply instead goes unreported"
         );
+    }
 
-        // A typed path is the recipe, so there is nothing for it to diverge from.
-        assert_eq!(
-            resolve_recipe(
-                Some("./dev.yaml"),
-                dir.path(),
-                Purpose::Read { cwd: dir.path() }
+    /// Two boxes share one recipe and differ only by their manifest vars, and a
+    /// changed var is reported like an edited recipe.
+    #[test]
+    fn manifest_vars_fill_the_recipe_per_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::sys::TestHome::new();
+        let manifest = |cpus: u8| {
+            format!(
+                "boxes:\n  small: ./box.yaml\n  \
+                 big: {{recipe: ./box.yaml, vars: {{cpus: {cpus}}}}}\n"
             )
-            .unwrap()
-            .find_manifest_divergence(),
-            None
+        };
+        std::fs::write(dir.path().join(MANIFEST_FILE), manifest(4)).unwrap();
+        std::fs::write(
+            dir.path().join("box.yaml"),
+            "vars: {cpus: 1}\nhw: {cpus: '${{ cpus }}'}\n",
+        )
+        .unwrap();
+        let resolve = |name, purpose| resolve_recipe(Some(name), dir.path(), purpose).unwrap();
+        let apply = Purpose::Apply { cwd: dir.path() };
+        let cpus = |name| {
+            let target = resolve(name, apply);
+            target.parse_recipe_without_env_file().unwrap().hw.cpus
+        };
+        assert_eq!((cpus("small"), cpus("big")), (1, 4));
+
+        let Source::Manifest(applied) = resolve("big", apply).source else {
+            panic!("the manifest chose this recipe")
+        };
+        let big = BoxRef::resolve(dir.path(), "big").unwrap();
+        std::fs::create_dir_all(big.get_dir()).unwrap();
+        std::fs::write(big.get_dir().join(state::RECIPE_FILE), applied.text).unwrap();
+        let read = Purpose::Read { cwd: dir.path() };
+        assert_eq!(resolve("big", read).find_manifest_divergence(), None);
+        std::fs::write(dir.path().join(MANIFEST_FILE), manifest(8)).unwrap();
+        assert_eq!(
+            resolve("big", read).find_manifest_divergence(),
+            Some(dir.path().join("box.yaml"))
         );
     }
 
+    /// A project with a manifest names its boxes there: a name uses its entry, or
+    /// the applied recipe of a box the manifest does not declare, and a path is
+    /// refused whatever the manifest declares. Without a manifest, a path applies.
     #[test]
-    fn setup_uses_optional_manifest_aliases_for_names_and_always_honors_paths() {
+    fn setup_takes_names_with_a_manifest_and_paths_without_one() {
         let _home = crate::sys::TestHome::new();
         for manifest in [
             Some("boxes:\n  other: ./other.yaml\n"),
             None,
             Some("boxes:\n  dev: ./other.yaml\n"),
             Some("boxes:\n  dev: ./missing.yaml\n"),
+            Some("boxes:\n  dev: ./dev.yaml\n"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
@@ -661,14 +777,39 @@ mod tests {
             std::fs::write(dir.path().join("other.yaml"), "hw:\n  cpus: 8\n").unwrap();
             let apply =
                 |name| resolve_recipe(Some(name), dir.path(), Purpose::Apply { cwd: dir.path() });
+            let show =
+                |name| resolve_recipe(Some(name), dir.path(), Purpose::Read { cwd: dir.path() });
             if let Some(text) = manifest {
                 std::fs::write(dir.path().join(MANIFEST_FILE), text).unwrap();
             }
+            let boot_refusal = resolve_recipe(Some("./dev.yaml"), dir.path(), Purpose::Boot)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                boot_refusal.contains("`terra ./dev.yaml setup`"),
+                manifest.is_none(),
+                "{boot_refusal}"
+            );
             for path in ["dev.yaml", "./dev.yaml"] {
+                if let Some(text) = manifest {
+                    // The file's stem names no declared box in the `other` manifest.
+                    let declared = if text.contains("other:") {
+                        "other"
+                    } else {
+                        "dev"
+                    };
+                    let refused = apply(path).unwrap_err().to_string();
+                    assert!(
+                        refused.contains(&format!("boxes ({declared})")),
+                        "{refused}"
+                    );
+                    assert_eq!(show(path).unwrap_err().to_string(), refused);
+                    continue;
+                }
                 let target = apply(path).unwrap();
                 assert_eq!(target.bx.get_name(), "dev");
                 let Source::File(recipe) = target.source else {
-                    panic!("an explicit path must win over both the manifest and applied recipe")
+                    panic!("a path must win over the applied recipe")
                 };
                 assert_eq!(recipe.from, dir.path().join("dev.yaml"));
                 assert!(recipe.text.contains("cpus: 2"));
@@ -679,10 +820,13 @@ mod tests {
                 }
                 Some("boxes:\n  dev: ./other.yaml\n") => {
                     let Source::Manifest(recipe) = apply("dev").unwrap().source else {
-                        panic!("a bare name must use its manifest alias")
+                        panic!("a bare name must use its manifest entry")
                     };
                     assert_eq!(recipe.from, dir.path().join("other.yaml"));
                     assert!(recipe.text.contains("cpus: 8"));
+                }
+                Some("boxes:\n  dev: ./dev.yaml\n") => {
+                    assert_matches!(apply("dev").unwrap().source, Source::Manifest(_));
                 }
                 Some(_) => assert!(apply("dev").is_err()),
             }
@@ -690,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_box_without_an_alias_requires_an_explicit_recipe_path() {
+    fn a_new_box_without_an_entry_requires_an_explicit_recipe_path() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::sys::TestHome::new();
         std::fs::write(dir.path().join("dev.yaml"), "hw:\n  cpus: 1\n").unwrap();
@@ -699,6 +843,62 @@ mod tests {
         let error = apply("dev").unwrap_err().to_string();
         assert!(error.contains("terra ./dev.yaml setup"), "{error}");
         assert_matches!(apply("./dev.yaml").unwrap().source, Source::File(_));
+    }
+
+    /// With a manifest, every command refuses a recipe path with the same error,
+    /// naming the entry that would declare it, whether the manifest lists boxes
+    /// or none yet. Without one, only setup and show read a path.
+    #[test]
+    fn a_recipe_path_beside_a_manifest_names_the_entry_to_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::sys::TestHome::new();
+        std::fs::write(dir.path().join("ci.yaml"), "hw:\n  cpus: 1\n").unwrap();
+        let errors = || {
+            let cwd = dir.path();
+            let resolve = |purpose| {
+                resolve_recipe(Some("./ci.yaml"), cwd, purpose)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            };
+            let named = resolve_box(Some("./ci.yaml"), cwd, Existence::MayBeMissing)
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            [
+                resolve(Purpose::Apply { cwd }),
+                resolve(Purpose::Read { cwd }),
+                resolve(Purpose::Boot),
+                named,
+            ]
+        };
+        let [apply, read, boot, named] = errors();
+        assert!(apply.is_ok() && read.is_ok(), "{apply:?} {read:?}");
+        for error in [boot, named] {
+            assert!(error.unwrap_err().contains("this command takes a box name"));
+        }
+        for (manifest, expected) in [
+            (
+                "boxes: {}\n",
+                "declares no boxes yet - add `ci: ./ci.yaml` to terra.yaml's boxes and run \
+                 `terra ci setup`",
+            ),
+            (
+                "boxes: {dev: ./dev.yaml}\n",
+                "boxes (dev) - use one of those names, or add `ci: ./ci.yaml` to terra.yaml's \
+                 boxes and run `terra ci setup`",
+            ),
+        ] {
+            std::fs::write(dir.path().join(MANIFEST_FILE), manifest).unwrap();
+            for error in errors() {
+                let error = error.unwrap_err();
+                assert!(error.contains(expected), "{manifest}: {error}");
+            }
+        }
+        std::fs::write(dir.path().join(MANIFEST_FILE), "boxes: {ci: ./ci.yaml}\n").unwrap();
+        let error = resolve_recipe(Some("./CI.yaml"), dir.path(), Purpose::Boot).unwrap_err();
+        assert!(
+            error.to_string().ends_with("or run `terra ci setup`"),
+            "a case variant of a declared box points at that box: {error}"
+        );
     }
 
     /// A broken manifest cannot take existing boxes away: operations and setup

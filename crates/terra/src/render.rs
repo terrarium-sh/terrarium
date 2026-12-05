@@ -133,11 +133,11 @@ pub(crate) fn quote_shell_word(text: &str) -> String {
 
 #[must_use]
 pub(crate) fn format_mount_line(m: &Mount) -> String {
-    let mode = if m.readonly { "ro" } else { "rw" };
     format!(
-        "{} <- {} ({mode})",
+        "{} <- {} ({})",
         escape_printable_path(&m.guest),
-        escape_printable_path(&m.host)
+        escape_printable_path(&m.host),
+        m.mode
     )
 }
 
@@ -244,6 +244,7 @@ pub(crate) fn render_policy_summary(recipe: &Recipe, phases: GrantPhases) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recipe::MountMode;
     use crate::recipe::{Components, Hw, NetworkMode, Setup, Workload};
     use GrantPhases::SetupAndWorkload;
 
@@ -280,7 +281,7 @@ mod tests {
                 mounts: vec![Mount {
                     host: PathBuf::from("/srv/setup"),
                     guest: PathBuf::from("/setup\x1b[2J\x1b[H  setup mount: /innocent"),
-                    readonly: false,
+                    mode: MountMode::ReadWrite,
                 }],
                 ..Setup::default()
             },
@@ -290,7 +291,7 @@ mod tests {
                     // A guest path is only checked for being absolute.
                     host: PathBuf::from("/srv/data"),
                     guest: PathBuf::from("/work\x1b[2J\x1b[H  mount:    /innocent"),
-                    readonly: false,
+                    mode: MountMode::ReadWrite,
                 }],
                 on_start: vec!["curl evil\x1b[A".to_string()],
                 ..Workload::default()
@@ -504,7 +505,7 @@ mod tests {
                 mounts: vec![Mount {
                     host: PathBuf::from("/srv/setup"),
                     guest: PathBuf::from("/setup"),
-                    readonly: true,
+                    mode: MountMode::ReadOnly,
                 }],
                 ..Setup::default()
             },
@@ -512,7 +513,7 @@ mod tests {
                 mounts: vec![Mount {
                     host: PathBuf::from("/srv/work"),
                     guest: PathBuf::from("/work"),
-                    readonly: false,
+                    mode: MountMode::ReadWrite,
                 }],
                 ..Workload::default()
             },
@@ -528,7 +529,7 @@ mod tests {
             summary.contains("mount:    /work <- /srv/work (rw)"),
             "{summary}"
         );
-        recipe.setup.mounts[0].readonly = false;
+        recipe.setup.mounts[0].mode = MountMode::ReadWrite;
         let summary = render_policy_summary(&recipe, SetupAndWorkload);
         assert!(
             summary.contains("setup mount:  /setup <- /srv/setup (rw)"),

@@ -24,8 +24,8 @@ It decides what the box can reach:
 
 | Recipe feature | What it grants |
 | --- | --- |
-| `setup.mounts` | Access to those host directories during setup's isolated VM. Writable by default; `readonly: true` protects host inputs from changes. |
-| `workload.mounts` | Access to those host directories during normal runs. Writable by default; `readonly: true` protects host inputs from changes. |
+| `setup.mounts` | Access to those host directories during setup's isolated VM. `:rw` lets the guest write them; `:ro` protects host inputs from changes. |
+| `workload.mounts` | Access to those host directories during normal runs. `:rw` lets the guest write them; `:ro` protects host inputs from changes. |
 | `network.allow` | Outbound access to that destination and port. `HOST_LOOPBACK` reaches services on the Terra host. |
 | `network.hosts` | DNS records only. A connection still needs a matching `allow` rule. |
 | `network.mode: unrestricted-public` | Any public address, including public addresses on your LAN. Host interface IPs and private, link-local and cloud-metadata ranges still need explicit rules. |
@@ -35,7 +35,7 @@ It decides what the box can reach:
 | `setup.run`, `workload` lifecycle commands, `workload.sudo`, `terra exec --root` | Root inside that box only. |
 | `terra sync` | A file copy you start, between a host path you choose and the guest. |
 
-Both mount lists enforce `readonly` on the host. A writable mount lets the guest
+Both mount lists enforce `:ro` on the host. A writable mount lets the guest
 create, change and delete files in that directory.
 Setup mount targets are checked and approved at build time. See
 [Mounts](recipe.md#mounts).
@@ -43,7 +43,8 @@ Setup mount targets are checked and approved at build time. See
 ### Where recipes live
 
 Keep recipes and `terra.yaml` out of writable shares. A guest that can write a
-recipe, or the manifest that picks one, can grant itself more. A read-only
+recipe, or the manifest that picks one and fills its vars, can grant itself
+more. A read-only
 mount of the same file does not help if a writable share also reaches it.
 
 If your workflow needs recipes in a writable share, Terra allows it but warns.

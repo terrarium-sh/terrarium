@@ -138,8 +138,8 @@ def main():
                                     "network": {"allow": ["HOST_LOOPBACK:" + port]},
                                     "workload": {
                                         "run": "while :; do sleep 60; done",
-                                        "mounts": [{"host": str(probe.parent), "guest": "/probe", "readonly": True},
-                                                   {"host": str(fixture), "guest": "/fixture", "readonly": True}],
+                                        "mounts": [f"{probe.parent}:/probe:ro",
+                                                   f"{fixture}:/fixture:ro"],
                                     },
                                 }))
                                 cell["recipe"] = json.loads(recipe.read_text())

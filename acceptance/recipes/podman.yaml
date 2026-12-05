@@ -6,5 +6,5 @@ setup:
   run: [apk add podman]
 workload:
   mounts:
-    - {host: ./suite, guest: /suite, readonly: true}
+    - ./suite:/suite:ro
   run: while true; do sleep 60; done

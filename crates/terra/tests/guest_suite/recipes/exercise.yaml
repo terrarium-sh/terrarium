@@ -10,8 +10,8 @@ setup:
 workload:
   workdir: /work/nested/deep
   mounts:
-    - {host: '{writable}', guest: /work}
-    - {host: '{readonly}', guest: /readonly, readonly: true}
+    - '{writable}:/work:rw'
+    - '{readonly}:/readonly:ro'
   on_start: ['echo start >> /work/hooks; echo START_OK']
   pre_stop: ['echo stop >> /work/hooks; echo STOP_OK']
   daemons:

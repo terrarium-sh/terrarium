@@ -82,7 +82,9 @@ fn agent_skill_examples_are_accepted() {
                 .unwrap()
                 .unwrap();
         } else {
-            crate::recipe::parse_recipe(block, project.path(), &project.path().join("box.yaml"))
+            let block =
+                crate::recipe::vars::render_vars(block, &crate::recipe::vars::Vars::new()).unwrap();
+            crate::recipe::parse_recipe(&block, project.path(), &project.path().join("box.yaml"))
                 .unwrap_or_else(|error| panic!("{error:#}\n{block}"));
         }
     }

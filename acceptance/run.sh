@@ -251,7 +251,7 @@ shown=$(output probe show --json --with-env-values)
 expect_contains "$shown" recipe-value
 passed
 
-begin "setup mounts: writable default, explicit read-only, phase isolation"
+begin "setup mounts: read-write, read-only, phase isolation"
 printf RUNTIME_ONLY > work/runtime-only-seed
 setup_output=$(output ./setup-mounts.yaml setup)
 expect_contains "$setup_output" SETUP_MOUNTS_OK
@@ -268,7 +268,7 @@ shown=$(output setup-mounts show --json)
 setup_json=$(printf '%s\n' "$shown" | sed -n '/^  "setup": {/,/^  }/s/^ *//p')
 setup_json=$(printf '%s' "$setup_json" | tr -d '\n')
 physical_project=$(pwd -P)
-expect_contains "$setup_json" "\"host\": \"$physical_project/suite\",\"guest\": \"/work\",\"readonly\": true}"
+expect_contains "$setup_json" "\"$physical_project/suite:/work:ro\""
 passed
 
 begin "storage import defers setup sources and local approval"
@@ -299,6 +299,29 @@ fi
 expect_contains "$failed" "terra-agent: setup failed: creating setup workdir /etc/passwd"
 expect_contains "$failed" "setup failed - fix the recipe"
 expect_listed setup-bad-workdir needs_setup
+passed
+
+begin "terra.yaml vars give boxes of one recipe their own values"
+vars_project="$work/vars"
+mkdir "$vars_project"
+cp suite/recipes/vars.yaml "$vars_project/box.yaml"
+printf 'boxes:\n  small: ./box.yaml\n  big: {recipe: ./box.yaml, vars: {cpus: 2, greeting: big}}\n' \
+  > "$vars_project/terra.yaml"
+vars_shown=$(output --project "$vars_project" small show --json)
+expect_contains "$vars_shown" '"cpus": 1'
+expect_contains "$vars_shown" '"echo VARS_SPREAD"'
+expect_contains "$vars_shown" '"echo VARS_AFTER"'
+run --project "$vars_project" big setup
+workload_output=$(output --project "$vars_project" big --foreground)
+expect_contains "$workload_output" "VARS_OK 2 big"
+passed
+
+begin "a project with terra.yaml refuses a recipe path"
+if failed=$(output --project "$vars_project" ./box.yaml setup); then
+  note "setup applied a recipe path beside terra.yaml"
+  false
+fi
+expect_contains "$failed" "names this project's boxes (big, small)"
 passed
 
 begin "nested mount targets are refused before setup"

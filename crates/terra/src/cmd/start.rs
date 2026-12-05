@@ -103,18 +103,18 @@ pub async fn run(
     // Locked before the applied recipe is read - a setup finishing in between would
     // otherwise boot the old recipe on the root it set up for the new one.
     let lock = target.bx.lock_finished()?;
-    let manifest_divergence = target.find_manifest_divergence();
+    let manifest_divergence = target
+        .find_manifest_divergence()
+        .map(|from| crate::recipe::resolve::describe_manifest_entry(target.bx.get_name(), &from));
     let (bx, recipe) = target.load_applied_recipe()?;
     let project_dir = bx.get_project_dir().to_path_buf();
     let spec = boot::BootSpec::resolve(recipe, args, project_dir, mode);
     crate::vm::encode_boot_plan(&spec, bx.get_name())?;
-    if let Some(from) = manifest_divergence {
+    if let Some(entry) = manifest_divergence {
         eprintln!(
-            "terra: note: {} differs from {}'s applied recipe; this boot runs the applied one \
-             (`terra {} setup` applies the change)",
-            crate::render::escape_printable_path(&from),
-            bx.get_name(),
-            bx.get_name()
+            "terra: note: {entry} now gives a different recipe; this boot runs the applied one \
+             (`terra {box_name} setup` applies the change)",
+            box_name = bx.get_name()
         );
     }
     boot::start(&spec, &bx, mode, lock, args.agent.agent_timeout).await

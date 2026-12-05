@@ -57,8 +57,8 @@ mod tests {
         let bx = BoxRef::resolve(&project, "dev").unwrap();
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         let text = "network: {enabled: false}\n\
-                    setup: {mounts: [{host: ./setup, guest: /setup}]}\n\
-                    workload: {mounts: [{host: ./workload, guest: /work}]}\n";
+                    setup: {mounts: [./setup:/setup:rw]}\n\
+                    workload: {mounts: [./workload:/work:rw]}\n";
         std::fs::write(bx.get_dir().join(state::RECIPE_FILE), text).unwrap();
         let target = || ResolvedRecipe {
             bx: bx.clone(),

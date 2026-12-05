@@ -5,6 +5,7 @@ use crate::state::{self, BoxRef};
 use anyhow::{Context as _, Result, ensure};
 use std::path::Path;
 use std::process::Command;
+use terra_runtime::component::AccessMode;
 use terra_sandbox::{Access, Grant, Launch};
 
 pub(super) fn prepare_vm_launch(
@@ -51,6 +52,13 @@ fn granted_directory_identity(
     Ok(terra_platform::filesystem::share::file_identity(directory)?)
 }
 
+fn to_sandbox_access(mode: AccessMode) -> Access {
+    match mode {
+        AccessMode::ReadOnly => Access::ReadOnly,
+        AccessMode::ReadWrite => Access::ReadWrite,
+    }
+}
+
 fn build_sandbox_grants(spec: &BootSpec, bx: &BoxRef) -> Result<Vec<Grant>> {
     ensure!(
         bx.get_dir().is_absolute(),
@@ -63,14 +71,7 @@ fn build_sandbox_grants(spec: &BootSpec, bx: &BoxRef) -> Result<Vec<Grant>> {
     );
     let mut grants = Vec::new();
     for share in spec.active_mounts() {
-        let mut grant = Grant::new(
-            &share.host,
-            if share.readonly {
-                Access::ReadOnly
-            } else {
-                Access::ReadWrite
-            },
-        );
+        let mut grant = Grant::new(&share.host, to_sandbox_access(share.mode.into()));
         grant.directory = Some(
             terra_platform::filesystem::share::open_share_root(&share.host)
                 .with_context(|| format!("opening approved share {}", share.host.display()))?,
@@ -91,10 +92,7 @@ fn build_sandbox_grants(spec: &BootSpec, bx: &BoxRef) -> Result<Vec<Grant>> {
     }
     grants.push(Grant::new(
         bx.get_dir().join(state::ROOTFS_FILE),
-        match super::rootfs_access(spec) {
-            terra_runtime::component::AccessMode::ReadOnly => Access::ReadOnly,
-            terra_runtime::component::AccessMode::ReadWrite => Access::ReadWrite,
-        },
+        to_sandbox_access(super::rootfs_access(spec)),
     ));
     for name in [
         state::RECIPE_FILE,
@@ -121,7 +119,7 @@ fn build_sandbox_grants(spec: &BootSpec, bx: &BoxRef) -> Result<Vec<Grant>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recipe::{Mount, Recipe, Volume, VolumeLifetime};
+    use crate::recipe::{Mount, MountMode, Recipe, Volume, VolumeLifetime};
     use terra_protocol::PlanMode;
 
     #[test]
@@ -140,7 +138,7 @@ mod tests {
         spec.recipe.workload.mounts.push(Mount {
             host: share.clone(),
             guest: "/share".into(),
-            readonly: true,
+            mode: MountMode::ReadOnly,
         });
         spec.recipe.volumes.push(Volume {
             name: "scratch".into(),
@@ -195,15 +193,18 @@ mod tests {
         spec.recipe.setup.mounts.push(Mount {
             host: setup_share.clone(),
             guest: "/setup".into(),
-            readonly: false,
+            mode: MountMode::ReadWrite,
         });
         spec.recipe.workload.mounts.push(Mount {
             host: workload_share.clone(),
             guest: "/work".into(),
-            readonly: false,
+            mode: MountMode::ReadWrite,
         });
-        for (readonly, expected_access) in [(false, Access::ReadWrite), (true, Access::ReadOnly)] {
-            spec.recipe.setup.mounts[0].readonly = readonly;
+        for (mode, expected_access) in [
+            (MountMode::ReadWrite, Access::ReadWrite),
+            (MountMode::ReadOnly, Access::ReadOnly),
+        ] {
+            spec.recipe.setup.mounts[0].mode = mode;
             let grants = build_sandbox_grants(&spec, &bx).unwrap();
             assert!(grants.iter().any(|grant| {
                 grant.path == setup_share

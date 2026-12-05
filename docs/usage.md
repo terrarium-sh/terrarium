@@ -10,8 +10,9 @@ terra dev exec -- npm test
 terra dev stop
 ```
 
-`BOX` is a name from `terra.yaml` or an existing box. `setup` and `show` also
-take a recipe path such as `./ci.yaml`, which names the box after the file. See
+`BOX` is a name from `terra.yaml` or an existing box. In a project without
+`terra.yaml`, `setup` and `show` also take a recipe path such as `./ci.yaml`,
+which names the box after the file. See
 [the manifest reference](manifest.md) and [the recipe reference](recipe.md).
 Every command accepts `--project DIR` to work on another project.
 
@@ -41,8 +42,8 @@ the agent running across host restarts, use the
 ### A dev VM for your harness
 
 Run Claude Code, Codex or your own tooling against a project without handing it
-your host. [Mount](recipe.md#mounts) the project, mark anything the harness only
-reads `readonly`, and allow the registries and APIs it calls. Detach with
+your host. [Mount](recipe.md#mounts) the project, add `:ro` to anything the harness only
+reads, and allow the registries and APIs it calls. Detach with
 `Ctrl-\`, rejoin with `terra dev`, and run one-off commands with
 `terra dev exec`. The [quickstart](../README.md#quickstart) builds this setup.
 
@@ -111,12 +112,15 @@ powershell -ExecutionPolicy Bypass -File terra\install.ps1
 
 ## Set up and start
 
-`terra <box> setup` reads the recipe selected by a `terra.yaml` alias, or the
-box's applied recipe when there is no alias. It asks for approval when needed,
-applies the recipe, and creates storage. When it needs to build the root image,
+`terra <box> setup` reads the recipe of the box's `terra.yaml` entry, filled
+with the entry's vars. A box set up before without an entry reapplies its
+applied recipe; a new box needs an entry, or a recipe path in a project without
+`terra.yaml`. It asks for approval when needed, applies the recipe, and creates
+storage. When it needs to build the root image,
 it checks `setup.mounts`, then starts an isolated VM with those mounts and the
-box's volumes and runs `setup.run`. After editing a source recipe, pass its path
-(`terra ./dev.yaml setup`) or use its `terra.yaml` alias. Edits that affect the
+box's volumes and runs `setup.run`. After editing a source recipe, run
+`terra <box> setup` in a project with a `terra.yaml`, or pass the recipe's path
+(`terra ./dev.yaml setup`) in one without. Edits that affect the
 root filesystem rebuild it and rerun setup, keeping volumes. See
 [applying changes](recipe.md#applying-changes) for changes that need `--rebuild`.
 `--dry-run` checks the recipe without changing anything. Without a terminal, a
@@ -221,12 +225,12 @@ terra ls --all --state running --json
   image was not baked for the applied recipe's setup inputs, or the applied
   recipe cannot be read. Run setup to make it bootable. If the applied recipe
   uses an old schema, rewrite its source, check it with
-  `terra ./dev.yaml setup --dry-run`, then apply it with
-  `terra ./dev.yaml setup` (or its `terra.yaml` alias). A stored box name
-  without an alias reuses the old applied recipe. If Terra cannot read the old
-  recipe to check its writable mounts, review the source recipe and any alias.
-  Without a terminal, the dry run reports the approval requirement and exits
-  nonzero. After review, apply with `terra ./dev.yaml setup --trust-recipe`.
+  `terra dev setup --dry-run`, then apply it with `terra dev setup`. That
+  needs a `terra.yaml` entry for the box; in a project without `terra.yaml`,
+  pass the recipe path in place of the name (`terra ./dev.yaml setup`). If
+  Terra cannot read the old recipe to check its writable mounts, review the
+  source recipe and the box's `terra.yaml` entry. Without a terminal, the dry run reports the
+  approval requirement and exits nonzero. After review, apply with `--trust-recipe` added.
   Repeat `--state` or join states with commas to match any of them.
 - Filters work with every format, including `--json` and `--tsv`. No match
   prints nothing, or `[]` for JSON.

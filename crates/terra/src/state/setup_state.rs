@@ -1,5 +1,6 @@
 //! How far a box's setup got, and the state `terra ls` reports for it.
 use super::{BoxRef, Holder, RECIPE_FILE, ROOTFS_FILE};
+use crate::recipe::MountMode;
 use crate::recipe::{Components, Hw, Mount, Network, Recipe, Workload};
 use anyhow::{Context, Result};
 use sha2::{Digest as _, Sha256};
@@ -66,10 +67,10 @@ fn clear_run_only_fields(recipe: &mut Recipe) {
         let Mount {
             host,
             guest: _,
-            readonly,
+            mode,
         } = mount;
         *host = PathBuf::new();
-        *readonly = false;
+        *mode = MountMode::ReadWrite;
     }
     sudo.clear();
     *run = None;
@@ -79,7 +80,7 @@ fn clear_run_only_fields(recipe: &mut Recipe) {
 }
 
 fn digest_recipe(text: &str, prepare: fn(&mut Recipe)) -> Vec<u8> {
-    let canonical = yaml_serde::from_str::<Recipe>(text)
+    let canonical = crate::recipe::read_recipe_yaml::<Recipe>(text)
         .ok()
         .and_then(|mut recipe| {
             if recipe.setup.workdir.as_deref() == Some(Path::new("/")) {
@@ -206,7 +207,7 @@ impl BoxRef {
 
     /// `None` when the applied recipe is missing or unreadable, which matches no stamp.
     fn read_applied_recipe_text(&self) -> Option<String> {
-        std::fs::read_to_string(self.dir.join(RECIPE_FILE)).ok()
+        crate::recipe::read_recipe_text(&self.dir.join(RECIPE_FILE)).ok()
     }
 
     /// An unreadable stamp reads as not set up, so a boot is refused.
@@ -303,6 +304,23 @@ mod tests {
         assert_eq!(serde_json::to_string(&BoxState::Gone).unwrap(), "\"gone\"");
     }
 
+    /// The applied copy of a recipe filled from vars digests like the same
+    /// recipe written by hand, so filling neither rebuilds a box nor shows it as changed.
+    #[test]
+    fn a_filled_recipe_digests_like_one_written_by_hand() {
+        let filled = crate::recipe::vars::render_vars(
+            "vars: {n: 3, word: hi}\nhw: {cpus: '${{ n }}'}\nworkload: {run: 'echo ${{ word }}'}\n",
+            &crate::recipe::vars::Vars::new(),
+        )
+        .unwrap();
+        for digest in [digest_parsed_recipe, digest_setup_boot_inputs] {
+            assert_eq!(
+                digest(&filled),
+                digest("hw: {cpus: 3}\nworkload: {run: echo hi}\n")
+            );
+        }
+    }
+
     #[test]
     fn explicit_default_workdirs_keep_the_recipe_and_root() {
         for digest in [digest_parsed_recipe, digest_setup_boot_inputs] {
@@ -327,7 +345,7 @@ mod tests {
             "setup: {run: [echo hi]}",
             "setup: {workdir: /srv}",
             "workload: {workdir: /work}",
-            "workload: {mounts: [{host: ./a, guest: /work}]}",
+            "workload: {mounts: [./a:/work:rw]}",
             "volumes: [{name: v, guest: /v, size_mib: 8, lifetime: boot}]",
         ] {
             assert_ne!(
@@ -336,30 +354,26 @@ mod tests {
             );
         }
 
-        let setup = digest_setup_boot_inputs("setup: {mounts: [{host: ./a, guest: /setup}]}");
+        let setup = digest_setup_boot_inputs("setup: {mounts: [./a:/setup:rw]}");
         assert_ne!(
             setup,
-            digest_setup_boot_inputs("setup: {mounts: [{host: ./b, guest: /setup}]}"),
+            digest_setup_boot_inputs("setup: {mounts: [./b:/setup:rw]}"),
             "setup mount source shapes the root"
         );
         assert_ne!(
             setup,
-            digest_setup_boot_inputs(
-                "setup: {mounts: [{host: ./a, guest: /setup, readonly: true}]}"
-            ),
+            digest_setup_boot_inputs("setup: {mounts: [./a:/setup:ro]}"),
             "setup mount access shapes the root"
         );
-        let work = digest_setup_boot_inputs("workload: {mounts: [{host: ./a, guest: /work}]}");
+        let work = digest_setup_boot_inputs("workload: {mounts: [./a:/work:rw]}");
         assert_eq!(
             work,
-            digest_setup_boot_inputs(
-                "workload: {mounts: [{host: ./b, guest: /work, readonly: true}]}"
-            ),
+            digest_setup_boot_inputs("workload: {mounts: [./b:/work:ro]}"),
             "a runtime mount's source and access do not shape the root"
         );
         assert_ne!(
             work,
-            digest_setup_boot_inputs("workload: {mounts: [{host: ./a, guest: /data}]}")
+            digest_setup_boot_inputs("workload: {mounts: [./a:/data:rw]}")
         );
 
         assert_eq!(

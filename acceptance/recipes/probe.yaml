@@ -10,9 +10,9 @@ setup:
 workload:
   workdir: /work
   mounts:
-    - {host: ./suite, guest: /suite, readonly: true}
-    - {host: ./work, guest: /work}
-    - {host: ./readonly, guest: /readonly, readonly: true}
+    - ./suite:/suite:ro
+    - ./work:/work:rw
+    - ./readonly:/readonly:ro
   on_start: ['echo start >> hooks; echo START_OK']
   pre_stop: ['echo stop >> hooks; echo STOP_OK']
   daemons:

@@ -147,10 +147,7 @@ impl Suite {
         std::fs::create_dir_all(&prj).unwrap();
         let recipe = self.get_work_dir().join(format!("{name}.yaml"));
         let base = std::fs::read_to_string(assets_dir().join(format!("{name}.yaml"))).unwrap();
-        let mounts = format!(
-            "  mounts:\n    - {{host: {}, guest: /work}}\n",
-            prj.display()
-        );
+        let mounts = format!("  mounts:\n    - {}:/work:rw\n", prj.display());
         let text = match base.find("workload:\n") {
             Some(index) => {
                 let at = index + "workload:\n".len();
@@ -171,15 +168,11 @@ impl Suite {
     ) -> String {
         let recipe = self.get_work_dir().join(format!("{name}.yaml"));
         let script = script.replace('\n', "\n      ");
-        let readonly = if readonly {
-            "      readonly: true\n"
-        } else {
-            ""
-        };
+        let readonly = if readonly { ":ro" } else { ":rw" };
         std::fs::write(
             &recipe,
             format!(
-                "network:\n  mode: unrestricted-public\nsetup:\n  run:\n    - apk add --no-cache git python3\nworkload:\n  run: |\n      set -e\n      {script}\n  mounts:\n    - host: {}\n      guest: /work\n{readonly}",
+                "network:\n  mode: unrestricted-public\nsetup:\n  run:\n    - apk add --no-cache git python3\nworkload:\n  run: |\n      set -e\n      {script}\n  mounts:\n    - {}:/work{readonly}\n",
                 host.display()
             ),
         )
@@ -353,7 +346,7 @@ fn pending_network_reads_do_not_block_other_downloads() {
     std::fs::write(
         &recipe,
         format!(
-            "network:\n  allow: [\"buffer.test:{port}\"]\n  hosts:\n    - {{name: buffer.test, addr: HOST_LOOPBACK}}\nworkload:\n  run: |\n      set -e\n      {script}\n  mounts:\n    - host: {}\n      guest: /work\n      readonly: true\n",
+            "network:\n  allow: [\"buffer.test:{port}\"]\n  hosts:\n    - {{name: buffer.test, addr: HOST_LOOPBACK}}\nworkload:\n  run: |\n      set -e\n      {script}\n  mounts:\n    - {}:/work:ro\n",
             payloads.display()
         ),
     )
@@ -473,7 +466,7 @@ fn raw_vsock_tcp_receive_credit_preserves_high_lowat() {
     let recipe_json = serde_json::json!({
         "network": {"allow": [format!("HOST_LOOPBACK:{port}")]},
         "workload": {
-            "mounts": [{"host": directory, "guest": "/work", "readonly": false}],
+            "mounts": [format!("{}:/work:rw", directory.display())],
             "run": "exec /work/terra-vsock-probe receive-credit-lowat > /work/VSOCK_CREDIT_PROBE_LOG 2>&1",
         },
     });
@@ -512,7 +505,7 @@ fn static_vsock_endpoint_classes_reject_unknown_duplicate_and_malformed_connecti
         };
         let recipe = suite.get_work_dir().join(format!("{name}.yaml"));
         std::fs::write(&recipe, format!(
-            "network:\n  enabled: {enabled}\nworkload:\n  run: exec /work/terra-vsock-probe {mode}\n  mounts:\n    - host: {}\n      guest: /work\n      readonly: true\n", probe.parent().unwrap().display()
+            "network:\n  enabled: {enabled}\nworkload:\n  run: exec /work/terra-vsock-probe {mode}\n  mounts:\n    - {}:/work:ro\n", probe.parent().unwrap().display()
         )).unwrap();
         let output = suite.boot_recipe(&recipe, name, &["--root"]);
         assert!(
@@ -542,7 +535,7 @@ fn static_socket_selection_preserves_local_and_namespace_routes() {
         std::fs::write(
             &recipe,
             format!(
-                "network:\n  enabled: {enabled}\n{}  mounts:\n    - host: {}\n      guest: /work\n      readonly: true\n",
+                "network:\n  enabled: {enabled}\n{}  mounts:\n    - {}:/work:ro\n",
                 render_socket_probe_workload(&[mode.into()]),
                 probe.parent().unwrap().display()
             ),
@@ -561,7 +554,7 @@ fn static_libc_dns_resolves_configured_names() {
     let probe = suite.compile_probe("socket");
     let recipe = suite.get_work_dir().join("socket-dns.yaml");
     let text = format!(
-        "network:\n  hosts:\n    - name: many.test\n      addr: 192.0.2.1\nworkload:\n  run: exec /work/terra-socket-probe --dns\n  mounts:\n    - host: {}\n      guest: /work\n      readonly: true\n",
+        "network:\n  hosts:\n    - name: many.test\n      addr: 192.0.2.1\nworkload:\n  run: exec /work/terra-socket-probe --dns\n  mounts:\n    - {}:/work:ro\n",
         probe.parent().unwrap().display()
     );
     std::fs::write(&recipe, text).unwrap();
@@ -701,7 +694,7 @@ fn static_tcp_send_limits_preserve_user_overrides_and_queued_fin() {
         });
         let recipe = suite.get_work_dir().join("socket-send-limits.yaml");
         std::fs::write(&recipe, format!(
-            "network:\n  allow: [HOST_LOOPBACK:{port}, HOST_LOOPBACK:{refused_port}]\n{}  mounts:\n    - host: {}\n      guest: /work\n      readonly: false\n",
+            "network:\n  allow: [HOST_LOOPBACK:{port}, HOST_LOOPBACK:{refused_port}]\n{}  mounts:\n    - {}:/work:rw\n",
             render_socket_probe_workload(&["--send-limits".into(), "100.96.0.1".into(), port.to_string(), refused_port.to_string()]),
             directory.display()
         )).unwrap();
@@ -732,11 +725,19 @@ fn static_udp_error_queue_consumption_resumes_buffered_reply() {
     let output = std::thread::scope(|threads| {
         threads.spawn(|| serve_socket_probe_udp(&socket, &stop, &reply_marker));
         let recipe = suite.get_work_dir().join("socket-udp-error-budget.yaml");
-        std::fs::write(&recipe, format!(
-            "network:\n  allow: [HOST_LOOPBACK:{port}]\n{}  mounts:\n    - host: {}\n      guest: /work\n      readonly: true\n",
-            render_socket_probe_workload(&["--udp-error-budget".into(), "100.96.0.1".into(), port.to_string()]),
-            probe.parent().unwrap().display()
-        )).unwrap();
+        std::fs::write(
+            &recipe,
+            format!(
+                "network:\n  allow: [HOST_LOOPBACK:{port}]\n{}  mounts:\n    - {}:/work:ro\n",
+                render_socket_probe_workload(&[
+                    "--udp-error-budget".into(),
+                    "100.96.0.1".into(),
+                    port.to_string()
+                ]),
+                probe.parent().unwrap().display()
+            ),
+        )
+        .unwrap();
         let output = suite.boot_recipe(
             &recipe,
             "socket-udp-error-budget",
@@ -769,11 +770,19 @@ fn static_quic_socket_options_and_gso_preserve_udp_boundaries() {
         let ipv4_server = threads.spawn(|| serve_socket_probe_udp(&ipv4, &stop, &reply_marker));
         let ipv6_server = threads.spawn(|| serve_socket_probe_udp(&ipv6, &stop, &reply_marker));
         let recipe = suite.get_work_dir().join("socket-quic.yaml");
-        std::fs::write(&recipe, format!(
-            "network:\n  allow: [HOST_LOOPBACK:{port}]\n{}  mounts:\n    - host: {}\n      guest: /work\n      readonly: true\n",
-            render_socket_probe_workload(&["--quic-socket".into(), "100.96.0.1".into(), port.to_string()]),
-            probe.parent().unwrap().display()
-        )).unwrap();
+        std::fs::write(
+            &recipe,
+            format!(
+                "network:\n  allow: [HOST_LOOPBACK:{port}]\n{}  mounts:\n    - {}:/work:ro\n",
+                render_socket_probe_workload(&[
+                    "--quic-socket".into(),
+                    "100.96.0.1".into(),
+                    port.to_string()
+                ]),
+                probe.parent().unwrap().display()
+            ),
+        )
+        .unwrap();
         let output = suite.boot_recipe(&recipe, "socket-quic", select_socket_probe_flags());
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
@@ -847,11 +856,19 @@ fn static_quic_gso_requests_credit_for_an_atomic_batch() {
             datagrams
         });
         let recipe = suite.get_work_dir().join("socket-quic-credit.yaml");
-        std::fs::write(&recipe, format!(
-            "network:\n  allow: [HOST_LOOPBACK:{port}]\n{}  mounts:\n    - host: {}\n      guest: /work\n      readonly: true\n",
-            render_socket_probe_workload(&["--quic-credit".into(), "100.96.0.1".into(), port.to_string()]),
-            directory.display()
-        )).unwrap();
+        std::fs::write(
+            &recipe,
+            format!(
+                "network:\n  allow: [HOST_LOOPBACK:{port}]\n{}  mounts:\n    - {}:/work:ro\n",
+                render_socket_probe_workload(&[
+                    "--quic-credit".into(),
+                    "100.96.0.1".into(),
+                    port.to_string()
+                ]),
+                directory.display()
+            ),
+        )
+        .unwrap();
         let output = suite.boot_recipe(&recipe, "socket-quic-credit", select_socket_probe_flags());
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(sink.join().unwrap(), 41, "{output}");
@@ -883,7 +900,7 @@ fn static_socket_calls_forward_tcp_and_udp_through_authorized_broker() {
         threads.spawn(|| serve_socket_probe_udp(&ipv6_udp, &stop, &reply_marker));
         let recipe = suite.get_work_dir().join("socket-external.yaml");
         std::fs::write(&recipe, format!(
-            "network:\n  allow: [HOST_LOOPBACK:{}, HOST_LOOPBACK:{}, HOST_LOOPBACK:{}]\n{}  mounts:\n    - host: {}\n      guest: /work\n      readonly: true\n",
+            "network:\n  allow: [HOST_LOOPBACK:{}, HOST_LOOPBACK:{}, HOST_LOOPBACK:{}]\n{}  mounts:\n    - {}:/work:ro\n",
             ports[0], ports[1], ports[2],
             render_socket_probe_workload(&["--external".into(), "100.96.0.1".into(), ports[0].to_string(), ports[1].to_string(), ports[2].to_string()]),
             probe.parent().unwrap().display()
@@ -934,7 +951,7 @@ fn published_udp_preserves_peers_datagrams_and_transport_isolation() {
     let recipe_json = serde_json::json!({
         "network": {"ports": [format!("{port}:18083/udp"), format!("{port}:18085/tcp"), format!("{local_port}:18084/udp")]},
         "workload": {
-            "mounts": [{"host": probe.parent().unwrap(), "guest": "/work", "readonly": true}],
+            "mounts": [format!("{}:/work:ro", probe.parent().unwrap().display())],
             "daemons": [
                 "/work/terra-socket-probe --published-udp 18083 > /tmp/udp-published.log 2>&1",
                 "/work/terra-socket-probe --published-udp-loopback 18084 > /tmp/udp-loopback.log 2>&1",
@@ -1150,7 +1167,7 @@ fn native_tcp_reset_after_fin_preserves_the_socket_error() {
     let recipe_json = serde_json::json!({
         "network": {"allow": [format!("HOST_LOOPBACK:{port}")]},
         "workload": {
-            "mounts": [{"host": probe.parent().unwrap(), "guest": "/work", "readonly": true}],
+            "mounts": [format!("{}:/work:ro", probe.parent().unwrap().display())],
             "run": format!("exec /work/terra-socket-probe --reset-after-fin 100.96.0.1 {port}"),
         },
     });
@@ -1236,7 +1253,7 @@ fn share_lookups_hold_one_host_descriptor_per_file() {
     std::fs::write(
         &recipe,
         format!(
-            "workload:\n  mounts:\n    - {{host: {}, guest: /work}}\n  run: exec /bin/sleep infinity\n",
+            "workload:\n  mounts:\n    - {}:/work:rw\n  run: exec /bin/sleep infinity\n",
             shared.display()
         ),
     )
@@ -1844,9 +1861,9 @@ hw: {{cpus: 1, mem_mib: 256}}
 setup:
   workdir: /work
   mounts:
-    - {{host: {}, guest: /work, readonly: true}}
-    - {{host: {}, guest: /setup-only, readonly: true}}
-    - {{host: {}, guest: /setup-writable}}
+    - {}:/work:ro
+    - {}:/setup-only:ro
+    - {}:/setup-writable:rw
   run:
     - test \"$(pwd)\" = /work
     - test \"$(cat /work/seed)\" = SETUP_SEED
@@ -1858,7 +1875,7 @@ setup:
 workload:
   workdir: /work/nested/deep
   mounts:
-    - {{host: {}, guest: /work}}
+    - {}:/work:rw
   on_start:
     - test \"$(pwd)\" = /work/nested/deep && printf ON_START > /work/on-start
   pre_stop:
@@ -1931,7 +1948,7 @@ fn retargeting_a_setup_mount_takes_effect_on_an_approved_rebuild() {
         &recipe,
         "network: {enabled: false}
 setup:
-  mounts: [{host: ./sdk, guest: /sdk, readonly: true}]
+  mounts: [./sdk:/sdk:ro]
   run: [cp /sdk/seed /baked-seed]
 workload: {run: cat /baked-seed}
 ",
@@ -2008,7 +2025,7 @@ volumes:
 setup:
   workdir: /cache/setup/deep
   mounts:
-    - {{host: {}, guest: /work, readonly: true}}
+    - {}:/work:ro
   run:
     - mkdir -p /build && ln -s /cache /build/cache
     - printf VOLUME_SEED > /cache/seed
@@ -2021,7 +2038,7 @@ setup:
 workload:
   workdir: {workdir}
   mounts:
-    - {{host: {}, guest: /work, readonly: true}}
+    - {}:/work:ro
   run: |
     set -e
     test \"$(cat /cache/seed)\" = VOLUME_SEED
@@ -2139,15 +2156,15 @@ network: {{enabled: false}}
 setup:
   workdir: /terra
   mounts:
-    - {{host: {}, guest: /terra, readonly: true}}
-    - {{host: {}, guest: /detached, readonly: true}}
+    - {}:/terra:ro
+    - {}:/detached:ro
   run:
     - test \"$(cat README.md)\" = HOST_INPUT
     - test \"$(cat /detached/README.md)\" = HOST_INPUT && umount /detached
     - mount -t tmpfs tmpfs /terra
 workload:
   mounts:
-    - {{host: {}, guest: /terra/input, readonly: true}}
+    - {}:/terra/input:ro
   run: |
     set -e
     test -L /terra/README.md
@@ -2235,7 +2252,7 @@ fn setup_reports_mount_and_workdir_failures_on_the_console_and_in_diagnostics() 
         ),
         (
             "setup-bad-mount",
-            "mounts: [{host: ., guest: /etc/passwd, readonly: true}]",
+            "mounts: [.:/etc/passwd:ro]",
             "creating mount point /etc/passwd",
         ),
     ] {
@@ -2736,12 +2753,7 @@ fn capacity_machine_vcpus_and_storage_devices() {
     let mounts = host_dirs
         .iter()
         .enumerate()
-        .map(|(index, host)| {
-            format!(
-                "    - host: {}\n      guest: /mount-{index}",
-                host.display()
-            )
-        })
+        .map(|(index, host)| format!("    - {}:/mount-{index}:rw", host.display()))
         .collect::<Vec<_>>()
         .join("\n");
     std::fs::write(
@@ -2905,7 +2917,7 @@ fn agent_readiness_precedes_long_bake_and_start_hooks() {
     std::fs::create_dir(&share).unwrap();
     let recipe = suite.get_work_dir().join("server.yaml");
     std::fs::write(&recipe, format!(
-        "hw: {{cpus: 2, mem_mib: 512}}\nsetup:\n  run:\n    - sleep 65; touch /baked\nworkload:\n  on_start:\n    - while [ ! -e /work/release ]; do sleep 1; done; touch /work/finished\n  run: exec /bin/sleep infinity\n  mounts:\n    - host: {}\n      guest: /work\n",
+        "hw: {{cpus: 2, mem_mib: 512}}\nsetup:\n  run:\n    - sleep 65; touch /baked\nworkload:\n  on_start:\n    - while [ ! -e /work/release ]; do sleep 1; done; touch /work/finished\n  run: exec /bin/sleep infinity\n  mounts:\n    - {}:/work:rw\n",
         share.display(),
     )).unwrap();
     let project = project.to_str().unwrap();
@@ -3308,7 +3320,7 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
             std::fs::write(
                 &recipe,
                 format!(
-                    "hw: {{cpus: 1, mem_mib: 256, rootfs_mib: 256, rootfs_readonly: true}}\nnetwork:\n  hosts:\n    - name: many.test\n      addr: 192.0.2.1\nvolumes:\n{volumes}{setup}workload:\n  mounts:\n    - {{host: {}, guest: /work}}\n  on_start:\n    - touch /etc/x 2> /kept/onstart || true\n  sudo: [touch]\n  run: |\n      {script}\n",
+                    "hw: {{cpus: 1, mem_mib: 256, rootfs_mib: 256, rootfs_readonly: true}}\nnetwork:\n  hosts:\n    - name: many.test\n      addr: 192.0.2.1\nvolumes:\n{volumes}{setup}workload:\n  mounts:\n    - {}:/work:rw\n  on_start:\n    - touch /etc/x 2> /kept/onstart || true\n  sudo: [touch]\n  run: |\n      {script}\n",
                     project.display()
                 ),
             )

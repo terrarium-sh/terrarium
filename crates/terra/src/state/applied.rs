@@ -57,10 +57,13 @@ impl BoxRef {
     pub(crate) fn load_applied_recipe(&self) -> Result<Recipe> {
         crate::recipe::load_path(&self.get_dir().join(RECIPE_FILE), self.get_project_dir())
             .with_context(|| {
-                format!(
-                    "reading {self}'s applied recipe; update the source recipe and apply it with \
-                     `terra <recipe-path> setup` or a terra.yaml alias"
-                )
+                let manifest = crate::recipe::load_manifest_or_warn(self.get_project_dir());
+                let setup = crate::recipe::resolve::describe_setup(
+                    self.get_name(),
+                    "<recipe-path>",
+                    manifest.as_ref(),
+                );
+                format!("reading {self}'s applied recipe; update the source recipe, then {setup}")
             })
     }
 
@@ -116,10 +119,16 @@ pub(crate) fn write_applied_recipe(
     Ok(written)
 }
 
+/// A box's applied recipe, and the project directory its relative paths resolve against.
+#[derive(Debug, PartialEq)]
+pub(crate) struct AppliedRecipe {
+    pub origin: PathBuf,
+    pub file: PathBuf,
+    pub text: String,
+}
+
 /// ponytail: only current applied recipes count; tracking past writable shares requires a persistent share history.
-pub(crate) fn list_applied_recipes_across_boxes(
-    project_dir: &Path,
-) -> Result<Vec<(PathBuf, String)>> {
+pub(crate) fn list_applied_recipes_across_boxes(project_dir: &Path) -> Result<Vec<AppliedRecipe>> {
     let current_state = get_project_state_dir(project_dir)?;
     let mut recipes = Vec::new();
     for (_, project_state) in list_boxes_in(&get_box_home_path()?)? {
@@ -129,7 +138,8 @@ pub(crate) fn list_applied_recipes_across_boxes(
             read_origin(&project_state)
         };
         for (_, box_dir) in list_boxes_in(&project_state)? {
-            let recipe = match read_recipe_text(&box_dir.join(RECIPE_FILE)) {
+            let file = box_dir.join(RECIPE_FILE);
+            let text = match read_recipe_text(&file) {
                 Ok(recipe) => recipe,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -143,7 +153,11 @@ pub(crate) fn list_applied_recipes_across_boxes(
                     project_state.join(ORIGIN_FILE).display()
                 )
             })?;
-            recipes.push((origin.clone(), recipe));
+            recipes.push(AppliedRecipe {
+                origin: origin.clone(),
+                file,
+                text,
+            });
         }
     }
     Ok(recipes)
@@ -162,7 +176,7 @@ mod tests {
         let project = dir.path();
         assert_eq!(
             list_applied_recipes_across_boxes(project).unwrap(),
-            Vec::<(PathBuf, String)>::new()
+            Vec::<AppliedRecipe>::new()
         );
 
         for (name, text) in [("a", "hw:\n  cpus: 1\n"), ("b", "hw:\n  cpus: 2\n")] {
@@ -175,7 +189,7 @@ mod tests {
 
         let recipes = list_applied_recipes_across_boxes(project).unwrap();
         assert_eq!(recipes.len(), 2, "{recipes:?}");
-        assert!(recipes.iter().any(|(_, recipe)| recipe.contains("cpus: 1")));
-        assert!(recipes.iter().any(|(_, recipe)| recipe.contains("cpus: 2")));
+        assert!(recipes.iter().any(|recipe| recipe.text.contains("cpus: 1")));
+        assert!(recipes.iter().any(|recipe| recipe.text.contains("cpus: 2")));
     }
 }

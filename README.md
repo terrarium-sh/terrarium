@@ -77,9 +77,7 @@ setup:
 workload:
   workdir: /work
   mounts:
-    - host: .
-      guest: /work
-      readonly: false
+    - .:/work:rw
   # run: exec npm start   # what the box runs; defaults to a shell
 ```
 

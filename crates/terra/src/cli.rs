@@ -20,7 +20,7 @@ use terra_protocol::DEFAULT_STOP_GRACE_SECS;
     after_long_help = "EXAMPLES:\n    \
                        terra dev                   Start this directory's box `dev`, or attach\n    \
                        terra dev exec -- ls        Run a command in the running box\n    \
-                       terra ./example.yaml setup  Set up a box from a recipe\n    \
+                       terra ./example.yaml setup  Set up a box from a recipe (no terra.yaml)\n    \
                        terra dev logs -f           Follow the box's log"
 )]
 pub struct Cli {
@@ -154,11 +154,12 @@ pub enum Cmd {
     /// Setup checks host targets in `setup.mounts` when it creates or rebuilds
     /// the root filesystem. A dry run checks those targets when it would build.
     ///
-    /// A recipe path wins over manifest aliases and names the box by its file
-    /// stem. A box name uses its optional `terra.yaml` alias, or reuses its
-    /// applied recipe; pass the path again to apply file edits without an alias.
+    /// With a readable `terra.yaml`, a box name applies its entry there and a recipe
+    /// path is refused. Without one, a recipe path names the box by its file stem, and a
+    /// box name reuses its applied recipe; pass the path again to apply file edits.
     #[command(after_long_help = "EXAMPLES:\n    \
-                           terra ./example.yaml setup   Apply a recipe file")]
+                           terra dev setup              Apply the box's terra.yaml entry\n    \
+                           terra ./example.yaml setup   Apply a recipe file, without a terra.yaml")]
     Setup(SetupArgs),
     /// Run a command in a running box, on a terminal of its own - a second
     /// process beside the workload, not a second view of it.
@@ -194,7 +195,7 @@ pub enum Cmd {
     /// detach key had been pressed.
     Detach(DetachArgs),
     /// Print the box's applied recipe, or the recipe that would be applied to
-    /// a new box or when named by path.
+    /// a new box or, in a project without `terra.yaml`, to a recipe path.
     ///
     /// For review only. Workload mount and `env_file` paths resolve on this
     /// machine. Setup mount declarations are printed without checking their

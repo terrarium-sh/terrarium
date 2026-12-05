@@ -652,10 +652,10 @@ mod tests {
             "network: {enabled: false}\n",
             "setup:\n",
             "  mounts:\n",
-            "    - {host: ./missing, guest: /missing}\n",
-            "    - {host: ./file, guest: /file}\n",
-            "    - {host: ./protected, guest: /protected}\n",
-            "workload: {mounts: [{host: ./workload, guest: /work}]}\n",
+            "    - ./missing:/missing:rw\n",
+            "    - ./file:/file:rw\n",
+            "    - ./protected:/protected:rw\n",
+            "workload: {mounts: [./workload:/work:rw]}\n",
         );
         let artifact = dir.path().join("dev.terra");
         write_crafted_artifact(&artifact, Some(text), &[(ROOTFS_FILE, 16)]);
@@ -712,7 +712,7 @@ mod tests {
         let setup = project.join("setup");
         std::fs::create_dir(&setup).unwrap();
         let text = "network: {enabled: false}\n\
-                    setup: {mounts: [{host: ./setup, guest: /setup, readonly: true}]}\n";
+                    setup: {mounts: [./setup:/setup:ro]}\n";
         let artifact = dir.path().join("dev.terra");
         write_crafted_artifact(&artifact, Some(text), &[(ROOTFS_FILE, 16)]);
         std::fs::write(
@@ -776,8 +776,8 @@ mod tests {
             ),
         ] {
             let text = format!(
-                "setup: {{mounts: [{{host: ./missing-setup, guest: /setup}}]}}\n\
-                 workload: {{mounts: [{{host: {}, guest: /work}}]}}\n",
+                "setup: {{mounts: [./missing-setup:/setup:rw]}}\n\
+                 workload: {{mounts: [{}:/work:rw]}}\n",
                 host.display()
             );
             write_crafted_artifact(&artifact, Some(&text), &[(ROOTFS_FILE, 16)]);

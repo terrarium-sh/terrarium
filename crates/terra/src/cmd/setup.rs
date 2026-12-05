@@ -355,14 +355,8 @@ mod tests {
         std::fs::create_dir(project.join("share")).unwrap();
         std::fs::write(project.join("env"), "VAR=value\n").unwrap();
         for (name, text) in [
-            (
-                "with-setup",
-                "setup: {mounts: [{host: ./setup-share, guest: /share}]}\n",
-            ),
-            (
-                "with-workload",
-                "workload: {mounts: [{host: ./share, guest: /share}]}\n",
-            ),
+            ("with-setup", "setup: {mounts: [./setup-share:/share:rw]}\n"),
+            ("with-workload", "workload: {mounts: [./share:/share:rw]}\n"),
             ("with-dotenv", "env_file: ./env\n"),
             ("empty", "network: {enabled: false}\n"),
         ] {
@@ -452,7 +446,7 @@ mod tests {
         let source = project.join("sdk");
         crate::sys::symlink_dir(&first, &source).unwrap();
         let recipe_path = project.join("dev.yaml");
-        let text = "network: {enabled: false}\nsetup: {mounts: [{host: ./sdk, guest: /sdk}]}\n";
+        let text = "network: {enabled: false}\nsetup: {mounts: [./sdk:/sdk:rw]}\n";
         std::fs::write(&recipe_path, text).unwrap();
         let target = resolve::resolve_recipe(
             Some("./dev.yaml"),
@@ -489,8 +483,7 @@ mod tests {
         assert!(error.contains("resolving mount host path"), "{error}");
         assert!(error.contains("sdk"), "{error}");
 
-        let setup_edit =
-            "network: {enabled: false}\nsetup: {mounts: [{host: ./sdk, guest: /other}]}\n";
+        let setup_edit = "network: {enabled: false}\nsetup: {mounts: [./sdk:/other:rw]}\n";
         std::fs::write(&recipe_path, setup_edit).unwrap();
         let error = setup(&preview).await.unwrap_err().to_string();
         assert!(error.contains("resolving mount host path"), "{error}");
@@ -539,8 +532,7 @@ mod tests {
             crate::sys::symlink_dir(safe.join("share"), project.join("share")).unwrap();
             crate::sys::symlink_file(safe.join("env"), project.join("env")).unwrap();
             let recipe_text =
-                "workload:\n  mounts:\n    - {host: ./share, guest: /work}\nenv_file: ./env\n"
-                    .to_string();
+                "workload:\n  mounts:\n    - ./share:/work:rw\nenv_file: ./env\n".to_string();
             let bx = BoxRef::resolve(&project, "dev").unwrap();
             let recipe = || resolve::RecipeFile {
                 from: project.join("dev.yaml"),
@@ -788,7 +780,7 @@ mod tests {
         crate::vm::image::install_or_grow_rootfs_image(&rootfs, 512).unwrap();
         let recipe_path = bx.get_dir().join(state::RECIPE_FILE);
         for recipe in [
-            "workload: {mounts: [{host: ., guest: /new-share}]}\n",
+            "workload: {mounts: [.:/new-share:rw]}\n",
             "volumes: [{name: scratch, guest: /new-volume, size_mib: 8, lifetime: boot}]\n",
             "workload: {workdir: /new-work}\n",
         ] {
@@ -819,7 +811,7 @@ mod tests {
     /// approved setup mounts. A root baked for a different recipe needs a retry.
     #[test]
     fn a_setup_replans_under_the_lock_it_took_after_asking() {
-        let recipe = "setup: {mounts: [{host: ./sdk, guest: /sdk}]}\nworkload: {mounts: [{host: ./src, guest: /src}]}\n";
+        let recipe = "setup: {mounts: [./sdk:/sdk:rw]}\nworkload: {mounts: [./src:/src:rw]}\n";
         let workload_edit = recipe.replace("./src", "./other");
         for (other_recipe, keeps_root) in [
             (recipe, true),
@@ -922,15 +914,12 @@ mod tests {
                  network: {ports: ['8080:80']}\n",
                 true,
             ),
-            (
-                "workload: {mounts: [{host: /elsewhere, guest: /work, readonly: true}]}\n",
-                false,
-            ),
+            ("workload: {mounts: [/elsewhere:/work:ro]}\n", false),
             ("workload: {workdir: /srv}\n", false),
             ("hw: {cpus: 3}\n", false),
             ("setup: {run: [true]}\n", false),
             ("setup: {workdir: /srv}\n", false),
-            ("setup: {mounts: [{host: ., guest: /setup}]}\n", false),
+            ("setup: {mounts: [.:/setup:rw]}\n", false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let _home = crate::sys::TestHome::new();
@@ -1059,7 +1048,7 @@ mod tests {
         std::fs::write(
             project.join("dev.yaml"),
             format!(
-                "workload:\n  mounts:\n    - host: {}\n      guest: /work\n",
+                "workload:\n  mounts:\n    - {}:/work:rw\n",
                 bx.get_dir().display()
             ),
         )

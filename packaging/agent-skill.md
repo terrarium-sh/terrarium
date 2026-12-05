@@ -21,8 +21,8 @@ it wins.
    | --- | --- |
    | What runs: a shell, an agent CLI, a server, a one-shot command | `workload`, `workload.daemons` |
    | Tools and packages | `setup.run`, and their registries in `network.allow` |
-   | Host folders used while preparing the box | `setup.mounts`, `readonly` |
-   | Host folders, and whether the box may write them | `workload.mounts`, `readonly` |
+   | Host folders used while preparing the box | `setup.mounts`, `:ro` |
+   | Host folders, and whether the box may write them | `workload.mounts`, `:ro` |
    | State that persists but stays off the host | `volumes` |
    | Hosts, APIs and host services it calls | `network.allow`, `network.hosts` |
    | Services the user opens from the host | `network.ports` |
@@ -34,7 +34,8 @@ it wins.
    unless the user wants a single recipe set up by path (`terra ./box.yaml setup`).
 3. **Check it:** `terra <box> setup --dry-run` exits non-zero with the reason
    when terra would refuse it. `terra <box> show` prints the recipe, including
-   the setup mount declarations.
+   the setup mount declarations. For a recipe set up by path, pass the path
+   in place of `<box>` here and in step 4 (`terra ./box.yaml setup --dry-run`).
 4. **Set it up:** `terra <box> setup` applies the recipe, builds the disk and
    runs `setup.run`, printing its output.
 5. **Smoke-test:** `terra <box> -d` starts it in the background; `terra <box>
@@ -54,8 +55,8 @@ it wins.
   `git`, `openssh-client`), which need `dl-cdn.alpinelinux.org:443`. glibc-only
   binaries need the `gcompat` package.
 - `setup.run` installs system packages and global tools. For project files,
-  list the directory in `setup.mounts`; use `readonly: true` for inputs setup
-  only reads. Both mount lists default to read-write and apply only in their
+  list the directory in `setup.mounts`; use `:ro` for inputs setup
+  only reads. Every mount ends in `:ro` or `:rw`; each list applies only in its
   own phase. After changing files setup consumes or retargeting a setup mount
   source symlink, run `setup --rebuild`.
 - A server the user opens from the host belongs in `workload.daemons`, restarted when
@@ -67,13 +68,13 @@ it wins.
   `exec --root`.
 - Size `hw` for the work. The 512 MiB default root filesystem holds little
   beyond Alpine; toolchains want `rootfs_mib: 4096` and `mem_mib: 2048` or more.
-- Mount the narrowest folder, `readonly: true` unless the box must write it.
+- Mount the narrowest folder, `:ro` unless the box must write it (`./src:/work:ro`, or `:rw`).
   Never mount `~`, `~/.ssh`, cloud credentials or unrelated projects.
 - A writable mount over the project lets the guest edit the recipe and
   `terra.yaml`. Terra then asks before applying them; without a terminal it
   needs `--trust-recipe`, which you pass only after reviewing both files. For
   untrusted workloads, keep the recipe outside every writable mount: put it and
-  `terra.yaml` in a sibling folder, mount `host: ../app`, and run terra there
+  `terra.yaml` in a sibling folder, mount `../app:/work:rw`, and run terra there
   or with `--project DIR`.
 - Prefer `allowlist` with `host:443` entries; `*.example.com` does not cover
   `example.com`. Use `unrestricted-public` only when the user accepts open
@@ -113,8 +114,7 @@ setup:
 workload:
   workdir: /work
   mounts:
-    - host: .
-      guest: /work
+    - .:/work:rw
 ```
 
 `terra.yaml`:

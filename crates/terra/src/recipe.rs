@@ -5,6 +5,8 @@ pub(crate) mod resolve;
 #[cfg(test)]
 mod tests;
 mod validate;
+pub(crate) mod vars;
+mod yaml_aliases;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,9 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use terra_runtime::component::AccessMode;
 use validate::{validate, validate_env};
+use vars::Vars;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -92,7 +96,7 @@ impl Default for Hw {
 const MIN_MEM_MIB: u32 = 128;
 
 const MAX_ENV_FILE_BYTES: u64 = 1 << 20;
-pub(crate) const MAX_RECIPE_BYTES: u64 = 8 << 20;
+pub(crate) const MAX_RECIPE_BYTES: u64 = 2 << 20;
 
 /// A bounded scratch volume
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -114,14 +118,106 @@ pub struct Volume {
     pub lifetime: VolumeLifetime,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+/// A share, written `HOST:GUEST:ro` or `HOST:GUEST:rw`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Mount {
     /// `.`, `~`, or a relative path resolves against the project directory
     pub host: PathBuf,
     pub guest: PathBuf,
-    #[serde(default)]
-    pub readonly: bool,
+    pub mode: MountMode,
+}
+
+/// Whether a mount lets the guest write its host directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+impl std::fmt::Display for MountMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::ReadOnly => "ro",
+            Self::ReadWrite => "rw",
+        })
+    }
+}
+
+impl std::str::FromStr for MountMode {
+    type Err = ();
+
+    fn from_str(written: &str) -> Result<Self, ()> {
+        match written {
+            "ro" => Ok(Self::ReadOnly),
+            "rw" => Ok(Self::ReadWrite),
+            _ => Err(()),
+        }
+    }
+}
+
+impl From<MountMode> for AccessMode {
+    fn from(mode: MountMode) -> Self {
+        match mode {
+            MountMode::ReadOnly => Self::ReadOnly,
+            MountMode::ReadWrite => Self::ReadWrite,
+        }
+    }
+}
+
+const MOUNT_SPELLING: &str =
+    "HOST:GUEST:ro or HOST:GUEST:rw with an absolute GUEST, e.g. ./src:/src:ro";
+
+impl std::str::FromStr for Mount {
+    type Err = String;
+
+    /// Read from the right: the mode after the last `:`, the guest after the one
+    /// before it, so a Windows host (`C:\src`) keeps its drive.
+    fn from_str(written: &str) -> Result<Self, String> {
+        let parsed = written.rsplit_once(':').and_then(|(rest, mode)| {
+            let mode = mode.parse().ok()?;
+            let (host, guest) = rest.rsplit_once(':')?;
+            (!host.is_empty() && guest.starts_with('/')).then(|| Self {
+                host: host.into(),
+                guest: guest.into(),
+                mode,
+            })
+        });
+        parsed.ok_or_else(|| {
+            format!(
+                "mount '{}' is not {MOUNT_SPELLING}",
+                crate::render::escape_printable(written)
+            )
+        })
+    }
+}
+
+impl Serialize for Mount {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (Some(host), Some(guest)) = (self.host.to_str(), self.guest.to_str()) else {
+            return Err(serde::ser::Error::custom(
+                "path contains invalid UTF-8 characters",
+            ));
+        };
+        serializer.collect_str(&format_args!("{host}:{guest}:{}", self.mode))
+    }
+}
+
+impl<'de> Deserialize<'de> for Mount {
+    fn deserialize<D: serde::Deserializer<'de>>(written: D) -> Result<Self, D::Error> {
+        struct MountText;
+        impl serde::de::Visitor<'_> for MountText {
+            type Value = Mount;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(formatter, "a mount written {MOUNT_SPELLING}")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, written: &str) -> Result<Mount, E> {
+                written.parse().map_err(E::custom)
+            }
+        }
+        written.deserialize_str(MountText)
+    }
 }
 
 pub(crate) fn mount_host_paths(mounts: &[Mount]) -> impl Iterator<Item = &PathBuf> {
@@ -207,15 +303,27 @@ pub struct Workload {
     pub run: Option<String>,
 }
 
-/// The project manifest: the project's boxes by name (`ci: ./ci.yaml`),
-/// committed with the code. References only - each a recipe path,
-/// never a recipe: the manifest lives in a tree a guest can write, and the
-/// worst a reference can do is point at a recipe the user already has, which
-/// applying asks about.
+/// The project manifest: the project's boxes by name, committed with the code.
+/// An entry's vars can fill any value a recipe leaves to a placeholder, so setup treats the
+/// manifest as an author of the recipe and asks when a guest could have written it.
+#[derive(Debug)]
+pub struct Manifest {
+    pub boxes: BTreeMap<String, ManifestBox>,
+}
+
+impl Manifest {
+    pub(crate) fn join_box_names(&self) -> String {
+        self.boxes.keys().cloned().collect::<Vec<_>>().join(", ")
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Manifest {
-    pub boxes: BTreeMap<String, String>,
+pub struct ManifestBox {
+    #[serde(rename = "recipe")]
+    pub recipe_path: String,
+    #[serde(default, deserialize_with = "vars::deserialize_vars")]
+    pub vars: Vars,
 }
 
 pub const MANIFEST_FILE: &str = "terra.yaml";
@@ -312,11 +420,25 @@ fn read_final_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
     Ok(std::ffi::OsString::from_wide(&path[..len as usize]).into())
 }
 
-fn escape_yaml_error(error: &yaml_serde::Error) -> anyhow::Error {
+/// The parser's message, which quotes the file, made safe for a terminal.
+fn escape_parse_error(error: &impl std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!(crate::render::escape_printable(&error.to_string()))
 }
 
+/// Read recipe text into `T`, as every reader of a recipe must: a check before
+/// setup that read it differently could pass what the parse that applies it grants.
+pub(crate) fn read_recipe_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+    yaml_aliases::refuse_oversized_expansion(text)
+        .and_then(|()| yaml_serde::from_str(text))
+        .map_err(|error| escape_parse_error(&error))
+}
+
 pub fn load_manifest(project_dir: &Path) -> Result<Option<Manifest>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ManifestFile {
+        boxes: yaml_serde::Mapping,
+    }
     let path = project_dir.join(MANIFEST_FILE);
     let text = match read_recipe_text(&path) {
         Ok(text) => text,
@@ -327,20 +449,39 @@ pub fn load_manifest(project_dir: &Path) -> Result<Option<Manifest>> {
             });
         }
     };
-    let mut manifest: Manifest = yaml_serde::from_str(&text)
-        .map_err(|error| escape_yaml_error(&error))
-        .with_context(|| {
-            format!(
-                "failed to parse {}",
-                crate::render::escape_printable_path(&path)
-            )
-        })?;
+    let file: ManifestFile = read_recipe_yaml(&text).with_context(|| {
+        format!(
+            "failed to parse {}",
+            crate::render::escape_printable_path(&path)
+        )
+    })?;
     let mut boxes = BTreeMap::new();
-    for (name, reference) in std::mem::take(&mut manifest.boxes) {
+    for (name, entry) in file.boxes {
+        let yaml_serde::Value::String(name) = vars::write_key_as_text(name) else {
+            bail!(
+                "{} names a box with a key that is not text; quote it",
+                crate::render::escape_printable_path(&path)
+            );
+        };
         crate::name::validate_box_name(&name)
             .with_context(|| format!("in {}", crate::render::escape_printable_path(&path)))?;
-        if !crate::recipe::resolve::is_path(&reference) {
-            let reference = crate::render::escape_printable(&reference);
+        let entry = match entry.as_str() {
+            Some(recipe_path) => ManifestBox {
+                recipe_path: recipe_path.to_owned(),
+                vars: Vars::new(),
+            },
+            None => yaml_serde::from_value(entry)
+                .map_err(|error| escape_parse_error(&error))
+                .with_context(|| {
+                    format!(
+                        "box '{name}' in {} is neither a recipe path nor \
+                         {{recipe: PATH, vars: {{NAME: VALUE}}}}",
+                        crate::render::escape_printable_path(&path)
+                    )
+                })?,
+        };
+        if !crate::recipe::resolve::is_path(&entry.recipe_path) {
+            let reference = crate::render::escape_printable(&entry.recipe_path);
             bail!(
                 "box '{name}' in {} points at '{reference}', which is not a recipe path \
                  (a reference is a path, e.g. ./{reference}.yaml)",
@@ -348,16 +489,15 @@ pub fn load_manifest(project_dir: &Path) -> Result<Option<Manifest>> {
             );
         }
         let normalized = crate::name::normalize_box_name(&name);
-        if boxes.insert(normalized.clone(), reference).is_some() {
+        if boxes.insert(normalized.clone(), entry).is_some() {
             bail!(
-                "{} names box '{normalized}' twice, in different cases - box names are \
-                 case-insensitive, so keep one",
+                "{} names box '{normalized}' twice, spelled differently - box names are \
+                 case-insensitive text, so keep one",
                 crate::render::escape_printable_path(&path)
             );
         }
     }
-    manifest.boxes = boxes;
-    Ok(Some(manifest))
+    Ok(Some(Manifest { boxes }))
 }
 
 /// [`load_manifest`], degrading a broken manifest to "none" with a warning.
@@ -374,7 +514,7 @@ pub fn load_manifest_or_warn(project_dir: &Path) -> Option<Manifest> {
             eprintln!(
                 "terra: warning: {e:#}\n\
                  terra: continuing without it - box names resolve from what is set up on \
-                 disk; fix {MANIFEST_FILE} so `terra setup` can use its aliases"
+                 disk; fix {MANIFEST_FILE} so `terra setup` can use its entries"
             );
             None
         }
@@ -388,14 +528,12 @@ pub fn load_path(path: &Path, project_dir: &Path) -> Result<Recipe> {
 }
 
 pub fn parse_recipe(text: &str, project_dir: &Path, source: &Path) -> Result<Recipe> {
-    let mut recipe: Recipe = yaml_serde::from_str(text)
-        .map_err(|error| escape_yaml_error(&error))
-        .with_context(|| {
-            format!(
-                "failed to parse YAML from {}",
-                crate::render::escape_printable_path(source)
-            )
-        })?;
+    let mut recipe: Recipe = read_recipe_yaml(text).with_context(|| {
+        format!(
+            "failed to parse YAML from {}",
+            crate::render::escape_printable_path(source)
+        )
+    })?;
     for mount in recipe
         .setup
         .mounts
@@ -474,7 +612,9 @@ fn normalize_guest_path(path: &Path) -> Result<PathBuf> {
     }
     Ok(PathBuf::from(format!("/{}", components.join("/"))))
 }
-/// The writable shares a recipe declares, read leniently.
+
+/// The writable shares a recipe declares. Fields other than the phases' mounts
+/// are not read, but any mount entry this binary cannot read fails the whole read.
 pub(crate) fn list_declared_writable_shares(
     text: &str,
     project_dir: &Path,
@@ -490,33 +630,15 @@ pub(crate) fn list_declared_writable_shares(
     #[derive(Deserialize, Default)]
     struct PhaseMounts {
         #[serde(default)]
-        mounts: Vec<yaml_serde::Value>,
+        mounts: Vec<Mount>,
     }
 
-    let recipe: RecipeMounts = yaml_serde::from_str(text)?;
+    let recipe: RecipeMounts = read_recipe_yaml(text)?;
     let mounts = recipe.setup.mounts.iter().chain(&recipe.workload.mounts);
-    anyhow::ensure!(
-        !mounts
-            .clone()
-            .any(|mount| mount.as_mapping().is_some_and(|map| map.contains_key("<<"))),
-        "cannot determine writable shares from YAML merge keys"
-    );
     Ok(mounts
-        .filter_map(|mount| {
-            let yaml_serde::Value::Mapping(mount) = mount else {
-                return None;
-            };
-            if mount
-                .get("readonly")
-                .and_then(yaml_serde::Value::as_bool)
-                .unwrap_or(false)
-            {
-                return None;
-            }
-            yaml_serde::from_value::<PathBuf>(mount.get("host")?.clone()).ok()
-        })
-        .map(|host| {
-            resolve_recipe_path(&host, project_dir).unwrap_or_else(|_| project_dir.join(host))
+        .filter(|mount| mount.mode == MountMode::ReadWrite)
+        .map(|Mount { host, .. }| {
+            resolve_recipe_path(host, project_dir).unwrap_or_else(|_| project_dir.join(host))
         })
         .collect())
 }

@@ -7,5 +7,5 @@ setup:
   run: [apk add --no-cache wireguard-tools wireguard-go iproute2]
 workload:
   mounts:
-    - {host: ./suite, guest: /suite, readonly: true}
+    - ./suite:/suite:ro
   run: while true; do sleep 60; done

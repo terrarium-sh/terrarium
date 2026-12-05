@@ -26,6 +26,7 @@ mod resources;
 
 use self::boot::BootSpec;
 use crate::policy::network;
+use crate::recipe::MountMode;
 use crate::render::{format_workload_line, redact_recipe_env};
 #[cfg(not(any(
     all(
@@ -107,7 +108,7 @@ fn build_shares(spec: &BootSpec) -> Vec<Share> {
         .map(|(index, mount)| Share {
             tag: terra_runtime::component::fs::share_tag(index),
             guest: mount.guest.to_string_lossy().into_owned(),
-            readonly: mount.readonly,
+            readonly: mount.mode == MountMode::ReadOnly,
         })
         .collect()
 }
@@ -341,8 +342,8 @@ mod tests {
     fn sandbox_info_contains_only_runtime_configuration() {
         let recipe: Recipe = yaml_serde::from_str(
             "hw: {rootfs_readonly: true}\n\
-             setup:\n  run: [PRIVATE_BUILD_COMMAND]\n  workdir: /PRIVATE_BUILD_DIR\n  mounts: [{host: /PRIVATE_BUILD_INPUT, guest: /PRIVATE_BUILD_DIR}]\n\
-             workload:\n  run: make setup\n  mounts: [{host: /project, guest: /work, readonly: true}]\n\
+             setup:\n  run: [PRIVATE_BUILD_COMMAND]\n  workdir: /PRIVATE_BUILD_DIR\n  mounts: [/PRIVATE_BUILD_INPUT:/PRIVATE_BUILD_DIR:rw]\n\
+             workload:\n  run: make setup\n  mounts: [/project:/work:ro]\n\
              env_file: /PRIVATE_ENV_FILE\n\
              env: {TOKEN: PRIVATE_ENV_VALUE}\n",
         )
@@ -416,7 +417,7 @@ mod tests {
         recipe.workload.mounts = vec![Mount {
             host: PathBuf::from("/srv/models"),
             guest: PathBuf::from("/models"),
-            readonly: true,
+            mode: MountMode::ReadOnly,
         }];
         let mut spec = build_run_spec(recipe);
         let info = build_plan(&spec, "dev").unwrap().sandbox_info;
@@ -424,8 +425,7 @@ mod tests {
         assert!(info.contains("`make`"));
         assert!(info.contains("(uid 1000, non-root)"));
         assert!(info.contains("```yaml"), "{info}");
-        assert!(info.contains("host: /srv/models"), "{info}");
-        assert!(info.contains("readonly: true"), "{info}");
+        assert!(info.contains("- /srv/models:/models:ro"), "{info}");
         assert!(
             info.contains("`workload` - `mounts` are host directories shared"),
             "{info}"
@@ -458,7 +458,7 @@ mod tests {
         spec.recipe.workload.mounts = vec![Mount {
             host: "/host/work".into(),
             guest: "/work".into(),
-            readonly: true,
+            mode: MountMode::ReadOnly,
         }];
         spec.recipe.volumes = vec![Volume {
             name: "data".into(),
@@ -495,8 +495,8 @@ mod tests {
     #[test]
     fn a_setup_plan_is_phase_scoped_and_publishes_no_ports() {
         let mut recipe: Recipe = yaml_serde::from_str(
-            "setup:\n  run: [echo setup]\n  workdir: /setup\n  mounts: [{host: /host/setup, guest: /setup}]\n\
-             workload:\n  workdir: /work\n  mounts: [{host: /host/work, guest: /work}]\n",
+            "setup:\n  run: [echo setup]\n  workdir: /setup\n  mounts: [/host/setup:/setup:rw]\n\
+             workload:\n  workdir: /work\n  mounts: [/host/work:/work:rw]\n",
         )
         .unwrap();
         recipe.network.ports = vec!["8080:80".into()];

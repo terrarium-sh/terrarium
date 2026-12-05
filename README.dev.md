@@ -168,7 +168,7 @@ enters the Alpine root with `pivot_root`. `agent.rs` then runs the plan's mode:
   `workload.workdir`, runs `workload.on_start`, starts the daemons and workload,
   and runs `workload.pre_stop` on an orderly stop.
 
-Both mount lists default to read-write and accept `readonly: true`.
+Every mount in both lists names its mode: `HOST:GUEST:rw` or `HOST:GUEST:ro`.
 
 Setup unmounts its volumes and host shares, prepares the root's runtime paths,
 then remounts the root read-only so the next boot needs no journal replay.

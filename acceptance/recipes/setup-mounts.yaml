@@ -3,8 +3,8 @@ network: {enabled: false}
 setup:
   workdir: /work
   mounts:
-    - {host: ./suite, guest: /work, readonly: true}
-    - {host: ./setup-work, guest: /setup-only}
+    - ./suite:/work:ro
+    - ./setup-work:/setup-only:rw
   run:
     - test "$(pwd)" = /work
     - test -f /work/guest/namespaces.sh
@@ -16,7 +16,7 @@ setup:
 workload:
   workdir: /work/nested/deep
   mounts:
-    - {host: ./work, guest: /work}
+    - ./work:/work:rw
   on_start:
     - test "$(pwd)" = /work/nested/deep && printf ON_START > /work/on-start
   pre_stop:

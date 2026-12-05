@@ -2,8 +2,11 @@
 //! Approval prevents a guest-written recipe in a writable share from granting new host access.
 
 use crate::policy::mount;
+use crate::recipe::MountMode;
 use crate::recipe::resolve::{self, ResolvedRecipe};
-use crate::recipe::{MANIFEST_FILE, Recipe, list_declared_writable_shares, merge_env_file};
+use crate::recipe::{
+    MANIFEST_FILE, Recipe, list_declared_writable_shares, merge_env_file, read_recipe_yaml,
+};
 use crate::render::{escape_printable_path, render_policy_summary, render_recipe_for_review};
 use crate::state::{self, BoxRef};
 use crate::sys::canonicalize_existing_prefix;
@@ -185,13 +188,15 @@ fn ask_to_apply_recipe(
 ) -> Result<()> {
     let authorship = changed_recipe.and_then(|recipe| find_recipe_authorship(bx, recipe));
     let sensitive_mounts = mount::find_sensitive_mounts(recipe, effect.grant_phases());
-    let has_readwrite_sensitive = sensitive_mounts.iter().any(|s| !s.readonly);
+    let has_readwrite_sensitive = sensitive_mounts
+        .iter()
+        .any(|s| s.mode == MountMode::ReadWrite);
     let is_suspect = path_warning.is_some() || authorship.is_some() || has_readwrite_sensitive;
     let new_file = changed_recipe.map(|changed| &changed.file);
     let page = ApprovalPage {
         bx,
         effect,
-        lead: build_apply_lead(bx, new_file, recipe, effect)?,
+        lead: build_apply_lead(bx, changed_recipe, recipe, effect)?,
         warnings: build_apply_warnings(
             new_file,
             authorship.as_ref(),
@@ -212,7 +217,8 @@ enum RecipeAuthorship {
         recipe_or_manifest: PathBuf,
         share: PathBuf,
     },
-    UnreadableAppliedRecipe,
+    /// What could not be read, naming the box's file.
+    UnreadableAppliedRecipe(String),
     StorageArtifact,
 }
 
@@ -223,12 +229,16 @@ fn find_recipe_authorship(bx: &BoxRef, changed: &ChangedRecipe) -> Option<Recipe
         RecipeCarrier::Manifest => &[&changed.file.from, &manifest],
         RecipeCarrier::StorageArtifact => return Some(RecipeAuthorship::StorageArtifact),
     };
-    let Ok(previous) = state::list_applied_recipes_across_boxes(bx.get_project_dir()) else {
-        return Some(RecipeAuthorship::UnreadableAppliedRecipe);
+    let previous = match state::list_applied_recipes_across_boxes(bx.get_project_dir()) {
+        Ok(previous) => previous,
+        Err(error) => {
+            let unreadable = crate::render::escape_printable(&format!("{error:#}"));
+            return Some(RecipeAuthorship::UnreadableAppliedRecipe(unreadable));
+        }
     };
     for file in carriers {
-        for (origin, recipe) in &previous {
-            match find_writable_mount_containing(file, recipe, origin) {
+        for applied in &previous {
+            match find_writable_mount_containing(file, &applied.text, &applied.origin) {
                 Ok(Some(share)) => {
                     return Some(RecipeAuthorship::WritableShare {
                         recipe_or_manifest: (*file).to_path_buf(),
@@ -236,7 +246,12 @@ fn find_recipe_authorship(bx: &BoxRef, changed: &ChangedRecipe) -> Option<Recipe
                     });
                 }
                 Ok(None) => {}
-                Err(_) => return Some(RecipeAuthorship::UnreadableAppliedRecipe),
+                Err(error) => {
+                    return Some(RecipeAuthorship::UnreadableAppliedRecipe(format!(
+                        "{}: {error:#}",
+                        escape_printable_path(&applied.file)
+                    )));
+                }
             }
         }
     }
@@ -259,24 +274,27 @@ fn find_writable_mount_containing(
         });
     if share.is_none() {
         // Only trust a missing match if we understand every field that could grant write access.
-        yaml_serde::from_str::<Recipe>(ran_recipe)?;
+        read_recipe_yaml::<Recipe>(ran_recipe)?;
     }
     Ok(share)
 }
 
 fn build_apply_lead(
     bx: &BoxRef,
-    file: Option<&resolve::RecipeFile>,
+    changed_recipe: Option<&ChangedRecipe>,
     recipe: &Recipe,
     effect: ApplyEffect,
 ) -> Result<String> {
     let review = || render_recipe_for_review(recipe).context("rendering the recipe for review");
-    Ok(match (file, effect) {
-        (Some(file), _) => format!(
-            "applying {} to {bx}:\n{}",
-            escape_printable_path(&file.from),
-            review()?
-        ),
+    Ok(match (changed_recipe, effect) {
+        (Some(changed), _) => {
+            let from = &changed.file.from;
+            let source = match changed.carrier {
+                RecipeCarrier::Manifest => resolve::describe_manifest_entry(bx.get_name(), from),
+                RecipeCarrier::File | RecipeCarrier::StorageArtifact => escape_printable_path(from),
+            };
+            format!("applying {source} to {bx}:\n{}", review()?)
+        }
         (None, ApplyEffect::PinPaths) => format!("updating {bx}'s share and env_file paths"),
         (
             None,
@@ -316,9 +334,11 @@ fn build_adoption_reason(from: &Path, authorship: &RecipeAuthorship) -> String {
             recipe_or_manifest,
             share,
         } => (recipe_or_manifest, share),
-        RecipeAuthorship::UnreadableAppliedRecipe => {
+        RecipeAuthorship::UnreadableAppliedRecipe(unreadable) => {
             return format!(
-                "a box's applied recipe cannot be read to determine whether a guest could have written {}",
+                "an applied recipe cannot be read to determine whether a guest could have \
+                 written {} ({unreadable}); set that box up again, or remove it with \
+                 `terra <box> rm --purge` (a plain rm keeps its recipe)",
                 escape_printable_path(from)
             );
         }
@@ -570,8 +590,8 @@ mod tests {
         let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
         let from = dir.path().join("dev.yaml");
         let text = format!(
-            "setup:\n  run: ['echo bake-root']\n  mounts:\n    - host: {}\n      guest: /during-setup\n\
-             workload:\n  mounts:\n    - host: {}\n      guest: /during-workload\n",
+            "setup:\n  run: ['echo bake-root']\n  mounts:\n    - {}:/during-setup:rw\n\
+             workload:\n  mounts:\n    - {}:/during-workload:rw\n",
             ssh_dir.display(),
             ssh_dir.display()
         );
@@ -615,6 +635,36 @@ mod tests {
         }
         recipe.workload.mounts.clear();
         ask(&recipe, ApplyEffect::Update, RecipeCarrier::File).unwrap();
+    }
+
+    /// A manifest entry is an author of the recipe it gives, so the page names it.
+    #[test]
+    fn applying_a_manifest_entry_names_terra_yaml() {
+        let _home = crate::sys::TestHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
+        let changed = |carrier| ChangedRecipe {
+            file: resolve::RecipeFile {
+                from: dir.path().join("dev.yaml"),
+                text: String::new(),
+            },
+            carrier,
+        };
+        let lead = |carrier| {
+            build_apply_lead(
+                &bx,
+                Some(&changed(carrier)),
+                &Recipe::default(),
+                ApplyEffect::Update,
+            )
+            .unwrap()
+        };
+        assert!(
+            lead(RecipeCarrier::Manifest).starts_with("applying terra.yaml's dev entry ("),
+            "{}",
+            lead(RecipeCarrier::Manifest)
+        );
+        assert!(!lead(RecipeCarrier::File).contains(MANIFEST_FILE));
     }
 
     #[test]
@@ -661,7 +711,7 @@ mod tests {
         writer.write_origin().unwrap();
         std::fs::write(
             writer.get_dir().join(state::RECIPE_FILE),
-            "workload:\n  mounts:\n    - host: ../target\n      guest: /work\n",
+            "workload:\n  mounts:\n    - ../target:/work:rw\n",
         )
         .unwrap();
         let bx = BoxRef::resolve(&target, "dev").unwrap();
@@ -689,12 +739,13 @@ mod tests {
         for unsupported in [
             &[0xff][..],
             b"mounts: [{host: ../target, guest: /work}]",
-            b"mounts: [{<<: {host: ../target, guest: /work}}]",
+            b"workload: {mounts: [{host: ../target, guest: /work}]}",
+            b"workload: {mounts: ['../target:/work:rw', {host: ../target, guest: /work}]}",
         ] {
             std::fs::write(writer.get_dir().join(state::RECIPE_FILE), unsupported).unwrap();
             assert!(matches!(
                 authorship(target.join("evil.yaml"), RecipeCarrier::File),
-                Some(RecipeAuthorship::UnreadableAppliedRecipe)
+                Some(RecipeAuthorship::UnreadableAppliedRecipe(_))
             ));
         }
     }
@@ -720,7 +771,7 @@ mod tests {
         std::fs::write(
             b.get_dir().join(state::RECIPE_FILE),
             format!(
-                "workload:\n  mounts:\n    - host: {}\n      guest: /work\n",
+                "workload:\n  mounts:\n    - {}:/work:rw\n",
                 project.display()
             ),
         )
@@ -775,10 +826,7 @@ mod tests {
 
         for phase in ["setup", "workload"] {
             let recipe_path = project.join("recipe.yaml");
-            let recipe_text = format!(
-                "{phase}:\n  mounts:\n    - host: {}\n      guest: /ssh\n",
-                ssh_dir.display()
-            );
+            let recipe_text = format!("{phase}:\n  mounts:\n    - {}:/ssh:rw\n", ssh_dir.display());
             std::fs::write(&recipe_path, &recipe_text).unwrap();
 
             let target = || ResolvedRecipe {
@@ -899,7 +947,7 @@ mod tests {
         for phase in ["setup", "workload"] {
             // What the box previously ran: the project shared read-write.
             let ran = format!(
-                "{phase}:\n  mounts:\n    - host: {}\n      guest: /work\n",
+                "{phase}:\n  mounts:\n    - {}:/work:rw\n",
                 project.display()
             );
 
@@ -916,7 +964,7 @@ mod tests {
 
             // Read-only shares cannot have been written by the guest.
             let ro = format!(
-                "{phase}:\n  mounts:\n    - host: {}\n      guest: /work\n      readonly: true\n",
+                "{phase}:\n  mounts:\n    - {}:/work:ro\n",
                 project.display()
             );
             assert_eq!(
@@ -926,12 +974,8 @@ mod tests {
         }
 
         assert!(
-            find_writable_mount_containing(
-                &inside,
-                "workload: {mounts: [{host: /nope-",
-                dir.path()
-            )
-            .is_err()
+            find_writable_mount_containing(&inside, "workload: {mounts: ['/nope-", dir.path())
+                .is_err()
         );
     }
 
@@ -950,7 +994,7 @@ mod tests {
         // What the box ran: the project read-write, plus a second share the
         // guest can remove through the first one.
         let ran = format!(
-            "workload:\n  mounts:\n    - host: {}\n      guest: /work\n    - host: {}/data\n      guest: /data\n",
+            "workload:\n  mounts:\n    - {}:/work:rw\n    - {}/data:/data:rw\n",
             project.display(),
             project.display()
         );
@@ -984,7 +1028,7 @@ mod tests {
         // What the box ran: the project read-write, plus a dotenv the guest can
         // delete through that very share.
         let ran = format!(
-            "workload:\n  mounts:\n    - host: {}\n      guest: /work\nenv_file: ./secrets.env\n",
+            "workload:\n  mounts:\n    - {}:/work:rw\nenv_file: ./secrets.env\n",
             project.display()
         );
         assert!(
@@ -1016,7 +1060,7 @@ mod tests {
         // What an older terra applied: the project shared read-write, plus
         // hardware this one refuses.
         let ran = format!(
-            "hw:\n  mem_mib: 64\nworkload:\n  mounts:\n    - host: {}\n      guest: /work\n",
+            "hw:\n  mem_mib: 64\nworkload:\n  mounts:\n    - {}:/work:rw\n",
             project.display()
         );
         assert!(
@@ -1035,6 +1079,8 @@ mod tests {
     /// outright, which used to answer "no share could have authored this" -
     /// the same silent yes as a refused applied recipe. The mounts are read through a
     /// lenient mirror instead, so only the fields the gate needs decide.
+    /// A mount option this terra does not know fails the read rather than
+    /// moving the share to another path.
     #[test]
     fn an_applied_recipe_with_fields_this_terra_does_not_know_still_answers_the_gate() {
         let dir = tempfile::tempdir().unwrap();
@@ -1043,10 +1089,9 @@ mod tests {
         let smuggled = project.join("evil.yaml");
         std::fs::write(&smuggled, "hw:\n  cpus: 2\n").unwrap();
 
-        // What a newer terra applied: an unknown top-level section, and an
-        // unknown per-mount field.
+        // What a newer terra applied: an unknown top-level section.
         let ran = format!(
-            "quotas:\n  io_mib: 64\nworkload:\n  mounts:\n    - host: {}\n      guest: /work\n      idmap: false\n",
+            "quotas:\n  io_mib: 64\nworkload:\n  mounts:\n    - {}:/work:rw\n",
             project.display()
         );
         assert!(
@@ -1058,6 +1103,11 @@ mod tests {
             Some(std::fs::canonicalize(&project).unwrap()),
             "an applied recipe with unknown fields took its shares out of the gate"
         );
+        let with_option = format!(
+            "workload:\n  mounts:\n    - {}:/work:idmap\n",
+            project.display()
+        );
+        assert!(find_writable_mount_containing(&smuggled, &with_option, dir.path()).is_err());
 
         // …and a host this terra refuses to expand (`~alice`, applied before
         // the refusal existed) counts as the boot that ran it placed it -
@@ -1069,7 +1119,7 @@ mod tests {
         assert_eq!(
             find_writable_mount_containing(
                 &smuggled_old,
-                "workload:\n  mounts:\n    - host: ~alice/data\n      guest: /work\n",
+                "workload:\n  mounts:\n    - ~alice/data:/work:rw\n",
                 &project
             )
             .unwrap(),
@@ -1079,38 +1129,50 @@ mod tests {
     }
 
     /// The same silent yes reached through a single *entry* rather than the
-    /// whole document: a mount a future terra spells differently - a bare
-    /// string, or one whose `host` moved - fails its own deserialization, and
-    /// reading the list as one unit took every share beside it down with that
-    /// entry. The gate then answered "no share could have authored this" for a
-    /// recipe the guest smuggled in through the share it did not read.
+    /// whole document: a mount an older or newer terra spells differently - an
+    /// object, a missing guest or mode, an option this terra does not know - is
+    /// never read as "no share" beside a writable one. It fails the whole read,
+    /// which the gate treats as an unreadable applied recipe.
     #[test]
-    fn one_unreadable_mount_entry_does_not_drop_the_shares_beside_it() {
+    fn a_mount_entry_the_gate_cannot_read_fails_the_whole_read() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
         let smuggled = project.join("evil.yaml");
         std::fs::write(&smuggled, "hw:\n  cpus: 2\n").unwrap();
 
-        for odd in ["- \"./src:/work\"", "- {guest: /work}"] {
+        for odd in [
+            "- {host: ./src, guest: /work}",
+            "- ./src",
+            "- ./src:work",
+            "- ./src:/work",
+            "- ./src:/work:rw:idmap",
+            "- {guest: /work}",
+        ] {
             let ran = format!(
-                "workload:\n  mounts:\n    {odd}\n    - host: {}\n      guest: /w\n",
+                "workload:\n  mounts:\n    {odd}\n    - {}:/w:rw\n",
                 project.display()
             );
             assert!(
-                parse_recipe(&ran, dir.path(), Path::new("an applied recipe")).is_err(),
-                "{odd} has to be an entry today's Recipe cannot read, or it proves nothing"
-            );
-            assert_eq!(
-                find_writable_mount_containing(&smuggled, &ran, dir.path()).unwrap(),
-                Some(std::fs::canonicalize(&project).unwrap()),
-                "{odd} took the writable share beside it out of the gate"
+                find_writable_mount_containing(&smuggled, &ran, dir.path()).is_err(),
+                "{odd} hid the writable share beside it"
             );
         }
-
         assert!(
             find_writable_mount_containing(&smuggled, "workload: {mounts: nope}\n", dir.path())
                 .is_err()
         );
+    }
+
+    /// A merge key the gate's lenient read skips cannot hide the share it would
+    /// merge in: the strict read that confirms "no share" refuses it.
+    #[test]
+    fn a_merge_key_cannot_hide_a_writable_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let smuggled = dir.path().join("evil.yaml");
+        for phase in ["setup", "workload"] {
+            let ran = format!("{phase}:\n  <<: {{mounts: [.:/w:rw]}}\n");
+            assert!(find_writable_mount_containing(&smuggled, &ran, dir.path()).is_err());
+        }
     }
 }

@@ -1,5 +1,6 @@
 //! What a recipe may share with the sandbox.
 
+use crate::recipe::MountMode;
 use crate::recipe::{Mount, Recipe};
 use crate::state;
 use crate::state::BoxRef;
@@ -52,7 +53,7 @@ fn validate_mounts_against_terra_paths(mounts: &[Mount], bx: &BoxRef) -> Result<
     for mount in mounts {
         let host = canonicalize_existing_prefix(&mount.host);
         for p in protected.iter().flatten() {
-            if mount.readonly && !p.refuse_even_readonly {
+            if mount.mode == MountMode::ReadOnly && !p.refuse_even_readonly {
                 continue;
             }
             if p.path.starts_with(&host) || host.starts_with(&p.path) {
@@ -60,7 +61,7 @@ fn validate_mounts_against_terra_paths(mounts: &[Mount], bx: &BoxRef) -> Result<
                     "mount '{}' would share {} with the sandbox.\n\
                      A guest that can write {} decides what its next boot mounts and \
                      what it may reach, so this is refused.\n\
-                     (share a subdirectory instead - `host: ./src` - or keep the \
+                     (share a subdirectory instead - `./src:/src:rw` - or keep the \
                      whole box elsewhere: `terra --project <dir>`)",
                     crate::render::escape_printable_path(&mount.host),
                     p.what_shared,
@@ -101,16 +102,15 @@ fn resolve_phase_mounts(mounts: &mut [Mount], bx: &BoxRef) -> Result<()> {
 pub(crate) struct SensitiveMount<'a> {
     pub phase: &'static str,
     pub host: &'a Path,
-    pub readonly: bool,
+    pub mode: MountMode,
     pub category: &'static str,
 }
 
 impl SensitiveMount<'_> {
     pub(crate) fn warning(&self) -> String {
-        let access = if self.readonly {
-            "read-only"
-        } else {
-            "read-write"
+        let access = match self.mode {
+            MountMode::ReadOnly => "read-only",
+            MountMode::ReadWrite => "read-write",
         };
         format!(
             "{} mount '{}' shares sensitive host {} ({access}) with the sandbox",
@@ -159,18 +159,18 @@ fn sensitive_targets() -> Vec<SensitiveTarget> {
 }
 
 pub(crate) fn find_sensitive_mounts_with_targets<'a>(
-    mounts: impl IntoIterator<Item = (&'static str, &'a Path, bool)>,
+    mounts: impl IntoIterator<Item = (&'static str, &'a Path, MountMode)>,
     targets: &[SensitiveTarget],
 ) -> Vec<SensitiveMount<'a>> {
     let mut sensitive = Vec::new();
-    for (phase, mount, readonly) in mounts {
+    for (phase, mount, mode) in mounts {
         let host = canonicalize_existing_prefix(mount);
         for target in targets {
             if host.starts_with(&target.path) || target.path.starts_with(&host) {
                 sensitive.push(SensitiveMount {
                     phase,
                     host: mount,
-                    readonly,
+                    mode,
                     category: target.category,
                 });
                 break;
@@ -196,13 +196,13 @@ pub(crate) fn find_sensitive_mounts(
     };
     let mounts = setup_mounts
         .iter()
-        .map(|mount| ("setup", mount.host.as_path(), mount.readonly))
+        .map(|mount| ("setup", mount.host.as_path(), mount.mode))
         .chain(
             recipe
                 .workload
                 .mounts
                 .iter()
-                .map(|mount| ("workload", mount.host.as_path(), mount.readonly)),
+                .map(|mount| ("workload", mount.host.as_path(), mount.mode)),
         );
     find_sensitive_mounts_with_targets(mounts, &sensitive_targets())
 }
@@ -216,18 +216,18 @@ mod tests {
         BoxRef::resolve(project_dir, "dev").unwrap()
     }
 
-    fn build_mounts(host: &Path, readonly: bool) -> Vec<Mount> {
+    fn build_mounts(host: &Path, mode: MountMode) -> Vec<Mount> {
         vec![Mount {
             host: host.to_path_buf(),
             guest: PathBuf::from("/work"),
-            readonly,
+            mode,
         }]
     }
 
-    fn paths(mounts: &[Mount]) -> impl Iterator<Item = (&'static str, &Path, bool)> {
+    fn paths(mounts: &[Mount]) -> impl Iterator<Item = (&'static str, &Path, MountMode)> {
         mounts
             .iter()
-            .map(|mount| ("workload", mount.host.as_path(), mount.readonly))
+            .map(|mount| ("workload", mount.host.as_path(), mount.mode))
     }
 
     /// A mount containing the box's own state lets the guest rewrite what its
@@ -238,14 +238,17 @@ mod tests {
         let b = resolve_box_ref(dir.path());
 
         // The box's state directory, and its parent (`~/.terra/box/<slug>`).
-        let err = validate_mounts_against_terra_paths(&build_mounts(b.get_dir(), false), &b)
-            .unwrap_err()
-            .to_string();
+        let err = validate_mounts_against_terra_paths(
+            &build_mounts(b.get_dir(), MountMode::ReadWrite),
+            &b,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("this box's own state"), "{err}");
         assert!(err.contains("--project"), "it should say what to do: {err}");
         assert!(
             validate_mounts_against_terra_paths(
-                &build_mounts(b.get_dir().parent().unwrap(), false),
+                &build_mounts(b.get_dir().parent().unwrap(), MountMode::ReadWrite),
                 &b
             )
             .is_err()
@@ -253,7 +256,13 @@ mod tests {
 
         // The project directory does not contain the state (`~/.terra/box`),
         // so "sandbox my project" shares clean.
-        assert!(validate_mounts_against_terra_paths(&build_mounts(dir.path(), false), &b).is_ok());
+        assert!(
+            validate_mounts_against_terra_paths(
+                &build_mounts(dir.path(), MountMode::ReadWrite),
+                &b
+            )
+            .is_ok()
+        );
         assert!(validate_mounts_against_terra_paths(&[], &b).is_ok());
     }
 
@@ -266,9 +275,10 @@ mod tests {
         let b = resolve_box_ref(dir.path());
         let shared = state::ensure_terra_home().unwrap().join("shared");
         std::fs::create_dir_all(&shared).unwrap();
-        let err = validate_mounts_against_terra_paths(&build_mounts(&shared, false), &b)
-            .unwrap_err()
-            .to_string();
+        let err =
+            validate_mounts_against_terra_paths(&build_mounts(&shared, MountMode::ReadWrite), &b)
+                .unwrap_err()
+                .to_string();
         assert!(err.contains("terra's own directory"), "{err}");
     }
 
@@ -277,7 +287,13 @@ mod tests {
     fn a_read_only_share_of_terra_state_is_still_refused() {
         let dir = tempfile::tempdir().unwrap();
         let b = resolve_box_ref(dir.path());
-        assert!(validate_mounts_against_terra_paths(&build_mounts(b.get_dir(), true), &b).is_err());
+        assert!(
+            validate_mounts_against_terra_paths(
+                &build_mounts(b.get_dir(), MountMode::ReadOnly),
+                &b
+            )
+            .is_err()
+        );
     }
 
     /// None of the protected paths is guaranteed to exist when a recipe is
@@ -315,7 +331,11 @@ mod tests {
         let b = resolve_box_ref(dir.path());
         assert!(!b.get_dir().exists());
         assert!(
-            validate_mounts_against_terra_paths(&build_mounts(b.get_dir(), false), &b).is_err()
+            validate_mounts_against_terra_paths(
+                &build_mounts(b.get_dir(), MountMode::ReadWrite),
+                &b
+            )
+            .is_err()
         );
     }
 
@@ -326,7 +346,7 @@ mod tests {
         let link = dir.path().join("innocent");
         crate::sys::symlink_file(std::env::current_exe().unwrap(), &link).unwrap();
         let err = validate_mounts_against_terra_paths(
-            &build_mounts(&link, false),
+            &build_mounts(&link, MountMode::ReadWrite),
             &resolve_box_ref(dir.path()),
         )
         .unwrap_err()
@@ -340,9 +360,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bx = resolve_box_ref(dir.path());
         let host = bx.get_dir().join("data\x1b\x07");
-        let error = validate_mounts_against_terra_paths(&build_mounts(&host, false), &bx)
-            .unwrap_err()
-            .to_string();
+        let error =
+            validate_mounts_against_terra_paths(&build_mounts(&host, MountMode::ReadWrite), &bx)
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("would share"), "{error}");
         assert!(!error.contains(['\x1b', '\x07']), "{error:?}");
     }
@@ -366,7 +387,7 @@ mod tests {
 
         let recipe = || Recipe {
             workload: crate::recipe::Workload {
-                mounts: build_mounts(&project.join("share"), false),
+                mounts: build_mounts(&project.join("share"), MountMode::ReadWrite),
                 ..crate::recipe::Workload::default()
             },
             env_file: Some(project.join("env")),
@@ -403,21 +424,29 @@ mod tests {
         let b = resolve_box_ref(dir.path());
         let exe = std::env::current_exe().unwrap();
 
-        let err =
-            validate_mounts_against_terra_paths(&build_mounts(exe.parent().unwrap(), false), &b)
-                .unwrap_err()
-                .to_string();
+        let err = validate_mounts_against_terra_paths(
+            &build_mounts(exe.parent().unwrap(), MountMode::ReadWrite),
+            &b,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("the terra binary"), "{err}");
         // Read-only cannot rewrite it, and reading it gives away nothing that
         // shipping the binary did not.
         assert!(
-            validate_mounts_against_terra_paths(&build_mounts(exe.parent().unwrap(), true), &b)
-                .is_ok()
+            validate_mounts_against_terra_paths(
+                &build_mounts(exe.parent().unwrap(), MountMode::ReadOnly),
+                &b
+            )
+            .is_ok()
         );
-        for readonly in [false, true] {
+        for mode in [MountMode::ReadWrite, MountMode::ReadOnly] {
             let mut recipe = Recipe::default();
-            recipe.setup.mounts = build_mounts(exe.parent().unwrap(), readonly);
-            assert_eq!(resolve_setup_mounts(&mut recipe, &b).is_ok(), readonly);
+            recipe.setup.mounts = build_mounts(exe.parent().unwrap(), mode);
+            assert_eq!(
+                resolve_setup_mounts(&mut recipe, &b).is_ok(),
+                mode == MountMode::ReadOnly
+            );
         }
     }
 
@@ -446,28 +475,28 @@ mod tests {
             Mount {
                 host: ssh_dir.clone(),
                 guest: PathBuf::from("/ssh"),
-                readonly: false,
+                mode: MountMode::ReadWrite,
             },
             Mount {
                 host: id_rsa.clone(),
                 guest: PathBuf::from("/key"),
-                readonly: true,
+                mode: MountMode::ReadOnly,
             },
             Mount {
                 host: project_dir,
                 guest: PathBuf::from("/src"),
-                readonly: false,
+                mode: MountMode::ReadWrite,
             },
         ];
 
         let sensitive = find_sensitive_mounts_with_targets(paths(&mounts), &targets);
         assert_eq!(sensitive.len(), 2);
         assert_eq!(sensitive[0].host, ssh_dir);
-        assert!(!sensitive[0].readonly);
+        assert_eq!(sensitive[0].mode, MountMode::ReadWrite);
         assert_eq!(sensitive[0].category, "SSH keys and configuration");
 
         assert_eq!(sensitive[1].host, id_rsa);
-        assert!(sensitive[1].readonly);
+        assert_eq!(sensitive[1].mode, MountMode::ReadOnly);
         assert_eq!(sensitive[1].category, "SSH keys and configuration");
     }
 
@@ -481,7 +510,7 @@ mod tests {
                 mounts: vec![Mount {
                     host: ssh_dir.clone(),
                     guest: PathBuf::from("/setup"),
-                    readonly: false,
+                    mode: MountMode::ReadWrite,
                 }],
                 ..crate::recipe::Setup::default()
             },
@@ -489,7 +518,7 @@ mod tests {
                 mounts: vec![Mount {
                     host: ssh_dir.clone(),
                     guest: PathBuf::from("/workload"),
-                    readonly: true,
+                    mode: MountMode::ReadOnly,
                 }],
                 ..crate::recipe::Workload::default()
             },
@@ -499,10 +528,10 @@ mod tests {
         assert_eq!(sensitive.len(), 2);
         assert_eq!(sensitive[0].phase, "setup");
         assert_eq!(sensitive[0].host, ssh_dir);
-        assert!(!sensitive[0].readonly);
+        assert_eq!(sensitive[0].mode, MountMode::ReadWrite);
         assert_eq!(sensitive[1].phase, "workload");
         assert_eq!(sensitive[1].host, ssh_dir);
-        assert!(sensitive[1].readonly);
+        assert_eq!(sensitive[1].mode, MountMode::ReadOnly);
         assert_eq!(
             find_sensitive_mounts(&recipe, GrantPhases::Workload),
             sensitive[1..]

@@ -22,8 +22,8 @@ it wins.
    | --- | --- |
    | What runs: a shell, an agent CLI, a server, a one-shot command | `workload`, `workload.daemons` |
    | Tools and packages | `setup.run`, and their registries in `network.allow` |
-   | Host folders used while preparing the box | `setup.mounts`, `readonly` |
-   | Host folders, and whether the box may write them | `workload.mounts`, `readonly` |
+   | Host folders used while preparing the box | `setup.mounts`, `:ro` |
+   | Host folders, and whether the box may write them | `workload.mounts`, `:ro` |
    | State that persists but stays off the host | `volumes` |
    | Hosts, APIs and host services it calls | `network.allow`, `network.hosts` |
    | Services the user opens from the host | `network.ports` |
@@ -35,7 +35,8 @@ it wins.
    unless the user wants a single recipe set up by path (`terra ./box.yaml setup`).
 3. **Check it:** `terra <box> setup --dry-run` exits non-zero with the reason
    when terra would refuse it. `terra <box> show` prints the recipe, including
-   the setup mount declarations.
+   the setup mount declarations. For a recipe set up by path, pass the path
+   in place of `<box>` here and in step 4 (`terra ./box.yaml setup --dry-run`).
 4. **Set it up:** `terra <box> setup` applies the recipe, builds the disk and
    runs `setup.run`, printing its output.
 5. **Smoke-test:** `terra <box> -d` starts it in the background; `terra <box>
@@ -55,8 +56,8 @@ it wins.
   `git`, `openssh-client`), which need `dl-cdn.alpinelinux.org:443`. glibc-only
   binaries need the `gcompat` package.
 - `setup.run` installs system packages and global tools. For project files,
-  list the directory in `setup.mounts`; use `readonly: true` for inputs setup
-  only reads. Both mount lists default to read-write and apply only in their
+  list the directory in `setup.mounts`; use `:ro` for inputs setup
+  only reads. Every mount ends in `:ro` or `:rw`; each list applies only in its
   own phase. After changing files setup consumes or retargeting a setup mount
   source symlink, run `setup --rebuild`.
 - A server the user opens from the host belongs in `workload.daemons`, restarted when
@@ -68,13 +69,13 @@ it wins.
   `exec --root`.
 - Size `hw` for the work. The 512 MiB default root filesystem holds little
   beyond Alpine; toolchains want `rootfs_mib: 4096` and `mem_mib: 2048` or more.
-- Mount the narrowest folder, `readonly: true` unless the box must write it.
+- Mount the narrowest folder, `:ro` unless the box must write it (`./src:/work:ro`, or `:rw`).
   Never mount `~`, `~/.ssh`, cloud credentials or unrelated projects.
 - A writable mount over the project lets the guest edit the recipe and
   `terra.yaml`. Terra then asks before applying them; without a terminal it
   needs `--trust-recipe`, which you pass only after reviewing both files. For
   untrusted workloads, keep the recipe outside every writable mount: put it and
-  `terra.yaml` in a sibling folder, mount `host: ../app`, and run terra there
+  `terra.yaml` in a sibling folder, mount `../app:/work:rw`, and run terra there
   or with `--project DIR`.
 - Prefer `allowlist` with `host:443` entries; `*.example.com` does not cover
   `example.com`. Use `unrestricted-public` only when the user accepts open
@@ -114,8 +115,7 @@ setup:
 workload:
   workdir: /work
   mounts:
-    - host: .
-      guest: /work
+    - .:/work:rw
 ```
 
 `terra.yaml`:
@@ -142,13 +142,17 @@ and workload. `terra setup` applies a copy to the box; edit the source recipe an
 run setup again to apply a change. A project's `terra.yaml` maps box names to
 recipes; see [the manifest reference](https://terrarium.sh/docs/manifest/).
 
+A key written twice in one mapping is refused, and so is a document whose
+aliases expand it past the 2 MiB recipe limit.
+
 Keep recipes and manifests out of writable shares, because the guest could edit
 them. If you must share them, review them before every setup, even after
 removing the share. See [where recipes live](https://terrarium.sh/docs/security/#where-recipes-live).
 
 An empty recipe gives 2 vCPUs, 1024 MiB RAM, a 512 MiB root filesystem, an
 interactive shell and no setup or workload mounts. Networking is enabled with
-an empty allowlist, so external connections are blocked. Every field:
+an empty allowlist, so external connections are blocked. Every field except
+[`vars`](#variables):
 
 ```yaml
 hw:
@@ -182,15 +186,11 @@ setup:
   run: [apk add --no-cache git]
   workdir: /setup
   mounts:
-    - host: ./setup
-      guest: /setup
-      readonly: true
+    - ./setup:/setup:ro
 workload:
   workdir: /work
   mounts:
-    - host: .
-      guest: /work
-      readonly: false
+    - .:/work:rw
   on_start: [echo ready]
   pre_stop: [echo stopping]
   daemons: []
@@ -291,12 +291,16 @@ Programs can tell the root is an overlay:
 
 A recipe has two mount lists, one per phase. `setup.mounts` exist only while
 setup prepares the root image. `workload.mounts` exist only during normal runs -
-`on_start`, the workload, daemons, `pre_stop` and `exec`. Both lists default to
-read-write; set `readonly: true` to protect host inputs from changes. There is
-no inheritance: a host directory needed in both phases is listed in both.
+`on_start`, the workload, daemons, `pre_stop` and `exec`. There is no
+inheritance: a host directory needed in both phases is listed in both.
 
-Both lists take a `host` path and an absolute `guest` path other than `/`. Host
-paths are relative to the project directory, and `~` means your own home.
+Each mount is written `HOST:GUEST:MODE`. `MODE` is required: `ro` protects host
+inputs from changes, `rw` lets the guest write them. `GUEST` is an absolute path
+other than `/` and holds no `:`. terra reads a mount from the right: `MODE`
+after the last `:`, `GUEST` after the one before it, so a Windows host such as
+`C:\src:/src:ro` keeps its drive. Host paths are relative to the project
+directory, and `~` means your own home: `~/src:/src:rw`,
+`~/.cache/pip:/root/.cache/pip:ro`.
 Terra checks the `setup.mounts` host directories when setup creates or
 rebuilds the root image. A dry run checks them if it would build the root.
 `terra show` displays the setup mount declarations without checking their
@@ -344,6 +348,67 @@ Volumes and `terra sync` copies get no events.
 dotenv file, relative to the project directory; its `KEY=VALUE` lines override
 `env`, and blank lines and `#` comments are allowed. `terra <box> show` hides
 values unless you pass `--with-env-values`.
+
+### Variables
+
+`vars` declares named values and their defaults, so boxes that share one recipe
+through [`terra.yaml`](https://terrarium.sh/docs/manifest/) can differ. A var is any YAML value, with
+YAML's type.
+
+- **`${{ name }}`** as a whole value puts the var's value there, with its type:
+  `cpus: ${{ cpus }}` is a number when `cpus` is. Quotes around the placeholder
+  change nothing.
+- **`${{ ...name }}`** as one item of a list puts the items of the list var
+  `name` in its place; an empty list leaves nothing. A list var as a plain item
+  is one item holding a list.
+- **`${{ ...name }}:`** as a key with no value puts the entries of the map var
+  `name` in its place. When a spread key collides with another key, the later
+  one wins.
+- **Inside other text**, as in `listen: 127.0.0.1:${{ port }}`, a placeholder
+  takes a text, number or boolean var as its text, and an empty var adds
+  nothing. The text is added after YAML is read, so a value may hold quotes,
+  `#`, `: ` or line breaks.
+
+```yaml
+vars:
+  cpus: 2
+  mode: dev
+  base_allow: [db.local:5432]
+  base_env: {LANG: C.UTF-8, TZ: UTC}
+  shared_mounts: [".:/work:rw"]
+hw:
+  cpus: ${{ cpus }}
+network:
+  allow: ["${{ ...base_allow }}", api.github.com:443]
+env:
+  ${{ ...base_env }}:
+  TZ: Europe/Prague
+setup:
+  mounts: ${{ shared_mounts }}
+workload:
+  mounts:
+    - ${{ ...shared_mounts }}
+    - ./out:/out:rw
+  run: ./start.sh --mode ${{ mode }}
+```
+
+A recipe with `vars`, or one given vars by `terra.yaml`, is read as YAML and
+written back out, so quote text whose spelling matters. Unquoted, `True`, `0x1F`
+and `+5` become `true`, `31` and `5`, while `'True'` and `'007'` stay as
+written. An unquoted decimal such as `3.10` is refused anywhere in such a
+recipe and in `terra.yaml`'s vars; write `'3.10'`. A quoted number is text,
+which a number field such as `cpus` refuses. A key or list item with no value
+is left out, whether written empty or filled from an empty var, so an empty
+section reads as its defaults.
+
+In a recipe with vars, every placeholder must name a declared var. A key takes a
+placeholder only as a whole `${{ ...name }}` spread, and a var's value is not
+filled again, so a literal `${{` goes in a var's value.
+Quote a placeholder inside `[ ]` or `{ }`. Shell syntax such as `${HOME}` is
+left alone, and a recipe without `vars` is used exactly as written. Setup
+applies the filled-in recipe, without `vars` and comments, so storage exports
+include the values, and so does `terra <box> show` outside `env` (whose values
+it prints only with `--with-env-values`); keep secrets in `env_file`.
 
 ### Network
 
@@ -516,10 +581,10 @@ access restrictions. See [network security](https://terrarium.sh/docs/security/#
 
 ### Applying changes
 
-Stop the box after editing its recipe. If the box has a [manifest alias](https://terrarium.sh/docs/manifest/),
-run `terra <box> setup`. Otherwise, pass the original recipe path again with
-`terra <recipe-path> setup`: a box name without an alias reuses the applied copy.
-An explicit path always reads that file and names the box by its file stem.
+Stop the box after editing its recipe. In a project with a
+[manifest](https://terrarium.sh/docs/manifest/), run `terra <box> setup`. Without one, pass the recipe
+path again with `terra <recipe-path> setup`, which reads that file and names the
+box by its file stem: a box name alone reuses the applied copy.
 `--dry-run` checks the recipe without changing anything. A change that affects
 the root filesystem rebuilds it from scratch and reruns setup. Terra keeps
 `lifetime: box` volumes.
@@ -527,7 +592,7 @@ A change only to fields that do not shape the root filesystem is applied
 without a rebuild: `workload.run`, `workload.on_start`,
 `workload.pre_stop`, `workload.daemons`, `workload.sudo`,
 `network.ports`, `hw.rootfs_readonly`, `components`, and a workload mount's
-`host` and `readonly`. A workload mount's `guest` path and
+host and mode. A workload mount's guest path and
 `workload.workdir` are baked into the root as directories, so changing either
 rebuilds. `setup.run`, `setup.workdir` and `setup.mounts` all shape the root and
 rebuild it. Setup runs under the recipe's egress rules, so editing
@@ -542,8 +607,8 @@ target for a previously approved setup mount asks for approval again.
 
 ## Project manifest
 
-`terra.yaml` optionally maps box names to recipe paths for setup. Commit it
-so every clone uses the same aliases.
+`terra.yaml` optionally maps box names to recipes for setup. Commit it
+so every clone sets up the same boxes.
 
 ```yaml
 boxes:
@@ -551,8 +616,21 @@ boxes:
   ci: ./ci.yaml
 ```
 
-Box names are case-insensitive: `Dev` and `dev` name the same box. Each value
-is a path to a recipe file, never an inline recipe. Paths are
+An entry can also set values for the recipe's [variables](https://terrarium.sh/docs/recipe/#variables),
+so boxes that share one recipe can differ. A value set here replaces the
+recipe's default for that var; a list or map is replaced whole, not merged.
+Setting a var the recipe does not declare is an error.
+
+```yaml
+boxes:
+  dev: ./box.yaml
+  big:
+    recipe: ./box.yaml
+    vars: {cpus: 8, mode: ci}
+```
+
+Box names are case-insensitive: `Dev` and `dev` name the same box. Each entry
+names a recipe file by path, never an inline recipe. Paths are
 relative to the project directory, and `~` means your own home. With one entry,
 `terra setup` picks it without a box name; with several, name the box:
 
@@ -565,14 +643,15 @@ terra dev
 Setup applies a copy of the recipe to the box, and boots use that copy. Editing
 the manifest or the recipe changes nothing until you run `terra <box> setup`
 again. `terra <box> show` prints the applied recipe and says when the manifest
-now points elsewhere.
+now gives the box a different recipe.
 
-An explicit recipe path always wins: `terra ./dev.yaml setup` applies that
-file to the box named `dev`, whether or not the manifest names it. Only a
-bare box name uses the manifest's alias. Without an alias, an existing box
-reuses its applied recipe; a new box needs a recipe path. To apply file edits
-to a box without an alias, pass the path again. An alias pointing at a missing
-file fails setup.
+A project with a manifest sets its boxes up by name: `terra dev setup` applies
+the `dev` entry, and a recipe path such as `terra ./dev.yaml setup` is refused.
+A manifest terra cannot read is warned about and otherwise treated as absent.
+A project without a manifest sets a box up from a recipe path, named after the
+file. A box the manifest does not declare keeps its applied recipe; add it to
+the manifest to apply recipe edits. An entry pointing at a missing file fails
+setup.
 
 Keep the manifest and its recipes out of writable shares, because the guest
 could edit them. Terra asks before applying a recipe a guest could have written;

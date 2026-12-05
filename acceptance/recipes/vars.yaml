@@ -1,0 +1,6 @@
+vars: {cpus: 1, greeting: default, prelude: [echo VARS_SPREAD]}
+hw: {cpus: "${{ cpus }}", mem_mib: 256}
+network: {enabled: false}
+workload:
+  on_start: ["${{ ...prelude }}", "echo VARS_AFTER"]
+  run: echo "VARS_OK $(nproc) ${{ greeting }}"

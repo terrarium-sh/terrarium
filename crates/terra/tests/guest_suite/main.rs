@@ -252,13 +252,14 @@ fn require_file(path: &Path, expected: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn fill_share_path(host: &mut Value, placeholder: &str, path: &Path) -> Result<()> {
+fn fill_share_path(mount: &mut Value, placeholder: &str, path: &Path) -> Result<()> {
     let path = path
         .to_str()
         .context("guest suite shares require a UTF-8 project path")?;
-    *host = Value::String(
-        host.as_str()
-            .context("guest suite share path must be a string")?
+    *mount = Value::String(
+        mount
+            .as_str()
+            .context("guest suite mount must be a string")?
             .replace(placeholder, path),
     );
     Ok(())
@@ -291,12 +292,12 @@ fn run_exercises(suite: &mut Suite) -> Result<()> {
             .replace("{published_port}", &published_port.to_string()),
     )?;
     fill_share_path(
-        &mut recipe["workload"]["mounts"][0]["host"],
+        &mut recipe["workload"]["mounts"][0],
         "{writable}",
         &writable,
     )?;
     fill_share_path(
-        &mut recipe["workload"]["mounts"][1]["host"],
+        &mut recipe["workload"]["mounts"][1],
         "{readonly}",
         &readonly,
     )?;
@@ -660,12 +661,12 @@ next: value",
 next: value",
     );
     fill_share_path(
-        &mut exercise["workload"]["mounts"][0]["host"],
+        &mut exercise["workload"]["mounts"][0],
         "{writable}",
         writable,
     )?;
     fill_share_path(
-        &mut exercise["workload"]["mounts"][1]["host"],
+        &mut exercise["workload"]["mounts"][1],
         "{readonly}",
         readonly,
     )?;

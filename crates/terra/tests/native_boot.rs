@@ -209,7 +209,7 @@ fn native_boot_shares_host_changes_between_running_boxes() {
         let recipe_json = serde_json::json!({
             "hw": {"cpus": 2, "mem_mib": 256},
             "workload": {
-                "mounts": [{"host": shared, "guest": "/shared", "readonly": readonly}],
+                "mounts": [format!("{}:/shared:{}", shared.display(), if readonly { "ro" } else { "rw" })],
                 "run": "exec /bin/sleep 300"
             }
         });
@@ -416,7 +416,7 @@ echo ROOTLESS_PODMAN_OK"#
         "setup": {"run": [setup_run]},
         "volumes": [{"name": "podman", "guest": "/podman", "size_mib": 256}],
         "workload": {
-            "mounts": [{"host": readonly, "guest": "/readonly", "readonly": true}],
+            "mounts": [format!("{}:/readonly:ro", readonly.display())],
             "run": format!("set -ex\n{script}")
         }
     });
@@ -492,7 +492,7 @@ fn native_boot_forwards_shared_file_events() {
     for (fixture, readonly) in [(&writer, false), (&reader, true)] {
         let recipe_json = serde_json::json!({
             "workload": {
-                "mounts": [{"host": shared, "guest": "/shared", "readonly": readonly}],
+                "mounts": [format!("{}:/shared:{}", shared.display(), if readonly { "ro" } else { "rw" })],
                 "run": "exec /bin/sleep 300"
             }
         });
@@ -630,7 +630,7 @@ fn native_boot_reloads_node_server_from_host_events() {
         "network": {"mode": "unrestricted-public"},
         "setup": {"run": ["apk add --no-cache nodejs"]},
         "workload": {
-            "mounts": [{"host": shared, "guest": "/shared", "readonly": true}],
+            "mounts": [format!("{}:/shared:ro", shared.display())],
             "run": "exec /usr/bin/node --watch /shared/server.js"
         }
     });

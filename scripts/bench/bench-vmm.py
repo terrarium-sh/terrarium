@@ -381,8 +381,7 @@ def recipe(cpus: int, mem_mib: int, mount: Path) -> str:
   mem_mib: {mem_mib}
 workload:
   mounts:
-    - host: {mount}
-      guest: /bench
+    - {mount}:/bench:rw
   run: 'while :; do sleep 60; done'
 """
 

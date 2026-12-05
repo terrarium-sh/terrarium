@@ -3,7 +3,7 @@ use super::*;
 /// The two directories a load spends: the shell's, which finds the recipe
 /// file, and the box's, which its mounts are relative to.
 fn load_from(arg: &str, cwd: &Path, project_dir: &Path) -> Result<Recipe> {
-    let recipe = crate::recipe::resolve::read_recipe(arg, cwd)?
+    let recipe = crate::recipe::resolve::read_recipe(arg, &vars::Vars::new(), cwd)?
         .ok_or_else(|| crate::recipe::resolve::build_missing_recipe_error(arg, arg, cwd))
         .context("resolving the recipe")?;
     parse_recipe(&recipe.text, project_dir, &recipe.from)
@@ -32,7 +32,7 @@ fn a_relative_mount_resolves_against_the_project_directory() {
     std::fs::create_dir_all(elsewhere.join("src")).unwrap();
     std::fs::write(
         elsewhere.join("recipe.yaml"),
-        "workload:\n  mounts:\n    - host: src\n      guest: /work\n",
+        "workload:\n  mounts:\n    - src:/work:rw\n",
     )
     .unwrap();
 
@@ -51,7 +51,7 @@ fn a_relative_mount_resolves_against_the_project_directory() {
 fn parsing_a_recipe_does_not_touch_the_host_paths_it_names() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path();
-    let yaml = "workload:\n  mounts:\n    - host: ./gone\n      guest: /work\n";
+    let yaml = "workload:\n  mounts:\n    - ./gone:/work:rw\n";
 
     let mut recipe = parse_recipe(yaml, project, Path::new("r.yaml")).unwrap();
     assert_eq!(
@@ -78,11 +78,37 @@ fn parsing_a_recipe_does_not_touch_the_host_paths_it_names() {
 fn duplicate_unrelated_yaml_keys_do_not_hide_writable_shares() {
     let dir = tempfile::tempdir().unwrap();
     let shares = list_declared_writable_shares(
-        "env: {A: one, A: two}\nworkload:\n  mounts:\n    - host: .\n      guest: /work\n",
+        "env: {A: one, A: two}\nworkload:\n  mounts:\n    - .:/work:rw\n",
         dir.path(),
     )
     .unwrap();
     assert_eq!(shares, vec![dir.path().to_path_buf()]);
+}
+
+/// A host the recipe reads as a path is a share to the gate too, whatever YAML
+/// would call it untyped: an unquoted `~` is the home directory, not a null to
+/// skip, and a directory may be named like a number or a boolean.
+#[test]
+fn a_host_yaml_would_not_call_text_is_still_a_writable_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let recipe = "workload:\n  mounts:\n    - ~:/home:rw\n    \
+                  - 2024:/year:rw\n    - true:/flag:rw\n";
+    let hosts: Vec<PathBuf> = read_recipe_yaml::<Recipe>(recipe)
+        .unwrap()
+        .workload
+        .mounts
+        .into_iter()
+        .map(|mount| mount.host)
+        .collect();
+    assert_eq!(hosts, ["~", "2024", "true"].map(PathBuf::from));
+    let mounted: Vec<PathBuf> = hosts
+        .iter()
+        .map(|host| resolve_recipe_path(host, dir.path()).unwrap())
+        .collect();
+    assert_eq!(
+        list_declared_writable_shares(recipe, dir.path()).unwrap(),
+        mounted
+    );
 }
 
 /// Either phase can author a recipe through a writable share.
@@ -90,8 +116,8 @@ fn duplicate_unrelated_yaml_keys_do_not_hide_writable_shares() {
 fn the_authorship_gate_reads_writable_shares_from_both_phases() {
     let dir = tempfile::tempdir().unwrap();
     let shares = list_declared_writable_shares(
-        "setup:\n  mounts:\n    - {host: ./setup, guest: /setup}\n    - {host: ./input, guest: /input, readonly: true}\n\
-         workload:\n  mounts:\n    - {host: ./ro, guest: /ro, readonly: true}\n    - {host: ./rw, guest: /rw}\n",
+        "setup:\n  mounts:\n    - ./setup:/setup:rw\n    - ./input:/input:ro\n\
+         workload:\n  mounts:\n    - ./ro:/ro:ro\n    - ./rw:/rw:rw\n",
         dir.path(),
     )
     .unwrap();
@@ -107,7 +133,7 @@ fn relative_mount_resolved_against_cwd() {
     let cwd = dir.path().to_path_buf();
     std::fs::create_dir(cwd.join("src")).unwrap();
 
-    let yaml = "hw:\n  cpus: 1\n  mem_mib: 512\nworkload:\n  mounts:\n    - host: src\n      guest: /work\n  on_start:\n    - echo hi\nnetwork:\n  mode: allowlist\n  allow:\n    - example.com:443\n";
+    let yaml = "hw:\n  cpus: 1\n  mem_mib: 512\nworkload:\n  mounts:\n    - src:/work:rw\n  on_start:\n    - echo hi\nnetwork:\n  mode: allowlist\n  allow:\n    - example.com:443\n";
     std::fs::write(cwd.join("recipe.yaml"), yaml).unwrap();
     let recipe = load("./recipe.yaml", &cwd).unwrap();
     assert_eq!(recipe.workload.mounts[0].host, cwd.join("src"));
@@ -261,7 +287,7 @@ fn an_env_file_past_the_size_limit_is_refused() {
 #[test]
 fn a_deleted_env_file_does_not_stop_the_recipe_parsing() {
     let dir = tempfile::tempdir().unwrap();
-    let recipe = "workload:\n  mounts:\n    - {host: ., guest: /work}\nenv_file: ./gone.env\n";
+    let recipe = "workload:\n  mounts:\n    - .:/work:rw\nenv_file: ./gone.env\n";
 
     let mut recipe = parse_recipe(recipe, dir.path(), Path::new("r.yaml"))
         .expect("a missing env_file is not a parse failure");
@@ -335,7 +361,7 @@ fn another_users_home_is_refused_not_silently_made_relative() {
 
     // …and it reaches the recipe, which is where anyone would meet it.
     let err = parse_recipe(
-        "workload:\n  mounts:\n    - {host: \"~alice/data\", guest: /work}\n",
+        "workload:\n  mounts:\n    - \"~alice/data:/work:rw\"\n",
         Path::new("/proj"),
         Path::new("r.yaml"),
     )
@@ -376,7 +402,7 @@ fn env_the_guest_cannot_export_is_refused() {
     assert_eq!(ok.env["API_KEY"], "sk-with=equals");
 }
 
-/// A manifest is references only, and a reference is a path: a bare word
+/// A manifest entry names its recipe by path: a bare word
 /// would read as a box name, one argument meaning two things. Refused with
 /// the spelling that works - and only a manifest that is not there at all
 /// reads as "none", so an unreadable one cannot silently change what a
@@ -394,7 +420,24 @@ fn a_manifest_reference_must_be_a_recipe_path() {
 
     std::fs::write(
         dir.path().join(MANIFEST_FILE),
-        "boxes:\n  dev: ./dev.yaml\n",
+        "boxes:\n  dev: {recipe: example, vars: {a: 1}}\n",
+    )
+    .unwrap();
+    let err = load_manifest(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("not a recipe path"), "{err}");
+
+    std::fs::write(
+        dir.path().join(MANIFEST_FILE),
+        "boxes:\n  dev: {recipe: ./dev.yaml, var: {a: 1}}\n",
+    )
+    .unwrap();
+    let err = format!("{:#}", load_manifest(dir.path()).unwrap_err());
+    assert!(err.contains("box 'dev'"), "{err}");
+    assert!(err.contains("unknown field `var`"), "{err}");
+
+    std::fs::write(
+        dir.path().join(MANIFEST_FILE),
+        "boxes:\n  dev: ./dev.yaml\n  ci: {recipe: ./dev.yaml, vars: {a: 1}}\n",
     )
     .unwrap();
     assert!(load_manifest(dir.path()).unwrap().is_some());
@@ -421,10 +464,10 @@ fn a_manifest_reference_must_be_a_recipe_path() {
 /// Container-level `#[serde(default)]` must not leak into structs without it.
 #[test]
 fn unknown_keys_and_missing_required_fields_are_refused() {
-    assert!(yaml_serde::from_str::<Recipe>("hw:\n  cpus: 1\n  nope: 2\n").is_err());
-    assert!(yaml_serde::from_str::<Recipe>("nope: 1\n").is_err());
-    assert!(yaml_serde::from_str::<Mount>("guest: /work\n").is_err());
-    assert!(yaml_serde::from_str::<StaticDnsRecord>("name: db\n").is_err());
+    assert!(read_recipe_yaml::<Recipe>("hw:\n  cpus: 1\n  nope: 2\n").is_err());
+    assert!(read_recipe_yaml::<Recipe>("nope: 1\n").is_err());
+    assert!(read_recipe_yaml::<Mount>("./src\n").is_err());
+    assert!(read_recipe_yaml::<StaticDnsRecord>("name: db\n").is_err());
 }
 
 /// The phase redesign is breaking: none of the removed spellings parses, so an
@@ -433,15 +476,11 @@ fn unknown_keys_and_missing_required_fields_are_refused() {
 fn removed_recipe_fields_are_refused() {
     let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     for (yaml, field) in [
-        ("mounts: [{host: ., guest: /work}]\n", "mounts"),
+        ("mounts: [.:/work:rw]\n", "mounts"),
         ("hooks: {on_create: [echo setup]}\n", "hooks"),
         ("daemons: [echo ready]\n", "daemons"),
         ("sudo: [apk]\n", "sudo"),
         ("workload: {on_create: [echo setup]}\n", "on_create"),
-        (
-            "workload: {mounts: [{host: ., guest: /work, on_create: true}]}\n",
-            "on_create",
-        ),
     ] {
         let error = format!("{:#}", try_parse(yaml).unwrap_err());
         assert!(
@@ -458,11 +497,11 @@ fn setup_and_workload_parse_with_their_own_fields() {
         "setup:
   run: [apk add git]
   workdir: /setup
-  mounts: [{host: ./setup, guest: /setup}]
+  mounts: [./setup:/setup:rw]
 workload:
   run: make
   workdir: /work
-  mounts: [{host: ., guest: /work}]
+  mounts: [.:/work:rw]
   on_start: [echo start]
   pre_stop: [echo stop]
   daemons: [watch]
@@ -493,19 +532,17 @@ workload:
 }
 
 #[test]
-fn both_phases_default_to_writable_mounts_and_accept_readonly() {
-    for (access, readonly) in [
-        ("", false),
-        (", readonly: false", false),
-        (", readonly: true", true),
-    ] {
+fn both_phases_require_a_mount_mode_and_read_it() {
+    assert!(try_parse_recipe("setup: {mounts: [./setup:/setup]}").is_err());
+    assert!(try_parse_recipe("workload: {mounts: [./work:/work]}").is_err());
+    for (access, mode) in [(":rw", MountMode::ReadWrite), (":ro", MountMode::ReadOnly)] {
         let recipe = try_parse_recipe(&format!(
-            "setup: {{mounts: [{{host: ./setup, guest: /setup{access}}}]}}\n\
-             workload: {{mounts: [{{host: ./work, guest: /work{access}}}]}}"
+            "setup: {{mounts: [./setup:/setup{access}]}}\n\
+             workload: {{mounts: [./work:/work{access}]}}"
         ))
         .unwrap();
-        assert_eq!(recipe.setup.mounts[0].readonly, readonly);
-        assert_eq!(recipe.workload.mounts[0].readonly, readonly);
+        assert_eq!(recipe.setup.mounts[0].mode, mode);
+        assert_eq!(recipe.workload.mounts[0].mode, mode);
     }
 }
 
@@ -667,13 +704,13 @@ fn hardware_a_vm_cannot_be_built_from_is_refused() {
 fn one_guest_path_carries_one_thing() {
     let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     for clash in [
-        "workload:\n  mounts:\n    - {host: ./a, guest: /work}\n    - {host: ./b, guest: /work}\n",
-        "setup:\n  mounts:\n    - {host: ./a, guest: /setup}\n    - {host: ./b, guest: /setup}\n",
+        "workload:\n  mounts:\n    - ./a:/work:rw\n    - ./b:/work:rw\n",
+        "setup:\n  mounts:\n    - ./a:/setup:rw\n    - ./b:/setup:rw\n",
         "volumes:\n  - {name: a, guest: /data, size_mib: 8}\n  - {name: b, guest: /data, size_mib: 8}\n",
-        "workload:\n  mounts:\n    - {host: ./a, guest: /data}\nvolumes:\n  - {name: v, guest: /data, size_mib: 8}\n",
-        "setup:\n  mounts:\n    - {host: ./a, guest: /data}\nvolumes:\n  - {name: v, guest: /data, size_mib: 8}\n",
+        "workload:\n  mounts:\n    - ./a:/data:rw\nvolumes:\n  - {name: v, guest: /data, size_mib: 8}\n",
+        "setup:\n  mounts:\n    - ./a:/data:rw\nvolumes:\n  - {name: v, guest: /data, size_mib: 8}\n",
         // A trailing slash is the same path, and used to slip past.
-        "workload:\n  mounts:\n    - {host: ./a, guest: /work}\n    - {host: ./b, guest: /work/}\n",
+        "workload:\n  mounts:\n    - ./a:/work:rw\n    - ./b:/work/:rw\n",
     ] {
         let err = try_parse(clash).unwrap_err().to_string();
         assert!(err.contains("overlap"), "{clash}: {err}");
@@ -683,7 +720,7 @@ fn one_guest_path_carries_one_thing() {
     // be used by both phases.
     assert!(
         try_parse(
-            "setup:\n  mounts:\n    - {host: ./a, guest: /same}\nworkload:\n  mounts:\n    - {host: ./b, guest: /same}\n"
+            "setup:\n  mounts:\n    - ./a:/same:rw\nworkload:\n  mounts:\n    - ./b:/same:rw\n"
         )
         .is_ok()
     );
@@ -697,11 +734,9 @@ fn guest_mount_paths_do_not_overlap_within_a_phase() {
     for (first, second) in [("/work", "/work/cache"), ("/work/cache", "/work")] {
         for phase in ["setup", "workload"] {
             for recipe in [
+                format!("{phase}: {{mounts: [./a:{first}:rw, ./b:{second}:rw]}}"),
                 format!(
-                    "{phase}: {{mounts: [{{host: ./a, guest: {first}}}, {{host: ./b, guest: {second}}}]}}"
-                ),
-                format!(
-                    "{phase}: {{mounts: [{{host: ./a, guest: {first}}}]}}\nvolumes: [{{name: cache, guest: {second}, size_mib: 8}}]"
+                    "{phase}: {{mounts: [./a:{first}:rw]}}\nvolumes: [{{name: cache, guest: {second}, size_mib: 8}}]"
                 ),
             ] {
                 let error = try_parse(&recipe).unwrap_err().to_string();
@@ -720,8 +755,8 @@ fn guest_mount_paths_do_not_overlap_within_a_phase() {
         );
     }
     for recipe in [
-        "workload: {mounts: [{host: ./a, guest: /work}, {host: ./b, guest: /worker}]}\nvolumes: [{name: cache, guest: /cache, size_mib: 8}]",
-        "setup: {mounts: [{host: ./a, guest: /work}]}\nworkload: {mounts: [{host: ./b, guest: /work/cache}]}",
+        "workload: {mounts: [./a:/work:rw, ./b:/worker:rw]}\nvolumes: [{name: cache, guest: /cache, size_mib: 8}]",
+        "setup: {mounts: [./a:/work:rw]}\nworkload: {mounts: [./b:/work/cache:rw]}",
     ] {
         try_parse(recipe).unwrap();
     }
@@ -733,11 +768,40 @@ fn relative_guest_mount_path_is_rejected() {
     let cwd = dir.path();
     std::fs::write(
         cwd.join("recipe.yaml"),
-        "workload:\n  mounts:\n    - host: .\n      guest: work\n",
+        "workload:\n  mounts:\n    - .:work:rw\n",
     )
     .unwrap();
-    let err = load("./recipe.yaml", cwd).unwrap_err().to_string();
-    assert!(err.contains("must be absolute"), "{err}");
+    let err = format!("{:#}", load("./recipe.yaml", cwd).unwrap_err());
+    assert!(err.contains("with an absolute GUEST"), "{err}");
+}
+
+/// A mount is one `HOST:GUEST:ro|rw` string; an object, a missing side, a
+/// missing mode or an unknown mode is refused instead of reading as a share.
+#[test]
+fn malformed_mount_entries_are_refused() {
+    for entry in [
+        "./src",
+        ":/x",
+        ":/work:rw",
+        "./src::rw",
+        "./src:",
+        "./src:work",
+        "./src:/work",
+        "./src:/work:idmap",
+        "{host: ., guest: /work}",
+    ] {
+        let yaml = format!("workload: {{mounts: [\"{entry}\"]}}");
+        let error = format!("{:#}", try_parse_recipe(&yaml).unwrap_err());
+        assert!(
+            error.contains("is not HOST:GUEST:ro or HOST:GUEST:rw"),
+            "{entry}: {error}"
+        );
+    }
+    let error = format!(
+        "{:#}",
+        try_parse_recipe("workload: {mounts: [{host: ., guest: /work}]}").unwrap_err()
+    );
+    assert!(error.contains("mounts"), "{error}");
 }
 
 #[test]
@@ -852,8 +916,8 @@ fn guest_paths_with_a_nul_are_refused_before_normalization() {
         for yaml in [
             format!("setup: {{workdir: \"{path}\"}}"),
             format!("workload: {{workdir: \"{path}\"}}"),
-            format!("setup: {{mounts: [{{host: ., guest: \"{path}\"}}]}}"),
-            format!("workload: {{mounts: [{{host: ., guest: \"{path}\"}}]}}"),
+            format!("setup: {{mounts: [\".:{path}:rw\"]}}"),
+            format!("workload: {{mounts: [\".:{path}:rw\"]}}"),
             format!("volumes: [{{name: data, guest: \"{path}\", size_mib: 8}}]"),
         ] {
             let error = format!("{:#}", try_parse_recipe(&yaml).unwrap_err());
@@ -942,8 +1006,8 @@ fn validation_errors_escape_terminal_controls() {
         "workload:\n  workdir: \"bad\\e\\a\"\n",
         "setup:\n  workdir: \"bad\\e\\a\"\n",
         "workload: {sudo: [\"apk\\e\\a add\"]}\n",
-        "workload: {mounts: [{host: ., guest: \"bad\\e\\a\"}]}\n",
-        "workload: {mounts: [{host: ., guest: \"/work\\e\\a\"}]}\nvolumes: [{name: data, guest: \"/work\\e\\a\", size_mib: 1}]\n",
+        "workload: {mounts: [\".:bad\\e\\a:rw\"]}\n",
+        "workload: {mounts: [\".:/work\\e\\a:rw\"]}\nvolumes: [{name: data, guest: \"/work\\e\\a\", size_mib: 1}]\n",
     ] {
         let error = format!(
             "{:#}",
@@ -953,17 +1017,29 @@ fn validation_errors_escape_terminal_controls() {
     }
 }
 
+/// Aliases count toward the recipe size limit as they expand, in every read:
+/// a guest-written recipe or `terra.yaml` repeating a large anchor would
+/// otherwise make the host allocate a copy per alias.
 #[test]
-fn mount_merge_keys_cannot_hide_writable_shares() {
-    for phase in ["setup", "workload"] {
-        assert!(
-            list_declared_writable_shares(
-                &format!("{phase}:\n  mounts:\n    - <<: {{host: ., guest: /work}}\n"),
-                Path::new("/project"),
-            )
-            .is_err()
-        );
+fn an_alias_expansion_past_the_recipe_limit_is_refused() {
+    let anchor = "x".repeat(1 << 20);
+    let aliases = ["*big"; 9].join(", ");
+    let recipe = format!("env: {{A: &big {anchor}}}\nworkload: {{on_start: [{aliases}]}}\n");
+    let manifest = format!("boxes: {{}}\nunread: [&big {anchor}, {aliases}]\n");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(MANIFEST_FILE), manifest).unwrap();
+    for error in [
+        format!("{:#}", try_parse_recipe(&recipe).unwrap_err()),
+        format!(
+            "{:#}",
+            list_declared_writable_shares(&recipe, dir.path()).unwrap_err()
+        ),
+        format!("{:#}", load_manifest(dir.path()).unwrap_err()),
+    ] {
+        assert!(error.contains("aliases expand it past"), "{error}");
     }
+    let small = "env: {A: &a x, B: *a}\n";
+    assert_eq!(try_parse_recipe(small).unwrap().env["B"], "x");
 }
 
 #[test]
@@ -1133,12 +1209,101 @@ fn a_volume_target_mistake_is_refused_with_the_fix() {
 #[test]
 fn guest_root_is_refused_for_a_mount_and_a_volume() {
     for recipe in [
-        "workload: {mounts: [{host: ., guest: /x/..}]}",
-        "setup: {mounts: [{host: ., guest: /x/..}]}",
+        "workload: {mounts: [.:/x/..:rw]}",
+        "setup: {mounts: [.:/x/..:rw]}",
         "volumes: [{name: v, guest: /., size_mib: 8}]",
     ] {
         let error = try_parse_recipe(recipe).unwrap_err().to_string();
         assert!(error.contains("guest path '/' on "), "{recipe}: {error}");
+    }
+}
+
+/// A box's vars in terra.yaml are YAML values with YAML's types: a number fills
+/// a number field, quoted text keeps its spelling, unquoted `True` and `0x1F`
+/// arrive as `true` and `31`, and an unquoted decimal is refused with its var
+/// named. A tag on an entry is ignored as typed parsing ignores it, an empty
+/// `vars:` sets none, a box or var name may look like a number, and each mistake in
+/// the manifest's shape, a box named twice in any spelling included, is named.
+#[test]
+fn a_manifests_vars_are_typed_yaml_values() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("box.yaml"),
+        "vars: {cpus: 1, python: x, flags: [], 7: seven}\nhw: {cpus: '${{ cpus }}'}\n\
+         env: {PY: '${{ python }}', N: '${{ 7 }}'}\nworkload: {on_start: ['${{ ...flags }}']}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(MANIFEST_FILE),
+        "boxes:\n  dev: !pinned ./box.yaml\n  bare: {recipe: ./box.yaml, vars: }\n  \
+         ci:\n    recipe: ./box.yaml\n    vars:\n      cpus: 2\n      python: '3.10'\n      \
+         flags: [True, 0x1F, 'True']\n      7: eight\n  \
+         decimal: {recipe: ./box.yaml, vars: {python: 3.10}}\n  2024: ./box.yaml\n",
+    )
+    .unwrap();
+    let manifest = load_manifest(dir.path()).unwrap().unwrap();
+    assert_eq!(manifest.boxes["dev"].recipe_path, "./box.yaml");
+    assert_eq!(manifest.boxes["2024"].recipe_path, "./box.yaml");
+    assert!(manifest.boxes["bare"].vars.is_empty());
+    let read_box_recipe = |name: &str| -> Result<Recipe> {
+        let entry = &manifest.boxes[name];
+        let vars = &entry.vars;
+        let recipe = crate::recipe::resolve::read_recipe(&entry.recipe_path, vars, dir.path())?;
+        let recipe = recipe.unwrap();
+        parse_recipe(&recipe.text, dir.path(), &recipe.from)
+    };
+    let recipe = read_box_recipe("ci").unwrap();
+    assert_eq!(recipe.hw.cpus, 2);
+    assert_eq!(recipe.env["PY"], "3.10");
+    assert_eq!(recipe.env["N"], "eight");
+    assert_eq!(recipe.workload.on_start, ["true", "31", "True"]);
+    let error = format!("{:#}", read_box_recipe("decimal").unwrap_err());
+    assert!(
+        error.contains("var 'python': 3.1 is an unquoted decimal"),
+        "{error}"
+    );
+
+    for (manifest, expected) in [
+        ("", "missing field `boxes`"),
+        ("boxes: {}\nextra: 1\n", "unknown field `extra`"),
+        (
+            "boxes: [a]\n",
+            "boxes: invalid type: sequence, expected a YAML mapping",
+        ),
+        ("boxes:\n  dev: {vars: {a: 1}}\n", "missing field `recipe`"),
+        (
+            "boxes:\n  dev: {recipe: ./box.yaml, vars: [a]}\n",
+            "invalid type: sequence, expected a YAML mapping",
+        ),
+        ("boxes:\n  dev: [./box.yaml]\n", "neither a recipe path"),
+        ("boxes:\n  dev: ~\n", "neither a recipe path"),
+        ("boxes: {}\nboxes: {}\n", "duplicate field `boxes`"),
+        (
+            "boxes:\n  dev: {recipe: ./a.yaml, recipe: ./box.yaml}\n",
+            "duplicate entry with key \"recipe\"",
+        ),
+        (
+            "boxes:\n  dev: ./box.yaml\n  dev: ./box.yaml\n",
+            "duplicate entry with key \"dev\"",
+        ),
+        ("boxes:\n  dev: !!binary Li9h\n", "not a recipe path"),
+        (
+            "boxes:\n  dev: {recipe: ./box.yaml, vars: {3.10: x}}\n",
+            "a var name is not text; quote it",
+        ),
+        (
+            "boxes:\n  2024: ./a.yaml\n  '2024': ./b.yaml\n",
+            "names box '2024' twice, spelled differently",
+        ),
+        (
+            "boxes:\n  [a]: ./box.yaml\n",
+            "names a box with a key that is not text",
+        ),
+        ("boxes: {dev: ./box.yaml\n", "failed to parse"),
+    ] {
+        std::fs::write(dir.path().join(MANIFEST_FILE), manifest).unwrap();
+        let error = format!("{:#}", load_manifest(dir.path()).unwrap_err());
+        assert!(error.contains(expected), "{manifest:?}: {error}");
     }
 }
 
@@ -1161,7 +1326,7 @@ fn manifest_box_names_normalize_to_lowercase() {
     )
     .unwrap();
     let err = load_manifest(dir.path()).unwrap_err().to_string();
-    assert!(err.contains("twice, in different cases"), "{err}");
+    assert!(err.contains("twice, spelled differently"), "{err}");
 }
 
 #[test]
@@ -1174,7 +1339,7 @@ fn combined_volumes_and_mounts_fit_the_vmm() {
                 .map(|index| Mount {
                     host: format!("/host/{index}").into(),
                     guest: format!("/guest/{index}").into(),
-                    readonly: false,
+                    mode: MountMode::ReadWrite,
                 })
                 .collect(),
             ..Workload::default()
@@ -1208,4 +1373,40 @@ fn combined_volumes_and_mounts_fit_the_vmm() {
             "{err}"
         );
     }
+}
+
+/// A mount crosses to the boot process as JSON and is shown as YAML, so its
+/// text gives back the same host, guest and mode, even for a Windows host
+/// with a drive colon or a host holding `:` or a line break; and an old
+/// object-form mount is refused with the spelling that replaces it.
+#[test]
+fn a_mount_round_trips_through_its_text() {
+    for host in [r"\\?\C:\src", "/a:/b", "C:", "./a\nb: c", "~"] {
+        for mode in [MountMode::ReadWrite, MountMode::ReadOnly] {
+            let mount = Mount {
+                host: host.into(),
+                guest: "/work".into(),
+                mode,
+            };
+            let json = serde_json::to_string(&mount).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Mount>(&json).unwrap(),
+                mount,
+                "{json}"
+            );
+            let yaml = yaml_serde::to_string(&mount).unwrap();
+            assert_eq!(
+                yaml_serde::from_str::<Mount>(&yaml).unwrap(),
+                mount,
+                "{yaml}"
+            );
+        }
+    }
+    let error = yaml_serde::from_str::<Mount>("{host: ./src, guest: /work}")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("expected a mount written HOST:GUEST:ro or HOST:GUEST:rw"),
+        "{error}"
+    );
 }

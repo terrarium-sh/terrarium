@@ -12,7 +12,6 @@ use std::process::ExitCode;
 use terra_platform::code_memory::PageAligned;
 use terra_platform::local_socket::{LocalListener, LocalStream, create_local_pair};
 use terra_protocol::PlanMode;
-use terra_runtime::component::AccessMode;
 use terra_runtime::component::fs::ShareGrant;
 use terra_runtime::orchestration::VmInput;
 use terra_runtime::{TrustedArtifact, TrustedArtifacts};
@@ -69,20 +68,15 @@ fn open_shares(spec: &BootSpec) -> Result<Vec<ShareGrant>> {
     for (index, mount) in mounts.iter().enumerate() {
         #[cfg(not(windows))]
         let _ = index;
-        let access = if mount.readonly {
-            AccessMode::ReadOnly
-        } else {
-            AccessMode::ReadWrite
-        };
         #[cfg(windows)]
         let grant = if terra_platform::process::sandbox_env::is_vm_worker() {
             let identity = std::env::var(format!("TERRA_WINDOWS_MOUNT_ID_{index}"))?.parse()?;
-            ShareGrant::new_host_granted(&mount.host, access, identity)
+            ShareGrant::new_host_granted(&mount.host, mount.mode.into(), identity)
         } else {
-            ShareGrant::new(&mount.host, access)
+            ShareGrant::new(&mount.host, mount.mode.into())
         };
         #[cfg(not(windows))]
-        let grant = ShareGrant::new(&mount.host, access);
+        let grant = ShareGrant::new(&mount.host, mount.mode.into());
         grants.push(grant.with_context(|| {
             format!(
                 "opening share {}",
@@ -241,8 +235,9 @@ fn prepare_network_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recipe::{Mount, Recipe};
+    use crate::recipe::{Mount, MountMode, Recipe};
     use std::path::{Path, PathBuf};
+    use terra_runtime::component::AccessMode;
 
     /// Setup sees the same volumes a run does, so setup writes land where the workload
     /// reads them.
@@ -418,7 +413,7 @@ mod tests {
                     mounts: vec![Mount {
                         host: root,
                         guest: PathBuf::from("/work"),
-                        readonly: true,
+                        mode: MountMode::ReadOnly,
                     }],
                     ..crate::recipe::Workload::default()
                 },
@@ -456,7 +451,7 @@ mod tests {
                     mounts: vec![Mount {
                         host: share.clone(),
                         guest: PathBuf::from("/data"),
-                        readonly: false,
+                        mode: MountMode::ReadWrite,
                     }],
                     ..crate::recipe::Workload::default()
                 },
@@ -499,12 +494,12 @@ mod tests {
                     Mount {
                         host: root.clone(),
                         guest: "/setup".into(),
-                        readonly: false,
+                        mode: MountMode::ReadWrite,
                     },
                     Mount {
                         host: root,
                         guest: "/setup-two".into(),
-                        readonly: true,
+                        mode: MountMode::ReadOnly,
                     },
                 ],
                 ..crate::recipe::Setup::default()
@@ -514,7 +509,7 @@ mod tests {
         recipe.workload.mounts.push(Mount {
             host: PathBuf::from("/not-opened-for-a-setup-boot"),
             guest: PathBuf::from("/work"),
-            readonly: false,
+            mode: MountMode::ReadWrite,
         });
         let spec = BootSpec {
             recipe,
@@ -550,7 +545,7 @@ mod tests {
                 mounts: vec![Mount {
                     host: PathBuf::from("/not-opened-for-a-run"),
                     guest: "/setup".into(),
-                    readonly: false,
+                    mode: MountMode::ReadWrite,
                 }],
                 ..crate::recipe::Setup::default()
             },
@@ -559,7 +554,7 @@ mod tests {
         recipe.workload.mounts.push(Mount {
             host: root,
             guest: PathBuf::from("/work"),
-            readonly: false,
+            mode: MountMode::ReadWrite,
         });
         let spec = BootSpec {
             recipe,

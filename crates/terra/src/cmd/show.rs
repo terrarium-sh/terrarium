@@ -2,7 +2,7 @@
 
 use crate::policy::mount;
 use crate::recipe::resolve;
-use crate::recipe::{MANIFEST_FILE, merge_env_file, resolve_env_file};
+use crate::recipe::{merge_env_file, resolve_env_file};
 use crate::render;
 use anyhow::{Context, Result};
 use std::io::Write;
@@ -18,12 +18,10 @@ pub fn run(
     let target = resolve::resolve_recipe(name, project_dir, resolve::Purpose::Read { cwd })?;
     if let Some(from) = target.find_manifest_divergence() {
         eprintln!(
-            "terra: note: this is {}'s applied recipe, which is what a boot runs - \
-             {} names {} instead, and `terra {} setup` would apply that one",
-            target.bx.get_name(),
-            MANIFEST_FILE,
-            render::escape_printable_path(&from),
-            target.bx.get_name()
+            "terra: note: this is {box_name}'s applied recipe, which is what a boot runs - \
+             {} now gives a different recipe, and `terra {box_name} setup` would apply that one",
+            crate::recipe::resolve::describe_manifest_entry(target.bx.get_name(), &from),
+            box_name = target.bx.get_name(),
         );
     }
 
@@ -94,7 +92,7 @@ mod tests {
         // A mount of the box's own state is what `terra setup` refuses.
         let mut refused = parse_recipe(
             &format!(
-                "workload:\n  mounts:\n    - host: {}\n      guest: /work\n",
+                "workload:\n  mounts:\n    - {}:/work:rw\n",
                 bx.get_dir().display()
             ),
             &project,
@@ -108,7 +106,7 @@ mod tests {
         assert!(err.contains("this box's own state"), "{err}");
 
         let mut ok = parse_recipe(
-            "workload:\n  mounts:\n    - host: ./sub/../src\n      guest: /work\n",
+            "workload:\n  mounts:\n    - ./sub/../src:/work:rw\n",
             &project,
             Path::new("r.yaml"),
         )
@@ -189,7 +187,7 @@ mod tests {
     fn show_refuses_an_applied_recipe_whose_paths_moved() {
         let _home = crate::sys::TestHome::new();
         for recipe in [
-            "workload:\n  mounts:\n    - host: ./share\n      guest: /work\n",
+            "workload:\n  mounts:\n    - ./share:/work:rw\n",
             "env_file: ./share/values.env\n",
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -242,7 +240,7 @@ mod tests {
         std::fs::write(
             project.join("dev.yaml"),
             format!(
-                "workload:\n  mounts:\n    - host: {}\n      guest: /ssh\n      readonly: true\n",
+                "workload:\n  mounts:\n    - {}:/ssh:ro\n",
                 ssh_dir.display()
             ),
         )

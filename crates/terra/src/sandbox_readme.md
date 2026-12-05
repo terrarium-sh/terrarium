@@ -26,8 +26,9 @@ What each option means from inside the sandbox:
 - `hw` - your resources; `rootfs_mib` caps the root filesystem, and
   `rootfs_readonly: true` prevents writes to its image.
 - `workload` - `mounts` are host directories shared into the sandbox during
-  normal runs: files under a `guest` path are visible on the host at its `host`
-  path, and vice versa. A `readonly: true` mount rejects writes. Nothing outside
+  normal runs, each written `HOST:GUEST:MODE`: files under the guest path are
+  visible on the host at its host path, and vice versa. A `:ro` mount rejects
+  writes. Nothing outside
   these mounts reaches the host filesystem. `on_start` ran before your
   workload, `pre_stop` runs on an orderly stop, and `daemons` are background
   commands started with you.

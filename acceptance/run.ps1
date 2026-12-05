@@ -249,7 +249,7 @@ try {
     Assert-Contains (Get-TerraOutput @("probe", "show", "--json", "--with-env-values")) "recipe-value"
     Complete-Step
 
-    Start-Step "setup mounts: writable default, explicit read-only, phase isolation"
+    Start-Step "setup mounts: read-write, read-only, phase isolation"
     Write-Text "work/runtime-only-seed" "RUNTIME_ONLY"
     Assert-Contains (Get-TerraOutput @("./setup-mounts.yaml", "setup")) "SETUP_MOUNTS_OK"
     if (Test-Path -LiteralPath (Join-Path $project "suite/forbidden")) { throw "a read-only setup mount accepted a write" }
@@ -263,9 +263,8 @@ try {
     Assert-Equal (Read-Text "work/pre-stop") "PRE_STOP"
     Move-Item -LiteralPath (Join-Path $project "setup-work") -Destination (Join-Path $work "previous-setup-work")
     $shown = Get-TerraOutput @("setup-mounts", "show", "--json") | ConvertFrom-Json
-    $suiteMount = $shown.setup.mounts | Where-Object { $_.guest -ceq "/work" }
-    Assert-Equal $suiteMount.host (Join-Path $project "suite")
-    if ($suiteMount.readonly -isnot [bool] -or -not $suiteMount.readonly) { throw "expected a read-only setup mount at /work" }
+    $suiteMount = (Join-Path $project "suite") + ":/work:ro"
+    if ($shown.setup.mounts -cnotcontains $suiteMount) { throw "expected a read-only setup mount $suiteMount" }
     Complete-Step
 
     Start-Step "storage import defers setup sources and local approval"
@@ -289,6 +288,25 @@ try {
     Assert-Contains $failed "terra-agent: setup failed: creating setup workdir /etc/passwd"
     Assert-Contains $failed "setup failed - fix the recipe"
     Assert-Listed "setup-bad-workdir" "needs_setup"
+    Complete-Step
+
+    Start-Step "terra.yaml vars give boxes of one recipe their own values"
+    $varsProject = Join-Path $work "vars"
+    New-Item -ItemType Directory -Path $varsProject | Out-Null
+    Copy-Item -LiteralPath (Join-Path $project "suite/recipes/vars.yaml") -Destination (Join-Path $varsProject "box.yaml")
+    [IO.File]::WriteAllText((Join-Path $varsProject "terra.yaml"),
+        "boxes:`n  small: ./box.yaml`n  big: {recipe: ./box.yaml, vars: {cpus: 2, greeting: big}}`n")
+    $varsShown = Get-TerraOutput @("--project", $varsProject, "small", "show", "--json")
+    Assert-Contains $varsShown '"cpus": 1'
+    Assert-Contains $varsShown '"echo VARS_SPREAD"'
+    Assert-Contains $varsShown '"echo VARS_AFTER"'
+    Invoke-Terra @("--project", $varsProject, "big", "setup")
+    Assert-Contains (Get-TerraOutput @("--project", $varsProject, "big", "--foreground")) "VARS_OK 2 big"
+    Complete-Step
+
+    Start-Step "a project with terra.yaml refuses a recipe path"
+    $failed = Get-TerraOutput @("--project", $varsProject, "./box.yaml", "setup") -Fails
+    Assert-Contains $failed "names this project's boxes (big, small)"
     Complete-Step
 
     Start-Step "nested mount targets are refused before setup"
