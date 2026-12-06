@@ -10,7 +10,7 @@ use bytes::{Buf, Bytes};
 use http::{Method, Request, Response, Uri, header};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::RootCertStore;
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
 use tokio::task::JoinHandle;
 
@@ -463,8 +463,8 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn pattern_matches_offset_modulo_256_at_every_chunk_size() {
