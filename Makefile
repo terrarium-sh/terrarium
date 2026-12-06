@@ -83,6 +83,9 @@ ROOTFS_IMG_MIB := 16
 # resize2fs copies inodes-per-group into every group it adds, so a grown image keeps
 # the tiny baked one's ratio. -N counts the whole image, one group while under 128 MiB.
 GUEST_IMG_INODES_PER_GROUP := 8192
+# The resize inode reserves descriptors for only 1024x the baked size, and resize2fs aborts
+# growing past it ("Illegal doubly indirect block"); without one it moves blocks instead.
+GUEST_IMG_MKE2FS_FLAGS := -t ext4 -b 4096 -N $(GUEST_IMG_INODES_PER_GROUP) -O ^resize_inode
 
 # A recipe that dies partway through — Ctrl-C, ENOSPC, the OOM killer — must not
 # leave its target behind. Three of the guest images below are written straight
@@ -298,7 +301,7 @@ $(ROOTFS_IMG): $(MKE2FS) $(DEBUGFS) $(PIN_STAMP) $(ROOTFS_IDENTITY_INPUTS)
 	$(CARGO_LOCKED) run -p terra-protocol --example guest-identity -- $(ROOTFS_TREE) $(BUILD)/rootfs-owners.debugfs
 	rm -f $(BUILD)/rootfs.img
 	truncate -s $(ROOTFS_IMG_MIB)M $(BUILD)/rootfs.img
-	unshare -U -r $(MKE2FS) -F -q -t ext4 -b 4096 -N $(GUEST_IMG_INODES_PER_GROUP) -d $(ROOTFS_TREE) $(BUILD)/rootfs.img
+	unshare -U -r $(MKE2FS) -F -q $(GUEST_IMG_MKE2FS_FLAGS) -d $(ROOTFS_TREE) $(BUILD)/rootfs.img
 	# mke2fs -d in the namespace can only own files as root; debugfs hands the workload its home.
 	$(DEBUGFS) -w -f $(BUILD)/rootfs-owners.debugfs $(BUILD)/rootfs.img >/dev/null
 	gzip -9 -c $(BUILD)/rootfs.img > $(ROOTFS_IMG)
@@ -308,7 +311,7 @@ $(ROOTFS_IMG): $(MKE2FS) $(DEBUGFS) $(PIN_STAMP) $(ROOTFS_IDENTITY_INPUTS)
 $(VOLUME_IMG): $(MKE2FS) $(PIN_STAMP)
 	rm -f $(BUILD)/volume.img
 	truncate -s $(VOLUME_IMG_MIB)M $(BUILD)/volume.img
-	$(MKE2FS) -F -q -t ext4 -b 4096 -N $(GUEST_IMG_INODES_PER_GROUP) $(BUILD)/volume.img
+	$(MKE2FS) -F -q $(GUEST_IMG_MKE2FS_FLAGS) $(BUILD)/volume.img
 	gzip -9 -c $(BUILD)/volume.img > $(VOLUME_IMG)
 
 ## Guest agent binary. Cargo decides whether the binary changed; FORCE keeps its

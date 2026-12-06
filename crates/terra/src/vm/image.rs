@@ -390,6 +390,22 @@ mod tests {
         assert!(left.is_empty(), "a temporary was left behind: {left:?}");
     }
 
+    /// resize2fs aborts growing a filesystem with a resize inode past 1024x its
+    /// baked size, leaving a 16 GiB volume with an 8 MiB filesystem flagged with errors.
+    #[test]
+    fn prebaked_filesystems_carry_no_resize_inode() {
+        const SUPERBLOCK_COMPAT_OFFSET: usize = 1024 + 0x5C;
+        const COMPAT_RESIZE_INODE: u32 = 0x10;
+        for gz in [ROOTFS_IMG_GZ, VOLUME_IMG_GZ] {
+            let mut head = [0; SUPERBLOCK_COMPAT_OFFSET + 4];
+            flate2::read::GzDecoder::new(gz)
+                .read_exact(&mut head)
+                .unwrap();
+            let compat = u32::from_le_bytes(head[SUPERBLOCK_COMPAT_OFFSET..].try_into().unwrap());
+            assert_eq!(compat & COMPAT_RESIZE_INODE, 0);
+        }
+    }
+
     /// The refusal names the smallest size that fits, and that size does fit.
     #[test]
     fn a_volume_too_small_for_the_prebaked_filesystem_names_the_minimum() {

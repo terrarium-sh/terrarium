@@ -2802,7 +2802,8 @@ fn capacity_32_volumes_reaches_vdah() {
 }
 
 /// A changed `rootfs_mib` rebuilds the root at the new size, and the kept
-/// volume grows in place; both filesystems span their devices, also on restart.
+/// volume grows in place, past 1024x the prebaked 8 MiB volume where a resize
+/// inode would run out; both filesystems span their devices, also on restart.
 #[test]
 #[ignore = "boots a VM several times and requires a native hypervisor"]
 fn root_rebuilt_and_volume_grown_filesystems_span_their_devices_after_restart() {
@@ -2867,10 +2868,10 @@ fn root_rebuilt_and_volume_grown_filesystems_span_their_devices_after_restart() 
     let first = boot_and_measure(256, 64);
     assert_spans(&first, 256, 64);
     assert_journals_clean();
-    let grown = boot_and_measure(512, 128);
-    assert_spans(&grown, 512, 128);
+    let grown = boot_and_measure(512, 9 * 1024);
+    assert_spans(&grown, 512, 9 * 1024);
     assert_journals_clean();
-    let restarted = boot_and_measure(512, 128);
+    let restarted = boot_and_measure(512, 9 * 1024);
     assert_eq!(restarted, grown);
     assert_journals_clean();
 }
