@@ -24,7 +24,6 @@ pub struct Recipe {
     pub hw: Hw,
     pub components: Components,
     pub volumes: Vec<Volume>,
-    pub network: Network,
     /// Exported for both phases, `env_file:` merged on top (last wins).
     /// `BTreeMap` so the export order is deterministic.
     pub env: BTreeMap<String, String>,
@@ -280,6 +279,7 @@ pub struct Setup {
     /// Where setup commands start, as an absolute guest path. Unset, `/`.
     pub workdir: Option<PathBuf>,
     pub mounts: Vec<Mount>,
+    pub network: Network,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -289,6 +289,7 @@ pub struct Workload {
     /// guest path. Unset, the workload user's home (`/home/terri`).
     pub workdir: Option<PathBuf>,
     pub mounts: Vec<Mount>,
+    pub network: Network,
     /// Every boot, before the workload.
     pub on_start: Vec<String>,
     pub pre_stop: Vec<String>,

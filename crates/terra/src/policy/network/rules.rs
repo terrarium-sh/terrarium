@@ -6,7 +6,7 @@ use terra_runtime::component::network::PortMapping;
 pub fn parse_port_mappings(ports: &[String]) -> Result<Vec<PortMapping>> {
     anyhow::ensure!(
         ports.len() <= terra_protocol::MAX_PUBLISHED_PORTS,
-        "network.ports has {} mappings; at most {} can be published; remove excess mappings",
+        "ports has {} mappings; at most {} can be published; remove excess mappings",
         ports.len(),
         terra_protocol::MAX_PUBLISHED_PORTS
     );

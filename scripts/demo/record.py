@@ -16,7 +16,6 @@ import socket
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import termios
 import time
@@ -29,7 +28,6 @@ READING_PAUSE_LIMIT = 6
 HOST_PROMPT = "$ "
 GUEST_PROMPT = "/work $ "
 DETACH_KEY = "\x1c"
-REAL_HOME = f"{Path.home()}/"
 DEMO_HOME = "/home/user/"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 
@@ -54,8 +52,9 @@ def read_quickstart_recipe():
 
 
 class Recording:
-    def __init__(self, fd):
+    def __init__(self, fd, home):
         self.fd = fd
+        self.home = f"{home}/"
         self.start = time.monotonic()
         self.events = []
         self.screen_text = ""
@@ -80,9 +79,9 @@ class Recording:
         data = self.held_back + data
         # A home path split across reads would escape the alias, so its start waits for the rest.
         self.held_back = next(
-            (data[-n:] for n in range(len(REAL_HOME) - 1, 0, -1) if data.endswith(REAL_HOME[:n])), ""
+            (data[-n:] for n in range(len(self.home) - 1, 0, -1) if data.endswith(self.home[:n])), ""
         )
-        data = data[: len(data) - len(self.held_back)].replace(REAL_HOME, DEMO_HOME)
+        data = data[: len(data) - len(self.held_back)].replace(self.home, DEMO_HOME)
         if data:
             self.events.append([round(time.monotonic() - self.start, 3), "o", data])
             self.screen_text += ANSI.sub("", data).replace("\r", "")
@@ -99,10 +98,10 @@ class Recording:
             self.pump(0.05)
 
 
-def record(project, terra, cast):
+def record(home, project, terra, cast):
     env = {
         "PATH": f"{terra.parent}:{os.environ['PATH']}",
-        "HOME": os.environ["HOME"],
+        "HOME": str(home),
         "TERM": "xterm-256color",
         "PS1": HOST_PROMPT,
         "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
@@ -112,7 +111,7 @@ def record(project, terra, cast):
         os.chdir(project)
         os.execvpe("bash", ["bash", "--norc", "--noprofile", "-i"], env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", HEIGHT, WIDTH, 0, 0))
-    recording = Recording(fd)
+    recording = Recording(fd, home)
     recording.type_and_wait("", HOST_PROMPT, timeout=10)
     for keys, prompt, pause in STEPS:
         recording.type_and_wait(keys, prompt)
@@ -131,26 +130,25 @@ def record(project, terra, cast):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--terra", type=Path, default=ROOT / "dist" / "terra")
-    parser.add_argument("--project", type=Path, default=Path.home() / "myapp",
-                        help=f"demo project folder; terra shows it with your home as {DEMO_HOME}")
     parser.add_argument("--output", type=Path, default=ROOT / "docs" / "demo.gif")
     args = parser.parse_args()
-    terra, project = args.terra.resolve(), args.project
-    if project.exists():
-        sys.exit(f"{project} already exists; pass --project with a fresh path")
-    project.mkdir(parents=True)
+    terra = args.terra.resolve()
+    # A private home keeps the user's own boxes off the recording and out of its reach.
+    home = Path(tempfile.mkdtemp())
+    project = home / "myapp"
+    project.mkdir()
     try:
         (project / "dev.yaml").write_text(read_quickstart_recipe())
         (project / "index.js").write_text('console.log("hello from the box")\n')
         with tempfile.TemporaryDirectory() as scratch:
             cast = Path(scratch) / "demo.cast"
-            record(project, terra, cast)
+            record(home, project, terra, cast)
             subprocess.run(["agg", "--quiet", "--idle-time-limit", str(READING_PAUSE_LIMIT), "--last-frame-duration", "7",
                             "--theme", "github-dark", "--font-size", "16",
                             str(cast), str(args.output)], check=True)
     finally:
-        subprocess.run([terra, "rm", "--force", "--purge"], cwd=project, check=False)
-        shutil.rmtree(project)
+        subprocess.run([terra, "rm", "--force", "--purge"], cwd=project, env=os.environ | {"HOME": str(home)}, check=False)
+        shutil.rmtree(home)
 
 
 if __name__ == "__main__":

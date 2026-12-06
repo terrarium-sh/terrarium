@@ -1,6 +1,8 @@
-network: {enabled: false}
 setup:
+  network: {enabled: false}
   mounts:
     - ./suite:/work:ro
 volumes:
   - {name: cache, guest: /work/cache, size_mib: 8}
+workload:
+  network: {enabled: false}

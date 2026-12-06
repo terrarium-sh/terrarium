@@ -174,7 +174,7 @@ fn start_optional_broker(
         boot.network_broker.is_none(),
         "broker metadata must be supplied by the supervisor"
     );
-    if !boot.recipe.network.enabled {
+    if !boot.active_network().enabled {
         return Ok(None);
     }
     let mut config = build_broker_config(boot)?;
@@ -330,16 +330,12 @@ async fn report_vm_exit(
 }
 
 pub(crate) fn build_broker_config(spec: &BootSpec) -> Result<terra_network::config::Config> {
+    let network = spec.active_network();
     ensure!(
-        spec.recipe.network.enabled,
+        network.enabled,
         "local-only VM does not use a network broker"
     );
-    let mappings = match spec.mode {
-        terra_protocol::PlanMode::Run => {
-            crate::policy::network::rules::parse_port_mappings(&spec.recipe.network.ports)?
-        }
-        terra_protocol::PlanMode::Setup => Vec::new(),
-    };
+    let mappings = crate::policy::network::rules::parse_port_mappings(&network.ports)?;
     let mut listeners = Vec::new();
     for (index, mapping) in mappings.into_iter().enumerate() {
         for (offset, address) in [
@@ -354,7 +350,7 @@ pub(crate) fn build_broker_config(spec: &BootSpec) -> Result<terra_network::conf
         }
     }
     Ok(terra_network::config::Config {
-        policy: spec.recipe.network.host_policy()?,
+        policy: network.host_policy()?,
         listeners,
     })
 }
@@ -664,9 +660,12 @@ mod tests {
     fn local_only_startup_needs_no_broker_executable_or_channel() {
         let mut boot = BootSpec {
             recipe: crate::recipe::Recipe {
-                network: crate::recipe::Network {
-                    enabled: false,
-                    ..crate::recipe::Network::default()
+                workload: crate::recipe::Workload {
+                    network: crate::recipe::Network {
+                        enabled: false,
+                        ..crate::recipe::Network::default()
+                    },
+                    ..crate::recipe::Workload::default()
                 },
                 ..crate::recipe::Recipe::default()
             },

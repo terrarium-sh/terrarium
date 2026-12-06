@@ -1,11 +1,13 @@
 hw: {cpus: 1, mem_mib: 256, rootfs_readonly: true}
-network: {enabled: false}
 volumes:
   - {name: kept, guest: /kept, size_mib: 64}
   - {name: scratch, guest: /scratch, size_mib: 64, lifetime: boot}
 workload:
+  network: {enabled: false}
   workdir: /prepared/deep
   run: |
     set -e
     test "$(pwd)" = /prepared/deep
     while true; do sleep 60; done
+setup:
+  network: {enabled: false}

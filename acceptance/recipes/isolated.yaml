@@ -1,7 +1,17 @@
 hw: {cpus: 1, mem_mib: 256}
-network:
-  hosts: [{name: gate.test, addr: HOST_LOOPBACK}]
+setup:
+  network:
+    allow: ['gate.test:{allowed_port}', 'gate.test:{setup_port}']
+    hosts: [{name: gate.test, addr: HOST_LOOPBACK}]
+    ports: ['{setup_port}:8080']
+  run:
+    - for i in 1 2 3 4 5; do wget -q -T 5 -O - http://gate.test:{allowed_port}/ | grep -q GUEST_NETWORK && echo SETUP_REACHED && exit 0; sleep 1; done; exit 1
+    - >-
+      printf 'HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nSETUP_SERVED' | busybox nc -l -p 8080 &
+      for i in 1 2 3 4 5; do wget -q -T 5 -O - http://gate.test:{setup_port}/ | grep -q SETUP_SERVED && echo SETUP_PUBLISHED && exit 0; sleep 1; done; exit 1
 workload:
+  network:
+    hosts: [{name: gate.test, addr: HOST_LOOPBACK}]
   run: |
       set -e
       if wget -q -T 2 -O - http://gate.test:{allowed_port}/; then exit 1; fi; echo ISOLATED_OK

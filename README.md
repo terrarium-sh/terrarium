@@ -62,22 +62,23 @@ This example sets up a box for a Node.js project.
 **1. Write a recipe.** In your project folder, create `dev.yaml`:
 
 ```yaml
+vars:
+  npm: registry.npmjs.org:443
 hw:
   cpus: 2
   mem_mib: 2048
   rootfs_mib: 4096
-network:
-  mode: allowlist
-  allow:
-    - dl-cdn.alpinelinux.org:443
-    - registry.npmjs.org:443
 setup:
+  network:
+    allow: [dl-cdn.alpinelinux.org:443, "${{ npm }}"]
   run:
     - apk add --no-cache nodejs npm git
 workload:
   workdir: /work
   mounts:
     - .:/work:rw
+  network:
+    allow: ["${{ npm }}"]
   # run: exec npm start   # what the box runs; defaults to a shell
 ```
 
@@ -85,10 +86,13 @@ This recipe:
 
 - gives the box 2 CPUs, 2 GiB of memory and a 4 GiB disk;
 - shares your project folder at `/work`, so edits show up on both sides;
-- allows HTTPS only to the Alpine and npm package registries;
+- allows setup HTTPS only to the Alpine and npm package registries, and the
+  running box only to npm, named once in the `npm` var and used as `${{ npm }}`
+  (see [variables](docs/recipe.md#variables));
 - installs Node.js, npm and Git on initial setup and whenever setup rebuilds the root filesystem.
 
-If your tools need other sites, add them to `network.allow`.
+If your tools need other sites, add them to `workload.network.allow`, or to
+`setup.network.allow` for setup commands.
 For more ready-made recipes, see
 [terrarium_examples](https://github.com/terrarium-sh/terrarium_examples).
 

@@ -53,13 +53,14 @@ fn parse_port_mappings_and_reject_invalid_entries() {
     }
 
     let refused = crate::recipe::parse_recipe(
-        "network:\n  ports: [\"8080\", \"8080:90\"]\n",
+        "workload:\n  network:\n    ports: [\"8080\", \"8080:90\"]\n",
         std::path::Path::new("/proj"),
         std::path::Path::new("/proj/r.yaml"),
     )
-    .unwrap_err()
-    .to_string();
+    .unwrap_err();
+    let refused = format!("{refused:#}");
     assert!(refused.contains("already carries"), "{refused}");
+    assert!(refused.contains("invalid workload.network"), "{refused}");
 }
 
 #[test]
@@ -73,7 +74,7 @@ fn published_mapping_limit_counts_host_listeners_even_for_one_guest_port() {
     let error = parse_port_mappings(&ports).unwrap_err();
     assert!(error.to_string().contains(&limit), "{error}");
     let yaml = format!(
-        "network:\n  ports: {}",
+        "workload:\n  network:\n    ports: {}",
         serde_json::to_string(&ports).unwrap()
     );
     let error = crate::recipe::parse_recipe(
@@ -82,7 +83,9 @@ fn published_mapping_limit_counts_host_listeners_even_for_one_guest_port() {
         std::path::Path::new("/proj/r.yaml"),
     )
     .unwrap_err();
-    assert!(error.to_string().contains(&limit), "{error}");
+    let error = format!("{error:#}");
+    assert!(error.contains(&limit), "{error}");
+    assert!(error.contains("invalid workload.network"), "{error}");
 }
 
 /// The banner tells the truth about the posture - including that records

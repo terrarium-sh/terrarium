@@ -172,7 +172,7 @@ impl Suite {
         std::fs::write(
             &recipe,
             format!(
-                "network:\n  mode: unrestricted-public\nsetup:\n  run:\n    - apk add --no-cache git python3\nworkload:\n  run: |\n      set -e\n      {script}\n  mounts:\n    - {}:/work{readonly}\n",
+                "setup:\n  network:\n    mode: unrestricted-public\n  run:\n    - apk add --no-cache git python3\nworkload:\n  network:\n    mode: unrestricted-public\n  run: |\n      set -e\n      {script}\n  mounts:\n    - {}:/work{readonly}\n",
                 host.display()
             ),
         )
@@ -346,7 +346,7 @@ fn pending_network_reads_do_not_block_other_downloads() {
     std::fs::write(
         &recipe,
         format!(
-            "network:\n  allow: [\"buffer.test:{port}\"]\n  hosts:\n    - {{name: buffer.test, addr: HOST_LOOPBACK}}\nworkload:\n  run: |\n      set -e\n      {script}\n  mounts:\n    - {}:/work:ro\n",
+            "workload:\n  network:\n    allow: [\"buffer.test:{port}\"]\n    hosts:\n      - {{name: buffer.test, addr: HOST_LOOPBACK}}\n  run: |\n      set -e\n      {script}\n  mounts:\n    - {}:/work:ro\n",
             payloads.display()
         ),
     )
@@ -464,8 +464,8 @@ fn raw_vsock_tcp_receive_credit_preserves_high_lowat() {
     let marker = directory.join("VSOCK_CREDIT_INITIAL");
     let recipe = suite.get_work_dir().join("raw-vsock-credit-lowat.yaml");
     let recipe_json = serde_json::json!({
-        "network": {"allow": [format!("HOST_LOOPBACK:{port}")]},
         "workload": {
+            "network": {"allow": [format!("HOST_LOOPBACK:{port}")]},
             "mounts": [format!("{}:/work:rw", directory.display())],
             "run": "exec /work/terra-vsock-probe receive-credit-lowat > /work/VSOCK_CREDIT_PROBE_LOG 2>&1",
         },
@@ -505,7 +505,7 @@ fn static_vsock_endpoint_classes_reject_unknown_duplicate_and_malformed_connecti
         };
         let recipe = suite.get_work_dir().join(format!("{name}.yaml"));
         std::fs::write(&recipe, format!(
-            "network:\n  enabled: {enabled}\nworkload:\n  run: exec /work/terra-vsock-probe {mode}\n  mounts:\n    - {}:/work:ro\n", probe.parent().unwrap().display()
+            "workload:\n  network:\n    enabled: {enabled}\n  run: exec /work/terra-vsock-probe {mode}\n  mounts:\n    - {}:/work:ro\n", probe.parent().unwrap().display()
         )).unwrap();
         let output = suite.boot_recipe(&recipe, name, &["--root"]);
         assert!(
@@ -535,7 +535,7 @@ fn static_socket_selection_preserves_local_and_namespace_routes() {
         std::fs::write(
             &recipe,
             format!(
-                "network:\n  enabled: {enabled}\n{}  mounts:\n    - {}:/work:ro\n",
+                "{}  network:\n    enabled: {enabled}\n  mounts:\n    - {}:/work:ro\n",
                 render_socket_probe_workload(&[mode.into()]),
                 probe.parent().unwrap().display()
             ),
@@ -554,7 +554,7 @@ fn static_libc_dns_resolves_configured_names() {
     let probe = suite.compile_probe("socket");
     let recipe = suite.get_work_dir().join("socket-dns.yaml");
     let text = format!(
-        "network:\n  hosts:\n    - name: many.test\n      addr: 192.0.2.1\nworkload:\n  run: exec /work/terra-socket-probe --dns\n  mounts:\n    - {}:/work:ro\n",
+        "workload:\n  network:\n    hosts:\n      - name: many.test\n        addr: 192.0.2.1\n  run: exec /work/terra-socket-probe --dns\n  mounts:\n    - {}:/work:ro\n",
         probe.parent().unwrap().display()
     );
     std::fs::write(&recipe, text).unwrap();
@@ -694,7 +694,7 @@ fn static_tcp_send_limits_preserve_user_overrides_and_queued_fin() {
         });
         let recipe = suite.get_work_dir().join("socket-send-limits.yaml");
         std::fs::write(&recipe, format!(
-            "network:\n  allow: [HOST_LOOPBACK:{port}, HOST_LOOPBACK:{refused_port}]\n{}  mounts:\n    - {}:/work:rw\n",
+            "{}  network:\n    allow: [HOST_LOOPBACK:{port}, HOST_LOOPBACK:{refused_port}]\n  mounts:\n    - {}:/work:rw\n",
             render_socket_probe_workload(&["--send-limits".into(), "100.96.0.1".into(), port.to_string(), refused_port.to_string()]),
             directory.display()
         )).unwrap();
@@ -728,7 +728,7 @@ fn static_udp_error_queue_consumption_resumes_buffered_reply() {
         std::fs::write(
             &recipe,
             format!(
-                "network:\n  allow: [HOST_LOOPBACK:{port}]\n{}  mounts:\n    - {}:/work:ro\n",
+                "{}  network:\n    allow: [HOST_LOOPBACK:{port}]\n  mounts:\n    - {}:/work:ro\n",
                 render_socket_probe_workload(&[
                     "--udp-error-budget".into(),
                     "100.96.0.1".into(),
@@ -773,7 +773,7 @@ fn static_quic_socket_options_and_gso_preserve_udp_boundaries() {
         std::fs::write(
             &recipe,
             format!(
-                "network:\n  allow: [HOST_LOOPBACK:{port}]\n{}  mounts:\n    - {}:/work:ro\n",
+                "{}  network:\n    allow: [HOST_LOOPBACK:{port}]\n  mounts:\n    - {}:/work:ro\n",
                 render_socket_probe_workload(&[
                     "--quic-socket".into(),
                     "100.96.0.1".into(),
@@ -859,7 +859,7 @@ fn static_quic_gso_requests_credit_for_an_atomic_batch() {
         std::fs::write(
             &recipe,
             format!(
-                "network:\n  allow: [HOST_LOOPBACK:{port}]\n{}  mounts:\n    - {}:/work:ro\n",
+                "{}  network:\n    allow: [HOST_LOOPBACK:{port}]\n  mounts:\n    - {}:/work:ro\n",
                 render_socket_probe_workload(&[
                     "--quic-credit".into(),
                     "100.96.0.1".into(),
@@ -900,9 +900,9 @@ fn static_socket_calls_forward_tcp_and_udp_through_authorized_broker() {
         threads.spawn(|| serve_socket_probe_udp(&ipv6_udp, &stop, &reply_marker));
         let recipe = suite.get_work_dir().join("socket-external.yaml");
         std::fs::write(&recipe, format!(
-            "network:\n  allow: [HOST_LOOPBACK:{}, HOST_LOOPBACK:{}, HOST_LOOPBACK:{}]\n{}  mounts:\n    - {}:/work:ro\n",
-            ports[0], ports[1], ports[2],
+            "{}  network:\n    allow: [HOST_LOOPBACK:{}, HOST_LOOPBACK:{}, HOST_LOOPBACK:{}]\n  mounts:\n    - {}:/work:ro\n",
             render_socket_probe_workload(&["--external".into(), "100.96.0.1".into(), ports[0].to_string(), ports[1].to_string(), ports[2].to_string()]),
+            ports[0], ports[1], ports[2],
             probe.parent().unwrap().display()
         )).unwrap();
         let output = suite.boot_recipe(&recipe, "socket-external", select_socket_probe_flags());
@@ -949,8 +949,8 @@ fn published_udp_preserves_peers_datagrams_and_transport_isolation() {
     let local_port = local_reservation.local_addr().unwrap().port();
     let recipe = suite.get_work_dir().join("server.yaml");
     let recipe_json = serde_json::json!({
-        "network": {"ports": [format!("{port}:18083/udp"), format!("{port}:18085/tcp"), format!("{local_port}:18084/udp")]},
         "workload": {
+            "network": {"ports": [format!("{port}:18083/udp"), format!("{port}:18085/tcp"), format!("{local_port}:18084/udp")]},
             "mounts": [format!("{}:/work:ro", probe.parent().unwrap().display())],
             "daemons": [
                 "/work/terra-socket-probe --published-udp 18083 > /tmp/udp-published.log 2>&1",
@@ -1165,8 +1165,8 @@ fn native_tcp_reset_after_fin_preserves_the_socket_error() {
     });
     let recipe = suite.get_work_dir().join("socket-reset-after-fin.yaml");
     let recipe_json = serde_json::json!({
-        "network": {"allow": [format!("HOST_LOOPBACK:{port}")]},
         "workload": {
+            "network": {"allow": [format!("HOST_LOOPBACK:{port}")]},
             "mounts": [format!("{}:/work:ro", probe.parent().unwrap().display())],
             "run": format!("exec /work/terra-socket-probe --reset-after-fin 100.96.0.1 {port}"),
         },
@@ -1946,11 +1946,11 @@ fn retargeting_a_setup_mount_takes_effect_on_an_approved_rebuild() {
     let recipe = suite.get_work_dir().join("retarget.yaml");
     std::fs::write(
         &recipe,
-        "network: {enabled: false}
-setup:
+        "setup:
+  network: {enabled: false}
   mounts: [./sdk:/sdk:ro]
   run: [cp /sdk/seed /baked-seed]
-workload: {run: cat /baked-seed}
+workload: {network: {enabled: false}, run: cat /baked-seed}
 ",
     )
     .unwrap();
@@ -2018,11 +2018,11 @@ fn assert_setup_leaves_clean_volumes(workdir: &str) {
         format!(
             "\
 hw: {{cpus: 1, mem_mib: 256, rootfs_readonly: true}}
-network: {{enabled: false}}
 volumes:
   - {{name: cache, guest: /cache, size_mib: 8}}
   - {{name: data, guest: /data, size_mib: 8}}
 setup:
+  network: {{enabled: false}}
   workdir: /cache/setup/deep
   mounts:
     - {}:/work:ro
@@ -2036,6 +2036,7 @@ setup:
     - setsid sh -c 'exec 3>>/cache/held; touch /run/volume-writer-ready; exec sleep 1000' </dev/null >/dev/null 2>&1 &
     - while test ! -e /run/volume-writer-ready; do sleep 0.01; done
 workload:
+  network: {{enabled: false}}
   workdir: {workdir}
   mounts:
     - {}:/work:ro
@@ -2100,11 +2101,11 @@ fn a_busy_setup_volume_still_leaves_the_root_and_other_volume_clean() {
     let recipe = project.join("busy-volume.yaml");
     std::fs::write(
         &recipe,
-        "network: {enabled: false}
-volumes:
+        "volumes:
   - {name: free, guest: /free, size_mib: 8}
   - {name: busy, guest: /busy, size_mib: 8}
 setup:
+  network: {enabled: false}
   run:
     - mkdir /busy/nested && mount -t tmpfs tmpfs /busy/nested
     - echo VOLUME_BUSY
@@ -2152,8 +2153,8 @@ fn setup_detaches_shares_before_restoring_per_boot_links() {
         format!(
             "\
 hw: {{cpus: 1, mem_mib: 256, rootfs_readonly: true}}
-network: {{enabled: false}}
 setup:
+  network: {{enabled: false}}
   workdir: /terra
   mounts:
     - {}:/terra:ro
@@ -2163,6 +2164,7 @@ setup:
     - test \"$(cat /detached/README.md)\" = HOST_INPUT && umount /detached
     - mount -t tmpfs tmpfs /terra
 workload:
+  network: {{enabled: false}}
   mounts:
     - {}:/terra/input:ro
   run: |
@@ -2261,7 +2263,7 @@ fn setup_reports_mount_and_workdir_failures_on_the_console_and_in_diagnostics() 
         std::fs::write(
             &recipe,
             format!(
-                "hw: {{cpus: 1, mem_mib: 256}}\nnetwork: {{enabled: false}}\nsetup:\n  {setup}\n"
+                "hw: {{cpus: 1, mem_mib: 256}}\nsetup:\n  network: {{enabled: false}}\n  {setup}\n"
             ),
         )
         .unwrap();
@@ -2998,6 +3000,51 @@ fn find_network_broker(workers: &[u32]) -> u32 {
     brokers[0]
 }
 
+/// A port in `setup.network.ports` is published while setup runs: the host
+/// reads a reply served by a setup command, and setup ends once it is served.
+#[test]
+#[ignore = "boots a real VM, requires a native hypervisor"]
+fn setup_publishes_its_own_ports() {
+    let suite = Suite::new();
+    let project = suite.create_project_dir("served");
+    let project = project.to_str().unwrap();
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let recipe = suite.get_work_dir().join("served.yaml");
+    std::fs::write(
+        &recipe,
+        format!(
+            "setup:\n  network:\n    ports: ['{port}:8080']\n  \
+             run: [printf SETUP_PORT | busybox nc -l -p 8080]\n"
+        ),
+    )
+    .unwrap();
+    std::thread::scope(|scope| {
+        let setup = scope.spawn(|| {
+            suite.run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project])
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut reply = String::new();
+        while reply != "SETUP_PORT" {
+            assert!(
+                std::time::Instant::now() < deadline && !setup.is_finished(),
+                "setup's published port never answered"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            reply.clear();
+            if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let _ = std::io::Read::read_to_string(&mut stream, &mut reply);
+            }
+        }
+        let (out, code) = setup.join().unwrap();
+        assert_eq!(code, 0, "{out}");
+    });
+}
+
 /// Broker loss disables networking while agent exec and stop remain live;
 /// supervisor loss tears down all workers, and the same box can start again.
 /// Pidfds wait for every thread even when a process leader is already a zombie.
@@ -3013,7 +3060,9 @@ fn broker_loss_preserves_agent_and_supervisor_loss_stops_the_box() {
     let recipe = suite.get_work_dir().join("server.yaml");
     std::fs::write(
         &recipe,
-        format!("network:\n  ports: ['{port}:8080']\nworkload:\n  run: exec /bin/sleep infinity\n"),
+        format!(
+            "workload:\n  network:\n    ports: ['{port}:8080']\n  run: exec /bin/sleep infinity\n"
+        ),
     )
     .unwrap();
     let project = project.to_str().unwrap();
@@ -3320,7 +3369,7 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
             std::fs::write(
                 &recipe,
                 format!(
-                    "hw: {{cpus: 1, mem_mib: 256, rootfs_mib: 256, rootfs_readonly: true}}\nnetwork:\n  hosts:\n    - name: many.test\n      addr: 192.0.2.1\nvolumes:\n{volumes}{setup}workload:\n  mounts:\n    - {}:/work:rw\n  on_start:\n    - touch /etc/x 2> /kept/onstart || true\n  sudo: [touch]\n  run: |\n      {script}\n",
+                    "hw: {{cpus: 1, mem_mib: 256, rootfs_mib: 256, rootfs_readonly: true}}\nvolumes:\n{volumes}{setup}workload:\n  network:\n    hosts:\n      - name: many.test\n        addr: 192.0.2.1\n  mounts:\n    - {}:/work:rw\n  on_start:\n    - touch /etc/x 2> /kept/onstart || true\n  sudo: [touch]\n  run: |\n      {script}\n",
                     project.display()
                 ),
             )
@@ -3718,11 +3767,9 @@ mod containers {
             ("podman-readonly", without_overlay.as_str()),
         ] {
             let path = suite.get_work_dir().join(format!("{name}.yaml"));
-            std::fs::write(
-                &path,
-                format!("{recipe}workload: {{run: exec /bin/sleep infinity}}\n"),
-            )
-            .unwrap();
+            let mut recipe: yaml_serde::Value = yaml_serde::from_str(recipe).unwrap();
+            recipe["workload"]["run"] = "exec /bin/sleep infinity".into();
+            std::fs::write(&path, yaml_serde::to_string(&recipe).unwrap()).unwrap();
             for args in [
                 vec![path.to_str().unwrap(), "setup", "--project", project],
                 vec![name, "-d", "--project", project],

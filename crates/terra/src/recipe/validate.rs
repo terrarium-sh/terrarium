@@ -179,22 +179,30 @@ pub(super) fn validate_storage_devices(recipe: &Recipe) -> Result<()> {
 }
 
 fn validate_network(recipe: &Recipe) -> Result<()> {
-    if !recipe.network.enabled {
-        anyhow::ensure!(
-            recipe.network.mode == super::NetworkMode::Allowlist
-                && recipe.network.allow.is_empty()
-                && recipe.network.hosts.is_empty()
-                && recipe.network.ports.is_empty(),
-            "network.enabled: false requires allowlist mode and empty allow, hosts, and ports; remove those grants or enable networking"
-        );
-        return Ok(());
+    for (phase, network) in [
+        ("setup", &recipe.setup.network),
+        ("workload", &recipe.workload.network),
+    ] {
+        if !network.enabled {
+            anyhow::ensure!(
+                network.mode == super::NetworkMode::Allowlist
+                    && network.allow.is_empty()
+                    && network.hosts.is_empty()
+                    && network.ports.is_empty(),
+                "{phase}.network.enabled: false requires allowlist mode and empty allow, hosts, and ports; remove those grants or enable networking"
+            );
+            continue;
+        }
+        crate::policy::network::rules::parse_port_mappings(&network.ports)
+            .and_then(|_| {
+                terra_policy::BoxPolicy::new(
+                    &network.host_policy()?,
+                    terra_network::config::GATEWAY_ADDRESSES,
+                )
+                .map_err(anyhow::Error::msg)
+            })
+            .with_context(|| format!("invalid {phase}.network"))?;
     }
-    crate::policy::network::rules::parse_port_mappings(&recipe.network.ports)?;
-    terra_policy::BoxPolicy::new(
-        &recipe.network.host_policy()?,
-        terra_network::config::GATEWAY_ADDRESSES,
-    )
-    .map_err(anyhow::Error::msg)?;
     Ok(())
 }
 

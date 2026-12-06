@@ -1,6 +1,6 @@
 hw: {cpus: 1, mem_mib: 256}
-network: {enabled: false}
 setup:
+  network: {enabled: false}
   workdir: /work
   mounts:
     - ./suite:/work:ro
@@ -14,6 +14,7 @@ setup:
     - printf SETUP_COPY > /setup-output
     - echo SETUP_MOUNTS_OK
 workload:
+  network: {enabled: false}
   workdir: /work/nested/deep
   mounts:
     - ./work:/work:rw

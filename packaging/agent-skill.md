@@ -20,12 +20,12 @@ it wins.
    | Requirement | Recipe field |
    | --- | --- |
    | What runs: a shell, an agent CLI, a server, a one-shot command | `workload`, `workload.daemons` |
-   | Tools and packages | `setup.run`, and their registries in `network.allow` |
+   | Tools and packages | `setup.run`, and their registries in `setup.network.allow` |
    | Host folders used while preparing the box | `setup.mounts`, `:ro` |
    | Host folders, and whether the box may write them | `workload.mounts`, `:ro` |
    | State that persists but stays off the host | `volumes` |
-   | Hosts, APIs and host services it calls | `network.allow`, `network.hosts` |
-   | Services the user opens from the host | `network.ports` |
+   | Hosts, APIs and host services it calls | `workload.network.allow`, `workload.network.hosts` |
+   | Services the user opens from the host | `workload.network.ports` |
    | Secrets and API keys | `env_file` |
    | CPU, memory, disk | `hw` |
    | Root for named commands at runtime | `workload.sudo` |
@@ -104,17 +104,18 @@ nothing else should be reachable."
 hw:
   mem_mib: 2048
   rootfs_mib: 4096
-network:
-  allow:
-    - dl-cdn.alpinelinux.org:443
-    - pypi.org:443
-    - files.pythonhosted.org:443
 setup:
+  network:
+    allow: [dl-cdn.alpinelinux.org:443]
   run: [apk add --no-cache python3 py3-pip]
 workload:
   workdir: /work
   mounts:
     - .:/work:rw
+  network:
+    allow:
+      - pypi.org:443
+      - files.pythonhosted.org:443
 ```
 
 `terra.yaml`:

@@ -135,8 +135,8 @@ def main():
                                 recipe = root / "http3.yaml"
                                 recipe.write_text(json.dumps({
                                     "hw": {"cpus": 2, "mem_mib": 512},
-                                    "network": {"allow": ["HOST_LOOPBACK:" + port]},
                                     "workload": {
+                                        "network": {"allow": ["HOST_LOOPBACK:" + port]},
                                         "run": "while :; do sleep 60; done",
                                         "mounts": [f"{probe.parent}:/probe:ro",
                                                    f"{fixture}:/fixture:ro"],

@@ -398,7 +398,7 @@ mod tests {
         resolve_env_file(&mut approved).unwrap();
         std::fs::write(
             bx.get_dir().join(state::PINNED_PATHS_FILE),
-            yaml_serde::to_string(&state::PinnedPaths::new(&approved, Vec::new())).unwrap(),
+            yaml_serde::to_string(&state::PinnedPaths::new(&approved, Some(Vec::new()))).unwrap(),
         )
         .unwrap();
 

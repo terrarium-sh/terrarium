@@ -150,17 +150,21 @@
     <p>Save this as <code>dev.yaml</code> in your project folder.</p>
     <div class="recipe-preview">
       <div class="code-heading"><span class="status-dot" aria-hidden="true"></span><span>dev.yaml</span><span class="muted">your box, your rules</span></div>
-      <div class="copyable-block"><pre><code bind:this={recipeCode}><span class="code-key">hw:</span>
+      <div class="copyable-block"><pre><code bind:this={recipeCode}><span class="code-key">vars:</span>
+  public: {'{'}mode: unrestricted-public{'}'}
+
+<span class="code-key">hw:</span>
   cpus: 2
   mem_mib: 1024
 
-<span class="code-key">network:</span>
-  mode: unrestricted-public
-
 <span class="code-key">setup:</span>
+  network: ${'{{'} public {'}}'}
   run:
-    - apk add --no-cache git</code></pre><CopyButton text={() => recipeCode?.textContent?.trimEnd() ?? ''} label="Copy dev.yaml recipe" /></div>
-      <p>Setup installs Git. The box has public network access during setup and normal runs.<br />Host files stay private until you share them.</p>
+    - apk add --no-cache git
+
+<span class="code-key">workload:</span>
+  network: ${'{{'} public {'}}'}</code></pre><CopyButton text={() => recipeCode?.textContent?.trimEnd() ?? ''} label="Copy dev.yaml recipe" /></div>
+      <p>Setup installs Git. One <a href={resolve('docs/recipe/#variables')}>var</a> gives setup and normal runs the same public network access.<br />Host files stay private until you share them.</p>
     </div>
     <a class="recipe-link" href="https://github.com/terrarium-sh/terrarium_examples" target="_blank" rel="noopener noreferrer">Find a recipe for your project <span aria-hidden="true">↗</span></a>
   </div>

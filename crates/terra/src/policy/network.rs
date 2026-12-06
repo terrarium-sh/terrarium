@@ -1,4 +1,4 @@
-//! The recipe's `network:` section, as the gateway's policy: what a box may
+//! A phase's `network:` section, as the gateway's policy: what a box may
 //! resolve, and what it may reach.
 
 pub mod rules;

@@ -125,10 +125,7 @@ pub async fn run(
         super::supervisor::AGENT_LISTENER_FD,
         crate::state::AGENT_SOCKET,
     )?);
-    let port_mappings = match spec.mode {
-        PlanMode::Run => rules::parse_port_mappings(&spec.recipe.network.ports)?,
-        PlanMode::Setup => Vec::new(),
-    };
+    let port_mappings = rules::parse_port_mappings(&spec.active_network().ports)?;
     let network_backend = prepare_network_backend(spec)?;
 
     log::info!(
@@ -210,7 +207,7 @@ pub async fn run(
 fn prepare_network_backend(
     spec: &BootSpec,
 ) -> Result<Option<terra_runtime::component::network::NetworkBackend>> {
-    if !spec.recipe.network.enabled {
+    if !spec.active_network().enabled {
         anyhow::ensure!(
             spec.network_broker.is_none(),
             "local-only VM received network broker metadata"
@@ -373,7 +370,7 @@ mod tests {
                 .to_string()
                 .contains("missing VM network broker metadata")
         );
-        spec.recipe.network.enabled = false;
+        spec.recipe.workload.network.enabled = false;
         assert!(prepare_network_backend(&spec).unwrap().is_none());
         assert!(super::super::supervisor::build_broker_config(&spec).is_err());
         spec.network_broker = Some(super::super::boot::BrokerMetadata {

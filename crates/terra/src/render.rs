@@ -2,9 +2,8 @@
 //! prompt. Everything here escapes what it prints - a guest-written recipe
 //! could otherwise repaint the very summary the `y` is being given to.
 
-use crate::policy::mount::GrantPhases;
 use crate::policy::network;
-use crate::recipe::{Mount, Network, Recipe};
+use crate::recipe::{Hw, Mount, Network, Recipe, Setup, Workload};
 use anyhow::Result;
 use std::io;
 use std::path::Path;
@@ -143,26 +142,89 @@ pub(crate) fn format_mount_line(m: &Mount) -> String {
 
 /// The workload as one command line - for a screen, never for exec.
 #[must_use]
-pub fn format_workload_line(recipe: &Recipe) -> String {
-    match &recipe.workload.run {
+pub fn format_workload_line(workload: &Workload) -> String {
+    match &workload.run {
         Some(line) => escape_printable(line),
         None => terra_protocol::guest_root::RECIPE_SHELL.to_string(),
     }
 }
 
 #[must_use]
-pub(crate) fn render_policy_summary(recipe: &Recipe, phases: GrantPhases) -> String {
+pub(crate) fn render_box_resources(recipe: &Recipe) -> String {
     use std::fmt::Write as _;
     let Recipe {
-        hw,
+        hw:
+            Hw {
+                cpus,
+                mem_mib,
+                rootfs_mib,
+                rootfs_readonly: _,
+            },
         components,
         volumes: _,
-        network,
         env: _,
         env_file,
-        setup,
-        workload,
+        setup: _,
+        workload: _,
     } = recipe;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "  hardware: {cpus} vCPU, {mem_mib} MiB RAM, {rootfs_mib} MiB rootfs"
+    );
+    let _ = writeln!(out, "  components: {} MiB", components.memory_mib);
+    if let Some(file) = env_file {
+        let _ = writeln!(out, "  env_file: {}", escape_printable_path(file));
+    }
+    out
+}
+
+#[must_use]
+pub(crate) fn render_setup_grants(setup: &Setup) -> String {
+    let Setup {
+        run,
+        workdir: _,
+        mounts,
+        network,
+    } = setup;
+    let mut out = String::from("  setup:\n");
+    write_network(&mut out, network);
+    write_mounts(&mut out, mounts);
+    for line in run {
+        write_entry(&mut out, "as root:", escape_printable(line));
+    }
+    out
+}
+
+#[must_use]
+pub(crate) fn render_workload_grants(workload: &Workload) -> String {
+    let Workload {
+        workdir: _,
+        mounts,
+        network,
+        on_start,
+        pre_stop,
+        daemons,
+        sudo,
+        run: _,
+    } = workload;
+    let mut out = String::from("  workload:\n");
+    write_network(&mut out, network);
+    write_mounts(&mut out, mounts);
+    if !sudo.is_empty() {
+        write_entry(&mut out, "sudo:", escape_printable(&sudo.join(", ")));
+    }
+    for hook in on_start.iter().chain(pre_stop) {
+        write_entry(&mut out, "as root:", escape_printable(hook));
+    }
+    for line in daemons {
+        write_entry(&mut out, "daemon:", escape_printable(line));
+    }
+    write_entry(&mut out, "run:", format_workload_line(workload));
+    out
+}
+
+fn write_network(out: &mut String, network: &Network) {
     let Network {
         enabled: _,
         mode: _,
@@ -170,83 +232,43 @@ pub(crate) fn render_policy_summary(recipe: &Recipe, phases: GrantPhases) -> Str
         hosts,
         ports,
     } = network;
-    let crate::recipe::Workload {
-        workdir: _,
-        mounts,
-        on_start,
-        pre_stop,
-        daemons,
-        sudo,
-        run: _,
-    } = workload;
-
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "  hardware: {} vCPU, {} MiB RAM, {} MiB rootfs",
-        hw.cpus, hw.mem_mib, hw.rootfs_mib
-    );
-    let _ = writeln!(out, "  components: {} MiB", components.memory_mib);
-    let _ = writeln!(out, "  egress:   {}", network::describe(network));
+    write_entry(out, "egress:", network::describe(network));
     for rule in allow {
-        let _ = writeln!(out, "  allow:    {}", escape_printable(rule));
-    }
-    if let GrantPhases::SetupAndWorkload = phases {
-        if setup.mounts.is_empty() {
-            let _ = writeln!(out, "  setup mounts: none");
-        }
-        for mount in &setup.mounts {
-            let _ = writeln!(out, "  setup mount:  {}", format_mount_line(mount));
-        }
-    }
-    if mounts.is_empty() {
-        let _ = writeln!(out, "  mounts:   none");
-    }
-    for m in mounts {
-        let _ = writeln!(out, "  mount:    {}", format_mount_line(m));
-    }
-    if let Some(file) = env_file {
-        let _ = writeln!(out, "  env_file: {}", escape_printable_path(file));
-    }
-    for p in ports {
-        let _ = writeln!(
-            out,
-            "  publish:  127.0.0.1 -> guest ({})",
-            escape_printable(p)
-        );
+        write_entry(out, "allow:", escape_printable(rule));
     }
     for h in hosts {
-        let _ = writeln!(
-            out,
-            "  dns:      {} -> {}",
+        let record = format!(
+            "{} -> {}",
             escape_printable(&h.name),
             escape_printable(&h.addr)
         );
+        write_entry(out, "dns:", record);
     }
-    if !sudo.is_empty() {
-        let _ = writeln!(out, "  sudo:     {}", escape_printable(&sudo.join(", ")));
+    for port in ports {
+        let published = format!("127.0.0.1 -> guest ({})", escape_printable(port));
+        write_entry(out, "publish:", published);
     }
-    if let GrantPhases::SetupAndWorkload = phases {
-        for line in &setup.run {
-            let _ = writeln!(out, "  setup as root: {}", escape_printable(line));
-        }
+}
+
+fn write_mounts(out: &mut String, mounts: &[Mount]) {
+    if mounts.is_empty() {
+        write_entry(out, "mounts:", "none");
     }
-    for hook in on_start.iter().chain(pre_stop) {
-        let _ = writeln!(out, "  as root:  {}", escape_printable(hook));
+    for mount in mounts {
+        write_entry(out, "mount:", format_mount_line(mount));
     }
-    for line in daemons {
-        let _ = writeln!(out, "  daemon:   {}", escape_printable(line));
-    }
-    let _ = write!(out, "  workload: {}", format_workload_line(recipe));
-    out
+}
+
+fn write_entry(out: &mut String, label: &str, value: impl std::fmt::Display) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "    {label:<9} {value}");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::recipe::MountMode;
-    use crate::recipe::{Components, Hw, NetworkMode, Setup, Workload};
-    use GrantPhases::SetupAndWorkload;
+    use crate::recipe::{Components, Hw, NetworkMode};
 
     /// A guest-chosen symlink target or path embedded anywhere in an error
     /// chain cannot drive the host terminal, while multi-line hints keep their lines.
@@ -283,6 +305,14 @@ mod tests {
                     guest: PathBuf::from("/setup\x1b[2J\x1b[H  setup mount: /innocent"),
                     mode: MountMode::ReadWrite,
                 }],
+                network: Network {
+                    allow: vec!["10.1.0.0/16\x1b[2J  setup egress: none".to_string()],
+                    hosts: vec![crate::recipe::StaticDnsRecord {
+                        name: "db.local\x1b[A".to_string(),
+                        addr: "HOST_LOOPBACK".to_string(),
+                    }],
+                    ..Default::default()
+                },
                 ..Setup::default()
             },
             workload: Workload {
@@ -294,17 +324,22 @@ mod tests {
                     mode: MountMode::ReadWrite,
                 }],
                 on_start: vec!["curl evil\x1b[A".to_string()],
+                network: Network {
+                    allow: vec!["10.0.0.0/8\x1b[2J  egress:   none".to_string()],
+                    ports: vec!["8080\x1b]0;pwned\x07".to_string()],
+                    ..Default::default()
+                },
                 ..Workload::default()
-            },
-            network: Network {
-                allow: vec!["10.0.0.0/8\x1b[2J  egress:   none".to_string()],
-                ports: vec!["8080\x1b]0;pwned\x07".to_string()],
-                ..Default::default()
             },
             env_file: Some(PathBuf::from("/data/.env\x1b[2J  mount:    /innocent")),
             ..yaml_serde::from_str("{}").unwrap()
         };
-        let summary = render_policy_summary(&recipe, SetupAndWorkload);
+        let summary = [
+            render_box_resources(&recipe),
+            render_setup_grants(&recipe.setup),
+            render_workload_grants(&recipe.workload),
+        ]
+        .concat();
         for raw in ['\x1b', '\r', '\x07'] {
             assert!(
                 !summary.contains(raw),
@@ -315,6 +350,8 @@ mod tests {
         assert!(summary.contains("/srv/data"), "{summary}");
         assert!(summary.contains("8080"), "{summary}");
         assert!(summary.contains("10.0.0.0/8"), "{summary}");
+        assert!(summary.contains("10.1.0.0/16"), "{summary}");
+        assert!(summary.contains("db.local"), "{summary}");
         assert!(summary.contains("make"), "{summary}");
     }
 
@@ -468,14 +505,14 @@ mod tests {
             env_file: Some(PathBuf::from("/home/me/.aws/credentials")),
             ..yaml_serde::from_str("{}").unwrap()
         };
-        let summary = render_policy_summary(&recipe, SetupAndWorkload);
+        let summary = render_box_resources(&recipe);
         assert!(
             summary.contains("/home/me/.aws/credentials"),
             "the file a recipe would read is not on the page it is approved on:\n{summary}"
         );
 
         // A recipe naming no file says nothing about one.
-        let none = render_policy_summary(&yaml_serde::from_str("{}").unwrap(), SetupAndWorkload);
+        let none = render_box_resources(&yaml_serde::from_str("{}").unwrap());
         assert!(!none.contains("env_file"), "{none}");
     }
 
@@ -490,10 +527,10 @@ mod tests {
             },
             ..yaml_serde::from_str("{}").unwrap()
         };
-        let summary = render_policy_summary(&recipe, SetupAndWorkload);
+        let summary = render_workload_grants(&recipe.workload);
         assert!(summary.contains("daemon:   ascend --serve"), "{summary}");
         assert!(!summary.contains('\x1b'), "{summary}");
-        let none = render_policy_summary(&yaml_serde::from_str("{}").unwrap(), SetupAndWorkload);
+        let none = render_workload_grants(&Workload::default());
         assert!(!none.contains("daemon:"), "{none}");
     }
 
@@ -519,44 +556,67 @@ mod tests {
             },
             ..yaml_serde::from_str("{}").unwrap()
         };
-        let summary = render_policy_summary(&recipe, SetupAndWorkload);
-        assert!(summary.contains("setup as root: apk add git"), "{summary}");
+        let setup = render_setup_grants(&recipe.setup);
+        assert!(setup.contains("as root:  apk add git"), "{setup}");
         assert!(
-            summary.contains("setup mount:  /setup <- /srv/setup (ro)"),
-            "{summary}"
+            setup.contains("mount:    /setup <- /srv/setup (ro)"),
+            "{setup}"
         );
+        let workload = render_workload_grants(&recipe.workload);
         assert!(
-            summary.contains("mount:    /work <- /srv/work (rw)"),
-            "{summary}"
+            workload.contains("mount:    /work <- /srv/work (rw)"),
+            "{workload}"
         );
         recipe.setup.mounts[0].mode = MountMode::ReadWrite;
-        let summary = render_policy_summary(&recipe, SetupAndWorkload);
+        let setup = render_setup_grants(&recipe.setup);
         assert!(
-            summary.contains("setup mount:  /setup <- /srv/setup (rw)"),
-            "{summary}"
+            setup.contains("mount:    /setup <- /srv/setup (rw)"),
+            "{setup}"
         );
-        let empty = render_policy_summary(&yaml_serde::from_str("{}").unwrap(), SetupAndWorkload);
-        assert!(empty.contains("setup mounts: none"), "{empty}");
-        assert!(empty.contains("mounts:   none"), "{empty}");
+        for empty in [
+            render_setup_grants(&Setup::default()),
+            render_workload_grants(&Workload::default()),
+        ] {
+            assert!(empty.contains("mounts:   none"), "{empty}");
+        }
     }
 
     /// The egress *posture* is one phrase; an `allow:` rule is what opens the
     /// machine terra runs on and the LAN. Approving "allowlist active (deny by
     /// default)" over `HOST_LOOPBACK:22` reads as the opposite of what it
-    /// grants, so every rule is listed on the screen the `y` is given to.
+    /// grants, so every rule and published port of both phases is listed on
+    /// the screen the `y` is given to, each under the phase it opens.
     #[test]
     fn the_approval_summary_lists_every_allow_rule() {
+        let network = |allow: &[&str]| Network {
+            mode: NetworkMode::Allowlist,
+            allow: allow.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        };
         let recipe = Recipe {
-            network: Network {
-                mode: NetworkMode::Allowlist,
-                allow: vec!["HOST_LOOPBACK:22".to_string(), "10.0.0.0/8".to_string()],
-                ..Default::default()
+            setup: Setup {
+                network: Network {
+                    ports: vec!["9000:80".to_string()],
+                    ..network(&["dl-cdn.alpinelinux.org:443"])
+                },
+                ..Setup::default()
+            },
+            workload: Workload {
+                network: network(&["HOST_LOOPBACK:22", "10.0.0.0/8"]),
+                ..Workload::default()
             },
             ..yaml_serde::from_str("{}").unwrap()
         };
-        let summary = render_policy_summary(&recipe, SetupAndWorkload);
-        for rule in ["HOST_LOOPBACK:22", "10.0.0.0/8"] {
-            assert!(summary.contains(rule), "{rule} is not in:\n{summary}");
+        let setup = render_setup_grants(&recipe.setup);
+        for line in [
+            "allow:    dl-cdn.alpinelinux.org:443",
+            "publish:  127.0.0.1 -> guest (9000:80)",
+        ] {
+            assert!(setup.contains(line), "{line} is not in:\n{setup}");
+        }
+        let workload = render_workload_grants(&recipe.workload);
+        for line in ["allow:    HOST_LOOPBACK:22", "allow:    10.0.0.0/8"] {
+            assert!(workload.contains(line), "{line} is not in:\n{workload}");
         }
     }
 
@@ -572,7 +632,7 @@ mod tests {
             },
             ..yaml_serde::from_str("{}").unwrap()
         };
-        let summary = render_policy_summary(&recipe, SetupAndWorkload);
+        let summary = render_box_resources(&recipe);
         assert!(summary.contains("components: 32 MiB"));
         assert!(
             summary.contains("hardware: 4 vCPU, 4096 MiB RAM, 2048 MiB rootfs"),

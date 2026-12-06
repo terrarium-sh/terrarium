@@ -22,9 +22,9 @@
         { kind: 'key', text: 'workload:' },
         { text: '  mounts:' },
         { text: '    - .:/work:rw' },
-        { kind: 'key', text: 'network:' },
-        { text: '  allow:' },
-        { text: '    - api.anthropic.com:443' },
+        { text: '  network:' },
+        { text: '    allow:' },
+        { text: '      - api.anthropic.com:443' },
         { kind: 'command', text: 'terra ./dev.yaml setup && terra' }
       ],
       link: { label: 'Start with the quickstart', href: '#start', arrow: '→' }
@@ -50,9 +50,10 @@
       icon: 'M5 11h14v10H5ZM8 11V7a4 4 0 0 1 8 0v4M12 15v2',
       screen: 'network',
       lines: [
-        { kind: 'key', text: 'network:' },
-        { text: '  allow:' },
-        { text: '    - registry.npmjs.org:443' },
+        { kind: 'key', text: 'workload:' },
+        { text: '  network:' },
+        { text: '    allow:' },
+        { text: '      - registry.npmjs.org:443' },
         { kind: 'command', text: 'terra exec -- wget -q --spider https://example.com' },
         { kind: 'output', text: "wget: bad address 'example.com'" },
         { kind: 'command', text: 'terra logs | grep egress' },

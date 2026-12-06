@@ -404,18 +404,18 @@ test "$container_id" = "$(podman ps -aq --filter name=rootless --filter status=e
 echo ROOTLESS_PODMAN_OK"#
     );
     let recipe_json = serde_json::json!({
-        "network": {
-            "mode": "unrestricted-public",
-            "allow": [format!("gate.test:{allowed_port}")],
-            "hosts": [
-                {"name": "gate.test", "addr": "HOST_LOOPBACK"},
-                {"name": "blocked.test", "addr": "HOST_LOOPBACK"}
-            ]
-        },
         "env": {"XDG_DATA_HOME": "/podman"},
-        "setup": {"run": [setup_run]},
+        "setup": {"network": {"mode": "unrestricted-public"}, "run": [setup_run]},
         "volumes": [{"name": "podman", "guest": "/podman", "size_mib": 256}],
         "workload": {
+            "network": {
+                "mode": "unrestricted-public",
+                "allow": [format!("gate.test:{allowed_port}")],
+                "hosts": [
+                    {"name": "gate.test", "addr": "HOST_LOOPBACK"},
+                    {"name": "blocked.test", "addr": "HOST_LOOPBACK"}
+                ]
+            },
             "mounts": [format!("{}:/readonly:ro", readonly.display())],
             "run": format!("set -ex\n{script}")
         }
@@ -627,8 +627,7 @@ fn native_boot_reloads_node_server_from_host_events() {
     };
     std::fs::write(shared.join("server.js"), script("initial")).unwrap();
     let recipe_json = serde_json::json!({
-        "network": {"mode": "unrestricted-public"},
-        "setup": {"run": ["apk add --no-cache nodejs"]},
+        "setup": {"network": {"mode": "unrestricted-public"}, "run": ["apk add --no-cache nodejs"]},
         "workload": {
             "mounts": [format!("{}:/shared:ro", shared.display())],
             "run": "exec /usr/bin/node --watch /shared/server.js"
@@ -833,8 +832,10 @@ fn windows_broker_and_supervisor_death_release_published_ports() {
         let tcp_port = tcp_reservation.local_addr().unwrap().port();
         let udp_port = udp_reservation.local_addr().unwrap().port();
         let recipe_json = serde_json::json!({
-            "network": {"ports": [format!("{tcp_port}:8080/tcp"), format!("{udp_port}:8081/udp")]},
-            "workload": {"run": "exec /bin/sleep 300"}
+            "workload": {
+                "network": {"ports": [format!("{tcp_port}:8080/tcp"), format!("{udp_port}:8081/udp")]},
+                "run": "exec /bin/sleep 300"
+            }
         });
         fixture.setup(&recipe_json);
         drop((tcp_reservation, udp_reservation));

@@ -203,10 +203,11 @@ Terra briefly creates and removes test names there to detect collisions.
 
 ## Network access
 
-`network.allow` grants external destinations and `network.ports` publishes
-guest services on host loopback. Guest localhost and guest-local routes stay
-inside the guest. `network.enabled: false` turns off external networking while
-Terra commands keep working. See [the recipe reference](recipe.md#network) and
+`setup.network` holds the rules setup runs under, and `workload.network` the
+rules for every other boot. `allow` grants external destinations and `ports`
+publishes guest services on host loopback. Guest
+localhost and guest-local routes stay inside the guest. `enabled: false` turns
+off external networking for that phase while Terra commands keep working. See [the recipe reference](recipe.md#network) and
 [the security model](security.md#network).
 
 ## List boxes
@@ -265,8 +266,10 @@ Guest package updates never change the kernel.
   without a terminal it prints the recipe and refuses, and `--trust-recipe`
   applies it without asking. Its `workload.mounts` and `env_file` resolve
   against the importing project, so those paths must exist there first. Import
-  leaves the box stopped. Run `terra <box>` to start it. The first build after
-  import checks the local setup mount targets and asks for approval.
+  leaves the box stopped. Run `terra <box>` to start it. Import does not ask
+  about setup, which already ran where the box was exported; the box's first
+  rebuild on this host asks for approval of its setup network, commands and
+  local setup mount targets.
   `prune` deletes images the recipe no longer names.
 
 Box state lives under `~/.terra/box/t-<project-slug>/<box>/`; the slug is a

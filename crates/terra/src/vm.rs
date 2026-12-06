@@ -168,11 +168,13 @@ fn build_plan(spec: &BootSpec, box_name: &str) -> Result<Plan> {
     let hostname = crate::name::box_hostname(box_name);
     let shares = build_shares(spec);
     let volumes = build_volumes(recipe);
-    let net = if recipe.network.enabled {
+    let network = spec.active_network();
+    let net = if network.enabled {
         Net::Brokered
     } else {
         Net::LocalOnly
     };
+    let (published_ports, published_udp_ports) = collect_published_ports(&network.ports)?;
     let env = recipe.env.clone();
     let host_tz = read_host_timezone();
     let workload_workdir = recipe
@@ -203,8 +205,8 @@ fn build_plan(spec: &BootSpec, box_name: &str) -> Result<Plan> {
                 .collect(),
             volumes,
             net,
-            published_ports: Vec::new(),
-            published_udp_ports: Vec::new(),
+            published_ports,
+            published_udp_ports,
             env,
             as_root: true,
             rootfs,
@@ -219,34 +221,30 @@ fn build_plan(spec: &BootSpec, box_name: &str) -> Result<Plan> {
             sandbox_info,
             host_tz,
         },
-        PlanMode::Run => {
-            let (published_ports, published_udp_ports) =
-                collect_published_ports(&recipe.network.ports)?;
-            Plan {
-                mode: PlanMode::Run,
-                hostname,
-                workdir: workload_workdir,
-                shares,
-                mount_points: Vec::new(),
-                volumes,
-                net,
-                published_ports,
-                published_udp_ports,
-                env,
-                as_root: spec.root,
-                rootfs,
-                sudo: recipe.workload.sudo.clone(),
-                setup: Vec::new(),
-                on_start: recipe.workload.on_start.clone(),
-                pre_stop: recipe.workload.pre_stop.clone(),
-                daemons: recipe.workload.daemons.clone(),
-                await_initial_session: spec.foreground,
-                workload: recipe.workload.run.clone(),
-                workload_workdir: None,
-                sandbox_info,
-                host_tz,
-            }
-        }
+        PlanMode::Run => Plan {
+            mode: PlanMode::Run,
+            hostname,
+            workdir: workload_workdir,
+            shares,
+            mount_points: Vec::new(),
+            volumes,
+            net,
+            published_ports,
+            published_udp_ports,
+            env,
+            as_root: spec.root,
+            rootfs,
+            sudo: recipe.workload.sudo.clone(),
+            setup: Vec::new(),
+            on_start: recipe.workload.on_start.clone(),
+            pre_stop: recipe.workload.pre_stop.clone(),
+            daemons: recipe.workload.daemons.clone(),
+            await_initial_session: spec.foreground,
+            workload: recipe.workload.run.clone(),
+            workload_workdir: None,
+            sandbox_info,
+            host_tz,
+        },
     };
     plan.validate_network()?;
     Ok(plan)
@@ -295,10 +293,10 @@ fn generate_sandbox_info(spec: &BootSpec, rootfs: &RootfsMount) -> String {
                  `lifetime: box` volumes below keep data."
             }
         },
-        cmd = format_workload_line(recipe),
+        cmd = format_workload_line(&recipe.workload),
         yaml = yaml,
-        egress = network::describe(&recipe.network),
-        network_mode = if recipe.network.enabled {
+        egress = network::describe(&recipe.workload.network),
+        network_mode = if recipe.workload.network.enabled {
             "External TCP and UDP use the filtered network vsock connection. DNS uses the guest resolver at `127.0.0.53`."
         } else {
             "Local-only networking: external connections and DNS resolution are disabled."
@@ -480,7 +478,7 @@ mod tests {
         assert_eq!(plan.volumes[0].dev, "/dev/vdc");
         assert_eq!(plan.volumes[0].guest, "/data");
         assert_eq!(plan.net, Net::Brokered);
-        spec.recipe.network.enabled = false;
+        spec.recipe.workload.network.enabled = false;
         assert_eq!(build_plan(&spec, "dev").unwrap().net, Net::LocalOnly);
         let foreground = BootSpec {
             foreground: true,
@@ -491,15 +489,17 @@ mod tests {
     }
 
     /// A setup plan attaches only setup shares with configured access, carries
-    /// the setup workdir and commands, and names the runtime directories to bake.
+    /// the setup workdir and commands, names the runtime directories to bake,
+    /// and takes its networking and published ports from `setup.network`.
     #[test]
-    fn a_setup_plan_is_phase_scoped_and_publishes_no_ports() {
+    fn a_setup_plan_is_phase_scoped_and_publishes_its_own_ports() {
         let mut recipe: Recipe = yaml_serde::from_str(
             "setup:\n  run: [echo setup]\n  workdir: /setup\n  mounts: [/host/setup:/setup:rw]\n\
              workload:\n  workdir: /work\n  mounts: [/host/work:/work:rw]\n",
         )
         .unwrap();
-        recipe.network.ports = vec!["8080:80".into()];
+        recipe.workload.network.ports = vec!["8080:80".into()];
+        recipe.setup.network.ports = vec!["9000:90".into()];
         recipe.workload.run = Some("echo workload".into());
         recipe.workload.sudo = vec!["apk".into()];
         recipe.workload.on_start = vec!["echo start".into()];
@@ -522,7 +522,8 @@ mod tests {
         assert_eq!(plan.setup, ["echo setup"]);
         assert_eq!(plan.mount_points, ["/work"]);
         assert_eq!(plan.workload_workdir.as_deref(), Some("/work"));
-        assert_eq!(plan.published_ports, [] as [u16; 0]);
+        assert_eq!(plan.published_ports, [90]);
+        assert_eq!(plan.net, Net::Brokered);
         assert!(plan.workload.is_none());
         assert_eq!(plan.sudo, [] as [String; 0]);
         assert_eq!(plan.on_start, [] as [String; 0]);
@@ -544,6 +545,28 @@ mod tests {
         assert_eq!(plan.pre_stop, ["echo stop"]);
         assert_eq!(plan.daemons, ["sleep 60"]);
         assert_eq!(plan.published_ports, [80]);
+        assert_eq!(plan.net, Net::Brokered);
+    }
+
+    /// Setup with networking off runs local-only and publishes nothing, even
+    /// when the workload publishes ports.
+    #[test]
+    fn a_setup_plan_with_networking_off_publishes_no_ports() {
+        let mut recipe: Recipe =
+            yaml_serde::from_str("setup: {network: {enabled: false}}").unwrap();
+        recipe.workload.network.ports = vec!["8080:80".into()];
+        let spec = BootSpec {
+            recipe,
+            project_dir: PathBuf::from("/proj"),
+            root: false,
+            mode: PlanMode::Setup,
+            foreground: false,
+            host_publishes_pid: false,
+            network_broker: None,
+        };
+        let plan = build_plan(&spec, "dev").unwrap();
+        assert_eq!(plan.published_ports, [] as [u16; 0]);
+        assert_eq!(plan.net, Net::LocalOnly);
     }
 
     /// The disk the host opens and the plan the agent reads come from one

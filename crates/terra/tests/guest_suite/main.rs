@@ -680,11 +680,11 @@ next: value",
     assert_eq!(parsed.hw.mem_mib, 512);
     assert_eq!(parsed.hw.rootfs_mib, 128);
     assert_eq!(
-        exercise["network"]["allow"],
+        exercise["workload"]["network"]["allow"],
         serde_json::json!(["gate.test:12345"])
     );
     assert_eq!(
-        exercise["network"]["ports"],
+        exercise["workload"]["network"]["ports"],
         serde_json::json!(["54321:18080", "54321:18082/udp"])
     );
     assert!(parsed.workload.daemons[2].contains("200 OK\\r\\nContent-Length: 13"));

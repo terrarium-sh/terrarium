@@ -1,5 +1,7 @@
 hw: {cpus: 1, mem_mib: 256}
-network: {enabled: false}
 workload:
+  network: {enabled: false}
   mounts: [./suite:/suite:ro]
   run: while true; do sleep 60; done
+setup:
+  network: {enabled: false}

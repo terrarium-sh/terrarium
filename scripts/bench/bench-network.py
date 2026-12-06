@@ -502,14 +502,15 @@ def measure_box(binary, probe, run, args, fixtures):
             "workload": {
                 "run": "while :; do sleep 60; done",
                 "mounts": [f"{mount}:/bench:ro"],
-            },
-            "network": {
-                "allow": [f"benchmark.test:{fixtures.tcp_port}", f"benchmark.test:{fixtures.udp_port}"],
-                "hosts": [{"name": "benchmark.test", "addr": "HOST_LOOPBACK"}],
+                "network": {
+                    "allow": [f"benchmark.test:{fixtures.tcp_port}", f"benchmark.test:{fixtures.udp_port}"],
+                    "hosts": [{"name": "benchmark.test", "addr": "HOST_LOOPBACK"}],
+                },
             },
         }
         if local_only:
-            recipe["network"] = {"enabled": False}
+            recipe["setup"] = {"network": {"enabled": False}}
+            recipe["workload"]["network"] = {"enabled": False}
         recipe_path = root / "bench.yaml"
         recipe_path.write_text(json.dumps(recipe))
         env = os.environ | {"HOME": str(home)}

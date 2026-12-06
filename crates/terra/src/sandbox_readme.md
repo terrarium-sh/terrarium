@@ -41,7 +41,7 @@ What each option means from inside the sandbox:
   into this file; read them from your environment.
 - `workload.sudo` - the commands you may run as root via `doas` (or `sudo`).
   Every other command is denied root.
-- `network` - the egress policy (next section).
+- `workload.network` - the egress policy (next section).
 
 ## Network
 

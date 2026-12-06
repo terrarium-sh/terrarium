@@ -133,15 +133,19 @@ fn relative_mount_resolved_against_cwd() {
     let cwd = dir.path().to_path_buf();
     std::fs::create_dir(cwd.join("src")).unwrap();
 
-    let yaml = "hw:\n  cpus: 1\n  mem_mib: 512\nworkload:\n  mounts:\n    - src:/work:rw\n  on_start:\n    - echo hi\nnetwork:\n  mode: allowlist\n  allow:\n    - example.com:443\n";
+    let yaml = "hw:\n  cpus: 1\n  mem_mib: 512\nworkload:\n  mounts:\n    - src:/work:rw\n  on_start:\n    - echo hi\n  network:\n    mode: allowlist\n    allow:\n      - example.com:443\n";
     std::fs::write(cwd.join("recipe.yaml"), yaml).unwrap();
     let recipe = load("./recipe.yaml", &cwd).unwrap();
     assert_eq!(recipe.workload.mounts[0].host, cwd.join("src"));
     assert_eq!(recipe.hw.cpus, 1);
     assert_eq!(recipe.hw.mem_mib, 512);
     assert_eq!(recipe.hw.rootfs_mib, 512); // untouched fields still get their default
-    assert_eq!(recipe.network.mode, NetworkMode::Allowlist);
-    assert_eq!(recipe.network.allow, vec!["example.com:443".to_string()]);
+    assert_eq!(recipe.workload.network.mode, NetworkMode::Allowlist);
+    assert_eq!(
+        recipe.workload.network.allow,
+        vec!["example.com:443".to_string()]
+    );
+    assert_eq!(recipe.setup.network.allow, Vec::<String>::new());
     assert_eq!(recipe.workload.on_start, vec!["echo hi"]);
 }
 
@@ -185,26 +189,58 @@ fn network_mode_parses_from_yaml_scalar() {
 fn local_only_networking_is_explicit_and_refuses_host_grants() {
     let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     assert!(Network::default().enabled);
-    assert!(try_parse("network: {}").unwrap().network.enabled);
-    let local = try_parse("network: {enabled: false}").unwrap();
-    assert!(!local.network.enabled);
+    let defaults = try_parse("{setup: {network: {}}, workload: {network: {}}}").unwrap();
+    assert!(defaults.setup.network.enabled && defaults.workload.network.enabled);
+    let local = try_parse("workload: {network: {enabled: false}}").unwrap();
+    assert!(!local.workload.network.enabled);
+    assert!(local.setup.network.enabled, "the phases are independent");
     assert_eq!(
-        crate::policy::network::describe(&local.network),
+        crate::policy::network::describe(&local.workload.network),
         "local-only (guest networking; no host network broker)"
     );
-    for grant in [
-        "mode: unrestricted-public",
-        "allow: [example.com]",
-        "hosts: [{name: local.test, addr: 127.0.0.1}]",
-        "ports: [\"8080\"]",
-    ] {
-        let recipe = format!("network:\n  enabled: false\n  {grant}\n");
-        let error = try_parse(&recipe).unwrap_err();
-        assert!(
-            error.to_string().contains("network.enabled: false"),
-            "{error:#}"
-        );
+    for phase in ["setup", "workload"] {
+        for grant in [
+            "mode: unrestricted-public",
+            "allow: [example.com]",
+            "hosts: [{name: local.test, addr: 127.0.0.1}]",
+            "ports: [\"8080\"]",
+        ] {
+            let recipe = format!("{phase}:\n  network:\n    enabled: false\n    {grant}\n");
+            let error = try_parse(&recipe).unwrap_err();
+            let wanted = format!("{phase}.network.enabled: false");
+            assert!(error.to_string().contains(&wanted), "{error:#}");
+        }
     }
+}
+
+/// Each phase keeps its own rules, ports included; the old top-level
+/// `network:` section is an unknown field, not an alias.
+#[test]
+fn network_belongs_to_a_phase() {
+    let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
+    let error = format!(
+        "{:#}",
+        try_parse("network: {enabled: false}\n").unwrap_err()
+    );
+    assert!(
+        error.contains("unknown field") && error.contains("network"),
+        "{error}"
+    );
+
+    let recipe = try_parse(
+        "setup: {network: {allow: ['dl.test:443'], ports: ['9000:80']}}\n\
+         workload: {network: {mode: unrestricted-public, ports: ['8080:80']}}\n",
+    )
+    .unwrap();
+    assert_eq!(recipe.setup.network.allow, vec!["dl.test:443".to_string()]);
+    assert_eq!(recipe.setup.network.mode, NetworkMode::Allowlist);
+    assert_eq!(recipe.setup.network.ports, vec!["9000:80".to_string()]);
+    assert_eq!(recipe.workload.network.allow, Vec::<String>::new());
+    assert_eq!(
+        recipe.workload.network.mode,
+        NetworkMode::UnrestrictedPublic
+    );
+    assert_eq!(recipe.workload.network.ports, vec!["8080:80".to_string()]);
 }
 
 #[test]
@@ -635,38 +671,38 @@ fn sudo_entries_are_normalized_to_bare_commands() {
 #[test]
 fn a_network_section_the_gateway_is_refused_by_fails_the_recipe() {
     let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
-    for (yaml, wanted) in [
-        ("network:\n  allow: [\"10.0.0.0/33\"]\n", "prefix length"),
-        (
-            "network:\n  allow: [\"*.*.example.com\"]\n",
-            "only wildcard",
-        ),
-        ("network:\n  allow: [\"1.1.1.1:0\"]\n", "not a port"),
-        (
-            "network:\n  hosts:\n    - {name: db.local, addr: nope}\n",
-            "neither an IP address",
-        ),
-        (
-            "network:\n  hosts:\n    - {name: a.test, addr: 10.0.0.5}\n    \
-             - {name: A.TEST, addr: 10.0.0.6}\n",
-            "duplicate",
-        ),
-        (
-            "network:\n  mode: unrestricted-public\n  allow: [\"nas.local:445\"]\n",
-            "opens nothing",
-        ),
-    ] {
-        let err = try_parse(yaml).unwrap_err().to_string();
-        assert!(err.contains(wanted), "{yaml:?}: {err}");
+    for phase in ["setup", "workload"] {
+        for (network, wanted) in [
+            ("allow: [\"10.0.0.0/33\"]", "prefix length"),
+            ("allow: [\"*.*.example.com\"]", "only wildcard"),
+            ("allow: [\"1.1.1.1:0\"]", "not a port"),
+            (
+                "hosts: [{name: db.local, addr: nope}]",
+                "neither an IP address",
+            ),
+            (
+                "hosts: [{name: a.test, addr: 10.0.0.5}, {name: A.TEST, addr: 10.0.0.6}]",
+                "duplicate",
+            ),
+            (
+                "mode: unrestricted-public, allow: [\"nas.local:445\"]",
+                "opens nothing",
+            ),
+            ("ports: [\"8080:0\"]", "guest port must be 1-65535"),
+            ("ports: [\"8080/sctp\"]", "use HOST[:GUEST][/tcp|/udp]"),
+        ] {
+            let yaml = format!("{phase}: {{network: {{{network}}}}}\n");
+            let err = format!("{:#}", try_parse(&yaml).unwrap_err());
+            assert!(err.contains(wanted), "{yaml:?}: {err}");
+            assert!(err.contains(&format!("invalid {phase}.network")), "{err}");
+        }
+        // A section that builds still parses.
+        let yaml = format!(
+            "{phase}: {{network: {{allow: [\"api.test:443\", \"HOST_LOOPBACK:5432\"], \
+             hosts: [{{name: db.local, addr: HOST_LOOPBACK}}]}}}}\n"
+        );
+        assert!(try_parse(&yaml).is_ok());
     }
-    // …and a section that builds still parses, in either mode.
-    assert!(
-        try_parse(
-            "network:\n  allow: [\"api.test:443\", \"HOST_LOOPBACK:5432\"]\n  \
-             hosts:\n    - {name: db.local, addr: HOST_LOOPBACK}\n"
-        )
-        .is_ok()
-    );
 }
 
 /// Hardware a hypervisor cannot build must fail the recipe, not the boot: a

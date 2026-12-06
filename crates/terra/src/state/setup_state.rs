@@ -23,8 +23,8 @@ pub fn digest_setup_boot_inputs(text: &str) -> Vec<u8> {
 }
 
 /// Reset what does not shape the root filesystem, so changing it keeps the baked root.
-/// `hw.cpus` and `hw.mem_mib` stay because setup can read them, network rules
-/// stay because setup runs under them, and volumes stay whole because setup
+/// `hw.cpus` and `hw.mem_mib` stay because setup can read them, `setup.network`
+/// stays because setup runs under it, and volumes stay whole because setup
 /// writes into them. A runtime mount's guest path and `workload.workdir` stay
 /// because setup creates those directories in the image.
 fn clear_run_only_fields(recipe: &mut Recipe) {
@@ -32,7 +32,6 @@ fn clear_run_only_fields(recipe: &mut Recipe) {
         hw,
         components,
         volumes: _,
-        network,
         env: _,
         env_file: _,
         setup: _,
@@ -44,19 +43,12 @@ fn clear_run_only_fields(recipe: &mut Recipe) {
         rootfs_mib: _,
         rootfs_readonly,
     } = hw;
-    let Network {
-        enabled: _,
-        mode: _,
-        allow: _,
-        hosts: _,
-        ports,
-    } = network;
     *rootfs_readonly = false;
     *components = Components::default();
-    ports.clear();
     let Workload {
         workdir: _,
         mounts,
+        network,
         on_start,
         pre_stop,
         daemons,
@@ -72,6 +64,7 @@ fn clear_run_only_fields(recipe: &mut Recipe) {
         *host = PathBuf::new();
         *mode = MountMode::ReadWrite;
     }
+    *network = Network::default();
     sudo.clear();
     *run = None;
     on_start.clear();

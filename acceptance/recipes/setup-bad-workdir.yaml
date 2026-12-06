@@ -1,4 +1,6 @@
 hw: {cpus: 1, mem_mib: 256}
-network: {enabled: false}
 setup:
+  network: {enabled: false}
   workdir: /etc/passwd
+workload:
+  network: {enabled: false}

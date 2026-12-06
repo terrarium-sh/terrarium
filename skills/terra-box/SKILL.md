@@ -21,12 +21,12 @@ it wins.
    | Requirement | Recipe field |
    | --- | --- |
    | What runs: a shell, an agent CLI, a server, a one-shot command | `workload`, `workload.daemons` |
-   | Tools and packages | `setup.run`, and their registries in `network.allow` |
+   | Tools and packages | `setup.run`, and their registries in `setup.network.allow` |
    | Host folders used while preparing the box | `setup.mounts`, `:ro` |
    | Host folders, and whether the box may write them | `workload.mounts`, `:ro` |
    | State that persists but stays off the host | `volumes` |
-   | Hosts, APIs and host services it calls | `network.allow`, `network.hosts` |
-   | Services the user opens from the host | `network.ports` |
+   | Hosts, APIs and host services it calls | `workload.network.allow`, `workload.network.hosts` |
+   | Services the user opens from the host | `workload.network.ports` |
    | Secrets and API keys | `env_file` |
    | CPU, memory, disk | `hw` |
    | Root for named commands at runtime | `workload.sudo` |
@@ -105,17 +105,18 @@ nothing else should be reachable."
 hw:
   mem_mib: 2048
   rootfs_mib: 4096
-network:
-  allow:
-    - dl-cdn.alpinelinux.org:443
-    - pypi.org:443
-    - files.pythonhosted.org:443
 setup:
+  network:
+    allow: [dl-cdn.alpinelinux.org:443]
   run: [apk add --no-cache python3 py3-pip]
 workload:
   workdir: /work
   mounts:
     - .:/work:rw
+  network:
+    allow:
+      - pypi.org:443
+      - files.pythonhosted.org:443
 ```
 
 `terra.yaml`:
@@ -175,22 +176,28 @@ volumes:
 env:
   MODEL: example
 env_file: .env  # create this file, or omit env_file
-network:
-  enabled: true
-  mode: allowlist
-  allow: [dl-cdn.alpinelinux.org:443, db.local:5432]
-  hosts:
-    - { name: db.local, addr: HOST_LOOPBACK }
-  ports: ["3000:80"]
 setup:
   run: [apk add --no-cache git]
   workdir: /setup
   mounts:
     - ./setup:/setup:ro
+  network:
+    enabled: true
+    mode: allowlist
+    allow: [dl-cdn.alpinelinux.org:443]
+    hosts: []
+    ports: []
 workload:
   workdir: /work
   mounts:
     - .:/work:rw
+  network:
+    enabled: true
+    mode: allowlist
+    allow: [db.local:5432]
+    hosts:
+      - { name: db.local, addr: HOST_LOOPBACK }
+    ports: ["3000:80"]
   on_start: [echo ready]
   pre_stop: [echo stopping]
   daemons: []
@@ -239,8 +246,10 @@ values, and the images. `storage import` asks before applying that recipe
 (`--trust-recipe` skips the question). Import leaves the box stopped and ready
 to start with `terra <box>`.
 The imported recipe's `workload.mounts` and `env_file` resolve against the
-importing project, so those paths must exist there. The first build after
-import checks the local `setup.mounts` targets and asks for approval.
+importing project, so those paths must exist there. Import does not ask about
+setup, which already ran where the box was exported; the box's first rebuild on
+this host asks for approval of its `setup.network`, `setup.run` and local
+`setup.mounts` targets.
 
 #### Read-only root
 
@@ -373,22 +382,24 @@ YAML's type.
 vars:
   cpus: 2
   mode: dev
-  base_allow: [db.local:5432]
+  base_allow: [dl-cdn.alpinelinux.org:443]
   base_env: {LANG: C.UTF-8, TZ: UTC}
   shared_mounts: [".:/work:rw"]
 hw:
   cpus: ${{ cpus }}
-network:
-  allow: ["${{ ...base_allow }}", api.github.com:443]
 env:
   ${{ ...base_env }}:
   TZ: Europe/Prague
 setup:
   mounts: ${{ shared_mounts }}
+  network:
+    allow: ${{ base_allow }}
 workload:
   mounts:
     - ${{ ...shared_mounts }}
     - ./out:/out:rw
+  network:
+    allow: ["${{ ...base_allow }}", api.github.com:443]
   run: ./start.sh --mode ${{ mode }}
 ```
 
@@ -412,11 +423,17 @@ it prints only with `--with-env-values`); keep secrets in `env_file`.
 
 ### Network
 
-`network.enabled` defaults to `true`. `network: {enabled: false}` keeps only
-guest-local networking: loopback and terra sessions work, external connections
-fail and no broker runs. Such a recipe must use allowlist mode with empty
-`allow`, `hosts` and `ports`. For how rules are enforced, see
-[network](https://terrarium.sh/docs/security/#network).
+Each phase has its own rules: `setup.network` applies while setup builds the
+root, and `workload.network` applies to every other boot. Both take the same
+fields; a port in `setup.network.ports` is published only while setup runs. A
+phase without `network` gets the defaults: networking on, nothing allowed. To give both
+phases the same rules, keep them in a [var](#variables).
+
+`enabled` defaults to `true`. `enabled: false`, as in
+`workload: {network: {enabled: false}}`, keeps only guest-local networking:
+loopback and terra sessions work, external connections fail and no broker runs.
+Such a phase must use allowlist mode with empty `allow`, `hosts` and `ports`.
+For how rules are enforced, see [network](https://terrarium.sh/docs/security/#network).
 
 - **`mode: allowlist`** (default) allows nothing until an `allow` entry names a
   hostname, IP or CIDR, optionally with `:PORT`. Hostnames match exactly;
@@ -453,10 +470,15 @@ hostname, or to keep API keys out of the box, allow only a proxy and point the
 guest at it:
 
 ```yaml
-network:
-  allow: [proxy.local:3128]
-  hosts:
-    - { name: proxy.local, addr: HOST_LOOPBACK }
+vars:
+  proxy:
+    allow: [proxy.local:3128]
+    hosts:
+      - { name: proxy.local, addr: HOST_LOOPBACK }
+setup:
+  network: ${{ proxy }}
+workload:
+  network: ${{ proxy }}
 env:
   HTTPS_PROXY: http://proxy.local:3128
   HTTP_PROXY: http://proxy.local:3128
@@ -465,7 +487,8 @@ env:
 ```
 
 The proxy decides which names the guest reaches, and it can add credentials to
-requests so the real key never enters the box. Setup commands use the proxy too.
+requests so the real key never enters the box. Setup commands use the proxy too,
+because the example gives both phases the same rules.
 Adding headers to HTTPS requests needs a proxy that terminates TLS, with its CA
 installed in the guest. Tools that ignore the proxy variables cannot connect.
 
@@ -479,7 +502,7 @@ installed in the guest. Tools that ignore the proxy variables cannot connect.
   first setup, a recipe change that rebuilds and `--rebuild`). The workload
   user `terri` already exists. Setup's writes under a volume's `guest` path
   land in the volume, so a `lifetime: boot` volume loses them at the next boot.
-  Setup uses the recipe's network rules and prints its output. A failed setup
+  Setup runs under `setup.network` and prints its output. A failed setup
   leaves no successful stamp, so the next setup builds the root again.
 - Both phases start in their own `workdir`: `setup.workdir` defaults to `/`,
   and `workload.workdir` defaults to `/home/terri`. Setup enters its workdir
@@ -517,7 +540,8 @@ as root; `terra <box> exec --root -- CMD` runs only that command as root.
 
 Rootless podman runs as `terri`. The image already ships `terri`'s
 subordinate IDs and a `containers.conf` that suits the guest, so on a writable
-root `setup: {run: [apk add podman]}` is all it takes. Images then live on
+root `setup: {network: {allow: [dl-cdn.alpinelinux.org:443]}, run: [apk add podman]}`
+is all it takes. Images then live on
 the root, so size `hw.rootfs_mib` for them.
 
 Podman's storage must be on a writable filesystem that is not an overlay. Its
@@ -525,22 +549,17 @@ default, `~/.local/share/containers/storage`, is on the root, so a read-only
 root needs a volume for it, with or without an overlay volume: a plain
 read-only root refuses the write, and on an overlay root podman stops with
 `'overlay' is not supported over overlayfs`. Point `graphroot` at the volume in
-a `storage.conf` written by setup; these `allow` rules cover Alpine
-packages and Docker Hub:
+a `storage.conf` written by setup. Setup installs podman from Alpine, and the
+workload pulls from Docker Hub:
 
 ```yaml
 hw: {rootfs_readonly: true}
-network:
-  allow:
-    - dl-cdn.alpinelinux.org:443
-    - registry-1.docker.io:443
-    - auth.docker.io:443
-    - production.cloudflare.docker.com:443
-    - production.cloudfront.docker.com:443
 volumes:
   - {name: changes, rootfs_overlay: true, size_mib: 4096, lifetime: boot}
   - {name: containers, guest: /var/lib/terri-containers, size_mib: 8192}
 setup:
+  network:
+    allow: [dl-cdn.alpinelinux.org:443]
   run:
     - apk add podman
     - |
@@ -549,6 +568,13 @@ setup:
       driver = "overlay"
       graphroot = "/var/lib/terri-containers/storage"
       EOF
+workload:
+  network:
+    allow:
+      - registry-1.docker.io:443
+      - auth.docker.io:443
+      - production.cloudflare.docker.com:443
+      - production.cloudfront.docker.com:443
 ```
 
 A `lifetime: box` volume keeps pulled images across restarts; `lifetime: boot`
@@ -559,12 +585,13 @@ them.
 ### WireGuard
 
 Use `wireguard-go` in the guest. Install `wireguard-go`, `wireguard-tools`
-and `iproute2` in `setup.run`, then create and configure the TUN interface as
+and `iproute2` in `setup.run`, with `dl-cdn.alpinelinux.org:443` in
+`setup.network.allow`, then create and configure the TUN interface as
 guest root (`terra <box> exec --root -- ...`). Start the interface with
 `wireguard-go wg0` and configure it with `wg` and `ip`.
 
 The encrypted UDP socket goes through Terra's network broker directly. Allow
-the remote peer's address and port in `network.allow`. No separate UDP relay
+the remote peer's address and port in `workload.network.allow`. No separate UDP relay
 is needed. A 1280-byte MTU, the IPv6 minimum, fits comfortably inside Terra's
 4 KiB UDP datagram limit and leaves room for WireGuard's outer headers. Use a
 persistent keepalive for idle connections.
@@ -591,12 +618,11 @@ the root filesystem rebuilds it from scratch and reruns setup. Terra keeps
 A change only to fields that do not shape the root filesystem is applied
 without a rebuild: `workload.run`, `workload.on_start`,
 `workload.pre_stop`, `workload.daemons`, `workload.sudo`,
-`network.ports`, `hw.rootfs_readonly`, `components`, and a workload mount's
+`workload.network`, `hw.rootfs_readonly`, `components`, and a workload mount's
 host and mode. A workload mount's guest path and
 `workload.workdir` are baked into the root as directories, so changing either
 rebuilds. `setup.run`, `setup.workdir` and `setup.mounts` all shape the root and
-rebuild it. Setup runs under the recipe's egress rules, so editing
-`network.enabled`, `mode`, `allow` or `hosts` rebuilds. Comments, layout,
+rebuild it. Setup runs under `setup.network`, so editing it rebuilds. Comments, layout,
 quoting, key order and a field written with the value it has when left out
 (`cpus: 2`) are not changes. With an unchanged recipe, run `setup --rebuild`
 to pick up changes to values in `env_file` that setup uses, files a setup

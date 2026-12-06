@@ -233,11 +233,13 @@ try {
     $podmanPort = $allowedPort + 2
     $wireguardPort = $allowedPort + 3
     $wireguardDeniedPort = $allowedPort + 4
+    $setupPort = $allowedPort + 5
     foreach ($recipe in $boxes) {
         $text = (Read-Text "suite/recipes/$recipe.yaml") `
             -replace "\{allowed_port\}", $allowedPort `
             -replace "\{denied_port\}", $deniedPort `
             -replace "\{podman_port\}", $podmanPort `
+            -replace "\{setup_port\}", $setupPort `
             -replace "\{wireguard_port\}", $wireguardPort `
             -replace "\{wireguard_denied_port\}", $wireguardDeniedPort
         Write-Text "$recipe.yaml" $text
@@ -393,8 +395,10 @@ try {
         "--", "sh", "-e", "/suite/guest/network.sh")) "NETWORK_OK"
     Complete-Step
 
-    Start-Step "network: a box without an allowlist reaches nothing"
-    Invoke-Terra @("./isolated.yaml", "setup")
+    Start-Step "network: setup and workload follow their own allowlists"
+    $setupOutput = Get-TerraOutput @("./isolated.yaml", "setup")
+    Assert-Contains $setupOutput "SETUP_REACHED"
+    Assert-Contains $setupOutput "SETUP_PUBLISHED"
     Assert-Contains (Get-TerraOutput @("isolated", "--foreground")) "ISOLATED_OK"
     Complete-Step
 

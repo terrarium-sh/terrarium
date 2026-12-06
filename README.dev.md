@@ -197,7 +197,8 @@ One virtio-vsock device carries everything (guest CID 3, host CID 2). TCP, UDP
 and publication streams share a 1024-stream admission limit; the agent and control
 streams are reserved separately. Any guest process can reach ports 6001–6003, so
 a port never selects a host capability. Local-only mode
-(`network.enabled: false`) admits only the agent stream and runs no broker.
+(`enabled: false` in the booting phase's `setup.network` or `workload.network`)
+admits only the agent stream and runs no broker.
 
 Frames are an 8-byte header (opcode, reserved, payload length) plus payload; the
 opcodes, endpoint encoding and error codes are defined in
@@ -625,4 +626,4 @@ and a manifest recording source origins and aports commits.
 - **musl C compiler not found:** put Zig on `PATH`; `scripts/toolchain/zig-musl-*` supplies the toolchain.
 - **kernel build fails:** check unprivileged Podman, then rerun `make kernel`. Fix pin/configuration mismatches before retrying an import.
 - **image build fails at `unshare`:** check the host's unprivileged-user-namespace policy. Images must be built with correct root ownership.
-- **guest network is blocked:** inspect `terra logs`, adjust recipe `allow:` rules or network mode, then run `terra setup` to apply the change.
+- **guest network is blocked:** inspect `terra logs`, adjust the recipe's `workload.network` (or `setup.network` for setup commands) `allow:` rules or mode, then run `terra setup` to apply the change.

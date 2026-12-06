@@ -358,7 +358,7 @@ mod tests {
             ("with-setup", "setup: {mounts: [./setup-share:/share:rw]}\n"),
             ("with-workload", "workload: {mounts: [./share:/share:rw]}\n"),
             ("with-dotenv", "env_file: ./env\n"),
-            ("empty", "network: {enabled: false}\n"),
+            ("empty", "workload: {network: {enabled: false}}\n"),
         ] {
             let bx = BoxRef::resolve(project, name).unwrap();
             let recipe_arg = format!("./{name}.yaml");
@@ -428,7 +428,7 @@ mod tests {
             assert_eq!(&root_prefix, b"baked root");
             assert_eq!(std::fs::read_to_string(applied_recipe).unwrap(), text);
             let refreshed_pins = bx.load_pinned_paths().unwrap().unwrap();
-            assert_eq!(refreshed_pins.setup_mounts, [] as [std::path::PathBuf; 0]);
+            assert_eq!(refreshed_pins.setup_mounts, None);
             applied().load_applied_recipe().unwrap();
         }
     }
@@ -446,7 +446,7 @@ mod tests {
         let source = project.join("sdk");
         crate::sys::symlink_dir(&first, &source).unwrap();
         let recipe_path = project.join("dev.yaml");
-        let text = "network: {enabled: false}\nsetup: {mounts: [./sdk:/sdk:rw]}\n";
+        let text = "setup: {network: {enabled: false}, mounts: [./sdk:/sdk:rw]}\n";
         std::fs::write(&recipe_path, text).unwrap();
         let target = resolve::resolve_recipe(
             Some("./dev.yaml"),
@@ -483,7 +483,7 @@ mod tests {
         assert!(error.contains("resolving mount host path"), "{error}");
         assert!(error.contains("sdk"), "{error}");
 
-        let setup_edit = "network: {enabled: false}\nsetup: {mounts: [./sdk:/other:rw]}\n";
+        let setup_edit = "setup: {network: {enabled: false}, mounts: [./sdk:/other:rw]}\n";
         std::fs::write(&recipe_path, setup_edit).unwrap();
         let error = setup(&preview).await.unwrap_err().to_string();
         assert!(error.contains("resolving mount host path"), "{error}");
@@ -824,7 +824,7 @@ mod tests {
             let pins = |text, source| {
                 state::PinnedPaths::new(
                     &yaml_serde::from_str(text).unwrap(),
-                    vec![dir.path().join(source)],
+                    Some(vec![dir.path().join(source)]),
                 )
             };
             let candidate_text = format!("# mine\n{recipe}");
@@ -896,11 +896,12 @@ mod tests {
     }
 
     /// Only what the setup boot sees decides a rebuild. A new runtime command,
-    /// daemon, lifecycle hook, `workload.sudo`, published port, component
-    /// memory or read-only flag is applied over the baked root, which stays
+    /// daemon, lifecycle hook, `workload.sudo`, any `workload.network` rule,
+    /// component memory or read-only flag is applied over the baked root, which stays
     /// bootable with no setup VM. A new runtime mount's source and access are
     /// equally runtime-only, but its destination is baked; setup commands,
-    /// their workdir and mounts shape the root, and setup reads `hw.cpus`.
+    /// their workdir, mounts and `setup.network` shape the root, and setup
+    /// reads `hw.cpus`.
     #[test]
     fn only_what_the_setup_boot_sees_rebuilds_the_root() {
         for (text, keeps) in [
@@ -911,7 +912,12 @@ mod tests {
             ),
             (
                 "hw: {rootfs_readonly: true}\ncomponents: {memory_mib: 96}\n\
-                 network: {ports: ['8080:80']}\n",
+                 workload: {network: {ports: ['8080:80']}}\n",
+                true,
+            ),
+            (
+                "workload:\n  network:\n    mode: unrestricted-public\n    \
+                 allow: [a.test:443]\n    hosts: [{name: a.test, addr: 10.0.0.5}]\n",
                 true,
             ),
             ("workload: {mounts: [/elsewhere:/work:ro]}\n", false),
@@ -920,6 +926,8 @@ mod tests {
             ("setup: {run: [true]}\n", false),
             ("setup: {workdir: /srv}\n", false),
             ("setup: {mounts: [.:/setup:rw]}\n", false),
+            ("setup: {network: {allow: [a.test:443]}}\n", false),
+            ("setup: {network: {ports: ['8080:80']}}\n", false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let _home = crate::sys::TestHome::new();

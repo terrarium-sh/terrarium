@@ -1,7 +1,7 @@
 //! Booting a prepared box into its VM process.
 
 use crate::cli::BootArgs;
-use crate::recipe::{Mount, Recipe};
+use crate::recipe::{Mount, Network, Recipe};
 use crate::session::{self, DETACH_KEY_NAME, SessionOutcome, pump_session};
 use crate::state::BoxRef;
 use crate::sys;
@@ -49,6 +49,13 @@ impl BootSpec {
         match self.mode {
             terra_protocol::PlanMode::Setup => &self.recipe.setup.mounts,
             terra_protocol::PlanMode::Run => &self.recipe.workload.mounts,
+        }
+    }
+
+    pub(crate) fn active_network(&self) -> &Network {
+        match self.mode {
+            terra_protocol::PlanMode::Setup => &self.recipe.setup.network,
+            terra_protocol::PlanMode::Run => &self.recipe.workload.network,
         }
     }
 

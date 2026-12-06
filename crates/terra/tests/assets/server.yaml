@@ -5,10 +5,10 @@
 # and the served files go somewhere terri can write. A persistent server (not a
 # single-shot `nc` loop) avoids availability gaps that reset the forwarder.
 # Booted detached by the runner.
-network:
-  mode: unrestricted-public
-  ports: ["18080"]
 workload:
+  network:
+    mode: unrestricted-public
+    ports: ["18080"]
   on_start:
     - apk add --no-cache busybox-extras
   workdir: /work

@@ -303,7 +303,7 @@ fn a_box_can_share_the_directory_it_is_a_box_of() {
     // apply: the name of a recipe file is exactly what nobody can judge it by.
     std::fs::write(
         &recipe,
-        "workload:\n  mounts:\n    - .:/work:rw\nhw:\n  cpus: 4\nnetwork:\n  mode: unrestricted-public\n",
+        "workload:\n  network:\n    mode: unrestricted-public\n  mounts:\n    - .:/work:rw\nhw:\n  cpus: 4\n",
     )
     .unwrap();
     let refused = run_terra_in(dir.path(), home.path(), &["./sandbox.yaml", "setup"]);
@@ -390,7 +390,7 @@ fn a_recipe_a_sibling_box_could_have_written_is_not_applied_silently() {
     std::fs::write(
         dir.path().join("test.yaml"),
         format!(
-            "workload:\n  mounts:\n    - {}:/keys:rw\nnetwork:\n  mode: unrestricted-public\n",
+            "workload:\n  network:\n    mode: unrestricted-public\n  mounts:\n    - {}:/keys:rw\n",
             home.path().join(".ssh").display()
         ),
     )
@@ -551,7 +551,7 @@ fn a_show_notes_manifest_vars_that_changed_since_setup() {
     assert!(applied.contains("cpus: 2"), "{applied}");
     assert!(applied.contains("./b:/src:ro"), "{applied}");
     let pinned = std::fs::read_to_string(box_dir.join("pinned-paths.yaml")).unwrap();
-    let chosen = project_path(dir.path()).join("b");
+    let chosen = std::fs::canonicalize(dir.path().join("b")).unwrap();
     assert!(pinned.contains(&*chosen.to_string_lossy()), "{pinned}");
     assert!(
         !applied.contains("vars") && !applied.contains("${{"),
@@ -1410,7 +1410,7 @@ fn old_applied_recipes_report_needs_setup_and_name_the_migration_path() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         project.path().join("dev.yaml"),
-        "network: {enabled: false}\n",
+        "workload: {network: {enabled: false}}\n",
     )
     .unwrap();
     setup_without_vm(project.path(), home.path(), &["./dev.yaml", "setup"]);
@@ -1596,7 +1596,7 @@ fn setup_refuses_a_file_mount_before_replacing_the_baked_root() {
     let project = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let recipe = project.path().join("dev.yaml");
-    std::fs::write(&recipe, "network: {enabled: false}\n").unwrap();
+    std::fs::write(&recipe, "workload: {network: {enabled: false}}\n").unwrap();
     setup_without_vm(project.path(), home.path(), &["./dev.yaml", "setup"]);
     let root = find_only_box(home.path()).join("rootfs.img");
     std::fs::write(&root, b"BAKED_ROOT").unwrap();

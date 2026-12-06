@@ -7,7 +7,10 @@ use crate::recipe::resolve::{self, ResolvedRecipe};
 use crate::recipe::{
     MANIFEST_FILE, Recipe, list_declared_writable_shares, merge_env_file, read_recipe_yaml,
 };
-use crate::render::{escape_printable_path, render_policy_summary, render_recipe_for_review};
+use crate::render::{
+    escape_printable_path, render_box_resources, render_recipe_for_review, render_setup_grants,
+    render_workload_grants,
+};
 use crate::state::{self, BoxRef};
 use crate::sys::canonicalize_existing_prefix;
 use crate::vm::boot;
@@ -96,7 +99,7 @@ impl RecipeReview {
             ApplyEffect::Update | ApplyEffect::PinPaths => {
                 state::PinnedPaths::for_kept_root(&recipe, previous_paths.as_ref())
             }
-            ApplyEffect::Import => state::PinnedPaths::new(&recipe, Vec::new()),
+            ApplyEffect::Import => state::PinnedPaths::new(&recipe, None),
         };
         let path_warning = describe_path_warning(&bx, &recipe, &paths, previous_paths.as_ref());
         if changed_recipe.is_some() || path_warning.is_some() {
@@ -136,18 +139,27 @@ fn describe_path_warning(
             )
         });
     };
-    if !paths.setup_mounts.is_empty() && applied.setup_mounts != paths.setup_mounts {
-        let reason = if applied.setup_mounts.is_empty() {
-            "setup mount targets have not been approved for a local build"
-        } else {
-            "a setup mount target changed since the last setup"
-        };
-        return Some(format!("{reason}. Review the host paths before approving."));
-    }
-    (!applied.matches_workload(recipe)).then(|| {
-        "a share or env_file target changed since the last setup. Review the new host paths before approving."
-            .to_string()
-    })
+    let setup_reason = paths.setup_mounts.as_ref().and_then(|setup_mounts| {
+        match &applied.setup_mounts {
+            None => Some("no setup approval is recorded for it on this host. Review its setup"),
+            Some(approved) if setup_mounts.is_empty() || approved == setup_mounts => None,
+            Some(approved) if approved.is_empty() => Some(
+                "setup mount targets have not been approved for a local build. Review the host paths",
+            ),
+            Some(_) => {
+                Some("a setup mount target changed since the last setup. Review the host paths")
+            }
+        }
+    });
+    let workload_reason = (!applied.matches_workload(recipe)).then_some(
+        "a share or env_file target changed since the last setup. Review the new host paths",
+    );
+    let reasons: Vec<String> = [setup_reason, workload_reason]
+        .into_iter()
+        .flatten()
+        .map(|reason| format!("{reason} before approving."))
+        .collect();
+    (!reasons.is_empty()).then(|| reasons.join(" "))
 }
 
 /// A recipe that differs from the applied recipe, and what brought it to setup.
@@ -404,10 +416,11 @@ impl ApprovalPage<'_> {
             page.push('\n');
         }
         page.push_str("It would grant:\n");
-        page.push_str(&render_policy_summary(
-            self.recipe,
-            self.effect.grant_phases(),
-        ));
+        page.push_str(&render_box_resources(self.recipe));
+        if let mount::GrantPhases::SetupAndWorkload = self.effect.grant_phases() {
+            page.push_str(&render_setup_grants(&self.recipe.setup));
+        }
+        page.push_str(&render_workload_grants(&self.recipe.workload));
         if self.effect == ApplyEffect::Rebuild {
             let _ = writeln!(
                 page,
@@ -478,7 +491,7 @@ fn put_the_question(action: ApplyAction, page: &ApprovalPage<'_>) -> Result<()> 
             Ok(())
         }
         ApplyAction::RefuseUnasked => anyhow::bail!(
-            "{}\n\
+            "{}\
              There is no terminal to ask on. Review the recipe, then run this \
              again with --trust-recipe to apply it.",
             page.render()
@@ -486,7 +499,7 @@ fn put_the_question(action: ApplyAction, page: &ApprovalPage<'_>) -> Result<()> 
         ApplyAction::Ask => {
             // stderr: a question on stdout would vanish into `terra setup >
             // log` and read as a hang.
-            eprintln!("terra: {}", page.render());
+            eprint!("terra: {}", page.render());
             anyhow::ensure!(
                 confirm(&page.question())?,
                 "not applied - the box is unchanged"
@@ -551,6 +564,30 @@ mod tests {
     use super::*;
     use crate::recipe::{MAX_RECIPE_BYTES, parse_recipe};
 
+    /// An unrecorded setup approval must not hide a retargeted workload
+    /// share: the page names both reasons to review.
+    #[test]
+    fn a_path_warning_names_every_reason_to_review() {
+        let _home = crate::sys::TestHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
+        let recipe = |share: &str| -> Recipe {
+            yaml_serde::from_str(&format!("workload: {{mounts: ['{share}:/work:rw']}}")).unwrap()
+        };
+        let imported = state::PinnedPaths::new(&recipe("/srv/a"), None);
+        let retargeted = recipe("/srv/b");
+        let rebuild = state::PinnedPaths::for_setup(&retargeted);
+        let warning = describe_path_warning(&bx, &retargeted, &rebuild, Some(&imported)).unwrap();
+        assert!(
+            warning.contains("no setup approval is recorded"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("a share or env_file target changed"),
+            "{warning}"
+        );
+    }
+
     /// Only a rebuild warns that the root filesystem goes, and the question
     /// names what a yes does.
     #[test]
@@ -567,7 +604,11 @@ mod tests {
             recipe: &recipe,
         };
         let rebuild = page(ApplyEffect::Rebuild);
-        assert!(rebuild.render().contains("Rebuilding replaces"));
+        assert!(
+            rebuild.render().contains("/bin/sh\nRebuilding replaces"),
+            "{}",
+            rebuild.render()
+        );
         assert!(rebuild.question().contains("rebuild"));
         for effect in [
             ApplyEffect::Create,

@@ -66,8 +66,9 @@ Socket descriptors never cross the VM-to-broker channel: the VM receives bounded
 and opaque resource handles, and the broker authorizes every operation even if
 the VM's frontend is compromised. A compromised broker still holds whatever
 network access its OS sandbox allows; see
-[network policy limits](security.md#network). Local-only boxes
-(`network.enabled: false`) run no broker.
+[network policy limits](security.md#network). A setup boot
+with `setup.network.enabled: false`, or a run boot with
+`workload.network.enabled: false`, runs no broker.
 
 The supervisor binds every published listener on host loopback before it starts
 the broker or installs its own sandbox, and passes them on the broker's startup

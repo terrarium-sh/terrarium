@@ -649,13 +649,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _home = TestHome::new();
         let text = concat!(
-            "network: {enabled: false}\n",
             "setup:\n",
+            "  network: {enabled: false}\n",
             "  mounts:\n",
             "    - ./missing:/missing:rw\n",
             "    - ./file:/file:rw\n",
             "    - ./protected:/protected:rw\n",
-            "workload: {mounts: [./workload:/work:rw]}\n",
+            "workload: {network: {enabled: false}, mounts: [./workload:/work:rw]}\n",
         );
         let artifact = dir.path().join("dev.terra");
         write_crafted_artifact(&artifact, Some(text), &[(ROOTFS_FILE, 16)]);
@@ -679,7 +679,7 @@ mod tests {
         );
         assert_eq!(
             into.load_pinned_paths().unwrap().unwrap().setup_mounts,
-            Vec::<std::path::PathBuf>::new()
+            None
         );
 
         let target = || resolve::ResolvedRecipe {
@@ -701,6 +701,35 @@ mod tests {
         assert!(error.contains("moved since the last setup"), "{error}");
     }
 
+    /// The import page lists only workload grants, so an imported setup with
+    /// no mounts (its network rules, its commands) is still unapproved here:
+    /// the first local rebuild asks instead of running it silently.
+    #[tokio::test]
+    async fn rebuilding_an_imported_box_asks_even_without_setup_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = TestHome::new();
+        let into = new_project(dir.path());
+        let text = "setup: {network: {allow: ['a.test:443'], ports: ['9000:80']}}\n";
+        let artifact = dir.path().join("dev.terra");
+        write_crafted_artifact(&artifact, Some(text), &[(ROOTFS_FILE, 16)]);
+        import(&into, &artifact).unwrap();
+        let project = into.get_project_dir();
+        let rebuild = crate::cli::SetupArgs {
+            trust_recipe: false,
+            rebuild: true,
+            dry_run: true,
+        };
+        let error = crate::cmd::setup::run(&rebuild, Some("dev"), project, project, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no setup approval is recorded for it on this host"),
+            "{error}"
+        );
+        assert!(error.contains("allow:    a.test:443"), "{error}");
+    }
+
     /// Even a byte-identical artifact replaces the root and clears local setup
     /// approvals. An unchanged root stays usable, and a rebuild needs its own approval.
     #[tokio::test]
@@ -711,8 +740,8 @@ mod tests {
         let project = into.get_project_dir();
         let setup = project.join("setup");
         std::fs::create_dir(&setup).unwrap();
-        let text = "network: {enabled: false}\n\
-                    setup: {mounts: [./setup:/setup:ro]}\n";
+        let text = "setup: {network: {enabled: false}, mounts: [./setup:/setup:ro]}\n\
+                    workload: {network: {enabled: false}}\n";
         let artifact = dir.path().join("dev.terra");
         write_crafted_artifact(&artifact, Some(text), &[(ROOTFS_FILE, 16)]);
         std::fs::write(
@@ -739,7 +768,7 @@ mod tests {
                 approved.write_applied_recipe(into.get_dir()).unwrap();
                 assert_eq!(
                     into.load_pinned_paths().unwrap().unwrap().setup_mounts,
-                    [std::fs::canonicalize(&setup).unwrap()]
+                    Some(vec![std::fs::canonicalize(&setup).unwrap()])
                 );
             }
 
@@ -748,11 +777,11 @@ mod tests {
             assert_eq!(run_setup("dev").await.unwrap(), ExitCode::SUCCESS);
             assert_eq!(
                 into.load_pinned_paths().unwrap().unwrap().setup_mounts,
-                Vec::<std::path::PathBuf>::new()
+                None
             );
             let error = run_setup("./dev.yaml").await.unwrap_err().to_string();
             assert!(
-                error.contains("setup mount targets have not been approved"),
+                error.contains("no setup approval is recorded for it on this host"),
                 "{error}"
             );
             assert!(error.contains("--trust-recipe"), "{error}");

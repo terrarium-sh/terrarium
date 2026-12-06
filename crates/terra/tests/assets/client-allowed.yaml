@@ -2,13 +2,13 @@
 # saying where `vma.terra` is, and the allow rule opening that port on it.
 # Retries a few times (the server's nc is single-shot, so there are brief gaps
 # between conns).
-network:
-  mode: allowlist
-  hosts:
-    - {name: vma.terra, addr: HOST_LOOPBACK}
-  allow:
-    - vma.terra:18080
 workload:
+  network:
+    mode: allowlist
+    hosts:
+      - {name: vma.terra, addr: HOST_LOOPBACK}
+    allow:
+      - vma.terra:18080
   run: |
       for i in 1 2 3 4 5 6; do
         out=$(wget -q -T 5 -O - http://vma.terra:18080/) && { echo "$out"; exit 0; }

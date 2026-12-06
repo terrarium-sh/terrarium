@@ -236,9 +236,10 @@ denied_port=$(( allowed_port + 1 ))
 podman_port=$(( allowed_port + 2 ))
 wireguard_port=$(( allowed_port + 3 ))
 wireguard_denied_port=$(( allowed_port + 4 ))
+setup_port=$(( allowed_port + 5 ))
 for recipe in $boxes; do
   sed -e "s/{allowed_port}/$allowed_port/g" -e "s/{denied_port}/$denied_port/g" \
-    -e "s/{podman_port}/$podman_port/g" \
+    -e "s/{podman_port}/$podman_port/g" -e "s/{setup_port}/$setup_port/g" \
     -e "s/{wireguard_port}/$wireguard_port/g" -e "s/{wireguard_denied_port}/$wireguard_denied_port/g" \
     "suite/recipes/$recipe.yaml" > "$recipe.yaml"
 done
@@ -418,8 +419,10 @@ network_output=$(output probe exec --no-tty \
 expect_contains "$network_output" NETWORK_OK
 passed
 
-begin "network: a box without an allowlist reaches nothing"
-run ./isolated.yaml setup
+begin "network: setup and workload follow their own allowlists"
+network_output=$(output ./isolated.yaml setup)
+expect_contains "$network_output" SETUP_REACHED
+expect_contains "$network_output" SETUP_PUBLISHED
 network_output=$(output isolated --foreground)
 expect_contains "$network_output" ISOLATED_OK
 passed

@@ -16,14 +16,15 @@ pub const PINNED_PATHS_FILE: &str = "pinned-paths.yaml";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct PinnedPaths {
+    /// `None` when no setup approval is recorded on this host: an imported box, or pins rewritten after loss.
     #[serde(default)]
-    pub(crate) setup_mounts: Vec<PathBuf>,
+    pub(crate) setup_mounts: Option<Vec<PathBuf>>,
     mounts: Vec<PathBuf>,
     env_file: Option<PathBuf>,
 }
 
 impl PinnedPaths {
-    pub(crate) fn new(recipe: &Recipe, setup_mounts: Vec<PathBuf>) -> Self {
+    pub(crate) fn new(recipe: &Recipe, setup_mounts: Option<Vec<PathBuf>>) -> Self {
         Self {
             setup_mounts,
             mounts: mount_host_paths(&recipe.workload.mounts).cloned().collect(),
@@ -34,12 +35,12 @@ impl PinnedPaths {
     pub(crate) fn for_setup(recipe: &Recipe) -> Self {
         Self::new(
             recipe,
-            mount_host_paths(&recipe.setup.mounts).cloned().collect(),
+            Some(mount_host_paths(&recipe.setup.mounts).cloned().collect()),
         )
     }
 
     pub(crate) fn for_kept_root(recipe: &Recipe, existing: Option<&Self>) -> Self {
-        let setup_mounts = existing.map_or_else(Vec::new, |pins| pins.setup_mounts.clone());
+        let setup_mounts = existing.and_then(|pins| pins.setup_mounts.clone());
         Self::new(recipe, setup_mounts)
     }
 

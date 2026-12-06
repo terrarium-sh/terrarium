@@ -1,13 +1,13 @@
 hw: {cpus: 2, mem_mib: 512, rootfs_mib: 128}
-network:
-  allow: ['gate.test:{allowed_port}']
-  hosts: [{name: gate.test, addr: HOST_LOOPBACK}]
-  ports: ['{published_port}:18080', '{published_port}:18082/udp']
 volumes: [{name: data, guest: /data, size_mib: 8}]
 env: {WORKLOAD_ENV: recipe-value}
 setup:
   run: ['mkdir -p /opt/workload; echo baked >> /opt/workload/bake; echo baked > /data/from-setup; echo BAKE_OK']
 workload:
+  network:
+    allow: ['gate.test:{allowed_port}']
+    hosts: [{name: gate.test, addr: HOST_LOOPBACK}]
+    ports: ['{published_port}:18080', '{published_port}:18082/udp']
   workdir: /work/nested/deep
   mounts:
     - '{writable}:/work:rw'

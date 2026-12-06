@@ -321,8 +321,8 @@ mod tests {
 
     const RECIPE: &str = "vars: {cpus: 1, port: 8080, greeting: hi}\n\
                           hw: {cpus: '${{ cpus }}'}\n\
-                          network: {ports: ['${{port}}:80']}\n\
-                          workload: {run: 'echo ${{ greeting }} ${{ cpus }}; echo ${HOME}'}\n";
+                          workload: {network: {ports: ['${{port}}:80']}, \
+                          run: 'echo ${{ greeting }} ${{ cpus }}; echo ${HOME}'}\n";
 
     /// A placeholder that is the whole value takes the var's value; one inside
     /// other text becomes text; shell `${HOME}` is left alone.
@@ -330,7 +330,7 @@ mod tests {
     fn defaults_fill_placeholders() {
         let recipe = render(RECIPE, "{}").unwrap();
         assert_eq!(recipe.hw.cpus, 1);
-        assert_eq!(recipe.network.ports, ["8080:80"]);
+        assert_eq!(recipe.workload.network.ports, ["8080:80"]);
         assert_eq!(
             recipe.workload.run.as_deref(),
             Some("echo hi 1; echo ${HOME}")
@@ -356,14 +356,17 @@ mod tests {
         let text = "vars: {n: 3, on: true, mode: unrestricted-public, dir: /srv, life: boot, \
                     empty: }\n\
                     hw:\n  cpus: ${{ n }}\n  rootfs_readonly: '${{ on }}'\n\
-                    network: {mode: \"${{ mode }}\"}\n\
                     volumes: [{name: v, guest: /v, size_mib: 8, lifetime: '${{ life }}'}]\n\
                     env:\n  N: '${{ n }}'\n  ON: ${{ on }}\n  EMPTY: '${{ empty }}'\n\
-                    workload:\n  workdir: '${{ dir }}'\n  run: ${{ empty }}\n";
+                    workload:\n  network: {mode: \"${{ mode }}\"}\n  workdir: '${{ dir }}'\n  \
+                    run: ${{ empty }}\n";
         let recipe = render(text, "{}").unwrap();
         assert_eq!(recipe.hw.cpus, 3);
         assert!(recipe.hw.rootfs_readonly);
-        assert_eq!(recipe.network.mode, NetworkMode::UnrestrictedPublic);
+        assert_eq!(
+            recipe.workload.network.mode,
+            NetworkMode::UnrestrictedPublic
+        );
         assert_eq!(recipe.volumes[0].lifetime, VolumeLifetime::Boot);
         assert_eq!(recipe.env["N"], "3");
         assert_eq!(recipe.env["ON"], "true");
@@ -384,15 +387,16 @@ mod tests {
     fn a_spread_puts_a_lists_items_in_its_place() {
         let vars = "vars: {none: [], some: [a.test:1, b.test:2], rest: [b.test:2, c.test:3]}\n";
         for allow in [
-            "network:\n  allow:\n    - ${{ ...none }}\n    - ${{ ...some }}\n    - c.test:3\n",
-            "network:\n  allow:\n  - a.test:1\n  - '${{ ...rest }}'\n  - \"${{ ...none }}\"\n",
-            "network:\n  allow: ['${{ ...none }}', '${{ ...some }}', c.test:3, '${{ ...none }}']\n",
-            "network:\n  allow: [!t a.test:1, !t '${{ ...rest }}']\n",
-            "network:\n  allow:\n  - &first a.test:1\n  - ${{ ...rest }}\n",
+            "workload:\n  network:\n    allow:\n      - ${{ ...none }}\n      - ${{ ...some }}\n      - c.test:3\n",
+            "workload:\n  network:\n    allow:\n    - a.test:1\n    - '${{ ...rest }}'\n    - \"${{ ...none }}\"\n",
+            "workload:\n  network:\n    allow: ['${{ ...none }}', '${{ ...some }}', c.test:3, '${{ ...none }}']\n",
+            "workload:\n  network:\n    allow: [!t a.test:1, !t '${{ ...rest }}']\n",
+            "workload:\n  network:\n    allow:\n    - &first a.test:1\n    - ${{ ...rest }}\n",
         ] {
             assert_eq!(
                 render(&format!("{vars}{allow}"), "{}")
                     .unwrap()
+                    .workload
                     .network
                     .allow,
                 ["a.test:1", "b.test:2", "c.test:3"],
@@ -400,12 +404,133 @@ mod tests {
             );
         }
         for alone in [
-            "network: {allow: ['${{ ...none }}']}\n",
-            "network:\n  allow:\n    - ${{ ...none }}\n",
+            "workload: {network: {allow: ['${{ ...none }}']}}\n",
+            "workload:\n  network:\n    allow:\n      - ${{ ...none }}\n",
         ] {
             let recipe = render(&format!("{vars}{alone}"), "{}").unwrap();
-            assert!(recipe.network.allow.is_empty(), "{alone}");
+            assert!(recipe.workload.network.allow.is_empty(), "{alone}");
         }
+    }
+
+    const FORM_VARS: &str = "vars:\n  s: a.test:1\n  l: [b.test:2, c.test:3]\n  e: []\n  n:\n  \
+                             m: {K: v, J: w}\n  em: {}\n  net: {allow: [d.test:4]}\n";
+
+    /// Every way a var meets a list: text as an item, a list spread among
+    /// items, a list as the whole field, text inside an item, an empty list or
+    /// an empty var adding nothing. A list as one item nests (which a list of
+    /// text refuses), and a spread needs a list var and a place among items.
+    #[test]
+    fn every_form_of_a_var_in_a_list() {
+        for (allow, filled) in [
+            ("['${{ s }}']", Ok(&["a.test:1"][..])),
+            (
+                "['${{ ...l }}', z.test:9]",
+                Ok(&["b.test:2", "c.test:3", "z.test:9"][..]),
+            ),
+            ("'${{ l }}'", Ok(&["b.test:2", "c.test:3"][..])),
+            ("['x${{ s }}']", Ok(&["xa.test:1"][..])),
+            ("['${{ ...e }}']", Ok(&[][..])),
+            ("['${{ n }}', z.test:9]", Ok(&["z.test:9"][..])),
+            ("['${{ l }}']", Err("sequence, expected a string")),
+            ("['${{ m }}']", Err("map, expected a string")),
+            ("'${{ s }}'", Err("expected a sequence")),
+            ("['x${{ l }}']", Err("must be a whole value")),
+            ("['${{ ...s }}']", Err("var 's' is not a list")),
+            ("['${{ ...m }}']", Err("var 'm' is not a list")),
+            ("['${{ ...n }}']", Err("var 'n' is not a list")),
+            ("'${{ ...l }}'", Err("must be one item of a list")),
+        ] {
+            let text = format!("{FORM_VARS}workload: {{network: {{allow: {allow}}}}}\n");
+            match (render(&text, "{}"), filled) {
+                (Ok(recipe), Ok(items)) => {
+                    assert_eq!(recipe.workload.network.allow, items, "{allow}");
+                }
+                (Err(error), Err(wanted)) => {
+                    assert!(format!("{error:#}").contains(wanted), "{allow}: {error:#}");
+                }
+                (outcome, wanted) => {
+                    panic!("{allow}: {:?} instead of {wanted:?}", outcome.map(|_| ()))
+                }
+            }
+        }
+    }
+
+    /// Every way a var meets a mapping: a map as the whole value, a map spread
+    /// among keys (a later key wins), text as a value, an empty map adding
+    /// nothing, and a map filling a struct. A map as one value nests (which a
+    /// text value refuses); a spread needs a map var and no value, and a key
+    /// takes no other placeholder.
+    #[test]
+    fn every_form_of_a_var_in_a_map() {
+        let env = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).into(), (*value).into()))
+                .collect()
+        };
+        for (field, filled) in [
+            ("env: '${{ m }}'", Ok(env(&[("J", "w"), ("K", "v")]))),
+            (
+                "env: {'${{ ...m }}': , K: x}",
+                Ok(env(&[("J", "w"), ("K", "x")])),
+            ),
+            ("env: {A: '${{ s }}'}", Ok(env(&[("A", "a.test:1")]))),
+            ("env: {'${{ ...em }}': }", Ok(env(&[]))),
+            ("env: {A: '${{ m }}'}", Err("map, expected a string")),
+            ("env: '${{ l }}'", Err("sequence, expected a map")),
+            ("env: {A: 'x${{ m }}'}", Err("must be a whole value")),
+            ("env: {'${{ ...l }}': }", Err("var 'l' is not a map")),
+            ("env: {'${{ ...s }}': }", Err("var 's' is not a map")),
+            ("env: {'${{ ...n }}': }", Err("var 'n' is not a map")),
+            ("env: {'${{ ...m }}': x}", Err("takes no value")),
+            (
+                "env: {'${{ s }}': x}",
+                Err("only as a whole '${{ ...name }}' spread"),
+            ),
+        ] {
+            let text = format!("{FORM_VARS}{field}\n");
+            match (render(&text, "{}"), filled) {
+                (Ok(recipe), Ok(pairs)) => assert_eq!(recipe.env, pairs, "{field}"),
+                (Err(error), Err(wanted)) => {
+                    assert!(format!("{error:#}").contains(wanted), "{field}: {error:#}");
+                }
+                (outcome, wanted) => {
+                    panic!("{field}: {:?} instead of {wanted:?}", outcome.map(|_| ()))
+                }
+            }
+        }
+        for (network, allow, ports) in [
+            ("'${{ net }}'", &["d.test:4"][..], &[][..]),
+            (
+                "{'${{ ...net }}': , ports: ['1:2']}",
+                &["d.test:4"][..],
+                &["1:2"][..],
+            ),
+            (
+                "{'${{ ...net }}': , allow: [y.test:5]}",
+                &["y.test:5"][..],
+                &[][..],
+            ),
+        ] {
+            let text = format!("{FORM_VARS}workload: {{network: {network}}}\n");
+            let recipe = render(&text, "{}").unwrap();
+            assert_eq!(recipe.workload.network.allow, allow, "{network}");
+            assert_eq!(recipe.workload.network.ports, ports, "{network}");
+        }
+        let text = format!("{FORM_VARS}workload: {{network: {{'${{{{ ...m }}}}': }}}}\n");
+        assert!(render_error(&text, "{}").contains("unknown field `K`"));
+    }
+
+    /// One var can feed both phases' network rules, as a whole value in one
+    /// and a spread in the other.
+    #[test]
+    fn one_var_fills_both_phases_network_rules() {
+        let text = "vars: {allow: [a.test:443]}\n\
+                    setup: {network: {allow: '${{ allow }}'}}\n\
+                    workload: {network: {allow: ['${{ ...allow }}']}}\n";
+        let recipe = render(text, "{}").unwrap();
+        assert_eq!(recipe.setup.network.allow, ["a.test:443"]);
+        assert_eq!(recipe.workload.network.allow, ["a.test:443"]);
     }
 
     /// `${{ ...name }}:` as a key puts a map var's entries where it stands, in a
@@ -863,22 +988,23 @@ mod tests {
                     components: {memory_mib: 64}\n\
                     volumes:\n  - {name: v, guest: /v, size_mib: 8, lifetime: boot}\n  \
                     - {name: o, rootfs_overlay: true, size_mib: 8}\n\
-                    network: {enabled: true, mode: unrestricted-public, allow: ['${{ ...list }}'], \
-                    hosts: [{name: db.local, addr: 10.0.0.5}], ports: ['80${{ n }}0']}\n\
                     env: {A: '${{ word }}'}\nenv_file: '${{ path }}'\n\
                     setup: {run: ['echo ${{ word }}'], workdir: '${{ dir }}', \
-                    mounts: [.:/s:rw]}\n\
-                    workload: {workdir: /w, mounts: [./o:/o:ro], \
+                    mounts: [.:/s:rw], network: {allow: ['${{ ...list }}']}}\n\
+                    workload: {network: {enabled: true, mode: unrestricted-public, \
+                    allow: ['${{ ...list }}'], hosts: [{name: db.local, addr: 10.0.0.5}], \
+                    ports: ['80${{ n }}0']}, workdir: /w, mounts: [./o:/o:ro], \
                     on_start: [a], pre_stop: [b], daemons: [c], sudo: [d], run: '${{ word }}'}\n";
         let by_hand = "hw: {cpus: 3, mem_mib: 512, rootfs_mib: 600, rootfs_readonly: true}\n\
                        components: {memory_mib: 64}\n\
                        volumes:\n  - {name: v, guest: /v, size_mib: 8, lifetime: boot}\n  \
                        - {name: o, rootfs_overlay: true, size_mib: 8}\n\
-                       network: {enabled: true, mode: unrestricted-public, allow: [a, b], \
-                       hosts: [{name: db.local, addr: 10.0.0.5}], ports: ['8030']}\n\
                        env: {A: hi}\nenv_file: ./box.env\n\
-                       setup: {run: [echo hi], workdir: /srv, mounts: [.:/s:rw]}\n\
-                       workload: {workdir: /w, mounts: [./o:/o:ro], \
+                       setup: {run: [echo hi], workdir: /srv, mounts: [.:/s:rw], \
+                       network: {allow: [a, b]}}\n\
+                       workload: {network: {enabled: true, mode: unrestricted-public, \
+                       allow: [a, b], hosts: [{name: db.local, addr: 10.0.0.5}], \
+                       ports: ['8030']}, workdir: /w, mounts: [./o:/o:ro], \
                        on_start: [a], pre_stop: [b], daemons: [c], sudo: [d], run: hi}\n";
         let overrides = yaml_serde::from_str::<Vars>("{n: 3}").unwrap();
         let applied = render_vars(text, &overrides).unwrap();
