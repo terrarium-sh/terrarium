@@ -2,6 +2,6 @@ overrides:
   cookie@<0.7.0: ^0.7.2
 
 allowBuilds:
-  '@alis-is/starlight@https://codeload.github.com/alis-is/starlight/tar.gz/01ade70449543102b954160446a2658b45bc58a2': true
+  '@alis-is/starlight@https://codeload.github.com/alis-is/starlight/tar.gz/802545499ca596a70504fb85ec90b482bd0e3f9c': true
   esbuild: true
   '@parcel/watcher': false

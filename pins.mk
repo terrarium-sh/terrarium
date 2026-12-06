@@ -10,8 +10,8 @@
 # Requires $(ARCH) — include it after those are set.
 
 # --- Terra guest kernel: upstream Linux LTS ---------------------------------
-KERNEL_VERSION := 6.18.65
-KERNEL_SHA256 := c92606f956f09dc50b5a0e2af9e86763fce27ada1647de97f8d1ac8cfc95801d
+KERNEL_VERSION := 6.18.67
+KERNEL_SHA256 := 5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c
 KERNEL_URL := https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$(KERNEL_VERSION).tar.xz
 
 # --- e2fsprogs --------------------------------------------------------------
@@ -31,7 +31,7 @@ LIBCAP_SHA256 := 0d621e562fd932ccf67b9660fb018e468a683d7b827541df27813228c996bb1
 LIBCAP_URL := https://www.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-$(LIBCAP_VERSION).tar.xz
 
 # --- Alpine root filesystem -------------------------------------------------
-ALPINE_VERSION := 3.24.4
+ALPINE_VERSION := 3.25.0
 # Derived, deliberately: the mirror path is the *branch* (v3.24) while the
 # tarball is the *point release* (3.24.x), and hardcoding both is how a bump to
 # 3.25.0 ends up fetching from the v3.24 branch. $(basename) drops the last
@@ -59,12 +59,12 @@ DOAS_SHIM_APK := doas-sudo-shim-0.2.0-r0.apk
 # the shim, which is a shell script but ships in a per-arch .apk. Suffixed
 # variables rather than a conditional, so adding an arch is three lines and
 # forgetting one is the error below rather than an empty (silently failing) hash.
-ALPINE_SHA256_x86_64 := cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
-ALPINE_SHA256_aarch64 := 4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
-DOAS_SHA256_x86_64 := 1b0198d957fee06b484fc0e23783f03213cc97d8003c5f46b8d940d8ca9f57c8
-DOAS_SHA256_aarch64 := 7d35ce1a0a76de43f7621e2099e45bfd83e6d8cf667db657633ab1f374d05f72
-DOAS_SHIM_SHA256_x86_64 := 74361be22e06e395703ea5bef1f53a8f21a3350a06748ab6eb404c2c916bb35b
-DOAS_SHIM_SHA256_aarch64 := 731e5a2b9e564c66c10fa98f5db2dc8f8c55ae31017ec5068744d31116691822
+ALPINE_SHA256_x86_64 := 2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568
+ALPINE_SHA256_aarch64 := d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672
+DOAS_SHA256_x86_64 := 7020f80a930c5b84fe6cf453c431b351f6e1e350b26bbad12c64ea5e51dd9991
+DOAS_SHA256_aarch64 := 795c25d595ff2eb8b1deda42eea0a58660fe3e2c0f7bf8b56587060ae4e44805
+DOAS_SHIM_SHA256_x86_64 := cd8155217078d533daf1bc4b92235454a2300197e7a47160bbc94df55c1b8572
+DOAS_SHIM_SHA256_aarch64 := 5005ffa7c146e53e70388dfa69f8b029ec76c6ed10aba73a4ef7d15ad6066ea2
 
 ALPINE_SHA256 := $(ALPINE_SHA256_$(ARCH))
 DOAS_SHA256 := $(DOAS_SHA256_$(ARCH))

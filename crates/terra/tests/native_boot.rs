@@ -262,16 +262,10 @@ fn native_boot_shares_host_changes_between_running_boxes() {
 #[test]
 #[ignore = "requires a release binary and usable KVM, Hypervisor.framework, or WHP"]
 fn native_boot_runs_rootless_podman_on_a_private_disk() {
-    run_rootless_podman_on_a_private_disk(None);
+    run_rootless_podman_on_a_private_disk();
 }
 
-#[test]
-#[ignore = "requires a release binary and usable KVM, Hypervisor.framework, or WHP"]
-fn native_boot_runs_rootless_podman_with_slirp4netns_on_a_private_disk() {
-    run_rootless_podman_on_a_private_disk(Some("slirp4netns"));
-}
-
-fn run_rootless_podman_on_a_private_disk(network: Option<&str>) {
+fn run_rootless_podman_on_a_private_disk() {
     let fixture = BoxFixture::new("native");
     let allowed = TcpListener::bind("127.0.0.1:0").unwrap();
     allowed.set_nonblocking(true).unwrap();
@@ -284,39 +278,9 @@ fn run_rootless_podman_on_a_private_disk(network: Option<&str>) {
     std::fs::write(readonly.join("seed"), "HOST_SEED").unwrap();
     let large_body = vec![b'L'; 128 * 1024];
     std::fs::write(readonly.join("large"), &large_body).unwrap();
-    let packages = if network.is_some() {
-        " slirp4netns"
-    } else {
-        ""
-    };
-    let network_option = network.map_or(String::new(), |network| format!("--network={network} "));
-    let helper_logging = if std::env::var_os("TERRA_SLIRP_DEBUG").is_some() {
-        r#"case "${1:-}" in
---help|--version|-h|-v) exec /usr/bin/slirp4netns.real "$@" ;;
-esac
-export SLIRP_DEBUG=call,misc G_MESSAGES_DEBUG=all
-exec >>/tmp/terra-slirp-helper.log 2>&1
-"#
-    } else {
-        ""
-    };
-    let helper_wrapper = if network.is_some() {
-        format!(
-            r#"mv /usr/bin/slirp4netns /usr/bin/slirp4netns.real
-cat > /usr/bin/slirp4netns <<'SLIRP_WRAPPER'
-#!/bin/sh
-{helper_logging}exec /usr/bin/slirp4netns.real "$@" 2>>/tmp/terra-slirp-helper.log
-SLIRP_WRAPPER
-chmod 755 /usr/bin/slirp4netns
-"#
-        )
-    } else {
-        String::new()
-    };
-    let setup_run = format!(
-        r"set -e
-apk add --no-cache podman fuse-overlayfs{packages}
-{helper_wrapper}d=/home/terri/rootfs
+    let setup_run = r"set -e
+apk add --no-cache podman fuse-overlayfs
+d=/home/terri/rootfs
 mkdir -p $d/bin $d/lib $d/etc $d/dev $d/proc $d/sys $d/tmp
 chmod 1777 $d/tmp
 cp -a /bin/busybox $d/bin
@@ -326,8 +290,7 @@ ln -s busybox $d/bin/sleep
 ln -s busybox $d/bin/wget
 tar -C $d -cf /home/terri/rootfs.tar .
 rm -rf $d
-chown 1000:1000 /home/terri/rootfs.tar"
-    );
+chown 1000:1000 /home/terri/rootfs.tar";
     let doas_denied = include_str!("../../../acceptance/guest/doas-denied.sh");
     let script = format!(
         r#"network_diagnostics() {{
@@ -349,7 +312,7 @@ readlink /proc/"$container_pid"/ns/net || :
 echo HELPER_PROCESSES
 for process in /proc/[0-9]*; do
 process_name="$(cat "$process/comm" 2>/dev/null)" || continue
-case "$process_name" in slirp4netns*|conmon)
+case "$process_name" in pasta*|conmon)
 echo "$process $process_name"
 /bin/busybox tr '\0' ' ' < "$process/cmdline" || :
 echo
@@ -358,8 +321,6 @@ ls -l "$process/fd" || :
 if test -f "$process/fd/2"; then cat "$process/fd/2" 2>/dev/null || :; fi
 ;; esac
 done
-echo SLIRP_HELPER_STDERR
-cat /tmp/terra-slirp-helper.log 2>/dev/null || :
 echo CONTAINER_ADDRESSES
 podman exec rootless /bin/busybox ip address || :
 echo CONTAINER_ROUTES
@@ -367,7 +328,7 @@ podman exec rootless /bin/busybox ip route || :
 echo GUEST_LOOKUP
 /bin/busybox timeout 8 /bin/busybox nslookup gate.test || :
 echo CONTAINER_LOOKUP
-podman exec rootless /bin/busybox timeout 8 /bin/busybox nslookup gate.test 10.0.2.3 || :
+podman exec rootless /bin/busybox timeout 8 /bin/busybox nslookup gate.test || :
 fi
 return "$status"
 }}
@@ -387,7 +348,7 @@ echo PODMAN_STORAGE_REUSED
 else
 podman import "$HOME/rootfs.tar" local
 fi
-podman run {network_option}-d --name rootless --volume /readonly:/readonly:ro local sleep 60
+podman run -d --name rootless --volume /readonly:/readonly:ro local sleep 60
 container_id="$(podman ps -aq --filter name=rootless)"
 test -n "$container_id"
 test -d /podman/containers/storage

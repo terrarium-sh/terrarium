@@ -597,7 +597,7 @@ mod tests {
             setup: Setup {
                 network: Network {
                     ports: vec!["9000:80".to_string()],
-                    ..network(&["dl-cdn.alpinelinux.org:443"])
+                    ..network(&["cdn.alpinelinux.org:443"])
                 },
                 ..Setup::default()
             },
@@ -609,7 +609,7 @@ mod tests {
         };
         let setup = render_setup_grants(&recipe.setup);
         for line in [
-            "allow:    dl-cdn.alpinelinux.org:443",
+            "allow:    cdn.alpinelinux.org:443",
             "publish:  127.0.0.1 -> guest (9000:80)",
         ] {
             assert!(setup.contains(line), "{line} is not in:\n{setup}");

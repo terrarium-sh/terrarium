@@ -414,7 +414,7 @@ pub fn symlink_at(directory: &File, path: &Path, target: &str) -> std::io::Resul
         return Ok(());
     }
     let error = Error::last_os_error();
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: link was opened with DELETE and disposition has the layout FileDispositionInfo expects.
     unsafe {
         SetFileInformationByHandle(

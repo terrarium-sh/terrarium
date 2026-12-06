@@ -46,7 +46,7 @@ setup:
   network:
     enabled: true
     mode: allowlist
-    allow: [dl-cdn.alpinelinux.org:443]
+    allow: [cdn.alpinelinux.org:443]
     hosts: []
     ports: []
 workload:
@@ -244,7 +244,7 @@ YAML's type.
 vars:
   cpus: 2
   mode: dev
-  base_allow: [dl-cdn.alpinelinux.org:443]
+  base_allow: [cdn.alpinelinux.org:443]
   base_env: {LANG: C.UTF-8, TZ: UTC}
   shared_mounts: [".:/work:rw"]
 hw:
@@ -402,7 +402,7 @@ as root; `terra <box> exec --root -- CMD` runs only that command as root.
 
 Rootless podman runs as `terri`. The image already ships `terri`'s
 subordinate IDs and a `containers.conf` that suits the guest, so on a writable
-root `setup: {network: {allow: [dl-cdn.alpinelinux.org:443]}, run: [apk add podman]}`
+root `setup: {network: {allow: [cdn.alpinelinux.org:443]}, run: [apk add podman]}`
 is all it takes. Images then live on
 the root, so size `hw.rootfs_mib` for them.
 
@@ -421,7 +421,7 @@ volumes:
   - {name: containers, guest: /var/lib/terri-containers, size_mib: 8192}
 setup:
   network:
-    allow: [dl-cdn.alpinelinux.org:443]
+    allow: [cdn.alpinelinux.org:443]
   run:
     - apk add podman
     - |
@@ -447,7 +447,7 @@ them.
 ## WireGuard
 
 Use `wireguard-go` in the guest. Install `wireguard-go`, `wireguard-tools`
-and `iproute2` in `setup.run`, with `dl-cdn.alpinelinux.org:443` in
+and `iproute2` in `setup.run`, with `cdn.alpinelinux.org:443` in
 `setup.network.allow`, then create and configure the TUN interface as
 guest root (`terra <box> exec --root -- ...`). Start the interface with
 `wireguard-go wg0` and configure it with `wg` and `ip`.

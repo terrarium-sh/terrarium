@@ -24,7 +24,7 @@ applevisor = { version = "=1.0.0", default-features = false, features = ["macos-
 applevisor-sys = { version = "=1.0.0", default-features = false, features = ["macos-15-0"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Hypervisor", "Win32_System_Memory", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.101", features = ["Win32_System_Hypervisor", "Win32_System_Memory", "Win32_System_SystemInformation"] }
 
 [lints]
 workspace = true

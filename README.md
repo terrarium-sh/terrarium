@@ -70,7 +70,7 @@ hw:
   rootfs_mib: 4096
 setup:
   network:
-    allow: [dl-cdn.alpinelinux.org:443, "${{ npm }}"]
+    allow: [cdn.alpinelinux.org:443, "${{ npm }}"]
   run:
     - apk add --no-cache nodejs npm git
 workload:

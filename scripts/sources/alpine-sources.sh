@@ -2,7 +2,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-image='docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf'
+image='docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc'
 tree="$root/build/alpine-source-tree"
 database="$tree/installed"
 manifest="$tree/manifest.tsv"
@@ -55,7 +55,7 @@ while read -r package version origin commit license <&3; do
     mkdir -p "$tree/distfiles"
     podman run --rm --security-opt=label=disable --volume "$directory:/package:ro" --volume "$tree/distfiles:/distfiles:rw" \
         --env "CHOST=$architecture" --env "ALPINE_BRANCH=$alpine_branch" --entrypoint /bin/sh "$image" -ec '
-            apk add --no-cache abuild=3.17.0-r0
+            apk add --no-cache abuild=3.18.0-r0
             cp -a /package /tmp/package
             cd /tmp/package
             export SRCDEST=/distfiles

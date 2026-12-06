@@ -52,7 +52,7 @@ it wins.
 
 - The guest is Alpine Linux: BusyBox `sh`, musl, `apk add --no-cache` with
   Alpine package names (`build-base`, `python3`, `py3-pip`, `nodejs`, `npm`,
-  `git`, `openssh-client`), which need `dl-cdn.alpinelinux.org:443`. glibc-only
+  `git`, `openssh-client`), which need `cdn.alpinelinux.org:443`. glibc-only
   binaries need the `gcompat` package.
 - `setup.run` installs system packages and global tools. For project files,
   list the directory in `setup.mounts`; use `:ro` for inputs setup
@@ -106,7 +106,7 @@ hw:
   rootfs_mib: 4096
 setup:
   network:
-    allow: [dl-cdn.alpinelinux.org:443]
+    allow: [cdn.alpinelinux.org:443]
   run: [apk add --no-cache python3 py3-pip]
 workload:
   workdir: /work

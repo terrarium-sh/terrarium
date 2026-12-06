@@ -1,6 +1,6 @@
 hw: {cpus: 2, mem_mib: 256, rootfs_mib: 128}
 setup:
-  network: {allow: [dl-cdn.alpinelinux.org:443]}
+  network: {allow: [cdn.alpinelinux.org:443]}
   run: [apk add --no-cache wireguard-tools wireguard-go iproute2]
 workload:
   network:
