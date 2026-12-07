@@ -1,8 +1,8 @@
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* && \
     printf '%s\n' \
-      'deb http://snapshot.debian.org/archive/debian/20261206T150553Z/ trixie main' \
-      'deb http://snapshot.debian.org/archive/debian-security/20261206T145330Z/ trixie-security main' \
+      'deb http://snapshot.debian.org/archive/debian/20261207T143034Z/ trixie main' \
+      'deb http://snapshot.debian.org/archive/debian-security/20261207T121001Z/ trixie-security main' \
       > /etc/apt/sources.list && \
     apt-get -o Acquire::Check-Valid-Until=false update && \
     apt-get -o Acquire::Check-Valid-Until=false install -y --no-install-recommends \
