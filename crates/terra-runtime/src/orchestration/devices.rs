@@ -101,7 +101,7 @@ fn filesystems(
         .deserialize(runtime.store.engine())
         .map_err(|error| error.to_string())?;
     let resource_capacity = filesystem_resource_capacity(input.shares.len());
-    let max_nodes = u32::try_from(resource_capacity.saturating_sub(16) / 2).unwrap_or(u32::MAX);
+    let max_nodes = u32::try_from(filesystem_max_nodes(resource_capacity)).unwrap_or(u32::MAX);
     if max_nodes == 0 {
         return Err("file descriptor limit is too low for configured shares; raise the host open-file limit or reduce shares".into());
     }
@@ -138,6 +138,10 @@ fn filesystem_resource_capacity(shares: usize) -> usize {
 
 fn filesystem_resource_capacity_for(limit: usize, shares: usize) -> usize {
     limit.saturating_sub(128) / 4 * 3 / shares
+}
+
+fn filesystem_max_nodes(resource_capacity: usize) -> usize {
+    resource_capacity.saturating_sub(16) / 2
 }
 
 fn memory(
@@ -189,6 +193,13 @@ mod tests {
         assert_eq!(super::filesystem_resource_capacity_for(4096, 1), 2976);
         assert_eq!(super::filesystem_resource_capacity_for(4096, 32), 93);
         assert_eq!(super::filesystem_resource_capacity_for(128, 32), 0);
+    }
+
+    /// The fs component refuses a configuration above its node table.
+    #[test]
+    fn a_single_share_stays_within_the_filesystem_node_table() {
+        let capacity = super::filesystem_resource_capacity_for(terra_limits::MAX_VM_OPEN_FILES, 1);
+        assert!(super::filesystem_max_nodes(capacity) <= terra_limits::MAX_SHARE_NODES);
     }
 
     fn build_input(artifacts: crate::TrustedArtifacts) -> super::VmInput {

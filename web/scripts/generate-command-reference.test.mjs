@@ -31,10 +31,11 @@ test('renders nested commands with corrected usage and stable metadata', (t) => 
   const binary = fakeTerra(dir);
   const output = join(dir, 'commands.json');
   const fixture = {
-    '--help': 'Terra fake\n\nUsage: terra [OPTIONS] [BOX] [COMMAND]\n\nCommands:\n  storage  Manage images\n  ls       List boxes\n  help     Help\n',
+    '--help': 'Terra fake\n\nUsage: terra [OPTIONS] [BOX] [COMMAND]\n\nCommands:\n  storage  Manage images\n  ls       List boxes\n  prune    Remove gone boxes\n  help     Help\n',
     'storage --help': 'Manage images\n\nUsage: terra storage [COMMAND]\n\nCommands:\n  show  Show images\n  help  Help\n\nOptions:\n      --project <DIR>\n',
     'storage show --help': 'Show images\n\nUsage: terra storage show [OPTIONS]\n\nOptions:\n      --project <DIR>\n',
     'ls --help': 'List boxes\n\nUsage: terra ls [OPTIONS]\n\nOptions:\n      --project <DIR>\n',
+    'prune --help': 'Remove gone boxes\n\nUsage: terra prune [OPTIONS]\n',
     '--version': 'terra 9.9.9\n',
   };
   assert.equal(generate(binary, output, fixture).status, 0);
@@ -42,11 +43,13 @@ test('renders nested commands with corrected usage and stable metadata', (t) => 
   assert.equal(generate(binary, output, fixture).status, 0);
   assert.equal(readFileSync(output, 'utf8'), first);
   const records = JSON.parse(first);
-  assert.deepEqual(records.map(({ slug }) => slug), ['terra', 'terra-storage', 'terra-storage-show', 'terra-ls']);
+  assert.deepEqual(records.map(({ slug }) => slug), ['terra', 'terra-storage', 'terra-storage-show', 'terra-ls', 'terra-prune']);
   assert.match(records[2].title, /terra \[BOX\] storage show/);
   assert.match(records[2].help, /Usage: terra \[BOX\] storage show/);
   assert.match(records[2].help, /--project <DIR>/);
   assert.equal(records[3].title, 'terra ls');
+  assert.equal(records[4].title, 'terra prune');
+  assert.match(records[4].help, /Usage: terra prune/);
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'version.json'), 'utf8')), { version: 'terra 9.9.9', releaseTag: 'v9.9.9' });
   assert.equal(generate(binary, output, fixture, 'v9.9.9').status, 0);
   const mismatch = generate(binary, output, fixture, 'v1.0.0');

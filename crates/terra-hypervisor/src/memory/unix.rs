@@ -1,53 +1,121 @@
 use vm_memory::{
-    Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
-    MemoryRegionAddress,
+    Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, GuestRegionMmap,
+    MemoryRegionAddress, MmapRegion,
 };
 
 use super::{DiscardError, MemoryError, MemoryRange};
 
-pub(super) struct Backing(GuestMemoryMmap<()>);
+/// Host transparent huge page size on 4 KiB-page kernels. Guest RAM starts on one, so each guest
+/// 2 MiB frame is one host huge page: the hypervisor maps it whole, and reclaiming the frame frees
+/// it, not two halves.
+pub(super) const HUGE_PAGE_BYTES: usize = 2 << 20;
+const RAM_PROTECTION: i32 = libc::PROT_READ | libc::PROT_WRITE;
+const RAM_FLAGS: i32 = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+
+pub(super) struct Backing {
+    memory: GuestMemoryMmap<()>,
+    _mappings: Vec<Mapping>,
+}
+
+/// One guest RAM region's anonymous mapping, unmapped on drop.
+struct Mapping {
+    address: usize,
+    len: usize,
+}
+
+impl Mapping {
+    #[allow(unsafe_code)]
+    fn new_huge_page_aligned(len: usize) -> Option<Self> {
+        let len = len.checked_next_multiple_of(rustix::param::page_size())?;
+        let reserved = len.checked_add(HUGE_PAGE_BYTES)?;
+        // SAFETY: a new anonymous mapping aliases no Rust object.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                reserved,
+                RAM_PROTECTION,
+                RAM_FLAGS,
+                -1,
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return None;
+        }
+        let address = address as usize;
+        let start = address.next_multiple_of(HUGE_PAGE_BYTES);
+        // A failed trim leaves only untouched, unreserved address space mapped.
+        // SAFETY: both trims lie inside the reservation above and outside the kept range.
+        unsafe {
+            libc::munmap(address as *mut libc::c_void, start - address);
+            libc::munmap(
+                (start + len) as *mut libc::c_void,
+                address + reserved - start - len,
+            );
+        }
+        // Opts guest RAM back into transparent huge pages where terra limits them to advised
+        // memory; failure only costs TLB reach, so it is ignored.
+        // SAFETY: MADV_HUGEPAGE changes only how the kernel backs the kept range, never its contents.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+        }
+        Some(Self {
+            address: start,
+            len,
+        })
+    }
+}
+
+impl Drop for Mapping {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: this mapping belongs to the backing being dropped, whose regions go first.
+        unsafe {
+            libc::munmap(self.address as *mut libc::c_void, self.len);
+        }
+    }
+}
 
 impl Backing {
-    pub(super) fn new(sorted_ranges: &[(u64, usize)]) -> Option<Self> {
-        let ranges: Vec<_> = sorted_ranges
-            .iter()
-            .map(|&(base, size)| (GuestAddress(base), size))
-            .collect();
-        let backing = Self(GuestMemoryMmap::from_ranges(&ranges).ok()?);
-        #[cfg(target_os = "linux")]
-        backing.advise_huge_pages();
-        Some(backing)
-    }
-
-    /// Opts guest RAM back into transparent huge pages where terra limits them to advised
-    /// memory; failure only costs TLB reach, so it is ignored.
-    #[cfg(target_os = "linux")]
     #[allow(unsafe_code)]
-    fn advise_huge_pages(&self) {
-        for region in self.0.iter() {
-            let Ok(address) = region.get_host_address(MemoryRegionAddress(0)) else {
-                continue;
-            };
-            let Ok(len) = usize::try_from(region.len()) else {
-                continue;
-            };
-            // SAFETY: the range is exactly one region's live mapping, and MADV_HUGEPAGE changes
-            // only how the kernel backs it, never its contents.
-            unsafe {
-                libc::madvise(address.cast(), len, libc::MADV_HUGEPAGE);
-            }
-        }
+    pub(super) fn new(sorted_ranges: &[(u64, usize)]) -> Option<Self> {
+        let mappings = sorted_ranges
+            .iter()
+            .map(|&(_, size)| Mapping::new_huge_page_aligned(size))
+            .collect::<Option<Vec<_>>>()?;
+        let regions = sorted_ranges
+            .iter()
+            .zip(&mappings)
+            .map(|(&(base, size), mapping)| {
+                // SAFETY: `mapping` spans at least `size` bytes and lives as long as this backing.
+                let region = unsafe {
+                    MmapRegion::<()>::build_raw(
+                        mapping.address as *mut u8,
+                        size,
+                        RAM_PROTECTION,
+                        RAM_FLAGS,
+                    )
+                }
+                .ok()?;
+                GuestRegionMmap::new(region, GuestAddress(base))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            memory: GuestMemoryMmap::from_regions(regions).ok()?,
+            _mappings: mappings,
+        })
     }
 
     pub(super) fn ranges(&self) -> impl Iterator<Item = MemoryRange> + '_ {
-        self.0.iter().map(|region| MemoryRange {
+        self.memory.iter().map(|region| MemoryRange {
             addr: region.start_addr().0,
             len: region.len(),
         })
     }
 
     pub(super) fn contains(&self, addr: u64, len: u64) -> bool {
-        usize::try_from(len).is_ok_and(|len| self.0.check_range(GuestAddress(addr), len))
+        usize::try_from(len).is_ok_and(|len| self.memory.check_range(GuestAddress(addr), len))
     }
 
     pub(super) fn read_append(
@@ -56,20 +124,20 @@ impl Backing {
         len: usize,
         bytes: &mut Vec<u8>,
     ) -> Result<(), MemoryError> {
-        self.0
+        self.memory
             .write_all_volatile_to(GuestAddress(addr), bytes, len)
             .map_err(|_| MemoryError::Unmapped)
     }
 
     pub(super) fn write(&self, addr: u64, bytes: &[u8]) -> Result<(), MemoryError> {
-        self.0
+        self.memory
             .write_slice(bytes, GuestAddress(addr))
             .map_err(|_| MemoryError::Unmapped)
     }
 
     /// Host address of `addr`, or `None` when `addr..addr + len` leaves the region holding `addr`.
     pub(super) fn host_address_within_region(&self, addr: u64, len: u64) -> Option<*mut u8> {
-        let region = self.0.find_region(GuestAddress(addr))?;
+        let region = self.memory.find_region(GuestAddress(addr))?;
         let offset = addr.checked_sub(region.start_addr().0)?;
         if addr.checked_add(len)? > region.last_addr().0.checked_add(1)? {
             return None;

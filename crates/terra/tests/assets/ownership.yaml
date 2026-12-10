@@ -1,4 +1,4 @@
-# Prints the workload uid, the in-guest share and volume owners, and writes
+# Prints the workload uid and open-file limits, the in-guest share and volume owners, and writes
 # /work/wf + /data/vf so the runner can also check host-side ownership. Booted
 # once as the default (terri) and once with --root - the filesystem must look
 # identical either way; only EXEC changes.
@@ -11,6 +11,7 @@ volumes:
 workload:
   run: |
       echo EXEC=$(id -u)
+      echo NOFILE=$(ulimit -Sn):$(ulimit -Hn)
       echo WORK=$(stat -c %u:%g /work)
       echo w > /work/wf 2>/dev/null && echo WF_OK || echo WF_FAIL
       echo v > /data/vf 2>/dev/null && echo VOL=$(stat -c %u:%g /data/vf) || echo VOL=FAIL

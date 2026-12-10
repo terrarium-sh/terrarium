@@ -527,6 +527,25 @@ try {
     Invoke-Terra @("rebuild", "--foreground") -ExitCode 7
     Complete-Step
 
+    Start-Step "prune removes boxes whose project is gone, and only those"
+    foreach ($goneBox in @("leftover", "stray")) {
+        $goneProject = Join-Path $work $goneBox
+        New-Item -ItemType Directory -Path $goneProject | Out-Null
+        Set-Content -LiteralPath (Join-Path $goneProject "$goneBox.yaml") -Value "setup: {network: {enabled: false}}"
+        Invoke-Terra @("--project", $goneProject, (Join-Path $goneProject "$goneBox.yaml"), "setup")
+        Remove-Item -LiteralPath $goneProject -Recurse -Force
+    }
+    $before = (Get-TerraOutput @("ls", "--all", "--tsv")) -split "`n"
+    Assert-Contains ($before -join "`n") "gone`tleftover`t"
+    Assert-Contains ($before -join "`n") "gone`tstray`t"
+    Invoke-Terra @("--project", (Join-Path $work "leftover"), "prune", "--yes")
+    $expected = @($before | Where-Object { -not $_.Contains("`tleftover`t") })
+    Assert-Equal (Get-TerraOutput @("ls", "--all", "--tsv")) ($expected -join "`n").Trim()
+    Invoke-Terra @("prune", "--yes")
+    $expected = @($expected | Where-Object { -not $_.Contains("`tstray`t") })
+    Assert-Equal (Get-TerraOutput @("ls", "--all", "--tsv")) ($expected -join "`n").Trim()
+    Complete-Step
+
     Start-Step "rm discards the box, --purge forgets it"
     Invoke-Terra @("probe", "rm")
     Assert-Listed "probe" "not_created"

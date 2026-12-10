@@ -10,11 +10,15 @@ use std::time::{Duration, Instant};
 const MIB_KIB: u64 = 1024;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
 const MEMORY_SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// The agent trims guest memory once a minute; a full reporting sweep can take another half
+/// minute.
+const TRIM_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct RunningBox {
     terra: PathBuf,
     home: PathBuf,
     project: PathBuf,
+    _temp: tempfile::TempDir,
 }
 
 impl RunningBox {
@@ -160,6 +164,7 @@ fn wait_for_memory(
     running: &RunningBox,
     pid: u32,
     description: &str,
+    timeout: Duration,
     mut predicate: impl FnMut(u64) -> bool,
 ) -> u64 {
     let started = Instant::now();
@@ -175,9 +180,9 @@ fn wait_for_memory(
             Err(error) => samples.push(format!("error: {error}")),
         }
         assert!(
-            started.elapsed() < MEMORY_SETTLE_TIMEOUT,
+            started.elapsed() < timeout,
             "{description} after {} seconds; host memory samples (KiB): {samples:?}\nbox logs:\n{}",
-            MEMORY_SETTLE_TIMEOUT.as_secs(),
+            timeout.as_secs(),
             running.logs()
         );
         thread::sleep(SAMPLE_INTERVAL);
@@ -191,6 +196,7 @@ fn wait_for_idle_memory(running: &RunningBox, pid: u32) -> u64 {
         running,
         pid,
         "idle demand-backed host memory did not settle below 512 MiB",
+        MEMORY_SETTLE_TIMEOUT,
         |kib| {
             if kib.abs_diff(previous) > 16 * MIB_KIB {
                 previous = kib;
@@ -201,9 +207,8 @@ fn wait_for_idle_memory(running: &RunningBox, pid: u32) -> u64 {
     )
 }
 
-#[test]
-#[ignore = "boots a real 2 GiB microVM and requires a native hypervisor: cargo test -p terra --test memory -- --ignored"]
-fn guest_memory_grows_and_shrinks_with_its_working_set() {
+/// Sets up and starts a 2 GiB box named `mem` in a fresh home and project.
+fn start_memory_box() -> RunningBox {
     let terra = std::env::var_os("TERRA_BIN")
         .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_terra")), PathBuf::from);
     assert!(
@@ -244,9 +249,17 @@ fn guest_memory_grows_and_shrinks_with_its_working_set() {
         terra,
         home,
         project: project.clone(),
+        _temp: temp,
     };
     running.run(&["mem", "-d", "--project", project_path]);
     running.exec(&["true"]);
+    running
+}
+
+#[test]
+#[ignore = "boots a real 2 GiB microVM and requires a native hypervisor: cargo test -p terra --test memory -- --ignored"]
+fn guest_memory_grows_and_shrinks_with_its_working_set() {
+    let running = start_memory_box();
     let command_line = running.exec(&["cat", "/proc/cmdline"]);
     for flag in ["init_on_alloc=1", "init_on_free=0"] {
         assert!(
@@ -256,12 +269,28 @@ fn guest_memory_grows_and_shrinks_with_its_working_set() {
             "missing {flag} in guest command line: {command_line}"
         );
     }
+    let reporting_order = running.exec(&[
+        "cat",
+        "/sys/module/page_reporting/parameters/page_reporting_order",
+    ]);
+    assert_eq!(
+        reporting_order.trim(),
+        "9",
+        "guest reports free memory in 2 MiB blocks, the host huge page"
+    );
+    let compaction_proactiveness = running.exec(&["cat", "/proc/sys/vm/compaction_proactiveness"]);
+    assert_eq!(
+        compaction_proactiveness.trim(),
+        "0",
+        "guest kernel compacts, but only when the agent asks"
+    );
 
     let pid = vm_pid(&running);
     let initial = wait_for_memory(
         &running,
         pid,
         "initial demand-backed host memory did not settle below 512 MiB",
+        MEMORY_SETTLE_TIMEOUT,
         |kib| kib < 512 * MIB_KIB,
     );
 
@@ -278,6 +307,7 @@ fn guest_memory_grows_and_shrinks_with_its_working_set() {
             &running,
             pid,
             &format!("host memory did not grow by 128 MiB from {before} KiB in cycle {cycle}"),
+            MEMORY_SETTLE_TIMEOUT,
             |kib| kib >= before + 128 * MIB_KIB,
         );
         running.exec(&["rm", "-f", "/dev/shm/terra-memory-test"]);
@@ -285,6 +315,7 @@ fn guest_memory_grows_and_shrinks_with_its_working_set() {
             &running,
             pid,
             &format!("host memory did not release 128 MiB in cycle {cycle}"),
+            MEMORY_SETTLE_TIMEOUT,
             |kib| kib + 128 * MIB_KIB <= grown,
         );
         println!(
@@ -295,4 +326,82 @@ fn guest_memory_grows_and_shrinks_with_its_working_set() {
             "cycle {cycle} did not grow then shrink: before={before} KiB, grown={grown} KiB, shrunk={shrunk} KiB, initial={initial} KiB"
         );
     }
+}
+
+/// The cache of a file read once and then left alone is not working set: the agent's periodic
+/// trim drops it from the guest, so its memory returns to the host while the file stays.
+#[test]
+#[ignore = "boots a real 2 GiB microVM and requires a native hypervisor: cargo test -p terra --test memory -- --ignored"]
+fn cold_file_cache_returns_to_the_host() {
+    let running = start_memory_box();
+    let pid = vm_pid(&running);
+    let cached_file = "/tmp/terra-memory-cache-test";
+    let before = wait_for_idle_memory(&running, pid);
+    running.exec(&[
+        "sh",
+        "-c",
+        &format!(
+            "dd if=/dev/zero of={cached_file} bs=1M count=256 && sync && cat {cached_file} >/dev/null"
+        ),
+    ]);
+    let grown = wait_for_memory(
+        &running,
+        pid,
+        &format!("host memory did not grow by 128 MiB from {before} KiB while caching a file"),
+        MEMORY_SETTLE_TIMEOUT,
+        |kib| kib >= before + 128 * MIB_KIB,
+    );
+    let trimmed = wait_for_memory(
+        &running,
+        pid,
+        "host memory did not release 128 MiB of cold file cache",
+        TRIM_TIMEOUT,
+        |kib| kib + 128 * MIB_KIB <= grown,
+    );
+    println!("cached file: before={before} KiB, grown={grown} KiB, trimmed={trimmed} KiB");
+    assert_eq!(
+        running.exec(&["stat", "-c", "%s", cached_file]).trim(),
+        (256 * 1024 * 1024).to_string()
+    );
+}
+
+/// Free memory scattered in single pages between live ones never forms a block free page
+/// reporting returns, so once such memory grows the agent's trim compacts: deleting one of two
+/// page-interleaved tmpfs files must start a compaction within a trim. Whether the compaction
+/// then frees whole blocks depends on where the kernel placed the pages - it returned about
+/// 180 MiB in two of three runs and almost nothing in the rest, where a second compaction moved
+/// nothing either - so the test pins the trigger, not the kernel's result.
+#[test]
+#[ignore = "boots a real 2 GiB microVM and requires a native hypervisor: cargo test -p terra --test memory -- --ignored"]
+fn fragmented_free_memory_starts_a_compaction() {
+    let running = start_memory_box();
+    running.exec(&[
+        "awk",
+        r#"BEGIN { page = sprintf("%4096s", ""); for (i = 0; i < 60000; i++) {
+            printf "%s", page > "/dev/shm/freed"; fflush("/dev/shm/freed");
+            printf "%s", page > "/dev/shm/kept"; fflush("/dev/shm/kept") } }"#,
+    ]);
+    let scanned_before = read_compaction_scanned_pages(&running);
+    running.exec(&["rm", "/dev/shm/freed"]);
+    let started = Instant::now();
+    while read_compaction_scanned_pages(&running) == scanned_before {
+        assert!(
+            started.elapsed() < TRIM_TIMEOUT,
+            "the agent did not compact within {} seconds of fragmenting free memory",
+            TRIM_TIMEOUT.as_secs()
+        );
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn read_compaction_scanned_pages(running: &RunningBox) -> u64 {
+    running
+        .exec(&[
+            "awk",
+            "/^compact_migrate_scanned /{print $2}",
+            "/proc/vmstat",
+        ])
+        .trim()
+        .parse()
+        .unwrap()
 }

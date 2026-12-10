@@ -14,7 +14,9 @@ terra dev stop
 `terra.yaml`, `setup` and `show` also take a recipe path such as `./ci.yaml`,
 which names the box after the file. See
 [the manifest reference](manifest.md) and [the recipe reference](recipe.md).
-Every command accepts `--project DIR` to work on another project.
+Every command that addresses a box, and `ls` without `--all`, accepts
+`--project DIR` to work on another project. A bare `prune` covers every
+project; `--project DIR` limits it to `DIR`.
 
 ## Primary uses
 
@@ -26,14 +28,19 @@ fits in a box.
 Give a long-lived agent a box of its own. By default, the root filesystem and
 volumes survive restarts, so its tools and state stay put.
 
-1. Make the agent the recipe's [workload](recipe.md#processes).
-2. Share only the directories it should touch, or none, and hand files over
+1. Install the agent and its tools in [`setup.run`](recipe.md#processes), and
+   allow their package registries in `setup.network`.
+2. Make the agent the recipe's [workload](recipe.md#processes), in `workload.run`.
+3. Share only the directories it should touch, or none, and hand files over
    with `terra <box> sync`.
-3. [Allow](recipe.md#network) only the destinations it needs.
-4. Point the agent at `/terra/README.md`. Every workload boot rewrites it with what
+4. [Allow](recipe.md#network) in `workload.network` only the destinations the
+   agent needs while it runs. Setup's registries are not reachable then.
+5. Point the agent at `/terra/README.md`. Every workload boot rewrites it with what
    the agent may do there: its user, whether the root filesystem keeps
    writes, the shared directories, the workload, the runtime configuration with
    environment values hidden, and the egress policy.
+
+`terra ./agent.yaml setup` builds the box once; `terra agent` boots it.
 
 `terra <box> logs` shows network denials as `egress: blocked` lines. To keep
 the agent running across host restarts, use the
@@ -42,10 +49,14 @@ the agent running across host restarts, use the
 ### A dev VM for your harness
 
 Run Claude Code, Codex or your own tooling against a project without handing it
-your host. [Mount](recipe.md#mounts) the project, add `:ro` to anything the harness only
-reads, and allow the registries and APIs it calls. Detach with
-`Ctrl-\`, rejoin with `terra dev`, and run one-off commands with
-`terra dev exec`. The [quickstart](../README.md#quickstart) builds this setup.
+your host. Install the harness in `setup.run`, with its package registries in
+`setup.network`. [Mount](recipe.md#mounts) the project in `workload.mounts`, add
+`:ro` to anything the harness only reads, and allow in `workload.network` only
+the APIs it calls. For ready-made recipes, see
+[terrarium_examples](https://github.com/terrarium-sh/terrarium_examples).
+`terra ./dev.yaml setup` builds the box; `terra dev` starts the harness. Detach
+with `Ctrl-\`, rejoin with `terra dev`, and run one-off commands with
+`terra dev exec`.
 
 ### Air-gapped machines
 
@@ -213,7 +224,8 @@ off external networking for that phase while Terra commands keep working. See [t
 ## List boxes
 
 `terra ls` (or `terra ps`) lists the project's boxes; `--all` lists every
-project's.
+project's. A box whose state terra cannot read is reported on stderr and left
+out, and `ls` then exits nonzero, so a script can tell a partial listing apart.
 
 ```sh
 terra ls --state running --quiet
@@ -257,7 +269,15 @@ Guest package updates never change the kernel.
 - `terra <box> stop` shuts the box down in order, running `workload.pre_stop`.
 - `terra <box> rm` removes the box's storage, logs and sockets but keeps its
   applied recipe; `--purge` removes that too. `--force` removes a running box
-  after trying a graceful stop.
+  after trying a graceful stop. To remove a box of another project, name that
+  project: `terra --project ~/old/app dev rm --purge`.
+- `terra prune` removes every `gone` box on this machine, with its recipe,
+  after asking on the terminal; `--yes` removes them without asking, and is
+  required without a terminal. `--project DIR` limits it to the boxes of `DIR`.
+  A box whose project sits below the mount point of a drive that is not
+  mounted counts as gone too; `terra prune --help` has the exact rule. A box whose state terra cannot read
+  is reported on stderr and skipped; the other gone boxes still go, and
+  `prune` then exits nonzero.
 - `terra <box> storage show` lists the box state, root filesystem and volumes.
   `export` writes a set-up box to a file: its applied recipe, including inline `env:`
   values, and its images (a `lifetime: boot` volume is left out, since the next
@@ -270,7 +290,7 @@ Guest package updates never change the kernel.
   about setup, which already ran where the box was exported; the box's first
   rebuild on this host asks for approval of its setup network, commands and
   local setup mount targets.
-  `prune` deletes images the recipe no longer names.
+  `terra <box> storage prune` deletes images the recipe no longer names.
 
 Box state lives under `~/.terra/box/t-<project-slug>/<box>/`; the slug is a
 stable hash of the project path.

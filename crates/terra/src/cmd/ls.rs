@@ -1,26 +1,31 @@
 //! `terra ls` - list this directory's boxes, or every box on this machine.
 
 use crate::recipe::resolve;
-use crate::state::BoxRef;
+use crate::state::{BoxRef, BoxState};
 use crate::{recipe, render, state};
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub fn run(args: &crate::cli::LsArgs, project_dir: &Path) -> Result<ExitCode> {
-    let boxes = if args.all {
-        list_boxes_on_this_machine()?
-    } else {
-        list_boxes_of_project(project_dir)?
+/// `project_dir` limits the listing to that project's boxes; `None` covers the
+/// whole machine.
+pub fn run(args: &crate::cli::LsArgs, project_dir: Option<&Path>) -> Result<ExitCode> {
+    let listed = match project_dir {
+        Some(project_dir) => list_boxes_of_project(project_dir)?,
+        None => list_boxes_on_this_machine()?,
     };
-    let mut selected_boxes = Vec::new();
-    for bx in boxes {
-        let box_state = bx.get_state()?;
-        if args.states.is_empty() || args.states.contains(&box_state) {
-            selected_boxes.push((bx, box_state));
-        }
-    }
+    let readable = read_box_states(listed);
+    let exit_code = if readable.has_skipped_a_box {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    };
+    let selected_boxes: Vec<_> = readable
+        .boxes
+        .into_iter()
+        .filter(|(_, box_state)| args.states.is_empty() || args.states.contains(box_state))
+        .collect();
     if args.quiet {
         let mut out = std::io::stdout().lock();
         for (bx, _) in selected_boxes {
@@ -30,20 +35,20 @@ pub fn run(args: &crate::cli::LsArgs, project_dir: &Path) -> Result<ExitCode> {
                 render::escape_printable(bx.get_name())
             ))?;
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(exit_code);
     }
     if args.tsv {
         let mut out = std::io::stdout().lock();
         for (bx, box_state) in selected_boxes {
             render::finish_stdout_write(writeln!(out, "{}", format_tsv_line(&bx, box_state)))?;
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(exit_code);
     }
     if args.json {
         let entries: Vec<BoxEntry<'_>> = selected_boxes
             .iter()
             .map(|(bx, box_state)| {
-                let (pid, process_identity) = if *box_state == state::BoxState::Running {
+                let (pid, process_identity) = if *box_state == BoxState::Running {
                     bx.read_vm_process()
                         .map_or((None, None), |vm| (Some(vm.pid), vm.process_identity))
                 } else {
@@ -62,42 +67,88 @@ pub fn run(args: &crate::cli::LsArgs, project_dir: &Path) -> Result<ExitCode> {
         let json = serde_json::to_string_pretty(&entries).context("serializing boxes to json")?;
         let mut out = std::io::stdout().lock();
         render::finish_stdout_write(writeln!(out, "{json}"))?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(exit_code);
     }
 
     if selected_boxes.is_empty() {
         if !args.states.is_empty() {
             eprintln!("terra: no boxes match the requested states");
-        } else if args.all {
-            eprintln!("terra: no boxes on this machine");
-        } else {
+        } else if let Some(project_dir) = project_dir {
             eprintln!(
                 "terra: no boxes in {} - `terra <box> setup` makes one",
-                project_dir.display()
+                render::escape_printable_path(project_dir)
             );
+        } else {
+            eprintln!("terra: no boxes on this machine");
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(exit_code);
     }
     let mut out = std::io::stdout().lock();
     for (bx, box_state) in selected_boxes {
-        if args.all {
-            render::finish_stdout_write(writeln!(
-                out,
-                "{box_state:<12} {} ({})",
-                bx.get_project_dir().display(),
-                bx.get_name()
-            ))?;
+        let entry = if project_dir.is_some() {
+            format_entry(&bx, box_state, &render::escape_printable(bx.get_name()))
         } else {
-            render::finish_stdout_write(writeln!(out, "{box_state:<12} {}", bx.get_name()))?;
-        }
-        if !matches!(box_state, state::BoxState::NotCreated) {
-            render::finish_stdout_write(writeln!(out, "  files: {}", bx.get_dir().display()))?;
-        }
+            format_machine_wide_entry(&bx, box_state)
+        };
+        render::finish_stdout_write(writeln!(out, "{entry}"))?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(exit_code)
 }
 
-fn format_tsv_line(bx: &BoxRef, box_state: state::BoxState) -> String {
+/// The listed boxes whose state could be read.
+pub(crate) struct ReadableBoxes {
+    pub(crate) boxes: Vec<(BoxRef, BoxState)>,
+    /// Whether an unreadable box was reported on stderr and left out.
+    pub(crate) has_skipped_a_box: bool,
+}
+
+pub(crate) fn read_box_states(listed: Vec<Result<BoxRef>>) -> ReadableBoxes {
+    let mut readable = ReadableBoxes {
+        boxes: Vec::new(),
+        has_skipped_a_box: false,
+    };
+    for listed_box in listed {
+        match listed_box.and_then(read_box_state) {
+            Ok(entry) => readable.boxes.push(entry),
+            Err(error) => {
+                eprintln!(
+                    "terra: skipping unreadable box state: {}",
+                    render::render_error(&error)
+                );
+                readable.has_skipped_a_box = true;
+            }
+        }
+    }
+    readable
+}
+
+fn read_box_state(bx: BoxRef) -> Result<(BoxRef, BoxState)> {
+    let box_state = bx.get_state().with_context(|| bx.to_string())?;
+    Ok((bx, box_state))
+}
+
+/// The machine-wide listing entry for one box.
+pub(crate) fn format_machine_wide_entry(bx: &BoxRef, box_state: BoxState) -> String {
+    let label = format!(
+        "{} ({})",
+        render::escape_printable_path(bx.get_project_dir()),
+        render::escape_printable(bx.get_name())
+    );
+    format_entry(bx, box_state, &label)
+}
+
+fn format_entry(bx: &BoxRef, box_state: BoxState, label: &str) -> String {
+    if box_state == BoxState::NotCreated {
+        format!("{box_state:<12} {label}")
+    } else {
+        format!(
+            "{box_state:<12} {label}\n  files: {}",
+            render::escape_printable_path(bx.get_dir())
+        )
+    }
+}
+
+fn format_tsv_line(bx: &BoxRef, box_state: BoxState) -> String {
     format!(
         "{}\t{}\t{}\t{}",
         box_state,
@@ -110,7 +161,7 @@ fn format_tsv_line(bx: &BoxRef, box_state: state::BoxState) -> String {
 #[derive(serde::Serialize)]
 struct BoxEntry<'a> {
     name: &'a str,
-    state: state::BoxState,
+    state: BoxState,
     project_dir: &'a Path,
     dir: &'a Path,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,23 +173,25 @@ struct BoxEntry<'a> {
     process_identity: Option<u64>,
 }
 
-fn list_boxes_of_project(project_dir: &Path) -> Result<Vec<BoxRef>> {
+pub(crate) fn list_boxes_of_project(project_dir: &Path) -> Result<Vec<Result<BoxRef>>> {
     // Listing is what you reach for to find out what is wrong, so a broken
     // manifest must not be the thing that stops it.
-    resolve::list_known_names(
+    Ok(resolve::list_known_names(
         project_dir,
         recipe::load_manifest_or_warn(project_dir).as_ref(),
     )?
     .iter()
     .map(|n| BoxRef::resolve(project_dir, n))
-    .collect()
+    .collect())
 }
 
 /// Every box under [`state::get_box_home_path`], sorted by the directory it belongs
-/// to. A slug that never recorded an origin label is not ours to list.
-fn list_boxes_on_this_machine() -> Result<Vec<BoxRef>> {
+/// to, then an error for each project whose box state cannot be read. A slug
+/// that never recorded an origin label is not ours to list.
+pub(crate) fn list_boxes_on_this_machine() -> Result<Vec<Result<BoxRef>>> {
     let home = state::get_box_home_path()?;
     let mut boxes: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+    let mut unreadable_projects = Vec::new();
     let projects = match std::fs::read_dir(&home) {
         Ok(projects) => projects,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -150,16 +203,22 @@ fn list_boxes_on_this_machine() -> Result<Vec<BoxRef>> {
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
     {
         let project = project.path();
-        let Some(origin) = state::read_origin(&project) else {
-            continue;
+        let origin = match state::read_origin(&project) {
+            Ok(Some(origin)) => origin,
+            Ok(None) => continue,
+            Err(error) => {
+                let label = project.join(state::ORIGIN_FILE);
+                unreadable_projects.push(
+                    anyhow::Error::new(error).context(format!("reading {}", label.display())),
+                );
+                continue;
+            }
         };
         let project_boxes = match state::list_boxes_in(&project) {
             Ok(boxes) => boxes,
             Err(error) => {
-                eprintln!(
-                    "terra: skipping unreadable box state {}: {error:#}",
-                    project.display()
-                );
+                unreadable_projects
+                    .push(error.context(format!("every box of {}", origin.display())));
                 continue;
             }
         };
@@ -170,7 +229,8 @@ fn list_boxes_on_this_machine() -> Result<Vec<BoxRef>> {
     boxes.sort();
     Ok(boxes
         .into_iter()
-        .map(|(origin, _, dir)| BoxRef::from_state_dir(dir, &origin))
+        .map(|(origin, _, dir)| Ok(BoxRef::from_state_dir(dir, &origin)))
+        .chain(unreadable_projects.into_iter().map(Err))
         .collect())
 }
 
@@ -200,9 +260,25 @@ mod tests {
         let listed = list_boxes_on_this_machine();
         std::fs::set_permissions(unreadable_project, std::fs::Permissions::from_mode(0o700))
             .unwrap();
-        let listed = listed.unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].get_dir(), visible.get_dir());
+        let readable = read_box_states(listed.unwrap());
+        assert!(readable.has_skipped_a_box);
+        assert_eq!(readable.boxes.len(), 1);
+        assert_eq!(readable.boxes[0].0.get_dir(), visible.get_dir());
+    }
+
+    /// A project whose origin label cannot be read is reported, not taken for a slug that is not
+    /// terra's, so `ls --all` and a bare `prune` say they could not see its boxes.
+    #[test]
+    fn an_unreadable_origin_label_is_reported() {
+        let _home = crate::sys::TestHome::new();
+        let project = tempfile::tempdir().unwrap();
+        let bx = BoxRef::resolve(project.path(), "dev").unwrap();
+        std::fs::create_dir_all(bx.get_dir()).unwrap();
+        let label = bx.get_dir().parent().unwrap().join(state::ORIGIN_FILE);
+        std::fs::create_dir(&label).unwrap();
+        let readable = read_box_states(list_boxes_on_this_machine().unwrap());
+        assert!(readable.has_skipped_a_box);
+        assert!(readable.boxes.is_empty());
     }
 
     /// `--tsv` is the one format scripts may rely on, so the line itself is

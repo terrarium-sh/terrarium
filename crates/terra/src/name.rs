@@ -11,6 +11,7 @@ pub(crate) const RESERVED_NAMES: &[&str] = &[
     "help",
     "logs",
     "ls",
+    "prune",
     "ps",
     "rm",
     "sessions",

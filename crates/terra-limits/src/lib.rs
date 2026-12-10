@@ -46,7 +46,10 @@ pub const MAX_BOOT_KERNEL_SEGMENTS: usize = 128;
 pub const MAX_BOOT_WRITES: usize = 16;
 pub const MAX_BOOT_WRITE_BYTES: usize = 2 * 1024 * 1024;
 
-pub const MAX_VM_OPEN_FILES: usize = 4096;
+/// Set at macOS's `OPEN_MAX`, so the soft limit is settable there without raising
+/// `kern.maxfilesperproc`.
+pub const MAX_VM_OPEN_FILES: usize = 10240;
+pub const MAX_SHARE_NODES: usize = 8192;
 pub const MAX_SINGLE_GUEST_COPY_BYTES: u64 = 16 * 1024;
 pub const MAX_COMPONENT_HOSTCALL_BYTES: usize = 64 * 1024;
 pub const MAX_BATCH_GUEST_COPY_BYTES: u64 = MAX_COMPONENT_HOSTCALL_BYTES as u64;

@@ -139,7 +139,7 @@ html:has(.home-page) { scroll-padding-block: var(--home-header-height) var(--hom
 .screen-dots i { width: 9px; height: 9px; border-radius: 50%; background: #e39b7b; }
 .screen-dots i:nth-child(2) { background: #e7c46b; }
 .screen-dots i:nth-child(3) { background: #8fbf7f; }
-.benefit-screen pre { flex: 1; min-height: 17rem; margin: 0; padding: 1.3rem 1.5rem 1.5rem; background: transparent; border: 0; border-radius: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.benefit-screen pre { flex: 1; min-height: 25rem; margin: 0; padding: 1.3rem 1.5rem 1.5rem; background: transparent; border: 0; border-radius: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .screen-line { display: block; min-height: 1lh; }
 .screen-line[data-kind="command"] { color: #fffdf7; }
 .screen-line[data-kind="key"], .screen-prompt { color: #9fd0a4; font-weight: 600; }
@@ -353,7 +353,7 @@ html:has(.home-page) { scroll-padding-block: var(--home-header-height) var(--hom
   .benefit-showcase { padding: 0.6rem; gap: 1rem; border-radius: 14px; }
   .benefit-list button { align-items: flex-start; gap: 0.45rem; font-size: 0.75rem; }
   .benefit-icon { width: 1.5rem; height: 1.5rem; padding: 0.25rem; }
-  .benefit-screen pre { min-height: 17rem; padding: 1rem; }
+  .benefit-screen pre { min-height: 22rem; padding: 1rem; }
   .benefit-screen pre code { font-size: 0.72rem; }
   .benefit-text { min-height: 9.9em; margin: 0.9rem 0.3rem 0.3rem; font-size: 0.85rem; }
   .showcase-caption { justify-content: space-between; font-size: 0.65rem; }

@@ -484,6 +484,12 @@ fn a_manifest_reference_must_be_a_recipe_path() {
             .is_none(),
         "a missing manifest is no manifest"
     );
+    assert!(
+        load_manifest(&dir.path().join(MANIFEST_FILE))
+            .unwrap()
+            .is_none(),
+        "a project path that is a file has no manifest"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

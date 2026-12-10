@@ -81,24 +81,45 @@ pub async fn run() -> Result<ExitCode> {
     let is_at_a_terminal = sys::is_at_a_terminal();
 
     let args = cli::parse_or_exit();
-    let cwd = std::env::current_dir().context("could not read current directory")?;
-    let project_dir = sys::resolve_absolute_path(args.project.as_deref().unwrap_or(&cwd), &cwd)?;
+    let read_cwd = || std::env::current_dir().context("could not read current directory");
+    let project = args
+        .project
+        .as_deref()
+        .map(std::path::absolute)
+        .transpose()
+        .context("resolving --project")?;
+    let resolve_project_dir = || project.clone().map_or_else(read_cwd, Ok);
     // The box is the command line's first word for every verb that takes one,
     // so it is read here rather than eight times over.
     let name = args.name.as_deref();
     match &args.cmd {
-        None => cmd::start::run(name, &args.boot, &project_dir, is_at_a_terminal).await,
-        Some(Cmd::Setup(a)) => cmd::setup::run(a, name, &project_dir, &cwd, is_at_a_terminal).await,
-        Some(Cmd::Exec(a)) => cmd::exec::run(a, name, &project_dir, is_at_a_terminal).await,
-        Some(Cmd::Sync(a)) => cmd::sync::run(a, name, &project_dir).await,
-        Some(Cmd::Stop(a)) => cmd::stop::run(a, name, &project_dir),
-        Some(Cmd::Storage(a)) => cmd::storage::run(a, name, &project_dir, is_at_a_terminal),
-        Some(Cmd::Rm(a)) => cmd::rm::run(a, name, &project_dir),
-        Some(Cmd::Show(a)) => cmd::show::run(a, name, &project_dir, &cwd),
-        Some(Cmd::Ls(a)) => cmd::ls::run(a, &project_dir),
-        Some(Cmd::Logs(a)) => cmd::logs::run(a, name, &project_dir),
-        Some(Cmd::Sessions(a)) => cmd::sessions::run(a, name, &project_dir).await,
-        Some(Cmd::Detach(a)) => cmd::detach::run(a, name, &project_dir).await,
+        None => cmd::start::run(name, &args.boot, &resolve_project_dir()?, is_at_a_terminal).await,
+        Some(Cmd::Setup(a)) => {
+            let project_dir = resolve_project_dir()?;
+            cmd::setup::run(a, name, &project_dir, &read_cwd()?, is_at_a_terminal).await
+        }
+        Some(Cmd::Exec(a)) => {
+            cmd::exec::run(a, name, &resolve_project_dir()?, is_at_a_terminal).await
+        }
+        Some(Cmd::Sync(a)) => cmd::sync::run(a, name, &resolve_project_dir()?).await,
+        Some(Cmd::Stop(a)) => cmd::stop::run(a, name, &resolve_project_dir()?),
+        Some(Cmd::Storage(a)) => {
+            cmd::storage::run(a, name, &resolve_project_dir()?, is_at_a_terminal)
+        }
+        Some(Cmd::Rm(a)) => cmd::rm::run(a, name, &resolve_project_dir()?),
+        Some(Cmd::Show(a)) => cmd::show::run(a, name, &resolve_project_dir()?, &read_cwd()?),
+        Some(Cmd::Ls(a)) => {
+            let project_dir = if a.all {
+                None
+            } else {
+                Some(resolve_project_dir()?)
+            };
+            cmd::ls::run(a, project_dir.as_deref())
+        }
+        Some(Cmd::Prune(a)) => cmd::prune::run(a, project.as_deref(), is_at_a_terminal),
+        Some(Cmd::Logs(a)) => cmd::logs::run(a, name, &resolve_project_dir()?),
+        Some(Cmd::Sessions(a)) => cmd::sessions::run(a, name, &resolve_project_dir()?).await,
+        Some(Cmd::Detach(a)) => cmd::detach::run(a, name, &resolve_project_dir()?).await,
         Some(Cmd::Completions(a)) => cmd::completions::run(a),
     }
 }

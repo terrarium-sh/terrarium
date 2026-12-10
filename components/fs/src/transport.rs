@@ -18,6 +18,7 @@ use terra_device_transport::{
     SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome, complete_split_ring_entry,
     read_split_ring_available, split_ring_chain,
 };
+use terra_limits::MAX_SHARE_NODES;
 
 use crate::host;
 use crate::terra::fs::host::FilesystemStat;
@@ -34,7 +35,6 @@ const QUEUE_SIZE: u16 = 256;
 const DEVICE_ID: u32 = 26;
 const MAX_CHAIN: usize = 32;
 const MAX_REQUEST: usize = 128 * 1024;
-const MAX_NODES: usize = 8192;
 const MAX_HANDLES: usize = 2048;
 const MAX_DIRECTORIES: usize = 2048;
 const CLOSE_FLUSH_TIMEOUT: u64 = 1_000_000_000;
@@ -675,7 +675,7 @@ fn forget_request(state: &mut State, request: &wire::Request<'_>) -> Result<(), 
         wire::FORGET => forget(state, request.node, u64_at(request.body, 0).unwrap_or(0)),
         wire::FORGET_MULTI => {
             let count = usize::try_from(u32_at(request.body, 0)?).map_err(|_| wire::EINVAL)?;
-            if count > MAX_NODES || request.body.len() != 8 + count.saturating_mul(16) {
+            if count > MAX_SHARE_NODES || request.body.len() != 8 + count.saturating_mul(16) {
                 return Err(wire::EINVAL);
             }
             for offset in (8..request.body.len()).step_by(16) {
@@ -767,7 +767,7 @@ fn cancel_event_request(state: &mut State) -> Result<(), DeviceError> {
 
 fn remember_lookup(state: &mut State, request: &wire::Request<'_>, response: &[u8]) {
     if let (Ok(name), Ok(child)) = (name(request.body), u64_at(response, 0)) {
-        if state.event_entries.len() == MAX_NODES {
+        if state.event_entries.len() == MAX_SHARE_NODES {
             state.event_entries.pop_first();
         }
         let key = (request.node, name);
@@ -994,7 +994,7 @@ async fn encode_event(
 
 pub async fn configure(tag: &str, max_nodes: u32) -> Result<(), DeviceError> {
     let max_nodes = usize::try_from(max_nodes).map_err(|_| DeviceError::BadLen)?;
-    if tag.is_empty() || tag.len() > 36 || !(1..=MAX_NODES).contains(&max_nodes) {
+    if tag.is_empty() || tag.len() > 36 || !(1..=MAX_SHARE_NODES).contains(&max_nodes) {
         return Err(DeviceError::BadLen);
     }
     let mut config = vec![0; 40];
@@ -1471,7 +1471,7 @@ mod allocation_tests {
         };
         let [held, fresh, unshared_replacement, old_parent, new_parent] =
             [1, 2, 3, 4, 5].map(create_inert_descriptor);
-        let mut state = State::new(MAX_NODES, None);
+        let mut state = State::new(MAX_SHARE_NODES, None);
         let id = node_id(
             &mut state,
             host::tests::build_node_holding(held.clone(), old_parent.clone(), "lib"),

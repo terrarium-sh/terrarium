@@ -13,15 +13,12 @@ use std::time::Duration;
 
 pub fn run(args: &crate::cli::RmArgs, name: Option<&str>, project_dir: &Path) -> Result<ExitCode> {
     let bx = &resolve::resolve_box(name, project_dir, resolve::Existence::MayBeMissing)?;
-    let state_dir = bx.get_dir();
-
     anyhow::ensure!(
-        state_dir.exists(),
+        bx.get_dir().exists(),
         "no box '{}' in {} to remove - `terra ls` shows what is there",
         bx.get_name(),
         bx.get_project_dir().display()
     );
-
     // A wedged VM's holder never releases the lock, so `--force` alone removes
     // without it - accepting the race against whatever boots once the wedge ends.
     let _lock = if args.force {
@@ -35,8 +32,25 @@ pub fn run(args: &crate::cli::RmArgs, name: Option<&str>, project_dir: &Path) ->
     } else {
         Some(bx.lock_run()?)
     };
+    let recipe_fate = if args.purge {
+        RecipeFate::Purge
+    } else {
+        RecipeFate::Keep
+    };
+    remove_locked_box(bx, recipe_fate)?;
+    Ok(ExitCode::SUCCESS)
+}
 
-    let kept_recipe = !args.purge && state_dir.join(state::RECIPE_FILE).exists();
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum RecipeFate {
+    Keep,
+    Purge,
+}
+
+pub(crate) fn remove_locked_box(bx: &BoxRef, recipe_fate: RecipeFate) -> Result<()> {
+    let state_dir = bx.get_dir();
+    let kept_recipe =
+        recipe_fate == RecipeFate::Keep && state_dir.join(state::RECIPE_FILE).exists();
     let entries = std::fs::read_dir(state_dir)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -59,13 +73,15 @@ pub fn run(args: &crate::cli::RmArgs, name: Option<&str>, project_dir: &Path) ->
     })?;
     if kept_recipe {
         eprintln!("terra: removed {bx} (kept {})", state::RECIPE_FILE);
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
     std::fs::remove_file(state_dir.join(state::PID_FILE))?;
     std::fs::remove_dir(state_dir)?;
     eprintln!("terra: removed {}", state_dir.display());
-    sweep_project_dir(bx.get_project_dir());
-    Ok(ExitCode::SUCCESS)
+    if let Some(project_state_dir) = state_dir.parent() {
+        sweep_project_state_dir(project_state_dir);
+    }
+    Ok(())
 }
 
 fn stage_removal(paths: &[std::path::PathBuf], removed_dir: &Path) -> Result<()> {
@@ -106,24 +122,38 @@ fn lock_after_stop(bx: &BoxRef, stopped: Result<StopOutcome>) -> Result<Option<F
     }
 }
 
-/// Remove a project's `<box_dir>/<slug>/` once its last box is gone
-fn sweep_project_dir(project_dir: &Path) {
-    let Ok(project) = state::get_project_state_dir(project_dir) else {
+fn sweep_project_state_dir(project_state_dir: &Path) {
+    let Ok(mut entries) = std::fs::read_dir(project_state_dir) else {
         return;
     };
-    match state::list_boxes_in(&project) {
-        Ok(boxes) if boxes.is_empty() => {}
-        Ok(_) | Err(_) => return,
+    let only_label_left =
+        entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == state::ORIGIN_FILE));
+    if only_label_left {
+        let _ = std::fs::remove_file(project_state_dir.join(state::ORIGIN_FILE));
+        let _ = std::fs::remove_dir(project_state_dir);
     }
-    let _ = std::fs::remove_file(project.join(state::ORIGIN_FILE));
-    // Only the label was left, so anything still here is not terra's to take.
-    let _ = std::fs::remove_dir(&project);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::BoxRef;
+
+    /// A slug directory keeps its origin label while anything else is left in
+    /// it, even an entry that is no box (an older terra's `Dev/`): without the
+    /// label, `ls --all` and a bare `prune` would no longer see it.
+    #[test]
+    fn sweep_keeps_the_label_of_a_slug_with_leftovers() {
+        let slug = tempfile::tempdir().unwrap();
+        std::fs::write(slug.path().join(state::ORIGIN_FILE), "/p").unwrap();
+        std::fs::create_dir(slug.path().join("Dev")).unwrap();
+        sweep_project_state_dir(slug.path());
+        assert!(slug.path().join(state::ORIGIN_FILE).exists());
+
+        std::fs::remove_dir(slug.path().join("Dev")).unwrap();
+        sweep_project_state_dir(slug.path());
+        assert!(!slug.path().exists());
+    }
 
     #[test]
     fn removal_retries_a_stale_staging_directory() {

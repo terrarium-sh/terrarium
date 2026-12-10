@@ -17,11 +17,30 @@ use terra_protocol::{
 };
 
 const CLEAN_MOUNT: &str = "/mnt/clean";
+/// systemd's default hard limit; the kernel's 4096 would cap workloads that raise
+/// their soft limit to the hard one, as Node and build tools do.
+const GUEST_OPEN_FILES_HARD_LIMIT: u64 = 524_288;
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+fn raise_open_files_hard_limit() -> Result<()> {
+    let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    rustix::process::setrlimit(
+        rustix::process::Resource::Nofile,
+        rustix::process::Rlimit {
+            current: limits.current,
+            // `None` is unlimited, which `map` keeps.
+            maximum: limits
+                .maximum
+                .map(|maximum| maximum.max(GUEST_OPEN_FILES_HARD_LIMIT)),
+        },
+    )
+    .context("raising the guest's open-file hard limit")
+}
 
 pub(crate) fn enter_root() -> Result<(Plan, crate::mux::Streams)> {
     const NEWROOT: &str = "/mnt/root";
 
+    raise_open_files_hard_limit()?;
     mount("proc", "/proc", "proc", MountFlags::empty())?;
     mount("sysfs", "/sys", "sysfs", MountFlags::empty())?;
     fs::set_permissions("/dev/net/tun", fs::Permissions::from_mode(0o666))

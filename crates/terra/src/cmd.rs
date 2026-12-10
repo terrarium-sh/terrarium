@@ -5,6 +5,7 @@ pub mod detach;
 pub mod exec;
 pub mod logs;
 pub mod ls;
+pub mod prune;
 pub mod rm;
 pub mod sessions;
 pub mod setup;

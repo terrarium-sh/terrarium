@@ -16,8 +16,8 @@ pub(crate) use images::ROOTFS_FILE;
 pub(crate) use import::StagedImportFile;
 pub(crate) use lock::{HOST_PID_FILE, PID_FILE, SUPERVISOR_PID_FILE};
 pub use lock::{Holder, ProcessIdentity};
-pub(crate) use setup_state::SETUP_STAMP;
 pub use setup_state::{BoxSetupState, BoxState, digest_setup_boot_inputs};
+pub(crate) use setup_state::{SETUP_STAMP, is_project_dir_gone};
 
 const BOX_HOME: &str = "box";
 
@@ -55,9 +55,9 @@ impl BoxRef {
 
     /// Refused rather than created: a typo'd `--project` would silently mint a
     /// directory and a box for it.
-    fn ensure_project_dir_exists(&self) -> Result<()> {
+    pub(crate) fn ensure_project_dir_exists(&self) -> Result<()> {
         anyhow::ensure!(
-            self.get_project_dir().is_dir(),
+            !is_project_dir_gone(self.get_project_dir()),
             "{} is not a directory, so it can have no box (--project names the \
              directory a box belongs to - check the spelling, or create it first)",
             self.get_project_dir().display()
@@ -161,7 +161,12 @@ impl BoxRef {
 /// A box's name and its directory - either alone is ambiguous.
 impl std::fmt::Display for BoxRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({})", self.name, self.project_dir.display())
+        write!(
+            f,
+            "{} ({})",
+            crate::render::escape_printable(&self.name),
+            crate::render::escape_printable_path(&self.project_dir)
+        )
     }
 }
 
@@ -294,15 +299,23 @@ fn compute_slug(project_dir: &Path) -> String {
     out
 }
 
-pub fn read_origin(project: &Path) -> Option<PathBuf> {
-    let bytes = std::fs::read(project.join(ORIGIN_FILE)).ok()?;
+/// The project a slug belongs to; `Ok(None)` for a slug without a usable label.
+pub fn read_origin(project: &Path) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::read(project.join(ORIGIN_FILE)) {
+        Ok(bytes) => Ok(decode_origin(&bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn decode_origin(bytes: &[u8]) -> Option<PathBuf> {
     if bytes.is_empty() {
         return None;
     }
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStringExt as _;
-        Some(std::ffi::OsString::from_vec(bytes).into())
+        use std::os::unix::ffi::OsStrExt as _;
+        Some(std::ffi::OsStr::from_bytes(bytes).into())
     }
     #[cfg(windows)]
     {
@@ -342,6 +355,15 @@ mod tests {
     use super::*;
     use crate::sys::TestHome;
 
+    /// A control character in a box's name or project path comes out escaped, so the message
+    /// naming the box cannot rewrite the terminal line it is printed on.
+    #[test]
+    fn box_ref_display_escapes_control_characters() {
+        let _home = TestHome::new();
+        let bx = BoxRef::resolve(Path::new("/srv/a\x1b[2Kb"), "dev").unwrap();
+        assert_eq!(bx.to_string(), "dev (/srv/a\\u{1b}[2Kb)");
+    }
+
     #[test]
     fn project_origins_preserve_native_paths_and_reject_failed_writes() {
         let dir = tempfile::tempdir().unwrap();
@@ -373,7 +395,7 @@ mod tests {
         for path in paths {
             let bx = BoxRef::from_state_dir(box_dir.clone(), &path);
             bx.write_origin().unwrap();
-            assert_eq!(read_origin(dir.path()), Some(path));
+            assert_eq!(read_origin(dir.path()).unwrap(), Some(path));
         }
         #[cfg(unix)]
         {
@@ -383,14 +405,14 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                read_origin(dir.path()),
+                read_origin(dir.path()).unwrap(),
                 Some(PathBuf::from("/project with trailing space "))
             );
         }
         #[cfg(windows)]
         {
             std::fs::write(dir.path().join(ORIGIN_FILE), b"invalid UTF-16 origin").unwrap();
-            assert_eq!(read_origin(dir.path()), None);
+            assert_eq!(read_origin(dir.path()).unwrap(), None);
         }
         #[cfg(unix)]
         {
@@ -401,7 +423,7 @@ mod tests {
                 .write_origin()
                 .unwrap();
             assert_eq!(
-                read_origin(dir.path()),
+                read_origin(dir.path()).unwrap(),
                 Some(real.path().canonicalize().unwrap())
             );
         }

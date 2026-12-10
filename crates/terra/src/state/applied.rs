@@ -137,6 +137,7 @@ pub(crate) fn list_applied_recipes_across_boxes(project_dir: &Path) -> Result<Ve
             Some(project_dir.to_path_buf())
         } else {
             read_origin(&project_state)
+                .with_context(|| format!("reading {}", project_state.join(ORIGIN_FILE).display()))?
         };
         for (_, box_dir) in list_boxes_in(&project_state)? {
             let file = box_dir.join(RECIPE_FILE);

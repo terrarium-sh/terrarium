@@ -1299,6 +1299,71 @@ fn share_lookups_hold_one_host_descriptor_per_file() {
     );
 }
 
+/// A box started from a shell whose soft open-file limit is 1024 still holds hundreds of
+/// share files open at once: the VM used to inherit that limit, which split across five
+/// shares left ~60 nodes per share, and a build failed lookups with EMFILE after ~40 opens.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "boots a real microVM - requires a native hypervisor: cargo test --test boot -- --ignored"]
+fn a_low_launcher_file_limit_still_holds_hundreds_of_share_files_open() {
+    use std::fmt::Write as _;
+    const FILES: usize = 200;
+    let suite = Suite::new();
+    let project = suite.create_project_dir("server");
+    let shares = suite.get_work_dir().join("shares");
+    let deep = shares.join("tree/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/dist");
+    std::fs::create_dir_all(&deep).unwrap();
+    for index in 0..FILES {
+        std::fs::write(deep.join(index.to_string()), "x").unwrap();
+    }
+    let mut mounts = format!("    - {}:/work:rw\n", shares.join("tree").display());
+    for index in 0..4 {
+        let other = shares.join(format!("other{index}"));
+        std::fs::create_dir_all(&other).unwrap();
+        writeln!(mounts, "    - {}:/other{index}:rw", other.display()).unwrap();
+    }
+    let recipe = suite.get_work_dir().join("server.yaml");
+    std::fs::write(
+        &recipe,
+        format!("workload:\n  mounts:\n{mounts}  run: exec /bin/sleep infinity\n"),
+    )
+    .unwrap();
+    let project_arg = project.to_str().unwrap();
+    assert_eq!(
+        suite
+            .run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project_arg])
+            .1,
+        0
+    );
+    let started = Command::new("/bin/sh")
+        .args(["-c", "ulimit -Sn 1024 && exec \"$@\"", "sh"])
+        .arg(&suite.terra)
+        .args(["server", "-d", "--project", project_arg])
+        .env("HOME", &suite.home)
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(started.success());
+    let (output, code) = suite.exec_in(
+        "server",
+        &project,
+        false,
+        &[
+            "/bin/sh",
+            "-c",
+            "cd /work/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/dist && \
+             exec tail -f * > /dev/null & sleep 2; ls /proc/$!/fd | wc -l; kill $!",
+        ],
+    );
+    assert_eq!(code, 0, "{output}");
+    let held: usize = output.trim().parse().unwrap();
+    assert!(
+        held >= FILES,
+        "tail held {held} descriptors for {FILES} share files"
+    );
+}
+
 /// One sequential run: later groups lean on the detached server VM the ports
 /// group boots, so the order is part of the suite.
 #[allow(clippy::too_many_lines)]
@@ -1692,6 +1757,10 @@ fn run_mount_boot_suite() {
         "default workload not terri:\n{out}"
     );
     assert!(out.contains("WORK=1000:1000"), "{out}");
+    assert!(
+        out.contains("NOFILE=1024:524288"),
+        "the workload's open-file limits are not the agent's:\n{out}"
+    );
     assert!(out.contains("WF_OK"), "{out}");
     assert!(out.contains("VOL=1000:1000"), "{out}");
     assert_eq!(std::fs::read(prj.join("wf")).unwrap(), b"w\n");

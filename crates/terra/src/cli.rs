@@ -31,7 +31,8 @@ pub struct Cli {
     pub cmd: Option<Cmd>,
     #[command(flatten)]
     pub boot: BootArgs,
-    /// The project directory whose boxes to address (default: the current one).
+    /// The project directory whose boxes to address (default: the current one;
+    /// `prune` covers every project).
     #[arg(long, value_name = "DIR", global = true)]
     pub project: Option<PathBuf>,
 }
@@ -69,6 +70,10 @@ impl Cli {
             cmd.takes_the_box() || self.name.is_none(),
             "`{verb}` takes no box before it - write `terra {verb}`",
         );
+        anyhow::ensure!(
+            !(matches!(cmd, Cmd::Ls(LsArgs { all: true, .. })) && self.project.is_some()),
+            "`ls --all` lists every project - drop --project, or drop --all to list that project's boxes",
+        );
         Ok(())
     }
 }
@@ -76,11 +81,10 @@ impl Cli {
 /// The box-first fix for a verb-first spelling like `terra stop dev` or `terra stop dev -t 5`.
 fn build_reversal_hint(typed: &[String]) -> Option<String> {
     let command = Cli::command();
-    let (verb_idx, verb) = typed.iter().enumerate().find_map(|(i, arg)| {
-        let sub = command.find_subcommand(arg)?;
-        let name = sub.get_name();
-        (!matches!(name, "ls" | "completions" | "help")).then_some((i, name))
-    })?;
+    let (verb_idx, verb) = typed
+        .iter()
+        .enumerate()
+        .find_map(|(i, arg)| command.find_subcommand(arg).map(|sub| (i, sub.get_name())))?;
 
     for (idx, arg) in typed.iter().enumerate() {
         if idx <= verb_idx
@@ -89,24 +93,19 @@ fn build_reversal_hint(typed: &[String]) -> Option<String> {
         {
             continue;
         }
-        let mut candidate_argv = Vec::with_capacity(typed.len() + 1);
-        candidate_argv.push("terra".to_string());
-        candidate_argv.extend(typed[..idx].iter().cloned());
-        candidate_argv.extend(typed[idx + 1..].iter().cloned());
-
-        if Cli::try_parse_from(&candidate_argv).is_ok_and(|c| c.validate().is_ok()) {
-            let mut fixed = Vec::with_capacity(typed.len() + 1);
-            fixed.push("terra");
-            for prev in &typed[..verb_idx] {
-                fixed.push(prev.as_str());
+        let mut fixed = Vec::with_capacity(typed.len() + 1);
+        fixed.push("terra");
+        for prev in &typed[..verb_idx] {
+            fixed.push(prev.as_str());
+        }
+        fixed.push(arg.as_str());
+        fixed.push(verb);
+        for (i, rem) in typed.iter().enumerate().skip(verb_idx + 1) {
+            if i != idx {
+                fixed.push(rem.as_str());
             }
-            fixed.push(arg.as_str());
-            fixed.push(verb);
-            for (i, rem) in typed.iter().enumerate().skip(verb_idx + 1) {
-                if i != idx {
-                    fixed.push(rem.as_str());
-                }
-            }
+        }
+        if Cli::try_parse_from(&fixed).is_ok_and(|c| c.validate().is_ok()) {
             return Some(format!(
                 "terra: the box comes before the verb - `{}`",
                 fixed.join(" ")
@@ -218,6 +217,15 @@ pub enum Cmd {
     /// Throw a box away: its guest filesystem, volumes, logs and sockets. The
     /// recipe is kept, so `terra <box> setup` can build it again from scratch.
     Rm(RmArgs),
+    /// Remove every box whose project directory is gone, with its guest
+    /// filesystem, volumes, logs, sockets and recipe.
+    ///
+    /// A box is gone when it is not running and its project path no longer
+    /// leads to a directory: the project moved or was deleted, or it sits below
+    /// the mount point of a drive that is not mounted. A path terra cannot read
+    /// is kept. `terra ls --all --state gone` lists them first; `--project DIR`
+    /// limits prune to DIR.
+    Prune(PruneArgs),
     /// Output shell completion code for the specified shell.
     #[command(after_long_help = "EXAMPLES:\n    \
                                  source <(terra completions bash)\n    \
@@ -239,6 +247,7 @@ impl Cmd {
             Self::Stop(_) => "stop",
             Self::Storage(_) => "storage",
             Self::Rm(_) => "rm",
+            Self::Prune(_) => "prune",
             Self::Completions(_) => "completions",
         }
     }
@@ -257,7 +266,7 @@ impl Cmd {
             | Cmd::Stop(_)
             | Cmd::Storage(_)
             | Cmd::Rm(_) => true,
-            Cmd::Ls(_) | Cmd::Completions(_) => false,
+            Cmd::Ls(_) | Cmd::Prune(_) | Cmd::Completions(_) => false,
         }
     }
 }
@@ -390,6 +399,15 @@ pub struct RmArgs {
     /// with `--force`, so clap refuses it on its own.
     #[arg(short = 't', long = "timeout", value_name = "SECS", default_value_t = DEFAULT_STOP_TIMEOUT_SECS, requires = "force")]
     pub timeout: u64,
+}
+
+#[derive(Args, Debug)]
+pub struct PruneArgs {
+    /// Remove them without asking; required when there is no terminal to ask on.
+    /// Unattended, a box whose project sits below an unmounted drive's mount
+    /// point goes too.
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -636,7 +654,12 @@ mod tests {
             let Ok(Some(cmd)) = Cli::try_parse_from(["terra", word]).map(|c| c.cmd) else {
                 continue;
             };
-            if !cmd.takes_the_box() || sub.get_positionals().count() > 0 {
+            if !cmd.takes_the_box() {
+                let typed = [word.to_string(), "dev".to_string()];
+                assert_eq!(build_reversal_hint(&typed), None, "`terra {word} dev`");
+                continue;
+            }
+            if sub.get_positionals().count() > 0 {
                 continue;
             }
             assert!(Cli::try_parse_from(["terra", word, "dev"]).is_err());
@@ -734,9 +757,28 @@ mod tests {
         );
     }
 
+    const VERBS_WITHOUT_A_BOX: [&str; 3] = ["ls", "prune", "completions"];
+
+    /// The web command reference titles a verb `terra [BOX] <verb>` unless its
+    /// own copy of the box-less verbs names it, so that copy must match terra's.
+    #[test]
+    fn the_web_command_reference_knows_the_verbs_without_a_box() {
+        let script = include_str!("../../../web/scripts/generate-command-reference.mjs");
+        let list = script
+            .lines()
+            .find_map(|line| line.strip_prefix("const VERBS_WITHOUT_A_BOX = ["))
+            .and_then(|rest| rest.strip_suffix("];"))
+            .expect("the generator has no one-line VERBS_WITHOUT_A_BOX");
+        let verbs: Vec<&str> = list
+            .split(',')
+            .map(|word| word.trim().trim_matches('\''))
+            .collect();
+        assert_eq!(verbs, VERBS_WITHOUT_A_BOX);
+    }
+
     /// Commands without a box reject a preceding name with the working spelling.
     #[test]
-    fn ls_and_completions_take_no_box() {
+    fn ls_prune_and_completions_take_no_box() {
         let err = Cli::parse_from(["terra", "dev", "ls"])
             .validate()
             .expect_err("`ls` takes no box")
@@ -749,6 +791,16 @@ mod tests {
             .expect_err("`completions` takes no box")
             .to_string();
         assert!(err.contains("terra completions"), "{err}");
+
+        let err = Cli::parse_from(["terra", "dev", "prune"])
+            .validate()
+            .expect_err("`prune` takes no box")
+            .to_string();
+        assert!(err.contains("terra prune"), "{err}");
+        let scoped = Cli::parse_from(["terra", "--project", "/p", "prune"]);
+        assert!(scoped.validate().is_ok());
+        let unscoped = Cli::parse_from(["terra", "--project", "/p", "ls", "--all"]);
+        assert!(unscoped.validate().is_err(), "--all would ignore --project");
 
         let parsed = Cli::parse_from(["terra", "completions", "bash"]);
         assert!(parsed.validate().is_ok());
@@ -766,7 +818,7 @@ mod tests {
             };
             assert_eq!(
                 cmd.takes_the_box(),
-                !matches!(word, "ls" | "completions"),
+                !VERBS_WITHOUT_A_BOX.contains(&word),
                 "'{word}' disagrees with taking no box"
             );
         }
@@ -845,6 +897,7 @@ mod tests {
             &["rm"],
             &["show"],
             &["ls"],
+            &["prune"],
             &["logs"],
             &["sessions"],
             &["detach", "--all"],

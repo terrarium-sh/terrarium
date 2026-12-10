@@ -290,6 +290,28 @@ mod tests {
         assert_eq!(memory.read(0xff0, 16).expect("read"), vec![0x42; 16]);
     }
 
+    /// Guest RAM starts on a host huge-page boundary even when its size is not a huge-page
+    /// multiple, which the host kernel does not align, nor a host-page multiple, which the
+    /// mapping rounds up. A misaligned 2047 MiB box measured 66 partially-mapped huge pages after
+    /// reclaim: each reclaimed guest frame split two host huge pages, whose freed halves stay
+    /// charged to the host until memory pressure splits them.
+    #[cfg(unix)]
+    #[test]
+    fn guest_ram_starts_on_a_huge_page_boundary() {
+        let memory =
+            GuestMemory::from_ranges(&[(0, (3 << 20) + 1), (4 << 30, 0x1000)]).expect("RAM");
+        for range in memory.ranges() {
+            let address = memory.host_address(range.addr).expect("host address") as usize;
+            assert!(
+                address.is_multiple_of(unix::HUGE_PAGE_BYTES),
+                "{range:?} maps at {address:#x}"
+            );
+            let last = range.addr + range.len - 4;
+            memory.write(last, b"tail").expect("write");
+            assert_eq!(memory.read(last, 4).expect("read"), b"tail");
+        }
+    }
+
     #[test]
     fn invalid_batch_does_not_discard_an_earlier_page() {
         let page = Backing::host_page_bytes();

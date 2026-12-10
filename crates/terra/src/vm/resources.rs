@@ -79,17 +79,17 @@ pub(super) fn raise_broker_open_files() -> Result<()> {
 
 #[cfg(unix)]
 pub(super) fn limit_vm_process() -> Result<()> {
-    let current = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
     rustix::process::setrlimit(
         rustix::process::Resource::Nofile,
         rustix::process::Rlimit {
             current: Some(
-                current
-                    .current
+                limits
+                    .maximum
                     .unwrap_or(u64::MAX)
                     .min(terra_limits::MAX_VM_OPEN_FILES as u64),
             ),
-            maximum: current.maximum,
+            maximum: limits.maximum,
         },
     )
     .context("limiting VM file descriptors")?;

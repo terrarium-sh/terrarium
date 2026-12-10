@@ -60,6 +60,7 @@ impl Agent {
         agent
             .tasks
             .spawn(crate::reap::watch_orphans(agent.shutdown.clone()));
+        crate::memory::start_trimming();
         agent.tasks.spawn(watch_control(
             control_reader,
             agent.stop.clone(),

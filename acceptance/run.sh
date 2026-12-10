@@ -574,6 +574,25 @@ expect_contains "$kept" "keeps its root"
 expect "$(exit_status rebuild --foreground)" 7
 passed
 
+begin "prune removes boxes whose project is gone, and only those"
+for gone_box in leftover stray; do
+  mkdir "$work/$gone_box"
+  printf 'setup: {network: {enabled: false}}\n' > "$work/$gone_box/$gone_box.yaml"
+  run --project "$work/$gone_box" "$work/$gone_box/$gone_box.yaml" setup
+  rm -rf "$work/$gone_box"
+done
+tab=$(printf '\t')
+before=$(output ls --all --tsv)
+expect_contains "$before" "gone${tab}leftover${tab}"
+expect_contains "$before" "gone${tab}stray${tab}"
+run --project "$work/leftover" prune --yes
+after=$(output ls --all --tsv)
+expect "$after" "$(printf '%s\n' "$before" | grep -vF "${tab}leftover${tab}")"
+run prune --yes
+after=$(output ls --all --tsv)
+expect "$after" "$(printf '%s\n' "$before" | grep -vF -e "${tab}leftover${tab}" -e "${tab}stray${tab}")"
+passed
+
 begin "rm discards the box, --purge forgets it"
 run probe rm
 expect_listed probe not_created

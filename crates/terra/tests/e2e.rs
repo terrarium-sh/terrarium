@@ -186,6 +186,34 @@ fn setup_by_path_warns_about_broken_entries_without_requiring_them() {
     );
 }
 
+/// Setup for a `--project` that does not exist is refused before it locks the box: the lock
+/// would leave a state directory without its project label, which `ls --all` and a bare
+/// `prune` cannot see. A dry run raises the same refusal.
+#[test]
+fn setup_for_a_missing_project_leaves_no_box_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("b.yaml"), "workload:\n  run: \"true\"\n").unwrap();
+    let missing = dir.path().join("missing");
+    for flag in ["--trust-recipe", "--dry-run"] {
+        let refused = run_terra_in(
+            dir.path(),
+            home.path(),
+            &[
+                "./b.yaml",
+                "setup",
+                flag,
+                "--project",
+                missing.to_str().unwrap(),
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{flag}");
+        assert!(stderr.contains("can have no box"), "{flag}: {stderr}");
+    }
+    assert!(!home.path().join(".terra").join("box").exists() || find_boxes(home.path()).is_empty());
+}
+
 #[test]
 fn setup_applies_a_recipe_and_the_box_then_answers_from_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -479,6 +507,64 @@ fn a_directory_can_hold_several_named_boxes() {
             .code(),
         Some(2)
     );
+
+    // Purging one box keeps the project's label for the sibling still there.
+    let purged = run_terra_in(dir.path(), home.path(), &["ci", "rm", "--purge"]);
+    assert!(
+        purged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&purged.stderr)
+    );
+    let everywhere = run_terra_in(dir.path(), home.path(), &["ls", "--all"]);
+    let stdout = String::from_utf8_lossy(&everywhere.stdout);
+    assert!(
+        stdout.contains("(dev)") && !stdout.contains("(ci)"),
+        "{stdout}"
+    );
+}
+
+/// `prune` is for the moment a project directory was deleted, often with a
+/// shell still inside it, so neither it, nor the `ls --all` that previews it,
+/// nor an absolute `--project` may need a working directory.
+#[cfg(unix)]
+#[test]
+fn prune_runs_from_a_deleted_working_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let project = parent.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("dev.yaml"), "hw:\n  cpus: 1\n").unwrap();
+    let setup = setup_without_vm(&project, home.path(), &["./dev.yaml", "setup"]);
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+
+    let pruned = Command::new("sh")
+        .args([
+            "-c",
+            r#"cd "$1" && rm -rf "$1" && "$2" ls --all && exec "$2" --project "$1" prune --yes"#,
+            "sh",
+        ])
+        .arg(&project)
+        .arg(env!("CARGO_BIN_EXE_terra"))
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    let pruned_stderr = String::from_utf8_lossy(&pruned.stderr);
+    assert!(pruned.status.success(), "{pruned_stderr}");
+    assert!(
+        pruned_stderr.contains("unmounted drive's mount point counts as gone"),
+        "--yes still warns before removing: {pruned_stderr}"
+    );
+    let listed = run_terra_in(parent.path(), home.path(), &["ls", "--all", "--quiet"]);
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&listed.stdout), "");
 }
 
 /// A boot runs the applied recipe, never the file the manifest names; when that

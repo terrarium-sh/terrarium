@@ -509,7 +509,7 @@ fn put_the_question(action: ApplyAction, page: &ApprovalPage<'_>) -> Result<()> 
     }
 }
 
-fn confirm(prompt: &str) -> Result<bool> {
+pub(crate) fn confirm(prompt: &str) -> Result<bool> {
     eprint!("{prompt}");
     std::io::Write::flush(&mut std::io::stderr()).context("prompting")?;
     let mut answer = String::new();

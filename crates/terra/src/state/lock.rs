@@ -60,6 +60,7 @@ impl Holder {
 impl BoxRef {
     /// Take the box lock and undo what a run that died part-way left behind.
     pub(crate) fn lock_and_repair(&self) -> Result<File> {
+        self.ensure_project_dir_exists()?;
         // Locked before anything on disk moves - a setup racing a finished `rm`
         // would otherwise resurrect the state directory after rm reported it gone.
         let lock = self.lock_run()?;
@@ -83,7 +84,6 @@ impl BoxRef {
     /// Take the box lock for a boot, refusing a box whose setup did not finish.
     pub fn lock_finished(&self) -> Result<File> {
         let lock = self.lock_and_repair()?;
-        self.ensure_project_dir_exists()?;
         anyhow::ensure!(
             self.is_set_up(),
             "{self} is not set up for its recipe - `terra {} setup` finishes it",
@@ -763,5 +763,17 @@ mod tests {
             .expect("a box with state is locked");
         assert!(b.lock_run().is_err(), "the lock was not held");
         drop(held);
+    }
+
+    /// A box for a project directory that does not exist is refused before the
+    /// lock creates its state directory: that directory would carry no origin
+    /// label, so `ls --all` and a bare `prune` could not find it.
+    #[test]
+    fn a_box_for_a_missing_project_is_not_locked_into_existence() {
+        let _home = TestHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let b = resolve_box_ref(&dir.path().join("missing"));
+        assert!(b.lock_and_repair().is_err());
+        assert!(!b.get_dir().exists(), "the refusal created the box");
     }
 }

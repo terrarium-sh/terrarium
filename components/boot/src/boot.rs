@@ -98,8 +98,10 @@ fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
 
 fn command_line(kernel_command_line: &str, devices: &[Device]) -> Result<String, Error> {
     use std::fmt::Write as _;
+    // Free memory is reported in 2 MiB blocks, the host's huge page, instead of the 4 MiB a kernel
+    // without hugetlb would use. The agent compacts on demand, so kcompactd would only poll.
     let mut command_line = format!(
-        "{kernel_command_line} init_on_alloc=1 init_on_free=0 initcall_blacklist=print_s5_reset_status_mmio"
+        "{kernel_command_line} init_on_alloc=1 init_on_free=0 page_reporting.page_reporting_order=9 sysctl.vm.compaction_proactiveness=0 initcall_blacklist=print_s5_reset_status_mmio"
     )
     .split_ascii_whitespace()
     .collect::<Vec<_>>()
@@ -572,6 +574,9 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
+    const GUEST_MEMORY_FLAGS: &[u8] = b"init_on_alloc=1 init_on_free=0 \
+        page_reporting.page_reporting_order=9 sysctl.vm.compaction_proactiveness=0";
+
     fn x86_kernel() -> Vec<u8> {
         let mut kernel = vec![0; 0x200];
         kernel[..4].copy_from_slice(b"\x7fELF");
@@ -677,8 +682,8 @@ mod tests {
         assert!(
             command_line
                 .bytes
-                .windows(b"init_on_alloc=1 init_on_free=0".len())
-                .any(|word| word == b"init_on_alloc=1 init_on_free=0")
+                .windows(GUEST_MEMORY_FLAGS.len())
+                .any(|word| word == GUEST_MEMORY_FLAGS)
         );
         let zero_page = plan
             .writes
@@ -974,8 +979,8 @@ mod tests {
         assert!(
             plan.writes[0]
                 .bytes
-                .windows(b"init_on_alloc=1 init_on_free=0".len())
-                .any(|word| word == b"init_on_alloc=1 init_on_free=0")
+                .windows(GUEST_MEMORY_FLAGS.len())
+                .any(|word| word == GUEST_MEMORY_FLAGS)
         );
     }
 }

@@ -14,20 +14,17 @@
   const benefits: Benefit[] = [
     {
       title: 'Your harness, confined',
-      text: 'Run Claude Code, Codex or your own tools inside a VM. Workload mounts share project folders during normal runs; setup mounts are separate. Each mount ends in :ro or :rw.',
+      text: 'Run Claude Code, Codex or your own tools inside a VM. Setup installs the tool once, through the registries you allow. Each normal run gets only the folders and hosts you name; each mount ends in :ro or :rw.',
       icon: 'M3 4h18v16H3ZM7 9l3 3-3 3M12 15h5',
       screen: '~/app',
       lines: [
-        { kind: 'command', text: 'cat dev.yaml' },
-        { kind: 'key', text: 'workload:' },
-        { text: '  mounts:' },
-        { text: '    - .:/work:rw' },
-        { text: '  network:' },
-        { text: '    allow:' },
-        { text: '      - api.anthropic.com:443' },
-        { kind: 'command', text: 'terra ./dev.yaml setup && terra' }
+        { kind: 'command', text: 'terra ./dev.yaml setup', note: '# installs Claude Code' },
+        { kind: 'output', text: 'terra: dev (~/app) is ready - `terra dev` boots it' },
+        { kind: 'command', text: 'terra dev', note: '# Claude Code, in your project' },
+        { text: '', note: '# sees ./ at /work and nothing else of the host' },
+        { text: '', note: '# reaches only the hosts dev.yaml allows' }
       ],
-      link: { label: 'Start with the quickstart', href: '#start', arrow: '→' }
+      link: { label: 'Find a recipe for your harness', href: 'https://github.com/terrarium-sh/terrarium_examples', arrow: '↗' }
     },
     {
       title: 'A home for agents',
@@ -46,14 +43,21 @@
     },
     {
       title: 'Nothing until you allow it',
-      text: 'A new box sees no host files and reaches no network. You name the folders, hosts and ports it gets. Network denials appear in the log.',
+      text: 'A new box sees no host files and reaches no network. You name the folders, hosts and ports it gets, separately for setup and for normal runs. Network denials appear in the log.',
       icon: 'M5 11h14v10H5ZM8 11V7a4 4 0 0 1 8 0v4M12 15v2',
       screen: 'network',
       lines: [
+        { kind: 'key', text: 'setup:' },
+        { text: '  network:' },
+        { text: '    allow:' },
+        { text: '      - cdn.alpinelinux.org:443' },
+        { text: '  run:' },
+        { text: '    - apk add --no-cache git' },
         { kind: 'key', text: 'workload:' },
         { text: '  network:' },
         { text: '    allow:' },
-        { text: '      - registry.npmjs.org:443' },
+        { text: '      - github.com:443' },
+        { kind: 'command', text: 'terra ./dev.yaml setup && terra -d' },
         { kind: 'command', text: 'terra exec -- wget -q --spider https://example.com' },
         { kind: 'output', text: "wget: bad address 'example.com'" },
         { kind: 'command', text: 'terra logs | grep egress' },
@@ -108,6 +112,14 @@
     }
   ];
 
+  function opensInNewTab(href: string) {
+    return href.startsWith('https://');
+  }
+
+  function buildNewTabAttributes(href: string) {
+    return opensInNewTab(href) ? { target: '_blank', rel: 'noopener noreferrer' } : {};
+  }
+
   const rotation = new Rotation(benefits.length, CYCLE_MS, TAPPED_DWELL_MS);
   const benefit = $derived(benefits[rotation.active]);
 </script>
@@ -140,7 +152,7 @@
       </div>
       <div class="benefit-description">
         {#each benefits as item, index (item.title)}
-          <p class="benefit-text" class:active={rotation.active === index} inert={rotation.active !== index}>{item.text} <a href={item.link.href}>{item.link.label} <span aria-hidden="true">{item.link.arrow}</span></a></p>
+          <p class="benefit-text" class:active={rotation.active === index} inert={rotation.active !== index}>{item.text} <a href={item.link.href} {...buildNewTabAttributes(item.link.href)}>{item.link.label} <span aria-hidden="true">{item.link.arrow}</span>{#if opensInNewTab(item.link.href)}<span class="sr-only"> (opens in a new tab)</span>{/if}</a></p>
         {/each}
       </div>
     </div>
@@ -154,7 +166,7 @@
   <noscript>
     <div class="benefits-static">
       {#each benefits.slice(1) as item}
-        <div><h3>{item.title}</h3><p>{item.text} <a href={item.link.href}>{item.link.label} →</a></p></div>
+        <div><h3>{item.title}</h3><p>{item.text} <a href={item.link.href} {...buildNewTabAttributes(item.link.href)}>{item.link.label} <span aria-hidden="true">{item.link.arrow}</span>{#if opensInNewTab(item.link.href)}<span class="sr-only"> (opens in a new tab)</span>{/if}</a></p></div>
       {/each}
     </div>
   </noscript>

@@ -8,16 +8,16 @@ Native validation on hosts other than Linux x86_64 remains pending.
 ## Build
 
 Linux builds need Rust (pinned by [rust-toolchain.toml](rust-toolchain.toml)),
-Podman for kernel compilation, Zig for the musl C toolchain, Make, Python 3,
-`curl`, `tar`, `gzip`, and `unshare`. Building guest filesystem images requires
-working unprivileged user namespaces. Running Linux guests requires readable
-and writable `/dev/kvm`.
+Podman for kernel compilation, Zig for the musl C toolchain, a host C compiler
+for host-target tests, Make, Python 3, `curl`, `tar`, `gzip`, and `unshare`.
+Building guest filesystem images requires working unprivileged user
+namespaces. Running Linux guests requires readable and writable `/dev/kvm`.
 
 Install the separate component toolchain and validator:
 
 ```sh
 git submodule update --init --recursive
-rustup toolchain install nightly-2026-12-06 --component rustfmt,clippy --target wasm32-unknown-unknown
+rustup toolchain install nightly-2026-12-09 --component rustfmt,clippy --target wasm32-unknown-unknown --target wasm32-wasip3
 cargo install wasm-tools --version 1.264.0 --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
 make dist
 ```
@@ -291,6 +291,15 @@ does not starve other mounts or disks. Descriptor cleanup runs off the worker
 and holds its reservation until it finishes; teardown waits at most one second
 for remaining tasks.
 
+The VM sets its open-file limit to the host's hard `NOFILE` capped at
+`MAX_VM_OPEN_FILES`. 128 descriptors are held back and three quarters of the
+rest is split evenly across mounts, and the guest can hold about half of a
+mount's share at once: open files, their ancestor directories and process
+working directories. At the 10240 cap with five mounts that is 750 per mount.
+Past it, lookups fail in the guest with `EMFILE`, so a low hard limit
+(`LimitNOFILE`, `ulimit -Hn`) shows up there; only a limit too low to size one
+node per mount refuses the boot.
+
 Host edits do not invalidate pages the guest has mapped. On macOS, objects the
 guest cannot read are tracked by a parent-relative reference; a host rename or
 delete makes it return not-found until the guest looks it up again.
@@ -382,10 +391,17 @@ virtio devices and interrupt controllers sit, and continues above 4 GiB.
 Guest RAM is demand-backed and Linux reports free pages through the memory
 component for native discard. Guest capacity stays fixed; host RSS includes
 runtime overhead and reclaim is asynchronous. The kernel command line uses
-`init_on_alloc=1 init_on_free=0`: memory is cleared on allocation, avoiding
-a full RAM clear during boot. Freed memory is cleared when reused rather than
-immediately on release. See [usage](docs/usage.md) and
-[security](docs/security.md) for the user contract and isolation limits.
+`init_on_alloc=1 init_on_free=0`: memory is cleared on allocation, avoiding a
+full RAM clear during boot. Freed memory is cleared when reused rather than
+immediately on release. Free memory is reported in 2 MiB blocks
+(`page_reporting.page_reporting_order=9`); on Linux, guest RAM's host mapping
+starts on a 2 MiB boundary, so each report frees whole transparent huge pages.
+Once a minute the agent reclaims inactive file cache, which the host still
+caches, and compacts when fragmented free memory has grown by 32 MiB; the
+kernel never compacts on its own timer. Free memory compaction cannot
+consolidate, such as pages pinned between unmovable kernel allocations, stays
+with the guest. See [usage](docs/usage.md) and [security](docs/security.md) for
+the user contract and isolation limits.
 
 Guest ext4 images are not byte reproducible: filesystem UUIDs, timestamps, and
 compression metadata vary between builds. Pinned APK URLs can disappear from
@@ -575,8 +591,8 @@ Network policy coverage and boundary fuzzing use the existing tools:
 
 ```sh
 python3 scripts/checks/coverage-network-policy.py
-cargo +nightly-2026-12-06 fuzz run network_policy -- -max_total_time=60 -max_len=4096
-cargo +nightly-2026-12-06 fuzz run native_memory -- -max_total_time=60 -max_len=32768
+cargo +nightly-2026-12-09 fuzz run network_policy -- -max_total_time=60 -max_len=4096
+cargo +nightly-2026-12-09 fuzz run native_memory -- -max_total_time=60 -max_len=32768
 ```
 
 Coverage requires matching LLVM tools (`LLVM_COV` and `LLVM_PROFDATA` can override

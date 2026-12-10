@@ -2,7 +2,7 @@
   "name": "terrarium-web",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.26.0",
+  "packageManager": "pnpm@12.28.0",
   "engines": { "node": ">=22.17" },
   "imports": { "#lib/*": "./src/lib/*" },
   "scripts": {
@@ -16,14 +16,14 @@
   "devDependencies": {
     "@alis-is/starlight": "https://codeload.github.com/alis-is/starlight/tar.gz/802545499ca596a70504fb85ec90b482bd0e3f9c",
     "@sveltejs/adapter-static": "^4.0.1",
-    "@sveltejs/kit": "^3.5.0",
+    "@sveltejs/kit": "^3.5.2",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@types/node": "^26.6.11",
-    "marked": "^18.4.0",
+    "marked": "^18.4.1",
     "sass": "^1.108.2",
     "svelte": "^5.60.2",
     "svelte-check": "^4.7.9",
     "typescript": "^6.0.3",
-    "vite": "^8.4.1"
+    "vite": "^8.4.2"
   }
 }

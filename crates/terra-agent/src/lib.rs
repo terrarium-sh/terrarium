@@ -7,6 +7,7 @@ mod daemon;
 mod diagnostics;
 mod exec;
 mod loopback;
+mod memory;
 mod mounts;
 mod mux;
 mod network;

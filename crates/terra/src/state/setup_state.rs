@@ -237,13 +237,23 @@ impl BoxRef {
             Holder::Running => BoxState::Running,
             Holder::SettingUp => BoxState::SettingUp,
             // "Stopped" would invite booting a box whose project directory is gone.
-            Holder::Free if !self.project_dir.is_dir() => BoxState::Gone,
+            Holder::Free if is_project_dir_gone(&self.project_dir) => BoxState::Gone,
             Holder::Free => match self.get_setup_state()? {
                 BoxSetupState::SetUp => BoxState::Stopped,
                 BoxSetupState::Unbaked | BoxSetupState::Stale => BoxState::NeedsSetup,
                 BoxSetupState::Missing => BoxState::NotCreated,
             },
         })
+    }
+}
+
+pub(crate) fn is_project_dir_gone(project_dir: &Path) -> bool {
+    match std::fs::metadata(project_dir) {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
     }
 }
 
@@ -491,5 +501,44 @@ mod tests {
             b.get_state().unwrap(),
             b.get_holder().unwrap()
         );
+    }
+
+    /// A project directory behind a parent terra cannot search is still there,
+    /// so `prune` must not take its boxes and locking must not refuse them -
+    /// a box prune keeps but no command can lock would be stuck. Root searches
+    /// any directory, so the test proves nothing there.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_project_dir_is_not_gone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if crate::sys::is_host_root() {
+            return;
+        }
+        let _home = TestHome::new();
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let b = resolve_box_ref(&project);
+        std::fs::create_dir_all(b.get_dir()).unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let state = b.get_state();
+        let is_lockable = b.ensure_project_dir_exists().is_ok();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_ne!(state.unwrap(), BoxState::Gone);
+        assert!(is_lockable);
+    }
+
+    /// A file where the project directory was is gone too: no box can boot from it.
+    #[test]
+    fn a_file_in_place_of_the_project_dir_is_gone() {
+        let _home = TestHome::new();
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let b = resolve_box_ref(&project);
+        std::fs::create_dir_all(b.get_dir()).unwrap();
+        std::fs::remove_dir(&project).unwrap();
+        std::fs::write(&project, "").unwrap();
+        assert_eq!(b.get_state().unwrap(), BoxState::Gone);
     }
 }

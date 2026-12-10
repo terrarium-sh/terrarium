@@ -20,6 +20,7 @@ pub async fn run(
     is_at_a_terminal: bool,
 ) -> Result<ExitCode> {
     let target = resolve::resolve_recipe(name, project_dir, resolve::Purpose::Apply { cwd })?;
+    target.bx.ensure_project_dir_exists()?;
     let held = target.bx.lock_if_present()?;
     let rebuild = if args.rebuild {
         Rebuild::Yes

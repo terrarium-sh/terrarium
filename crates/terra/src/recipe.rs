@@ -443,7 +443,14 @@ pub fn load_manifest(project_dir: &Path) -> Result<Option<Manifest>> {
     let path = project_dir.join(MANIFEST_FILE);
     let text = match read_recipe_text(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
         Err(e) => {
             return Err(e).with_context(|| {
                 format!("reading {}", crate::render::escape_printable_path(&path))

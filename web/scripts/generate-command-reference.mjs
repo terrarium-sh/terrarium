@@ -23,8 +23,10 @@ function parseSubcommands(helpText) {
     .map(([, name, description]) => ({ name, description }));
 }
 
+const VERBS_WITHOUT_A_BOX = ['ls', 'prune', 'completions'];
+
 function takesBox(path) {
-  return !['ls', 'completions'].includes(path[0]);
+  return !VERBS_WITHOUT_A_BOX.includes(path[0]);
 }
 
 function formatTitle(path) {
