@@ -660,11 +660,8 @@ mod tests {
         }
     }
 
-    /// A detour is a host path a symlink below the project directory or home
-    /// redirects, `..` after a link included. One above them is not (macOS
-    /// keeps `/tmp` behind one), and for an absolute path only a link below its
-    /// top directory counts. The path setup granted decides, not a later lookup
-    /// that a guest could race by toggling the link.
+    /// Only redirects below the project, home or top directory count.
+    /// Use the path setup granted so a guest cannot race a later lookup.
     #[test]
     fn only_a_symlink_below_the_project_or_home_is_a_detour() {
         let home = crate::sys::TestHome::new();
@@ -684,7 +681,7 @@ mod tests {
         crate::sys::symlink_dir(target.join("inner"), real.join("link")).unwrap();
         crate::sys::symlink_dir(&target, home.get_path().join("linked")).unwrap();
         let text = format!(
-            "setup: {{mounts: ['./data:/d:ro', './link/../x:/x:ro']}}\n\
+            "setup: {{mounts: ['./data:/d:ro', './link/x:/x:ro', './link/../x:/y:ro']}}\n\
              workload: {{mounts: ['./share:/s:rw', '~/data:/h:ro', '~/linked:/l:ro', \
              '{}/data:/a:ro']}}\n",
             project.display()
@@ -700,7 +697,10 @@ mod tests {
             resolved,
         };
         let all = [
-            detour("setup.mounts.1", target.join("x")),
+            detour("setup.mounts.1", target.join("inner").join("x")),
+            // Windows collapses `link/..` before following the symlink.
+            #[cfg(unix)]
+            detour("setup.mounts.2", target.join("x")),
             detour("workload.mounts.0", target.clone()),
             detour("workload.mounts.2", target.clone()),
             detour(
