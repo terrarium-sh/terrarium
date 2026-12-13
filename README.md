@@ -99,7 +99,7 @@ For more ready-made recipes, see
 **2. Set up the box and open a shell:**
 
 ```sh
-terra ./dev.yaml setup   # build the root filesystem and install the tools
+terra ./dev.yaml setup   # show what the box gets, ask, then build it
 terra                    # open a shell in the box at /work
 ```
 
@@ -113,8 +113,9 @@ terra                    # open a shell in the box at /work
 | `terra rm` | Delete the box and its storage |
 
 > [!IMPORTANT]
-> The box can edit your project folder, and that includes `dev.yaml`. Check the
-> recipe before you run `setup` again. See [recipe trust](docs/security.md#where-recipes-live).
+> The box can edit your project folder, and that includes `dev.yaml`. Setup
+> asks before applying a new or changed recipe. Read it before you answer.
+> See [recipe trust](docs/security.md#where-recipes-live).
 
 To change tools, access or the workload, see the [recipe reference](docs/recipe.md).
 

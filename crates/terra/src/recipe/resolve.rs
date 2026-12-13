@@ -111,30 +111,39 @@ pub struct ResolvedRecipe {
     pub manifest: Option<Manifest>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ManifestDivergence {
+    Changed(PathBuf),
+    Unreadable,
+}
+
 impl ResolvedRecipe {
     /// Find the manifest recipe when it says something the applied recipe does not,
     /// warning when that recipe is missing or unreadable, since `terra setup` would then fail.
-    pub(crate) fn find_manifest_divergence(&self) -> Option<PathBuf> {
+    pub(crate) fn find_manifest_divergence(&self) -> Option<ManifestDivergence> {
         if !matches!(self.source, Source::Applied) {
             return None;
         }
         let box_name = self.bx.get_name();
         let entry = self.manifest.as_ref()?.boxes.get(box_name)?;
         let project_dir = self.bx.get_project_dir();
-        let chosen = read_recipe(&entry.recipe_path, &entry.vars, project_dir)
-            .and_then(|chosen| {
-                chosen.ok_or_else(|| {
-                    build_missing_recipe_error(box_name, &entry.recipe_path, project_dir)
-                })
+        let chosen = read_recipe(&entry.recipe_path, &entry.vars, project_dir).and_then(|chosen| {
+            chosen.ok_or_else(|| {
+                build_missing_recipe_error(box_name, &entry.recipe_path, project_dir)
             })
-            .inspect_err(|error| {
+        });
+        match chosen {
+            Ok(recipe) if self.bx.is_recipe_applied(&recipe.text) => None,
+            Ok(recipe) => Some(ManifestDivergence::Changed(recipe.from)),
+            Err(error) => {
                 eprintln!(
-                    "terra: warning: {error:#}\n\
-                     terra: `terra {box_name} setup` would refuse {MANIFEST_FILE}'s recipe"
+                    "terra: warning: {}\n\
+                     terra: `terra {box_name} setup` would refuse {MANIFEST_FILE}'s recipe",
+                    crate::render::render_error(&error)
                 );
-            })
-            .ok()?;
-        (!self.bx.is_recipe_applied(&chosen.text)).then_some(chosen.from)
+                Some(ManifestDivergence::Unreadable)
+            }
+        }
     }
 }
 
@@ -710,7 +719,7 @@ mod tests {
         );
         assert_eq!(
             diverged.find_manifest_divergence(),
-            Some(dir.path().join("dev.yaml")),
+            Some(ManifestDivergence::Changed(dir.path().join("dev.yaml"))),
             "the recipe `terra setup` would apply instead goes unreported"
         );
     }
@@ -735,10 +744,7 @@ mod tests {
         .unwrap();
         let resolve = |name, purpose| resolve_recipe(Some(name), dir.path(), purpose).unwrap();
         let apply = Purpose::Apply { cwd: dir.path() };
-        let cpus = |name| {
-            let target = resolve(name, apply);
-            target.parse_recipe_without_env_file().unwrap().hw.cpus
-        };
+        let cpus = |name| resolve(name, apply).read_written_recipe().unwrap().hw.cpus;
         assert_eq!((cpus("small"), cpus("big")), (1, 4));
 
         let Source::Manifest(applied) = resolve("big", apply).source else {
@@ -752,7 +758,7 @@ mod tests {
         std::fs::write(dir.path().join(MANIFEST_FILE), manifest(8)).unwrap();
         assert_eq!(
             resolve("big", read).find_manifest_divergence(),
-            Some(dir.path().join("box.yaml"))
+            Some(ManifestDivergence::Changed(dir.path().join("box.yaml")))
         );
     }
 

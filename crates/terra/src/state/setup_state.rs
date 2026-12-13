@@ -5,7 +5,6 @@ use crate::recipe::{Components, Hw, Mount, Network, Recipe, Workload};
 use anyhow::{Context, Result};
 use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
-use terra_protocol::WORKLOAD_HOME;
 
 pub(crate) const SETUP_STAMP: &str = "setup-finished";
 
@@ -13,7 +12,7 @@ pub(crate) const SETUP_STAMP: &str = "setup-finished";
 /// like one left out, and comments or layout do not count; text that is not a
 /// recipe digests as its own bytes.
 pub(crate) fn digest_parsed_recipe(text: &str) -> Vec<u8> {
-    digest_recipe(text, |_| {})
+    digest_recipe(text, crate::recipe::trim_sudo_commands)
 }
 
 /// Hash the recipe fields that determine whether setup can reuse the baked root.
@@ -76,16 +75,11 @@ fn digest_recipe(text: &str, prepare: fn(&mut Recipe)) -> Vec<u8> {
     let canonical = crate::recipe::read_recipe_yaml::<Recipe>(text)
         .ok()
         .and_then(|mut recipe| {
-            if recipe.setup.workdir.as_deref() == Some(Path::new("/")) {
-                recipe.setup.workdir = None;
-            }
-            if recipe.workload.workdir.as_deref() == Some(Path::new(WORKLOAD_HOME)) {
-                recipe.workload.workdir = None;
-            }
+            crate::recipe::clear_default_workdirs(&mut recipe);
             prepare(&mut recipe);
-            let mut value = serde_json::to_value(recipe).ok()?;
-            drop_default_fields(&mut value, &serde_json::to_value(Recipe::default()).ok()?);
-            serde_json::to_vec(&value).ok()
+            // JSON sorts the keys; see the_recipe_digests_stay_what_earlier_terras_wrote.
+            let value = crate::recipe::to_value_without_defaults(&recipe).ok()?;
+            serde_json::to_vec(&serde_json::to_value(value).ok()?).ok()
         });
     let digest = match canonical {
         Some(canonical) => Sha256::digest(canonical),
@@ -98,25 +92,6 @@ fn digest_recipe(text: &str, prepare: fn(&mut Recipe)) -> Vec<u8> {
 /// older terra wrote as the SHA-256 of the raw text, so a box whose applied
 /// recipe this terra cannot read reports `needs_setup`, not `stopped`.
 const UNPARSED_TEXT_DOMAIN: &[u8] = b"terra:unparsed-recipe\0";
-
-/// Drop every object field equal to its default, so a field a later terra adds
-/// does not change the digest of a recipe that never set it.
-// ponytail: entries of lists (mounts, volumes) are not pruned; a field added to
-// one changes the digest of every recipe that lists it - prune per element type then.
-fn drop_default_fields(value: &mut serde_json::Value, default: &serde_json::Value) {
-    let (serde_json::Value::Object(fields), serde_json::Value::Object(defaults)) = (value, default)
-    else {
-        return;
-    };
-    fields.retain(|key, field| match defaults.get(key) {
-        Some(default) if field == default => false,
-        Some(default) => {
-            drop_default_fields(field, default);
-            true
-        }
-        None => true,
-    });
-}
 
 /// How far a box's setup got. A non-empty setup stamp means the root image
 /// finished a bake; its contents are the digest of the applied recipe it is set up for.
@@ -260,10 +235,64 @@ pub(crate) fn is_project_dir_gone(project_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::RECIPE_FILE;
-    use crate::state::{resolve_box_ref, wait_until_free};
+
+    use crate::state::{RECIPE_FILE, resolve_box_ref, wait_until_free};
     use crate::sys::TestHome;
     use std::assert_matches;
+
+    /// A serialization change must not invalidate existing setup stamps.
+    #[test]
+    fn the_recipe_digests_stay_what_earlier_terras_wrote() {
+        let recipe = "
+hw: {cpus: 2, mem_mib: 2048, rootfs_mib: 4096, rootfs_readonly: true}
+components: {memory_mib: 32}
+volumes:
+  - {name: data, guest: /data, size_mib: 64}
+  - {name: up, rootfs_overlay: true, size_mib: 8, lifetime: boot}
+env: {A: one, B: two}
+env_file: ./secrets.env
+setup:
+  run: [apk add git]
+  workdir: /src
+  mounts: [./deps:/src:ro]
+  network:
+    enabled: true
+    mode: allowlist
+    allow: [a.test:443]
+    hosts: [{name: db, addr: 10.0.0.5}]
+    ports: ['9000:80']
+workload:
+  workdir: /work
+  mounts: [./src:/work:rw]
+  network: {mode: unrestricted-public, allow: [b.test], ports: ['3000']}
+  on_start: [chown terri /work]
+  pre_stop: [sync]
+  daemons: [serve]
+  sudo: [apk]
+  run: npm run dev
+";
+        let hex = |digest: Vec<u8>| {
+            use std::fmt::Write as _;
+            let mut out = String::new();
+            for byte in digest {
+                write!(out, "{byte:02x}").unwrap();
+            }
+            out
+        };
+        assert_eq!(
+            hex(digest_parsed_recipe(recipe)),
+            "9071d8278b16b25229d8719a9b96668f534dd037103384ea3b70b3a8bf5a69f8"
+        );
+        assert_eq!(
+            hex(digest_setup_boot_inputs(recipe)),
+            "f0b4f1f692832f582b8f20fdf60afcb6a3b27f287623ae9b1c4bffb34b796a11"
+        );
+        let without_default_cpus = recipe.replace("cpus: 2, ", "");
+        assert_eq!(
+            digest_parsed_recipe(&without_default_cpus),
+            digest_parsed_recipe(recipe)
+        );
+    }
 
     /// Every state is one word. `terra ls --tsv` is read by scripts that split
     /// on whitespace, where a state spelled `not created` shifts every field
@@ -406,16 +435,6 @@ mod tests {
             digest_setup_boot_inputs(text),
             digest_setup_boot_inputs(text)
         );
-    }
-
-    /// A field equal to its default is left out of the digest, at any depth,
-    /// so a field a later terra adds with a default does not rebuild old boxes.
-    #[test]
-    fn default_fields_drop_out_of_the_digest() {
-        let mut value = serde_json::json!({"a": 1, "b": {"c": 2, "d": 3}, "e": [1]});
-        let default = serde_json::json!({"a": 1, "b": {"c": 2, "d": 0}, "e": []});
-        drop_default_fields(&mut value, &default);
-        assert_eq!(value, serde_json::json!({"b": {"d": 3}, "e": [1]}));
     }
 
     /// A missing or empty stamp is an unfinished bake, and a stamp for another

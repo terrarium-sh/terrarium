@@ -45,8 +45,8 @@ fn a_relative_mount_resolves_against_the_project_directory() {
 
 /// Reading a recipe must not depend on its shares being there: a guest with
 /// a writable share can delete a directory a *sibling* mount names, and the
-/// applied recipe is what the adoption gate reads to decide whether a guest
-/// could have authored the next one. Existence is a boot's question.
+/// applied recipe must still read so the boot that mounts it can name what is
+/// missing. Existence is a boot's question.
 #[test]
 fn parsing_a_recipe_does_not_touch_the_host_paths_it_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -74,23 +74,11 @@ fn parsing_a_recipe_does_not_touch_the_host_paths_it_names() {
     );
 }
 
+/// A mount host is a path whatever YAML would call it untyped: an unquoted `~`
+/// is the home directory, not a null, and a directory may be named like a
+/// number or a boolean.
 #[test]
-fn duplicate_unrelated_yaml_keys_do_not_hide_writable_shares() {
-    let dir = tempfile::tempdir().unwrap();
-    let shares = list_declared_writable_shares(
-        "env: {A: one, A: two}\nworkload:\n  mounts:\n    - .:/work:rw\n",
-        dir.path(),
-    )
-    .unwrap();
-    assert_eq!(shares, vec![dir.path().to_path_buf()]);
-}
-
-/// A host the recipe reads as a path is a share to the gate too, whatever YAML
-/// would call it untyped: an unquoted `~` is the home directory, not a null to
-/// skip, and a directory may be named like a number or a boolean.
-#[test]
-fn a_host_yaml_would_not_call_text_is_still_a_writable_share() {
-    let dir = tempfile::tempdir().unwrap();
+fn a_host_yaml_would_not_call_text_is_still_a_path() {
     let recipe = "workload:\n  mounts:\n    - ~:/home:rw\n    \
                   - 2024:/year:rw\n    - true:/flag:rw\n";
     let hosts: Vec<PathBuf> = read_recipe_yaml::<Recipe>(recipe)
@@ -101,30 +89,6 @@ fn a_host_yaml_would_not_call_text_is_still_a_writable_share() {
         .map(|mount| mount.host)
         .collect();
     assert_eq!(hosts, ["~", "2024", "true"].map(PathBuf::from));
-    let mounted: Vec<PathBuf> = hosts
-        .iter()
-        .map(|host| resolve_recipe_path(host, dir.path()).unwrap())
-        .collect();
-    assert_eq!(
-        list_declared_writable_shares(recipe, dir.path()).unwrap(),
-        mounted
-    );
-}
-
-/// Either phase can author a recipe through a writable share.
-#[test]
-fn the_authorship_gate_reads_writable_shares_from_both_phases() {
-    let dir = tempfile::tempdir().unwrap();
-    let shares = list_declared_writable_shares(
-        "setup:\n  mounts:\n    - ./setup:/setup:rw\n    - ./input:/input:ro\n\
-         workload:\n  mounts:\n    - ./ro:/ro:ro\n    - ./rw:/rw:rw\n",
-        dir.path(),
-    )
-    .unwrap();
-    assert_eq!(
-        shares,
-        vec![dir.path().join("setup"), dir.path().join("rw")]
-    );
 }
 
 #[test]
@@ -316,10 +280,9 @@ fn an_env_file_past_the_size_limit_is_refused() {
 
 /// An `env_file:` that is not there must not stop the recipe *parsing*: a
 /// guest with a writable share can delete the dotenv a box's applied recipe
-/// names, and the authorship gate re-parses every sibling's applied recipe to find the
-/// shares one of them could have written a new recipe through. A parse that
-/// failed here took those shares out of the question, and the applied recipe went
-/// through unwarned. Reading the file is a later step for exactly this.
+/// names, and the recipe must still read - `show` prints it, and the step that
+/// merges the file names what is missing. Reading the file is a later step for
+/// exactly this.
 #[test]
 fn a_deleted_env_file_does_not_stop_the_recipe_parsing() {
     let dir = tempfile::tempdir().unwrap();
@@ -1072,10 +1035,6 @@ fn an_alias_expansion_past_the_recipe_limit_is_refused() {
     std::fs::write(dir.path().join(MANIFEST_FILE), manifest).unwrap();
     for error in [
         format!("{:#}", try_parse_recipe(&recipe).unwrap_err()),
-        format!(
-            "{:#}",
-            list_declared_writable_shares(&recipe, dir.path()).unwrap_err()
-        ),
         format!("{:#}", load_manifest(dir.path()).unwrap_err()),
     ] {
         assert!(error.contains("aliases expand it past"), "{error}");

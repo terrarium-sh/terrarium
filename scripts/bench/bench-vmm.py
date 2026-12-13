@@ -541,7 +541,7 @@ def run_binary(
                 recipe_path.write_text(recipe(int(case["cpus"]), int(case["mem_mib"]), mount))
                 env = os.environ | {"HOME": str(home)}
                 setup = timed_command(
-                    [str(binary), str(recipe_path), "setup", "--project", str(project)],
+                    [str(binary), str(recipe_path), "setup", "--trust-recipe", "--project", str(project)],
                     env,
                     run_directory / "setup",
                     sample_ms,

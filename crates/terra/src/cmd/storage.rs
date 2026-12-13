@@ -1,7 +1,7 @@
 //! `terra <box> storage` - the box's guest filesystem and volume images.
 
 use crate::approval::{ApplyEffect, Approval, review_recipe};
-use crate::cli::{StorageArgs, StorageCmd, StorageFileArgs, StorageImportArgs};
+use crate::cli::{StorageArgs, StorageCmd, StorageFileArgs, StorageImportArgs, TrustRecipeArg};
 use crate::recipe::resolve;
 use crate::recipe::{MAX_RECIPE_BYTES, Recipe, Volume, VolumeLifetime};
 use crate::render::{escape_printable, escape_printable_path, finish_stdout_write};
@@ -31,11 +31,11 @@ pub fn run(
         StorageCmd::Export(StorageFileArgs { file }) => export(&applied_box()?, file),
         StorageCmd::Import(StorageImportArgs {
             file: StorageFileArgs { file },
-            trust_recipe,
+            trust: TrustRecipeArg { trust_recipe },
         }) => {
             let bx = resolve::resolve_box(name, project_dir, resolve::Existence::MayBeMissing)?;
-            let approval = Approval::ChosenByHand {
-                trust_recipe: *trust_recipe,
+            let approval = Approval::Apply {
+                trust: trust_recipe.clone().into(),
             };
             import(&bx, file, &approval, is_at_a_terminal)
         }
@@ -525,6 +525,7 @@ fn prune(bx: &BoxRef) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approval::RecipeTrust;
     use crate::sys::TestHome;
 
     #[test]
@@ -548,7 +549,8 @@ mod tests {
     }
 
     fn import_trusting(bx: &BoxRef, from: &Path, trust_recipe: bool) -> Result<()> {
-        super::import(bx, from, &Approval::ChosenByHand { trust_recipe }, false)
+        let trust = trust_recipe.then_some(None).into();
+        super::import(bx, from, &Approval::Apply { trust }, false)
     }
 
     fn import(bx: &BoxRef, from: &Path) -> Result<()> {
@@ -715,7 +717,7 @@ mod tests {
         import(&into, &artifact).unwrap();
         let project = into.get_project_dir();
         let rebuild = crate::cli::SetupArgs {
-            trust_recipe: false,
+            trust: crate::cli::TrustRecipeArg::default(),
             rebuild: true,
             dry_run: true,
         };
@@ -727,7 +729,7 @@ mod tests {
             error.contains("no setup approval is recorded for it on this host"),
             "{error}"
         );
-        assert!(error.contains("allow:    a.test:443"), "{error}");
+        assert!(error.contains("- \"a.test:443\""), "{error}");
     }
 
     /// Even a byte-identical artifact replaces the root and clears local setup
@@ -750,7 +752,7 @@ mod tests {
         )
         .unwrap();
         let dry_run = crate::cli::SetupArgs {
-            trust_recipe: false,
+            trust: crate::cli::TrustRecipeArg::default(),
             rebuild: false,
             dry_run: true,
         };
@@ -764,7 +766,8 @@ mod tests {
                     source: resolve::Source::Applied,
                     manifest: None,
                 };
-                let approved = crate::approval::approve_by_hand(target, true, false).unwrap();
+                let approved =
+                    crate::approval::tests::approve_as_rebuild(target, true, false).unwrap();
                 approved.write_applied_recipe(into.get_dir()).unwrap();
                 assert_eq!(
                     into.load_pinned_paths().unwrap().unwrap().setup_mounts,
@@ -784,6 +787,7 @@ mod tests {
                 error.contains("no setup approval is recorded for it on this host"),
                 "{error}"
             );
+            assert!(!error.contains("setup.mounts[0] target changed"), "{error}");
             assert!(error.contains("--trust-recipe"), "{error}");
         }
     }
@@ -875,7 +879,8 @@ mod tests {
     }
 
     /// With nobody to ask and no `--trust-recipe`, the import shows the carried
-    /// recipe - it has no file to point at - and unpacks nothing.
+    /// recipe - it has no file to point at - and unpacks nothing; the hash it
+    /// prints imports it.
     #[test]
     fn an_untrusted_import_shows_the_recipe_and_leaves_nothing_behind() {
         let dir = tempfile::tempdir().unwrap();
@@ -892,14 +897,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("cpus: 1"), "{error}");
-        assert!(error.contains("It would grant"), "{error}");
-        assert!(error.contains("--trust-recipe"), "{error}");
+        assert!(error.contains("setup:  # setup does not run"), "{error}");
         assert!(
             !into.get_dir().exists(),
             "a refused import left a box behind"
         );
 
-        import_trusting(&into, &artifact, true).unwrap();
+        let trust = RecipeTrust::Reviewed(crate::approval::tests::printed_hash(&error));
+        super::import(&into, &artifact, &Approval::Apply { trust }, false).unwrap();
         assert!(into.is_set_up());
     }
 

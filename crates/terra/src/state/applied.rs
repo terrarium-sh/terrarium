@@ -1,8 +1,6 @@
 //! A box's applied recipe: the recipe it was set up from, and the host paths that recipe was approved for.
 
-use super::{
-    BoxRef, ORIGIN_FILE, get_box_home_path, get_project_state_dir, list_boxes_in, read_origin,
-};
+use super::BoxRef;
 use crate::recipe::{Recipe, mount_host_paths, read_recipe_text};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -19,8 +17,8 @@ pub(crate) struct PinnedPaths {
     /// `None` when no setup approval is recorded on this host: an imported box, or pins rewritten after loss.
     #[serde(default)]
     pub(crate) setup_mounts: Option<Vec<PathBuf>>,
-    mounts: Vec<PathBuf>,
-    env_file: Option<PathBuf>,
+    pub(crate) mounts: Vec<PathBuf>,
+    pub(crate) env_file: Option<PathBuf>,
 }
 
 impl PinnedPaths {
@@ -44,7 +42,7 @@ impl PinnedPaths {
         Self::new(recipe, setup_mounts)
     }
 
-    pub(crate) fn matches_workload(&self, recipe: &Recipe) -> bool {
+    fn matches_workload(&self, recipe: &Recipe) -> bool {
         self.env_file == recipe.env_file
             && mount_host_paths(&recipe.workload.mounts).eq(&self.mounts)
     }
@@ -57,15 +55,17 @@ impl BoxRef {
 
     pub(crate) fn load_applied_recipe(&self) -> Result<Recipe> {
         crate::recipe::load_path(&self.get_dir().join(RECIPE_FILE), self.get_project_dir())
-            .with_context(|| {
-                let manifest = crate::recipe::load_manifest_or_warn(self.get_project_dir());
-                let setup = crate::recipe::resolve::describe_setup(
-                    self.get_name(),
-                    "<recipe-path>",
-                    manifest.as_ref(),
-                );
-                format!("reading {self}'s applied recipe; update the source recipe, then {setup}")
-            })
+            .with_context(|| self.applied_recipe_context())
+    }
+
+    pub(crate) fn applied_recipe_context(&self) -> String {
+        let manifest = crate::recipe::load_manifest_or_warn(self.get_project_dir());
+        let setup = crate::recipe::resolve::describe_setup(
+            self.get_name(),
+            "<recipe-path>",
+            manifest.as_ref(),
+        );
+        format!("reading {self}'s applied recipe; update the source recipe, then {setup}")
     }
 
     pub(crate) fn load_pinned_paths(&self) -> Result<Option<PinnedPaths>> {
@@ -118,80 +118,4 @@ pub(crate) fn write_applied_recipe(
         written.push(PINNED_PATHS_FILE);
     }
     Ok(written)
-}
-
-/// A box's applied recipe, and the project directory its relative paths resolve against.
-#[derive(Debug, PartialEq)]
-pub(crate) struct AppliedRecipe {
-    pub origin: PathBuf,
-    pub file: PathBuf,
-    pub text: String,
-}
-
-/// ponytail: only current applied recipes count; tracking past writable shares requires a persistent share history.
-pub(crate) fn list_applied_recipes_across_boxes(project_dir: &Path) -> Result<Vec<AppliedRecipe>> {
-    let current_state = get_project_state_dir(project_dir)?;
-    let mut recipes = Vec::new();
-    for (_, project_state) in list_boxes_in(&get_box_home_path()?)? {
-        let origin = if project_state == current_state {
-            Some(project_dir.to_path_buf())
-        } else {
-            read_origin(&project_state)
-                .with_context(|| format!("reading {}", project_state.join(ORIGIN_FILE).display()))?
-        };
-        for (_, box_dir) in list_boxes_in(&project_state)? {
-            let file = box_dir.join(RECIPE_FILE);
-            let text = match read_recipe_text(&file) {
-                Ok(recipe) => recipe,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(error).with_context(|| format!("reading {}", box_dir.display()));
-                }
-            };
-            let origin = origin.as_ref().with_context(|| {
-                format!(
-                    "missing project origin for {}; restore {} before adopting a recipe",
-                    box_dir.display(),
-                    project_state.join(ORIGIN_FILE).display()
-                )
-            })?;
-            recipes.push(AppliedRecipe {
-                origin: origin.clone(),
-                file,
-                text,
-            });
-        }
-    }
-    Ok(recipes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Every box of the directory answers, not just the one being set up - a
-    /// sibling's writable share could have authored a new box's recipe.
-    #[test]
-    fn list_applied_recipes_across_boxes_in_the_directory() {
-        let _home = crate::sys::TestHome::new();
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path();
-        assert_eq!(
-            list_applied_recipes_across_boxes(project).unwrap(),
-            Vec::<AppliedRecipe>::new()
-        );
-
-        for (name, text) in [("a", "hw:\n  cpus: 1\n"), ("b", "hw:\n  cpus: 2\n")] {
-            let b = BoxRef::resolve(project, name).unwrap();
-            std::fs::create_dir_all(b.get_dir()).unwrap();
-            std::fs::write(b.get_dir().join(crate::state::RECIPE_FILE), text).unwrap();
-        }
-        // A box directory without an applied recipe (never set up) is skipped.
-        std::fs::create_dir_all(BoxRef::resolve(project, "c").unwrap().get_dir()).unwrap();
-
-        let recipes = list_applied_recipes_across_boxes(project).unwrap();
-        assert_eq!(recipes.len(), 2, "{recipes:?}");
-        assert!(recipes.iter().any(|recipe| recipe.text.contains("cpus: 1")));
-        assert!(recipes.iter().any(|recipe| recipe.text.contains("cpus: 2")));
-    }
 }

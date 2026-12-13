@@ -110,7 +110,7 @@ impl BoxFixture {
     fn setup(&self, recipe: &serde_json::Value) -> String {
         let path = self.directory.path().join(format!("{}.yaml", self.name));
         std::fs::write(&path, yaml_serde::to_string(recipe).unwrap()).unwrap();
-        self.require_success(path.to_str().unwrap(), &["setup"])
+        self.require_success(path.to_str().unwrap(), &["setup", "--trust-recipe"])
     }
 
     fn successful(&self, arguments: &[&str]) -> String {

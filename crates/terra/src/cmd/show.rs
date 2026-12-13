@@ -1,10 +1,12 @@
 //! `terra show` - print a recipe for review.
 
+use crate::approval::ShownRecipe;
 use crate::policy::mount;
 use crate::recipe::resolve;
 use crate::recipe::{merge_env_file, resolve_env_file};
-use crate::render;
+use crate::render::{self, quote_shell_word};
 use anyhow::{Context, Result};
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -16,60 +18,96 @@ pub fn run(
     cwd: &Path,
 ) -> Result<ExitCode> {
     let target = resolve::resolve_recipe(name, project_dir, resolve::Purpose::Read { cwd })?;
-    if let Some(from) = target.find_manifest_divergence() {
+    let bx = &target.bx;
+    let divergence = target.find_manifest_divergence();
+    let mut can_suggest_setup = divergence.is_none();
+    if let Some(resolve::ManifestDivergence::Changed(from)) = divergence {
         eprintln!(
             "terra: note: this is {box_name}'s applied recipe, which is what a boot runs - \
              {} now gives a different recipe, and `terra {box_name} setup` would apply that one",
-            crate::recipe::resolve::describe_manifest_entry(target.bx.get_name(), &from),
-            box_name = target.bx.get_name(),
+            resolve::describe_manifest_entry(bx.get_name(), &from),
+            box_name = bx.get_name(),
         );
     }
 
     let is_applied = matches!(target.source, resolve::Source::Applied);
-    let mut recipe = target.parse_recipe_without_env_file()?;
-    let mut resolved_recipe = recipe.clone();
-    match mount::resolve_workload_mounts(&mut resolved_recipe, &target.bx) {
+    let written = target.read_written_recipe()?;
+    let mut recipe = target.resolve_settings(written.clone())?;
+    mount::resolve_mount_prefixes(&mut recipe.setup.mounts);
+    match mount::resolve_workload_mounts(&mut recipe, bx) {
         Ok(()) => {
-            recipe = resolved_recipe;
-            for s in mount::find_sensitive_mounts(&recipe, mount::GrantPhases::Workload) {
-                eprintln!("terra: warning: {}", s.warning());
+            for mount in mount::find_sensitive_mounts(&recipe, mount::GrantPhases::Workload) {
+                eprintln!("terra: warning: {}", mount.warning());
             }
         }
         Err(e) if is_applied => return Err(e),
-        Err(e) => eprintln!(
-            "terra: warning: `terra setup` would refuse this recipe:\n{}",
-            render::render_error(&e)
-        ),
+        Err(e) => {
+            mount::resolve_mount_prefixes(&mut recipe.workload.mounts);
+            can_suggest_setup = false;
+            warn_setup_refusal(&e);
+        }
     }
-    let env_values = resolve_env_file(&mut recipe).and_then(|()| {
+    let boot_check = resolve_env_file(&mut recipe).and_then(|()| {
         if is_applied {
-            target.bx.verify_workload_pins(&recipe)?;
+            bx.verify_workload_pins(&recipe)?;
         }
         merge_env_file(&mut recipe)
     });
-    if let Err(e) = env_values {
+    if let Err(e) = boot_check {
         if is_applied {
             return Err(e);
         }
+        if let Some(file) = &mut recipe.env_file {
+            *file = crate::sys::canonicalize_existing_prefix(file);
+        }
+        can_suggest_setup = false;
         eprintln!(
-            "terra: warning: {e:#}\n\
-             terra: printing the recipe without those values - a boot would refuse it"
+            "terra: warning: {}\nterra: a boot would refuse this recipe",
+            render::render_error(&e)
         );
     }
-    let target;
-    let to_show = if args.with_env_values {
-        &recipe
+    if let Err(e) = mount::refuse_writable_env_file(&written, &recipe, project_dir) {
+        can_suggest_setup = false;
+        warn_setup_refusal(&e);
+    }
+    let mut shown = ShownRecipe::new(&written, &recipe, project_dir)?;
+    if !written.env.is_empty() {
+        let warning = "Output includes inline env: values. Check for secrets before sharing.";
+        shown.note_inline_env(warning);
+        eprintln!("terra: warning: {warning}");
+    }
+    if args.json {
+        let json =
+            serde_json::to_string_pretty(&shown).context("serializing the recipe to json")?;
+        render::finish_stdout_write(writeln!(std::io::stdout().lock(), "{json}"))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut output = shown.render_yaml();
+    if can_suggest_setup {
+        output.push_str("# terra");
+        let needs_project = project_dir != cwd;
+        if needs_project {
+            write!(output, " --project {}", quote_shell_word(project_dir))?;
+        }
+        if needs_project && let resolve::Source::File(file) = &target.source {
+            write!(output, " {}", quote_shell_word(&file.from))?;
+        } else if let Some(name) = name {
+            write!(output, " {}", quote_shell_word(name))?;
+        }
+        writeln!(output, " setup --trust-recipe={}", shown.review_hash)?;
     } else {
-        target = render::redact_recipe_env(&recipe);
-        &target
-    };
-    let output = if args.json {
-        render::render_recipe_json(to_show).context("serializing the recipe to json")?
-    } else {
-        render::render_recipe_yaml(to_show).context("serializing the recipe")?
-    };
+        writeln!(output, "# review hash: {}", shown.review_hash)?;
+    }
     render::finish_stdout_write(std::io::stdout().lock().write_all(output.as_bytes()))?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn warn_setup_refusal(error: &anyhow::Error) {
+    eprintln!(
+        "terra: warning: `terra setup` would refuse this recipe:\n{}",
+        render::render_error(error)
+    );
 }
 
 #[cfg(test)]
@@ -118,18 +156,8 @@ mod tests {
         );
     }
 
-    /// `show` is the verb a recipe is *reviewed* with, so a file the recipe
-    /// merely names must not be able to stop it printing: an `env_file:` is
-    /// commonly the one thing the reader of an unfamiliar recipe has not
-    /// created yet, and refusing here sent them to read the YAML by hand -
-    /// exactly the reading `show` exists to replace. Only the values go
-    /// missing, and a warning says so.
-    ///
-    /// The other half is what makes the leniency safe to have: an applied recipe exports
-    /// those values into the guest, so `terra setup` still refuses the same
-    /// recipe rather than applying one whose environment is half there.
     #[tokio::test]
-    async fn show_prints_a_recipe_whose_env_file_is_not_there_yet() {
+    async fn a_missing_env_file_blocks_setup_but_allows_review() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -139,10 +167,7 @@ mod tests {
         )
         .unwrap();
 
-        let show = crate::cli::ShowArgs {
-            with_env_values: false,
-            json: false,
-        };
+        let show = crate::cli::ShowArgs { json: false };
         assert_eq!(
             run(&show, Some("./dev.yaml"), &project, &project)
                 .expect("a recipe naming a dotenv nobody has created yet must still print"),
@@ -151,7 +176,7 @@ mod tests {
 
         let err = crate::cmd::setup::run(
             &crate::cli::SetupArgs {
-                trust_recipe: false,
+                trust: crate::cli::TrustRecipeArg::default(),
                 rebuild: false,
                 dry_run: true,
             },
@@ -164,20 +189,6 @@ mod tests {
         .expect_err("an applied recipe must still refuse a dotenv it cannot read")
         .to_string();
         assert!(err.contains("resolving env file"), "{err}");
-
-        // …and the file being there is not a thing `show` needs told twice:
-        // the values are merged as a boot would merge them.
-        std::fs::write(project.join("secrets.env"), "API_KEY=sk-1\n").unwrap();
-        let target = resolve::resolve_recipe(
-            Some("./dev.yaml"),
-            &project,
-            resolve::Purpose::Read { cwd: &project },
-        )
-        .unwrap();
-        let mut recipe = target.parse_recipe_without_env_file().unwrap();
-        resolve_env_file(&mut recipe).unwrap();
-        merge_env_file(&mut recipe).unwrap();
-        assert_eq!(recipe.env["API_KEY"], "sk-1");
     }
 
     /// `show` promises the recipe a boot runs, and a boot refuses an applied recipe
@@ -213,10 +224,7 @@ mod tests {
             )
             .unwrap();
 
-            let show = crate::cli::ShowArgs {
-                with_env_values: false,
-                json: false,
-            };
+            let show = crate::cli::ShowArgs { json: false };
             assert!(run(&show, Some("dev"), &project, &project).is_ok());
 
             crate::sys::remove_directory_symlink(project.join("share")).unwrap();
@@ -246,30 +254,7 @@ mod tests {
         )
         .unwrap();
 
-        let show = crate::cli::ShowArgs {
-            with_env_values: false,
-            json: false,
-        };
+        let show = crate::cli::ShowArgs { json: false };
         assert!(run(&show, Some("./dev.yaml"), &project, &project).is_ok());
-    }
-
-    #[test]
-    fn show_json_mode_renders_valid_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join("dev.yaml"), "env:\n  SECRET: pass123\n").unwrap();
-
-        let show = crate::cli::ShowArgs {
-            with_env_values: false,
-            json: true,
-        };
-        assert!(run(&show, Some("./dev.yaml"), &project, &project).is_ok());
-
-        let show_with_env = crate::cli::ShowArgs {
-            with_env_values: true,
-            json: true,
-        };
-        assert!(run(&show_with_env, Some("./dev.yaml"), &project, &project).is_ok());
     }
 }

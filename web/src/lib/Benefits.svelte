@@ -19,6 +19,7 @@
       screen: '~/app',
       lines: [
         { kind: 'command', text: 'terra ./dev.yaml setup', note: '# installs Claude Code' },
+        { kind: 'output', text: 'terra: create dev (~/app) with this recipe? [y/N] y' },
         { kind: 'output', text: 'terra: dev (~/app) is ready - `terra dev` boots it' },
         { kind: 'command', text: 'terra dev', note: '# Claude Code, in your project' },
         { text: '', note: '# sees ./ at /work and nothing else of the host' },
@@ -33,6 +34,7 @@
       screen: 'agent',
       lines: [
         { kind: 'command', text: 'terra ./agent.yaml setup' },
+        { kind: 'output', text: 'terra: create agent (~/agents) with this recipe? [y/N] y' },
         { kind: 'output', text: 'terra: agent (~/agents) is ready - `terra agent` boots it' },
         { kind: 'command', text: 'terra agent', note: '# the agent is the workload' },
         { text: '', note: '# Ctrl-\\ detaches; the box keeps running' },
@@ -58,6 +60,7 @@
         { text: '    allow:' },
         { text: '      - github.com:443' },
         { kind: 'command', text: 'terra ./dev.yaml setup && terra -d' },
+        { kind: 'output', text: 'terra: create dev (~/app) with this recipe? [y/N] y' },
         { kind: 'command', text: 'terra exec -- wget -q --spider https://example.com' },
         { kind: 'output', text: "wget: bad address 'example.com'" },
         { kind: 'command', text: 'terra logs | grep egress' },
@@ -88,6 +91,7 @@
       lines: [
         { kind: 'command', text: 'curl -fsSL …/install.sh | sh' },
         { kind: 'command', text: 'terra ./dev.yaml setup' },
+        { kind: 'output', text: 'terra: create dev (~/app) with this recipe? [y/N] y' },
         { text: '' },
         { kind: 'key', text: 'Linux  ', note: ' KVM                    x86_64 · ARM64' },
         { kind: 'key', text: 'macOS  ', note: ' Hypervisor.framework   Apple Silicon' },

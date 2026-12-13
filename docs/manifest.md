@@ -29,9 +29,13 @@ relative to the project directory, and `~` means your own home. With one entry,
 
 ```sh
 terra dev setup
-terra ci setup --dry-run
+terra ci setup --dry-run --trust-recipe=HASH
 terra dev
 ```
+
+First run `terra ci setup --dry-run` in a terminal to review the recipe,
+including inline `env:` values that CI refusals hide. After reviewing it,
+replace `HASH` with the printed value.
 
 Setup applies a copy of the recipe to the box, and boots use that copy. Editing
 the manifest or the recipe changes nothing until you run `terra <box> setup`
@@ -47,7 +51,5 @@ the manifest to apply recipe edits. An entry pointing at a missing file fails
 setup.
 
 Keep the manifest and its recipes out of writable shares, because the guest
-could edit them. Terra asks before applying a recipe a guest could have written;
-without a terminal, review both files and pass `--trust-recipe`. Terra checks
-only current shares, so files left by a removed share get no warning. See
+could edit them. See
 [where recipes live](security.md#where-recipes-live).

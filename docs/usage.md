@@ -126,16 +126,30 @@ powershell -ExecutionPolicy Bypass -File terra\install.ps1
 `terra <box> setup` reads the recipe of the box's `terra.yaml` entry, filled
 with the entry's vars. A box set up before without an entry reapplies its
 applied recipe; a new box needs an entry, or a recipe path in a project without
-`terra.yaml`. It asks for approval when needed, applies the recipe, and creates
-storage. When it needs to build the root image,
+`terra.yaml`. It shows a new or changed recipe and asks before applying it,
+then creates storage. When it needs to build the root image,
 it checks `setup.mounts`, then starts an isolated VM with those mounts and the
 box's volumes and runs `setup.run`. After editing a source recipe, run
 `terra <box> setup` in a project with a `terra.yaml`, or pass the recipe's path
 (`terra ./dev.yaml setup`) in one without. Edits that affect the
 root filesystem rebuild it and rerun setup, keeping volumes. See
 [applying changes](recipe.md#applying-changes) for changes that need `--rebuild`.
-`--dry-run` checks the recipe without changing anything. Without a terminal, a
-recipe a guest might have written needs `--trust-recipe` after you review it.
+
+`terra <box> setup --dry-run` checks the recipe without applying it or building
+the root filesystem. Use it to review a pending `terra.yaml` change. Without a
+terminal, setup and dry runs refuse an unapproved change and print the recipe
+and its hash. The refusal hides inline `env:` values. Review them in a terminal
+before passing `--trust-recipe=HASH` to either command.
+
+Every successful dry run prints the review hash. Setup checks a pinned hash
+even for an unchanged recipe. A successful pinned dry run means the proposed
+recipe matches, even if the box is new or has an older recipe applied.
+
+**Check host paths in each project.** A matching pin can approve a different
+resolved path. Relative paths refer to the project applying the recipe. Check
+[what the review covers](security.md#where-recipes-live) before reusing a hash
+elsewhere. Bare `--trust-recipe` approves whatever recipe setup reads. Use it
+only for a trusted recipe that cannot have changed since review.
 
 If the setup VM cannot mount a share or volume or enter `setup.workdir`, the
 setup console shows the failing path and reason. You can read the same error
@@ -174,8 +188,15 @@ terra dev logs -f
   only.
 - `logs` shows Terra's host diagnostics, and `--diagnostics` the guest's. Both
   are replayed after a failed boot. Workload output goes to the session.
-- `show` prints the applied recipe, including the setup mount declarations.
-  Environment values stay hidden unless you pass `--with-env-values`.
+- `show` prints the applied recipe and its review hash. For a new box or a
+  recipe path, it shows the proposed recipe. Both YAML and JSON show inline
+  `env:` values and omit `env_file` contents. When the final YAML comment offers
+  a setup command, copy the command after `# `. On Windows use PowerShell.
+  `--json` prints `{"recipe": ..., "notes": [...], "review_hash": ...}`.
+  Omitted recipe fields use their defaults. Host paths appear as written.
+  The `notes` list includes the [symlink redirects covered by the hash](security.md#where-recipes-live).
+  Setup warnings go to stderr only. `show` can succeed and print a hash even
+  if setup would refuse the recipe. Use `setup --dry-run` to check it.
 
 ### Sync files
 
@@ -238,12 +259,11 @@ terra ls --all --state running --json
   image was not baked for the applied recipe's setup inputs, or the applied
   recipe cannot be read. Run setup to make it bootable. If the applied recipe
   uses an old schema, rewrite its source, check it with
-  `terra dev setup --dry-run`, then apply it with `terra dev setup`. That
-  needs a `terra.yaml` entry for the box; in a project without `terra.yaml`,
-  pass the recipe path in place of the name (`terra ./dev.yaml setup`). If
-  Terra cannot read the old recipe to check its writable mounts, review the
-  source recipe and the box's `terra.yaml` entry. Without a terminal, the dry run reports the
-  approval requirement and exits nonzero. After review, apply with `--trust-recipe` added.
+  `terra dev setup --dry-run`, then apply it with `terra dev setup`. Without
+  a terminal, the dry run refuses with the recipe and its hash, and the apply
+  takes `--trust-recipe=HASH`. That needs a `terra.yaml` entry for the box; in
+  a project without `terra.yaml`, pass the recipe path in place of the name
+  (`terra ./dev.yaml setup`).
   Repeat `--state` or join states with commas to match any of them.
 - Filters work with every format, including `--json` and `--tsv`. No match
   prints nothing, or `[]` for JSON.
@@ -282,14 +302,15 @@ Guest package updates never change the kernel.
   `export` writes a set-up box to a file: its applied recipe, including inline `env:`
   values, and its images (a `lifetime: boot` volume is left out, since the next
   boot replaces it). `import` loads one into a stopped or new box, on this or
-  another machine. It asks before applying the carried recipe, as setup does;
-  without a terminal it prints the recipe and refuses, and `--trust-recipe`
-  applies it without asking. Its `workload.mounts` and `env_file` resolve
-  against the importing project, so those paths must exist there first. Import
-  leaves the box stopped. Run `terra <box>` to start it. Import does not ask
-  about setup, which already ran where the box was exported; the box's first
-  rebuild on this host asks for approval of its setup network, commands and
-  local setup mount targets.
+  another machine. Every import requires approval, even for an unchanged
+  recipe. Without a terminal it refuses and prints the recipe and hash with
+  inline `env:` values hidden. Use `--trust-recipe=HASH` after reviewing the
+  recipe. Its `workload.mounts` and
+  `env_file` resolve against the importing project, so those paths must exist
+  there first. Import leaves the box stopped. Run `terra <box>` to start it.
+  Import does not ask about setup, which already ran where the box was
+  exported; the box's first rebuild on this host asks for approval of its
+  setup network, commands and local setup mount targets.
   `terra <box> storage prune` deletes images the recipe no longer names.
 
 Box state lives under `~/.terra/box/t-<project-slug>/<box>/`; the slug is a

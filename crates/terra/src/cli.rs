@@ -1,5 +1,4 @@
-//! The command line, as clap types. `examples/gen-docs.rs` (`make man`) renders
-//! the man pages from these, so this is the single source of truth.
+//! The command line as clap types, and the single source for the man pages (`make man`).
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
@@ -11,11 +10,10 @@ use terra_protocol::DEFAULT_STOP_GRACE_SECS;
     version = env!("TERRA_VERSION"),
     about = "Launch isolated microVMs for AI agents",
     long_about = "Launch isolated microVMs for AI agents.\n\n\
-                  The box comes first, always: `terra [BOX]` starts it, or attaches if \
-                  it is already up. A verb after the box names one operation on it \
-                  instead - `terra dev stop`, `terra dev sync :/etc/x .` - and every verb \
-                  defaults to this directory's only box. With a box already up and \
-                  neither a terminal to attach from nor `-d`, terra exits 125.\n\n\
+                  `terra [BOX]` starts the box, or attaches if it is already up. A verb \
+                  after the box runs one operation on it instead (`terra dev stop`); \
+                  every verb defaults to this directory's only box. With the box already \
+                  up and neither a terminal to attach from nor `-d`, terra exits 125.\n\n\
                   Native sandboxes with built-in policies always isolate the VM and network broker.",
     after_long_help = "EXAMPLES:\n    \
                        terra dev                   Start this directory's box `dev`, or attach\n    \
@@ -119,7 +117,13 @@ fn build_reversal_hint(typed: &[String]) -> Option<String> {
 pub fn parse_or_exit() -> Cli {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(reported) => {
+        Err(mut reported) => {
+            use clap::error::{ContextKind, ContextValue};
+
+            if let Some(ContextValue::String(value)) = reported.get(ContextKind::InvalidValue) {
+                let escaped = crate::render::escape_printable(value);
+                reported.insert(ContextKind::InvalidValue, ContextValue::String(escaped));
+            }
             let typed: Vec<String> = std::env::args_os()
                 .skip(1)
                 .map(|arg| arg.to_string_lossy().into_owned())
@@ -142,37 +146,32 @@ pub fn parse_or_exit() -> Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Set up a box for this directory: read a recipe, apply it, build the guest
-    /// filesystem, and run `setup.run`. Safe to run again.
+    /// Set up a box: apply its recipe, build the guest filesystem and run
+    /// `setup.run`. Safe to run again.
     ///
-    /// A changed recipe rebuilds the root filesystem and reruns setup,
-    /// keeping volumes. A change only to run-time fields, such as
-    /// `workload.run` or `workload.daemons`, applies without a rebuild; comments,
-    /// formatting and a field written with its default value are not changes.
+    /// A changed recipe rebuilds the filesystem and reruns setup, keeping
+    /// volumes; a change only to run-time fields (`workload.run`,
+    /// `workload.daemons`, …) applies without a rebuild. Comments, formatting
+    /// and default-valued fields are not changes. Each build checks the host
+    /// targets in `setup.mounts`, as does a dry run that would build.
     ///
-    /// Setup checks host targets in `setup.mounts` when it creates or rebuilds
-    /// the root filesystem. A dry run checks those targets when it would build.
-    ///
-    /// With a readable `terra.yaml`, a box name applies its entry there and a recipe
-    /// path is refused. Without one, a recipe path names the box by its file stem, and a
-    /// box name reuses its applied recipe; pass the path again to apply file edits.
+    /// With a readable `terra.yaml`, a box name applies its entry and a recipe
+    /// path is refused. Without one, a recipe path names the box by its file
+    /// stem; a box name reuses the applied recipe, so pass the path again to
+    /// apply edits.
     #[command(after_long_help = "EXAMPLES:\n    \
                            terra dev setup              Apply the box's terra.yaml entry\n    \
                            terra ./example.yaml setup   Apply a recipe file, without a terra.yaml")]
     Setup(SetupArgs),
-    /// Run a command in a running box, on a terminal of its own - a second
-    /// process beside the workload, not a second view of it.
+    /// Run a command in a running box, as a new process beside the workload.
     ///
-    /// Runs as whoever the workload runs as; `--root` runs it as root instead.
-    /// That is the difference from a `workload.sudo` entry, which hands the same power
-    /// to the workload permanently.
-    ///
-    /// Its exit status is this command's.
+    /// Runs as the workload's user; `--root` grants root to this one command,
+    /// where a `workload.sudo` entry grants it to the workload for good. Exits
+    /// with the command's status.
     Exec(ExecArgs),
     /// Synchronize files and directories between the host and a running box.
     ///
-    /// The guest endpoint is prefixed with `box:` or `:` (e.g. `box:/app/` or `:/app/`).
-    /// Exactly one endpoint must be a guest endpoint.
+    /// Exactly one endpoint is the guest's, prefixed with `box:` or `:` (`:/app/`).
     #[command(after_long_help = "EXAMPLES:\n    \
                            terra dev sync ./src/ box:/app/           Sync host ./src/ into guest /app/\n    \
                            terra dev sync box:/app/output/ ./output/ Sync guest output into host\n    \
@@ -180,28 +179,29 @@ pub enum Cmd {
                            terra dev sync --checksum ./src/ :/app/   Compare file contents using SHA-256\n    \
                            terra dev sync --dry-run ./src/ :/app/    Preview planned transfers and deletions")]
     Sync(SyncArgs),
-    /// Show a box's host diagnostics, trimmed to the newest as it grows. `--diagnostics` shows guest VM
-    /// diagnostics instead; both are replayed after a failed boot. The workload's
-    /// terminal goes to the session - attach to the box to see it live.
-    Logs(LogsArgs),
-    /// List the clients attached to the box's session: the ids `terra <box>
-    /// detach` takes, and the terminal size each one reported. The shared
-    /// view fits the tightest client, so one that stopped reading keeps it
-    /// small until it is detached.
-    Sessions(SessionsArgs),
-    /// Drop one attached client of the box's session - or every one of them.
-    /// The client's connection is closed and its terminal restored, as if the
-    /// detach key had been pressed.
-    Detach(DetachArgs),
-    /// Print the box's applied recipe, or the recipe that would be applied to
-    /// a new box or, in a project without `terra.yaml`, to a recipe path.
+    /// Show a box's host log, or its guest VM diagnostics with `--diagnostics`.
     ///
-    /// For review only. Workload mount and `env_file` paths resolve on this
-    /// machine. Setup mount declarations are printed without checking their
-    /// host targets. `env:` values are hidden unless `--with-env-values` is set.
+    /// The host log is trimmed to the newest as it grows; both are replayed
+    /// after a failed boot. The workload's terminal goes to the session -
+    /// attach to the box to see it.
+    Logs(LogsArgs),
+    /// List the clients attached to the box's session, with their ids and
+    /// terminal sizes.
+    ///
+    /// The shared view fits the smallest client, so one that stopped reading
+    /// keeps it small until `terra <box> detach` drops it.
+    Sessions(SessionsArgs),
+    /// Detach one client from the box's session, or all, as if it pressed the
+    /// detach key.
+    Detach(DetachArgs),
+    /// Print the box's applied recipe - or, for a new box or a recipe path,
+    /// the one setup would apply - with its review hash.
+    ///
+    /// Shows inline `env:` values, normalized guest paths and host paths as
+    /// written, with notes for symlinks. Omits `env_file` contents. Use
+    /// `setup --dry-run` to check a pending manifest change or setup mounts.
     Show(ShowArgs),
-    /// List this directory's boxes and what state each is in - or, with
-    /// `--all`, every box on this machine.
+    /// List this directory's boxes and their states, or every box with `--all`.
     #[command(
         alias = "ps",
         after_long_help = "EXAMPLES:\n    \
@@ -214,17 +214,16 @@ pub enum Cmd {
     Stop(StopArgs),
     /// The box's storage - its guest filesystem and volume images.
     Storage(StorageArgs),
-    /// Throw a box away: its guest filesystem, volumes, logs and sockets. The
-    /// recipe is kept, so `terra <box> setup` can build it again from scratch.
-    Rm(RmArgs),
-    /// Remove every box whose project directory is gone, with its guest
-    /// filesystem, volumes, logs, sockets and recipe.
+    /// Remove a box, keeping its recipe for `terra <box> setup` to rebuild from.
     ///
-    /// A box is gone when it is not running and its project path no longer
-    /// leads to a directory: the project moved or was deleted, or it sits below
-    /// the mount point of a drive that is not mounted. A path terra cannot read
-    /// is kept. `terra ls --all --state gone` lists them first; `--project DIR`
-    /// limits prune to DIR.
+    /// Deletes its guest filesystem, volumes, logs and sockets.
+    Rm(RmArgs),
+    /// Remove every box whose project directory is gone, recipe included.
+    ///
+    /// A box is gone when it is not running and its project path is no longer
+    /// a directory: moved, deleted, or below an unmounted drive's mount point.
+    /// A path terra cannot read is kept. `terra ls --all --state gone` previews
+    /// them; `--project DIR` limits prune to DIR.
     Prune(PruneArgs),
     /// Output shell completion code for the specified shell.
     #[command(after_long_help = "EXAMPLES:\n    \
@@ -271,39 +270,51 @@ impl Cmd {
     }
 }
 
-const TRUST_RECIPE_HELP: &str = "Apply the recipe without asking, even when a guest could have \
-     written it. Required when there is no terminal to ask on.";
+#[derive(Args, Debug, Clone, Default)]
+pub struct TrustRecipeArg {
+    /// Apply without asking. =HASH requires a matching recipe review.
+    ///
+    /// Required for a new or changed recipe without a terminal. Use =HASH
+    /// from the refusal or `terra <box> show` to require a match, even for
+    /// an already applied recipe. The hash covers the recipe and the symlink
+    /// redirects shown in its notes. Other host paths can change without
+    /// changing the hash. Check them before reusing a hash in another project.
+    /// Omit the hash only for a trusted recipe that cannot have changed since review.
+    #[arg(
+        long,
+        value_name = "HASH",
+        require_equals = true,
+        value_parser = crate::approval::parse_review_hash
+    )]
+    pub trust_recipe: Option<Option<String>>,
+}
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct SetupArgs {
-    #[arg(long, help = TRUST_RECIPE_HELP)]
-    pub trust_recipe: bool,
-    /// Rebuild the guest filesystem even when the recipe is unchanged, and
-    /// remove the volume images the recipe no longer names.
+    #[command(flatten)]
+    pub trust: TrustRecipeArg,
+    /// Rebuild the guest filesystem even when the recipe is unchanged, keeping
+    /// volumes.
     ///
     /// Use after changing files setup consumes or retargeting a setup mount
-    /// source symlink.
+    /// source symlink. To drop volumes the recipe no longer names, run
+    /// `terra <box> storage prune`; to start them empty, `terra <box> rm` first.
     #[arg(long)]
     pub rebuild: bool,
-    /// Run every refusal this setup would raise and stop before it changes
-    /// anything: nothing is applied, no filesystem is built, no setup command runs.
+    /// Check setup without applying the recipe or building a filesystem.
     ///
-    /// Exits 0 if the setup would go through, non-zero with the refusal if it
-    /// would not - so a CI step is `terra <box> setup --dry-run`. The other two
-    /// flags decide what a setup *does*, which is the half this skips, so
-    /// neither can be written alongside it.
-    #[arg(long, conflicts_with_all = ["rebuild", "trust_recipe"])]
+    /// Exits 0 when setup checks pass and prints the review hash.
+    /// Without a terminal, an unapproved change exits non-zero.
+    /// Pass the same `--trust-recipe` and `--rebuild` as the setup it checks.
+    #[arg(long)]
     pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct ShowArgs {
-    /// Print the `env:` values too, instead of a placeholder. They are secrets
-    /// often enough to be worth asking for: this output is made to be
-    /// redirected to a file or pasted into a bug report.
-    #[arg(long)]
-    pub with_env_values: bool,
-    /// Output machine-readable JSON instead of YAML.
+    /// Output `{"recipe": ..., "notes": [...], "review_hash": ...}` as JSON instead of YAML.
+    ///
+    /// Warnings go to stderr. Use `setup --dry-run` to check the recipe.
     #[arg(long)]
     pub json: bool,
 }
@@ -313,12 +324,12 @@ pub struct ExecArgs {
     /// Run as root instead of the workload's own user.
     #[arg(long)]
     pub root: bool,
-    /// Give the command a terminal even when terra was not started at one -
-    /// for a script driving something that only works on a PTY.
+    /// Give the command a terminal even when terra has none, for programs
+    /// that only work on a PTY.
     #[arg(short = 't', long, conflicts_with = "no_tty")]
     pub tty: bool,
-    /// Give the command pipes even when terra was started at a terminal, so
-    /// its output is exactly what a redirect would capture.
+    /// Give the command pipes even when terra has a terminal, so its output is
+    /// what a redirect would capture.
     #[arg(short = 'T', long)]
     pub no_tty: bool,
     /// Working directory inside the box.
@@ -329,8 +340,8 @@ pub struct ExecArgs {
     pub env: Vec<String>,
     #[command(flatten)]
     pub agent: AgentTimeoutArg,
-    /// The command to run, after `--`. argv is passed literally to the guest
-    /// exec, so use `-- sh -c '…'` for a shell line.
+    /// The command to run after `--`, passed literally: use `-- sh -c '…'` for
+    /// a shell line.
     #[arg(last = true, required = true, value_name = "CMD")]
     pub command: Vec<String>,
 }
@@ -362,14 +373,13 @@ pub struct SyncArgs {
     pub agent: AgentTimeoutArg,
 }
 
-/// `--agent-timeout`, one definition for the verbs that dial the live agent
-/// (`exec`, `sync`).
 #[derive(Args, Debug)]
 pub struct AgentTimeoutArg {
-    /// Give up after this many seconds if the agent has not answered yet.
-    /// Bounds the client connection wait, never hooks or command runtime.
-    /// Default: wait while the box runs. New VMs separately require guest
-    /// agent readiness within 60 seconds.
+    /// Give up if the agent has not answered within SECS. Default: wait while
+    /// the box runs.
+    ///
+    /// Bounds only the wait to connect, never hooks or the command. A new VM
+    /// must still have its agent ready within 60 seconds.
     #[arg(long, value_name = "SECS")]
     pub agent_timeout: Option<u64>,
 }
@@ -380,8 +390,7 @@ pub(crate) const DEFAULT_STOP_TIMEOUT_SECS: u64 =
 
 #[derive(Args, Debug)]
 pub struct StopArgs {
-    /// How long to wait in seconds for the guest to shut down before the
-    /// VM is killed.
+    /// Seconds to wait for the guest to shut down before killing the VM.
     #[arg(short = 't', long = "timeout", value_name = "SECS", default_value_t = DEFAULT_STOP_TIMEOUT_SECS)]
     pub timeout: u64,
 }
@@ -391,21 +400,18 @@ pub struct RmArgs {
     /// Remove the recipe too, leaving nothing of the box at all.
     #[arg(long)]
     pub purge: bool,
-    /// Remove it even while a VM is running: a graceful stop is asked for
-    /// first, but the box is removed either way.
+    /// Remove it even while running, after asking for a graceful stop.
     #[arg(long)]
     pub force: bool,
-    /// How long to wait in seconds for that graceful stop. Only means anything
-    /// with `--force`, so clap refuses it on its own.
+    /// Seconds to wait for that graceful stop; requires `--force`.
     #[arg(short = 't', long = "timeout", value_name = "SECS", default_value_t = DEFAULT_STOP_TIMEOUT_SECS, requires = "force")]
     pub timeout: u64,
 }
 
 #[derive(Args, Debug)]
 pub struct PruneArgs {
-    /// Remove them without asking; required when there is no terminal to ask on.
-    /// Unattended, a box whose project sits below an unmounted drive's mount
-    /// point goes too.
+    /// Remove them without asking, including boxes below an unmounted drive's
+    /// mount point; required when there is no terminal to ask on.
     #[arg(long)]
     pub yes: bool,
 }
@@ -428,20 +434,17 @@ pub enum StorageCmd {
     /// List the box's images: what each is sized to, what it costs on disk,
     /// and which the recipe no longer names.
     Show(StorageShowArgs),
-    /// Write the box's applied recipe and images to one file, to be imported on
-    /// another machine.
+    /// Write the box's applied recipe and images to one file, for `storage import`.
     ///
-    /// The recipe's inline `env:` values travel with it; its `env_file` does
-    /// not. The box must be set up, and must not be running.
+    /// Inline `env:` values travel with it; `env_file` does not. The box must
+    /// be set up and stopped.
     Export(StorageFileArgs),
     /// Restore an exported recipe and images into a stopped or new box.
-    /// Import leaves the box stopped. Run `terra <box>` to start it.
     ///
-    /// The recipe is applied like any other from outside the project: it is put
-    /// to you first.
+    /// The box stays stopped. Like any recipe from outside the project, the
+    /// recipe is put to you first.
     Import(StorageImportArgs),
-    /// Remove the volume images the recipe no longer names. Their data goes
-    /// with them.
+    /// Remove the volume images the recipe no longer names, with their data.
     Prune,
 }
 
@@ -449,8 +452,8 @@ pub enum StorageCmd {
 pub struct StorageImportArgs {
     #[command(flatten)]
     pub file: StorageFileArgs,
-    #[arg(long, help = TRUST_RECIPE_HELP)]
-    pub trust_recipe: bool,
+    #[command(flatten)]
+    pub trust: TrustRecipeArg,
 }
 
 #[derive(Args, Debug)]
@@ -463,8 +466,7 @@ pub struct StorageFileArgs {
 #[derive(Args, Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct LsArgs {
-    /// Every box on this machine instead, each with the directory it belongs
-    /// to.
+    /// List every box on this machine, with its project directory.
     #[arg(long)]
     pub all: bool,
     /// Include only these states; repeat or separate with commas to match any.
@@ -478,9 +480,8 @@ pub struct LsArgs {
     /// Print only box names, one per line. With --all, names may repeat across projects.
     #[arg(short, long, conflicts_with_all = ["json", "tsv"])]
     pub quiet: bool,
-    /// One box per line - state, name, directory, files - separated by tabs,
-    /// with no prose around them. This is the format scripts may rely on; the
-    /// human listing is prose and may change.
+    /// One box per line: state, name, directory, files, tab-separated. The
+    /// format scripts may rely on; the human listing may change.
     #[arg(long, conflicts_with = "json")]
     pub tsv: bool,
     /// Output machine-readable JSON array of boxes.
@@ -493,8 +494,7 @@ pub struct LogsArgs {
     /// Follow the log as it grows.
     #[arg(short, long)]
     pub follow: bool,
-    /// Number of lines of history from the end of the log to print before
-    /// following.
+    /// Lines of history to print from the end of the log.
     #[arg(short = 'n', long = "tail", value_name = "LINES")]
     pub tail: Option<usize>,
     /// Show guest VM diagnostics instead of Terra's host log.
@@ -533,14 +533,13 @@ pub struct BootArgs {
     #[arg(long)]
     pub root: bool,
 
-    /// Run headless after the guest agent becomes ready, before `workload.on_start`
-    /// commands finish. Boot fails if the agent is not ready within 60 seconds.
+    /// Run headless once the guest agent is ready, without waiting for
+    /// `workload.on_start`. Boot fails if the agent is not ready within 60 seconds.
     #[arg(short = 'd', long)]
     pub detach: bool,
 
-    /// Run the VM in the foreground - for a service manager
-    /// (systemd), which wants the VM as its own child and has no terminal to
-    /// join.
+    /// Run the VM in the foreground, as the child of a service manager such
+    /// as systemd, with no terminal to join.
     #[arg(long, conflicts_with = "detach")]
     pub foreground: bool,
 
@@ -967,8 +966,8 @@ mod tests {
         );
     }
 
-    /// `--rebuild` rebuilds the filesystem; `--trust-recipe` accepts a recipe a
-    /// guest could have written. One flag must never mean both.
+    /// `--rebuild` rebuilds the filesystem; `--trust-recipe` applies a changed
+    /// recipe without asking. One flag must never mean both.
     #[test]
     fn rebuilding_and_trusting_are_separate_flags() {
         let Some(Cmd::Setup(args)) =
@@ -976,13 +975,34 @@ mod tests {
         else {
             panic!("expected setup")
         };
-        assert!(args.trust_recipe && !args.rebuild);
+        assert!(args.trust.trust_recipe == Some(None) && !args.rebuild);
 
         let Some(Cmd::Setup(args)) = Cli::parse_from(["terra", "dev", "setup", "--rebuild"]).cmd
         else {
             panic!("expected setup")
         };
-        assert!(args.rebuild && !args.trust_recipe);
+        assert!(args.rebuild && args.trust.trust_recipe.is_none());
+
+        // A dry run checks a rebuild too: `--rebuild` changes what is approved.
+        assert!(Cli::try_parse_from(["terra", "dev", "setup", "--dry-run", "--rebuild"]).is_ok());
+    }
+
+    /// A space leaves the next word for a positional argument, such as the import archive.
+    #[test]
+    fn a_trusted_hash_is_64_hex_digits_after_an_equals_sign() {
+        let printed = "ab".repeat(32);
+        let flag = format!("--trust-recipe={}", printed.to_uppercase());
+        let Some(Cmd::Setup(args)) = Cli::parse_from(["terra", "dev", "setup", &flag]).cmd else {
+            panic!("expected setup")
+        };
+        assert_eq!(args.trust.trust_recipe, Some(Some(printed.clone())));
+        for malformed in ["abc", &"g".repeat(64), &printed[1..]] {
+            let flag = format!("--trust-recipe={malformed}");
+            assert!(Cli::try_parse_from(["terra", "dev", "setup", &flag]).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(["terra", "dev", "setup", "--trust-recipe", &printed]).is_err()
+        );
     }
 
     /// A detach is one client or every client - a bare `terra detach` with
@@ -1045,28 +1065,6 @@ mod tests {
                 "`terra dev setup {flag}` should be refused"
             );
         }
-    }
-
-    /// `show` redacts `env:` values by default, so printing them is a thing you
-    /// ask for by name rather than a thing you can get by mistake - its output
-    /// is made to be redirected into a file or pasted into a bug report.
-    #[test]
-    fn showing_env_values_is_asked_for_and_not_the_default() {
-        let show = |flags: &[&str]| -> ShowArgs {
-            let typed: Vec<&str> = ["terra", "dev", "show"]
-                .iter()
-                .chain(flags)
-                .copied()
-                .collect();
-            let Some(Cmd::Show(parsed)) = Cli::parse_from(typed).cmd else {
-                panic!("expected show")
-            };
-            parsed
-        };
-        assert!(!show(&[]).with_env_values);
-        assert!(show(&["--with-env-values"]).with_env_values);
-        assert!(!show(&[]).json);
-        assert!(show(&["--json"]).json);
     }
 
     #[test]

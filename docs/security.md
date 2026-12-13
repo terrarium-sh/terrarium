@@ -43,18 +43,62 @@ Setup mount targets are checked and approved at build time. See
 
 ### Where recipes live
 
-Keep recipes and `terra.yaml` out of writable shares. A guest that can write a
-recipe, or the manifest that picks one and fills its vars, can grant itself
-more. A read-only
-mount of the same file does not help if a writable share also reaches it.
+Keep recipes and `terra.yaml` out of writable shares. A guest that can edit
+either file can request more access or change commands. Bare `--trust-recipe`
+would approve those edits without asking. A read-only mount of the same file
+does not help if a writable share also reaches it.
 
-If your workflow needs recipes in a writable share, Terra allows it but warns.
-`--trust-recipe` means you reviewed both files.
+Terra trusts the applied `recipe.yaml` in the box's host state. Editing
+that copy directly can bypass review. Edit the source recipe and run
+`setup` to apply changes.
 
-Terra checks writable shares in the recipes currently applied to boxes. If an
-applied recipe uses an unsupported format and Terra cannot determine who could
-have written the file, it asks for approval. Removing a share also removes it
-from future checks. Treat files from a former share as untrusted.
+Setup requires approval for a new or changed recipe or a new resolved path
+for a workload mount or `env_file`. Setup checks previously approved setup
+mount targets only when building the root filesystem. Replacing a directory
+at the same path does not trigger a review. A changed command runs with every
+grant the box already has.
+
+Without a terminal, setup refuses an unapproved change and prints the
+review page and hash with inline `env:` values hidden. Review those
+values with `setup --dry-run` in a terminal before pinning the hash. Interactive
+reviews and `show` reveal them. Use bare `--trust-recipe` only
+for a trusted recipe that cannot have changed since review.
+
+The hash covers the recipe shown for review, including inline `env:` values.
+Terra expands variables, normalizes guest paths, trims `workload.sudo`
+entries and fills in hardware, component and network defaults. Changing one
+of those defaults can invalidate a pinned hash. Anyone who knows the rest
+of the recipe can use the hash to test guesses for an inline value, even
+when the page hides it. Keep secrets in an `env_file` outside writable shares.
+
+Host paths appear as written. Terra checks for symlink redirects below the
+project directory for relative paths, below the home directory for `~/`
+paths and below the first directory for absolute paths. For `/data/src`,
+a symlink at `/data` alone adds nothing to the hash. If `src` redirects
+the path, Terra shows the absolute target and includes it in the hash.
+Setup mount redirects count toward the hash even when setup keeps the root.
+
+**A matching hash can approve a different host path.** For example, if
+`/data` alone moves, setup warns about the old and new mount targets when
+it checks them against a previous approval. With a matching
+`--trust-recipe=HASH`, setup accepts the change without asking. A new box
+has no previous approval, so setup cannot warn about a change of target.
+
+The box name and action are outside the hash. **Relative paths in another
+project grant access to that project's directories.** Moving a project can
+change the hash if a redirect's absolute target changes. With
+`--trust-recipe=HASH`, setup refuses a mismatch even for an already applied
+recipe. Use `setup --dry-run` to review a pending manifest change. For an
+existing box, `show` reviews the applied recipe.
+
+The hash excludes mount contents, `env_file` contents and imported disk
+images. Values from `env_file` override matching `env:` values at each boot.
+Setup and import refuse an `env_file` reachable through a writable mount in
+either phase of the proposed recipe. A refusal leaves the existing recipe
+in place, so the box keeps reading its previous file until a corrected
+recipe is applied. The check compares paths. Hard links, case-insensitive
+filesystems and other boxes' mounts can give a guest another way to write
+that file. Keep it outside every box's writable shares.
 
 ## Network
 

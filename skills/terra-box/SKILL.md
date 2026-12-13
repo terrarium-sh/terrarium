@@ -27,18 +27,25 @@ it wins.
    | State that persists but stays off the host | `volumes` |
    | Hosts, APIs and host services it calls | `workload.network.allow`, `workload.network.hosts` |
    | Services the user opens from the host | `workload.network.ports` |
-   | Secrets and API keys | `env_file` |
+   | Secrets and API keys | `env_file`, not under a `:rw` mount |
    | CPU, memory, disk | `hw` |
    | Root for named commands at runtime | `workload.sudo` |
 
 2. **Write the recipe** with the reference below, and a `terra.yaml` naming it
    unless the user wants a single recipe set up by path (`terra ./box.yaml setup`).
 3. **Check it:** `terra <box> setup --dry-run` exits non-zero with the reason
-   when terra would refuse it. `terra <box> show` prints the recipe, including
-   the setup mount declarations. For a recipe set up by path, pass the path
-   in place of `<box>` here and in step 4 (`terra ./box.yaml setup --dry-run`).
-4. **Set it up:** `terra <box> setup` applies the recipe, builds the disk and
-   runs `setup.run`, printing its output.
+   when terra would refuse the recipe. Without a terminal, as you run it, a new
+   or changed recipe is refused with the recipe and its hash. Review the
+   recipe, including any hidden `env:` values in the source and manifest. Then
+   `terra <box> setup --dry-run --trust-recipe=HASH` checks the rest.
+   For an existing box, `terra <box> show` prints the applied recipe and its
+   hash. Use the dry run to review pending manifest changes.
+   For a recipe set up by path, pass the path in place of `<box>` here and in
+   step 4 (`terra ./box.yaml setup --dry-run`).
+4. **Set it up:** `terra <box> setup --trust-recipe=HASH` applies the reviewed
+   recipe, builds the disk and runs `setup.run`, printing its
+   output. If the recipe changed since, it refuses with the new page and hash.
+   The contents of the files the recipe names are not part of the hash.
 5. **Smoke-test:** `terra <box> -d` starts it in the background; `terra <box>
    exec -- CMD` runs a check inside, such as a version or a test. `-d`
    returns before `on_start` finishes, so retry a check that depends on it.
@@ -71,17 +78,21 @@ it wins.
   beyond Alpine; toolchains want `rootfs_mib: 4096` and `mem_mib: 2048` or more.
 - Mount the narrowest folder, `:ro` unless the box must write it (`./src:/work:ro`, or `:rw`).
   Never mount `~`, `~/.ssh`, cloud credentials or unrelated projects.
-- A writable mount over the project lets the guest edit the recipe and
-  `terra.yaml`. Terra then asks before applying them; without a terminal it
-  needs `--trust-recipe`, which you pass only after reviewing both files. For
-  untrusted workloads, keep the recipe outside every writable mount: put it and
-  `terra.yaml` in a sibling folder, mount `../app:/work:rw`, and run terra there
-  or with `--project DIR`.
+- Setup asks before applying a new or changed recipe; without a terminal it
+  refuses and prints the recipe and a hash of it. Pass that hash back with
+  `--trust-recipe=HASH` after reading the recipe. A writable mount over the
+  project lets the guest edit the recipe and `terra.yaml`; an edit the page
+  would show is refused again with a new hash. Use bare `--trust-recipe`,
+  which applies whatever recipe is there, only for a recipe you trust that
+  cannot have changed since you reviewed it. For untrusted workloads, keep the
+  recipe outside every writable mount: put it and `terra.yaml` in a sibling
+  folder, mount `../app:/work:rw`, and run terra there or with `--project DIR`.
 - Prefer `allowlist` with `host:443` entries; `*.example.com` does not cover
   `example.com`. Use `unrestricted-public` only when the user accepts open
   egress.
 - Secrets go in the file `env_file` names, never in the recipe, which is
-  usually committed. Every value the guest receives is readable inside it.
+  usually committed. Setup refuses an `env_file` under a `:rw` mount. Every
+  value the guest receives is readable inside it.
 - Without a terminal, start boxes with `-d` and run commands with `exec`;
   attaching needs the user's terminal.
 
@@ -127,7 +138,8 @@ boxes:
 ```
 
 ```sh
-terra py setup --dry-run && terra py setup
+terra py setup --dry-run            # exits 1 with the recipe and its hash
+terra py setup --trust-recipe=HASH  # that hash, after reading the recipe
 terra py -d
 terra py exec -- sh -c 'python3 -m venv ~/venv && ~/venv/bin/pip install -r requirements.txt pytest && ~/venv/bin/pytest'
 terra py logs | grep 'egress: blocked'
@@ -147,8 +159,8 @@ A key written twice in one mapping is refused, and so is a document whose
 aliases expand it past the 2 MiB recipe limit.
 
 Keep recipes and manifests out of writable shares, because the guest could edit
-them. If you must share them, review them before every setup, even after
-removing the share. See [where recipes live](https://terrarium.sh/docs/security/#where-recipes-live).
+them. Setup shows a new or changed recipe and asks before applying it. See
+[where recipes live](https://terrarium.sh/docs/security/#where-recipes-live).
 
 An empty recipe gives 2 vCPUs, 1024 MiB RAM, a 512 MiB root filesystem, an
 interactive shell and no setup or workload mounts. Networking is enabled with
@@ -175,7 +187,7 @@ volumes:
   #   lifetime: boot
 env:
   MODEL: example
-env_file: .env  # create this file, or omit env_file
+env_file: ~/.config/dev.env  # outside every :rw mount; create it, or omit env_file
 setup:
   run: [apk add --no-cache git]
   workdir: /setup
@@ -239,12 +251,12 @@ setup can write into volumes. Growing a
 is recreated at its configured size on every boot, so it can shrink as well as
 grow. Renaming a volume creates a new empty one and leaves the old image
 behind.
-`terra <box> storage prune` removes images no longer named by the recipe;
-`setup --rebuild` does too.
+`terra <box> storage prune` removes images no longer named by the recipe. To
+start with empty volumes, run `terra <box> rm` and set the box up again.
 `terra <box> storage export` writes the applied recipe, including inline `env:`
-values, and the images. `storage import` asks before applying that recipe
-(`--trust-recipe` skips the question). Import leaves the box stopped and ready
-to start with `terra <box>`.
+values, and the images. `storage import` asks before applying that recipe;
+without a terminal, pass the hash its refusal prints with `--trust-recipe=HASH`.
+Import leaves the box stopped and ready to start with `terra <box>`.
 The imported recipe's `workload.mounts` and `env_file` resolve against the
 importing project, so those paths must exist there. Import does not ask about
 setup, which already ran where the box was exported; the box's first rebuild on
@@ -353,10 +365,14 @@ Volumes and `terra sync` copies get no events.
 
 ### Environment
 
-`env` sets literal variables for both phases and guest processes. `env_file` is a
-dotenv file, relative to the project directory; its `KEY=VALUE` lines override
-`env`, and blank lines and `#` comments are allowed. `terra <box> show` hides
-values unless you pass `--with-env-values`.
+`env` sets literal variables for both phases and guest processes. Interactive
+reviews show the values. Unattended refusals hide them, but the hash still
+covers them. `env_file` names a dotenv file. Relative paths start at the project
+directory and `~/` starts at your home directory. The file's `KEY=VALUE` lines
+override `env`. Blank lines and `#` comments are allowed. Setup and import
+refuse an `env_file` that a `:rw` mount of either phase reaches, since the
+guest could rewrite it. A `:ro` mount is fine.
+`terra <box> show` prints inline `env` values but never the contents of `env_file`.
 
 ### Variables
 
@@ -418,8 +434,7 @@ filled again, so a literal `${{` goes in a var's value.
 Quote a placeholder inside `[ ]` or `{ }`. Shell syntax such as `${HOME}` is
 left alone, and a recipe without `vars` is used exactly as written. Setup
 applies the filled-in recipe, without `vars` and comments, so storage exports
-include the values, and so does `terra <box> show` outside `env` (whose values
-it prints only with `--with-env-values`); keep secrets in `env_file`.
+include the values. Keep secrets in `env_file` outside every `:rw` mount.
 
 ### Network
 
@@ -612,7 +627,7 @@ Stop the box after editing its recipe. In a project with a
 [manifest](https://terrarium.sh/docs/manifest/), run `terra <box> setup`. Without one, pass the recipe
 path again with `terra <recipe-path> setup`, which reads that file and names the
 box by its file stem: a box name alone reuses the applied copy.
-`--dry-run` checks the recipe without changing anything. A change that affects
+`--dry-run` checks the recipe without applying it. A change that affects
 the root filesystem rebuilds it from scratch and reruns setup. Terra keeps
 `lifetime: box` volumes.
 A change only to fields that do not shape the root filesystem is applied
@@ -627,8 +642,7 @@ quoting, key order and a field written with the value it has when left out
 (`cpus: 2`) are not changes. With an unchanged recipe, run `setup --rebuild`
 to pick up changes to values in `env_file` that setup uses, files a setup
 mount consumes, or a setup mount source symlink. A build that uses a different
-target for a previously approved setup mount asks for approval again.
-`--rebuild` also removes volume images the recipe no longer names. Read
+target for a previously approved setup mount asks for approval again. Read
 [usage](https://terrarium.sh/docs/usage/) and [security](https://terrarium.sh/docs/security/) before granting host access.
 
 ## Project manifest
@@ -662,9 +676,13 @@ relative to the project directory, and `~` means your own home. With one entry,
 
 ```sh
 terra dev setup
-terra ci setup --dry-run
+terra ci setup --dry-run --trust-recipe=HASH
 terra dev
 ```
+
+First run `terra ci setup --dry-run` in a terminal to review the recipe,
+including inline `env:` values that CI refusals hide. After reviewing it,
+replace `HASH` with the printed value.
 
 Setup applies a copy of the recipe to the box, and boots use that copy. Editing
 the manifest or the recipe changes nothing until you run `terra <box> setup`
@@ -680,7 +698,5 @@ the manifest to apply recipe edits. An entry pointing at a missing file fails
 setup.
 
 Keep the manifest and its recipes out of writable shares, because the guest
-could edit them. Terra asks before applying a recipe a guest could have written;
-without a terminal, review both files and pass `--trust-recipe`. Terra checks
-only current shares, so files left by a removed share get no warning. See
+could edit them. See
 [where recipes live](https://terrarium.sh/docs/security/#where-recipes-live).

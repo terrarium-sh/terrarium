@@ -235,7 +235,13 @@ fn start_memory_box() -> RunningBox {
     let setup = run_command(
         &terra,
         &home,
-        &[recipe_path, "setup", "--project", project_path],
+        &[
+            recipe_path,
+            "setup",
+            "--trust-recipe",
+            "--project",
+            project_path,
+        ],
         Duration::from_mins(1),
     );
     assert!(

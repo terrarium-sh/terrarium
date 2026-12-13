@@ -517,7 +517,7 @@ def measure_box(binary, probe, run, args, fixtures):
         env.pop("RUST_LOG", None)
         try:
             for phase, command in [
-                ("setup", [str(binary), str(recipe_path), "setup", "--project", str(project)]),
+                ("setup", [str(binary), str(recipe_path), "setup", "--trust-recipe", "--project", str(project)]),
                 ("boot_to_agent_ready", [str(binary), "bench", "-d", "--project", str(project)]),
             ]:
                 started_at = datetime.now(UTC).isoformat()

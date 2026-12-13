@@ -15,6 +15,16 @@ fn assets_dir() -> PathBuf {
     )
 }
 
+fn trusted_setup_args<'a>(recipe: &'a Path, project: &'a str) -> [&'a str; 5] {
+    [
+        recipe.to_str().unwrap(),
+        "setup",
+        "--trust-recipe",
+        "--project",
+        project,
+    ]
+}
+
 struct Suite {
     terra: PathBuf,
     home: PathBuf,
@@ -106,16 +116,15 @@ impl Suite {
 
     /// Boot `recipe` in a fresh box named `name` under WORK: `setup` applies the
     /// recipe and runs setup with its console on setup's stdout, then
-    /// the bare form boots it. The
-    /// recipes live outside any share, so nothing is ever asked about.
+    /// the bare form boots it. Setup passes `--trust-recipe`: this harness has
+    /// no terminal to ask on.
     /// Foreground, because this harness has no terminal and wants the VM's
     /// whole run as one captured process; a failed boot also appends the box
     /// log, which preserves guest output for its assertion.
     fn boot_recipe(&self, recipe: &Path, name: &str, extra: &[&str]) -> String {
         let path = self.create_project_dir(name);
         let project = path.to_str().unwrap();
-        let setup =
-            self.run_terra_command(&[recipe.to_str().unwrap(), "setup", "--project", project]);
+        let setup = self.run_terra_command(&trusted_setup_args(recipe, project));
         let mut args = vec![name, "--foreground", "--project", project];
         args.extend_from_slice(extra);
         let (boot, code) = self.run_terra_status(&args);
@@ -964,7 +973,7 @@ fn published_udp_preserves_peers_datagrams_and_transport_isolation() {
     let project = project.to_str().unwrap();
     assert_eq!(
         suite
-            .run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project])
+            .run_terra_status(&trusted_setup_args(&recipe, project))
             .1,
         0
     );
@@ -1192,7 +1201,7 @@ fn sequential_execs_reuse_agent_client_slots() {
     let project = project.to_str().unwrap();
     assert_eq!(
         suite
-            .run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project])
+            .run_terra_status(&trusted_setup_args(&recipe, project))
             .1,
         0
     );
@@ -1261,7 +1270,7 @@ fn share_lookups_hold_one_host_descriptor_per_file() {
     let project_arg = project.to_str().unwrap();
     assert_eq!(
         suite
-            .run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project_arg])
+            .run_terra_status(&trusted_setup_args(&recipe, project_arg))
             .1,
         0
     );
@@ -1331,7 +1340,7 @@ fn a_low_launcher_file_limit_still_holds_hundreds_of_share_files_open() {
     let project_arg = project.to_str().unwrap();
     assert_eq!(
         suite
-            .run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project_arg])
+            .run_terra_status(&trusted_setup_args(&recipe, project_arg))
             .1,
         0
     );
@@ -1434,12 +1443,7 @@ fn run_boot_suite() {
     let bake_project = s.get_work_dir().join("bake");
     let setup_with = |recipe_text: &str| {
         std::fs::write(&edited, recipe_text).unwrap();
-        let out = s.run_terra_output(&[
-            edited.to_str().unwrap(),
-            "setup",
-            "--project",
-            bake_project.to_str().unwrap(),
-        ]);
+        let out = s.run_terra_output(&trusted_setup_args(&edited, bake_project.to_str().unwrap()));
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(out.status.success(), "{stderr}");
         stderr
@@ -1492,12 +1496,7 @@ fn run_boot_suite() {
         "setup:\n  run:\n    - touch /leftover\n    - \"false\"\n",
     )
     .unwrap();
-    let flaky_args = [
-        flaky.to_str().unwrap(),
-        "setup",
-        "--project",
-        flaky_project.to_str().unwrap(),
-    ];
+    let flaky_args = trusted_setup_args(&flaky, flaky_project.to_str().unwrap());
     assert_ne!(
         s.run_terra_status(&flaky_args).1,
         0,
@@ -1526,12 +1525,10 @@ fn run_boot_suite() {
 
     // == ports + isolation: one VM publishes, another reaches it via hosts ==
     let server = s.create_project_dir("server");
-    s.run_terra_command(&[
-        &assets_dir().join("server.yaml").to_string_lossy(),
-        "setup",
-        "--project",
+    s.run_terra_command(&trusted_setup_args(
+        &assets_dir().join("server.yaml"),
         server.to_str().unwrap(),
-    ]);
+    ));
     s.run_terra_command(&["server", "-d", "--project", server.to_str().unwrap()]);
     // The gateway binds the host port before the guest listens, so poll for
     // content; ~60s covers the server VM's boot plus its `apk add`.
@@ -1630,12 +1627,7 @@ fn run_boot_suite() {
     let oneshot = s.get_work_dir().join("oneshot.yaml");
     std::fs::write(&oneshot, "workload:\n  run: 'echo ONESHOT_RAN; exit 7'\n").unwrap();
     let oneshot_box = s.create_project_dir("oneshot");
-    s.run_terra_command(&[
-        oneshot.to_str().unwrap(),
-        "setup",
-        "--project",
-        oneshot_box.to_str().unwrap(),
-    ]);
+    s.run_terra_command(&trusted_setup_args(&oneshot, oneshot_box.to_str().unwrap()));
     let out = Command::new(&s.terra)
         .args(["oneshot", "-d", "--project", oneshot_box.to_str().unwrap()])
         .env("HOME", &s.home)
@@ -1699,12 +1691,7 @@ fn run_boot_suite() {
     .unwrap();
     let daemon_project = s.create_project_dir("daemon");
     let daemon_dir = daemon_project.to_str().unwrap();
-    s.run_terra_command(&[
-        daemon_recipe.to_str().unwrap(),
-        "setup",
-        "--project",
-        daemon_dir,
-    ]);
+    s.run_terra_command(&trusted_setup_args(&daemon_recipe, daemon_dir));
     let (out, code) = s.run_terra_status(&["daemon", "--foreground", "--project", daemon_dir]);
     assert_eq!(
         code, 0,
@@ -1721,12 +1708,7 @@ fn run_boot_suite() {
     std::fs::write(&status_recipe, "workload:\n  run: kill -TERM $$\n").unwrap();
     let status_project = s.create_project_dir("exit-status");
     let status_dir = status_project.to_str().unwrap();
-    s.run_terra_command(&[
-        status_recipe.to_str().unwrap(),
-        "setup",
-        "--project",
-        status_dir,
-    ]);
+    s.run_terra_command(&trusted_setup_args(&status_recipe, status_dir));
     // A signal death is `128 + signal`, the way a shell spells it - and the way
     // `terra exec` already reports one, so a box and a command agree.
     assert_eq!(
@@ -1973,8 +1955,7 @@ workload:
     .unwrap();
     let project = suite.create_project_dir("phases");
     let project = project.to_str().unwrap();
-    let (setup, code) =
-        suite.run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project]);
+    let (setup, code) = suite.run_terra_status(&trusted_setup_args(&recipe, project));
     assert_eq!(code, 0, "{setup}");
     assert!(setup.contains("SETUP_PHASE_OK"), "{setup}");
     assert_eq!(
@@ -2037,8 +2018,7 @@ workload: {network: {enabled: false}, run: cat /baked-seed}
         assert!(output.contains(seed), "{output}");
     };
     set_source("FIRST_SOURCE");
-    let (output, code) =
-        suite.run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project]);
+    let (output, code) = suite.run_terra_status(&trusted_setup_args(&recipe, project));
     assert_eq!(code, 0, "{output}");
 
     std::fs::remove_file(&source).unwrap();
@@ -2125,8 +2105,7 @@ workload:
     .unwrap();
     let project = suite.create_project_dir("setup-volumes");
     let project = project.to_str().unwrap();
-    let (setup, code) =
-        suite.run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project]);
+    let (setup, code) = suite.run_terra_status(&trusted_setup_args(&recipe, project));
     assert_eq!(code, 0, "{setup}");
     let files = suite.get_box_files_path("setup-volumes");
     for image in ["rootfs.img", "vol-cache.img", "vol-data.img"] {
@@ -2181,12 +2160,7 @@ setup:
 ",
     )
     .unwrap();
-    let output = suite.run_terra_output(&[
-        recipe.to_str().unwrap(),
-        "setup",
-        "--project",
-        project.to_str().unwrap(),
-    ]);
+    let output = suite.run_terra_output(&trusted_setup_args(&recipe, project.to_str().unwrap()));
     let setup = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{setup}");
     assert!(
@@ -2252,8 +2226,7 @@ workload:
     .unwrap();
     let project = suite.create_project_dir("per-boot-links");
     let project = project.to_str().unwrap();
-    let (setup, code) =
-        suite.run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project]);
+    let (setup, code) = suite.run_terra_status(&trusted_setup_args(&recipe, project));
     assert_eq!(code, 0, "{setup}");
     let (boot, code) =
         suite.run_terra_status(&["per-boot-links", "--foreground", "--project", project]);
@@ -2302,8 +2275,7 @@ workload:
         .unwrap();
         let project = suite.create_project_dir("setup-workdir");
         let project = project.to_str().unwrap();
-        let (setup, code) =
-            suite.run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project]);
+        let (setup, code) = suite.run_terra_status(&trusted_setup_args(&recipe, project));
         assert_eq!(code, 0, "{setup}");
         let (boot, code) =
             suite.run_terra_status(&["setup-workdir", "--foreground", "--project", project]);
@@ -2337,12 +2309,8 @@ fn setup_reports_mount_and_workdir_failures_on_the_console_and_in_diagnostics() 
         )
         .unwrap();
         let project = suite.create_project_dir(name);
-        let output = suite.run_terra_output(&[
-            recipe.to_str().unwrap(),
-            "setup",
-            "--project",
-            project.to_str().unwrap(),
-        ]);
+        let output =
+            suite.run_terra_output(&trusted_setup_args(&recipe, project.to_str().unwrap()));
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
@@ -2591,8 +2559,7 @@ fn handing_back_the_terminal_resets_the_modes_the_box_switched_on() {
         "hw: {cpus: 1, mem_mib: 512}\nworkload:\n  run: printf '\\033[?1049h\\033[?1000h\\033[?1006hMODES_ON'; sleep 600\n",
     )
     .unwrap();
-    let (_, setup_code) =
-        suite.run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project]);
+    let (_, setup_code) = suite.run_terra_status(&trusted_setup_args(&recipe, project));
     assert_eq!(setup_code, 0);
     let attach = ["modes", "--project", project];
 
@@ -2640,12 +2607,8 @@ fn foreground_process_owns_the_vm_and_releases_its_lock_on_death() {
         "workload:\n  run: 'echo FOREGROUND_READY; sleep 300'\n",
     )
     .unwrap();
-    let (_, setup_code) = suite.run_terra_status(&[
-        recipe.to_str().unwrap(),
-        "setup",
-        "--project",
-        project.to_str().unwrap(),
-    ]);
+    let (_, setup_code) =
+        suite.run_terra_status(&trusted_setup_args(&recipe, project.to_str().unwrap()));
     assert_eq!(setup_code, 0);
     let box_dir = suite.get_box_files_path("server");
     let mut child = Command::new(&suite.terra)
@@ -2719,12 +2682,8 @@ fn attached_console_streams_hooks_before_workload_and_exit() {
         "hw: {cpus: 2, mem_mib: 512}\nworkload:\n  on_start:\n    - printf 'HOOK_START\\n'; sleep 2; printf 'HOOK_STDERR\\n' >&2\n  pre_stop:\n    - printf 'HOOK_STOP\\n'; printf 'STOP_STDERR\\n' >&2; exit 9\n  run: \"printf 'WORKLOAD_READY\\n'; exit 7\"\n",
     )
     .unwrap();
-    let (_, setup_code) = suite.run_terra_status(&[
-        recipe.to_str().unwrap(),
-        "setup",
-        "--project",
-        project.to_str().unwrap(),
-    ]);
+    let (_, setup_code) =
+        suite.run_terra_status(&trusted_setup_args(&recipe, project.to_str().unwrap()));
     assert_eq!(setup_code, 0);
     let (_master, slave) = console_input();
     let mut child = Command::new(&suite.terra)
@@ -2993,8 +2952,7 @@ fn agent_readiness_precedes_long_bake_and_start_hooks() {
         share.display(),
     )).unwrap();
     let project = project.to_str().unwrap();
-    let (_, setup_code) =
-        suite.run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project]);
+    let (_, setup_code) = suite.run_terra_status(&trusted_setup_args(&recipe, project));
     assert_eq!(setup_code, 0, "long bake was mistaken for a stalled boot");
     let (_, start_code) = suite.run_terra_status(&["server", "-d", "--project", project]);
     assert_eq!(start_code, 0);
@@ -3091,9 +3049,7 @@ fn setup_publishes_its_own_ports() {
     )
     .unwrap();
     std::thread::scope(|scope| {
-        let setup = scope.spawn(|| {
-            suite.run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project])
-        });
+        let setup = scope.spawn(|| suite.run_terra_status(&trusted_setup_args(&recipe, project)));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let mut reply = String::new();
         while reply != "SETUP_PORT" {
@@ -3138,7 +3094,7 @@ fn broker_loss_preserves_agent_and_supervisor_loss_stops_the_box() {
     let project = project.to_str().unwrap();
     assert_eq!(
         suite
-            .run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project])
+            .run_terra_status(&trusted_setup_args(&recipe, project))
             .1,
         0
     );
@@ -3260,7 +3216,7 @@ fn bwrap_enforces_vm_and_vcpu_threads() {
     let project = project.to_str().unwrap();
     assert_eq!(
         suite
-            .run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project])
+            .run_terra_status(&trusted_setup_args(&recipe, project))
             .1,
         0
     );
@@ -3457,7 +3413,12 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
         }
 
         fn setup(&self, extra: &[&str]) {
-            let mut args = vec![self.recipe.to_str().unwrap(), "setup", "--project"];
+            let mut args = vec![
+                self.recipe.to_str().unwrap(),
+                "setup",
+                "--trust-recipe",
+                "--project",
+            ];
             args.push(self.project());
             args.extend_from_slice(extra);
             let (out, code) = self.suite.run_terra_status(&args);
@@ -3763,7 +3724,7 @@ fn userspace_wireguard_tunnels_through_direct_udp_with_explicit_root() {
         .replace("{wireguard_denied_port}", &denied_port);
     std::fs::write(&recipe, recipe_source).unwrap();
     for args in [
-        vec![recipe.to_str().unwrap(), "setup"],
+        vec![recipe.to_str().unwrap(), "setup", "--trust-recipe"],
         vec!["wireguard", "-d"],
     ] {
         let mut args = args;
@@ -3841,7 +3802,13 @@ mod containers {
             recipe["workload"]["run"] = "exec /bin/sleep infinity".into();
             std::fs::write(&path, yaml_serde::to_string(&recipe).unwrap()).unwrap();
             for args in [
-                vec![path.to_str().unwrap(), "setup", "--project", project],
+                vec![
+                    path.to_str().unwrap(),
+                    "setup",
+                    "--trust-recipe",
+                    "--project",
+                    project,
+                ],
                 vec![name, "-d", "--project", project],
             ] {
                 let (out, code) = suite.run_terra_status(&args);
@@ -3885,8 +3852,7 @@ fn the_image_ships_the_identity_and_regenerates_per_boot_files() {
         "setup:\n  run:\n    - echo \"CREATE_TERRI=$(id -u terri)\"\n    - sed -i 's/^#.*/permit nopass terri/' /etc/doas.conf\n    - rm /etc/doas.d && mkdir /etc/doas.d && echo 'permit nopass terri' > /etc/doas.d/x.conf\nworkload:\n  sudo: [id]\n  run: exec /bin/sleep infinity\n",
     )
     .unwrap();
-    let (setup, code) =
-        suite.run_terra_status(&[recipe.to_str().unwrap(), "setup", "--project", project]);
+    let (setup, code) = suite.run_terra_status(&trusted_setup_args(&recipe, project));
     assert_eq!(code, 0, "{setup}");
     assert!(setup.contains("CREATE_TERRI=1000"), "{setup}");
 

@@ -143,7 +143,7 @@ def main():
                                     },
                                 }))
                                 cell["recipe"] = json.loads(recipe.read_text())
-                                run([binary, recipe, "setup", "--project", project], env)
+                                run([binary, recipe, "setup", "--trust-recipe", "--project", project], env)
                                 setup = True
                                 run([binary, "http3", "-d", "--project", project], env)
                                 client = [binary, "http3", "exec", "--project", project, "-T", "--", "/probe/" + probe.name]

@@ -1969,6 +1969,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "terra-device-transport",
+ "terra-limits",
  "wit-bindgen",
 ]
 

@@ -305,8 +305,6 @@ pub struct Workload {
 }
 
 /// The project manifest: the project's boxes by name, committed with the code.
-/// An entry's vars can fill any value a recipe leaves to a placeholder, so setup treats the
-/// manifest as an author of the recipe and asks when a guest could have written it.
 #[derive(Debug)]
 pub struct Manifest {
     pub boxes: BTreeMap<String, ManifestBox>,
@@ -520,9 +518,10 @@ pub fn load_manifest_or_warn(project_dir: &Path) -> Option<Manifest> {
         Ok(manifest) => manifest,
         Err(e) => {
             eprintln!(
-                "terra: warning: {e:#}\n\
+                "terra: warning: {}\n\
                  terra: continuing without it - box names resolve from what is set up on \
-                 disk; fix {MANIFEST_FILE} so `terra setup` can use its entries"
+                 disk; fix {MANIFEST_FILE} so `terra setup` can use its entries",
+                crate::render::render_error(&e)
             );
             None
         }
@@ -530,18 +529,29 @@ pub fn load_manifest_or_warn(project_dir: &Path) -> Option<Manifest> {
 }
 
 pub fn load_path(path: &Path, project_dir: &Path) -> Result<Recipe> {
+    resolve_recipe_settings(read_recipe_file(path)?, project_dir)
+}
+
+fn read_recipe_file(path: &Path) -> Result<Recipe> {
     let text = read_recipe_text(path)
         .with_context(|| format!("reading {}", crate::render::escape_printable_path(path)))?;
-    parse_recipe(&text, project_dir, path)
+    read_recipe_at(&text, path)
 }
 
 pub fn parse_recipe(text: &str, project_dir: &Path, source: &Path) -> Result<Recipe> {
-    let mut recipe: Recipe = read_recipe_yaml(text).with_context(|| {
+    resolve_recipe_settings(read_recipe_at(text, source)?, project_dir)
+}
+
+fn read_recipe_at(text: &str, source: &Path) -> Result<Recipe> {
+    read_recipe_yaml(text).with_context(|| {
         format!(
             "failed to parse YAML from {}",
             crate::render::escape_printable_path(source)
         )
-    })?;
+    })
+}
+
+fn resolve_recipe_settings(mut recipe: Recipe, project_dir: &Path) -> Result<Recipe> {
     for mount in recipe
         .setup
         .mounts
@@ -553,40 +563,42 @@ pub fn parse_recipe(text: &str, project_dir: &Path, source: &Path) -> Result<Rec
     if let Some(file) = &recipe.env_file {
         recipe.env_file = Some(resolve_recipe_path(file, project_dir)?);
     }
+    normalize_guest_settings(&mut recipe)?;
+    validate(&recipe)?;
+    Ok(recipe)
+}
+
+fn normalize_guest_settings(recipe: &mut Recipe) -> Result<()> {
     if let Some(workdir) = recipe.setup.workdir.as_mut() {
         *workdir = normalize_guest_path(workdir).context("invalid setup.workdir")?;
     }
     if let Some(workdir) = recipe.workload.workdir.as_mut() {
         *workdir = normalize_guest_path(workdir).context("invalid workload.workdir")?;
     }
-    let volume_paths = recipe
-        .volumes
-        .iter_mut()
-        .filter_map(|volume| volume.guest.as_mut());
-    for path in recipe
+    for mount in recipe
         .setup
         .mounts
         .iter_mut()
-        .map(|mount| &mut mount.guest)
-        .chain(
-            recipe
-                .workload
-                .mounts
-                .iter_mut()
-                .map(|mount| &mut mount.guest),
-        )
-        .chain(volume_paths)
+        .chain(&mut recipe.workload.mounts)
     {
-        *path = normalize_guest_path(path)?;
+        mount.guest = normalize_guest_path(&mount.guest)?;
     }
+    for volume in &mut recipe.volumes {
+        if let Some(path) = &mut volume.guest {
+            *path = normalize_guest_path(path)?;
+        }
+    }
+    trim_sudo_commands(recipe);
+    Ok(())
+}
+
+pub(crate) fn trim_sudo_commands(recipe: &mut Recipe) {
     for command in &mut recipe.workload.sudo {
         *command = command.trim().to_string();
     }
-    validate(&recipe)?;
-    Ok(recipe)
 }
 
-fn normalize_guest_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn normalize_guest_path(path: &Path) -> Result<PathBuf> {
     let path = path.as_os_str().to_string_lossy();
     if !path.starts_with('/') {
         bail!(
@@ -621,34 +633,61 @@ fn normalize_guest_path(path: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(format!("/{}", components.join("/"))))
 }
 
-/// The writable shares a recipe declares. Fields other than the phases' mounts
-/// are not read, but any mount entry this binary cannot read fails the whole read.
-pub(crate) fn list_declared_writable_shares(
-    text: &str,
-    project_dir: &Path,
-) -> Result<Vec<PathBuf>> {
-    #[derive(Deserialize)]
-    struct RecipeMounts {
-        #[serde(default)]
-        setup: PhaseMounts,
-        #[serde(default)]
-        workload: PhaseMounts,
-    }
+/// `recipe` without the fields left at their default, at any depth, in the
+/// recipe's field order.
+pub(crate) fn to_value_without_defaults(
+    recipe: &Recipe,
+) -> Result<yaml_serde::Value, yaml_serde::Error> {
+    let mut value = yaml_serde::to_value(recipe)?;
+    drop_default_fields(&mut value, &yaml_serde::to_value(Recipe::default())?);
+    Ok(value)
+}
 
-    #[derive(Deserialize, Default)]
-    struct PhaseMounts {
-        #[serde(default)]
-        mounts: Vec<Mount>,
+/// Unset a workdir written as the one it defaults to, so writing it out is no change.
+pub(crate) fn clear_default_workdirs(recipe: &mut Recipe) {
+    if recipe.setup.workdir.as_deref() == Some(Path::new("/")) {
+        recipe.setup.workdir = None;
     }
+    if recipe.workload.workdir.as_deref() == Some(Path::new(terra_protocol::WORKLOAD_HOME)) {
+        recipe.workload.workdir = None;
+    }
+}
 
-    let recipe: RecipeMounts = read_recipe_yaml(text)?;
-    let mounts = recipe.setup.mounts.iter().chain(&recipe.workload.mounts);
-    Ok(mounts
-        .filter(|mount| mount.mode == MountMode::ReadWrite)
-        .map(|Mount { host, .. }| {
-            resolve_recipe_path(host, project_dir).unwrap_or_else(|_| project_dir.join(host))
-        })
-        .collect())
+pub(crate) fn build_review_value(recipe: &Recipe) -> Result<yaml_serde::Value> {
+    let mut defaults = yaml_serde::to_value(Recipe::default())?;
+    if let yaml_serde::Value::Mapping(fields) = &mut defaults {
+        fields.remove("hw");
+        fields.remove("components");
+        for phase in ["setup", "workload"] {
+            if let Some(yaml_serde::Value::Mapping(phase_fields)) = fields.get_mut(phase) {
+                phase_fields.remove("network");
+            }
+        }
+    }
+    let mut recipe = recipe.clone();
+    normalize_guest_settings(&mut recipe)?;
+    clear_default_workdirs(&mut recipe);
+    let mut value = yaml_serde::to_value(&recipe)?;
+    drop_default_fields(&mut value, &defaults);
+    Ok(value)
+}
+
+// ponytail: entries of lists (mounts, volumes) are not pruned; a field added to
+// one changes the setup digest of every recipe that lists it - prune per element type then.
+fn drop_default_fields(value: &mut yaml_serde::Value, default: &yaml_serde::Value) {
+    let (yaml_serde::Value::Mapping(fields), yaml_serde::Value::Mapping(defaults)) =
+        (value, default)
+    else {
+        return;
+    };
+    fields.retain(|key, field| match defaults.get(key) {
+        Some(default) if field == default => false,
+        Some(default) => {
+            drop_default_fields(field, default);
+            true
+        }
+        None => true,
+    });
 }
 
 /// Merge `env_file:` over `env:` - the file wins - warning on a name set in

@@ -303,9 +303,9 @@ fn run_exercises(suite: &mut Suite) -> Result<()> {
     )?;
     require_output(&suite.setup("exercise", &recipe, Some(0))?, "BAKE_OK")?;
     suite.run(&["exercise", "setup"])?;
-    let resolved = suite.read_json(&["exercise", "show", "--json", "--with-env-values"])?;
+    let resolved = suite.read_json(&["exercise", "show", "--json"])?;
     ensure!(
-        resolved["env"]["WORKLOAD_ENV"] == "recipe-value",
+        resolved["recipe"]["env"]["WORKLOAD_ENV"] == "recipe-value",
         "recipe environment missing: {resolved}"
     );
     drop(reservation);

@@ -28,22 +28,21 @@ pub async fn run(
         Rebuild::No
     };
     let review = review_recipe(target)?;
-    let plan = plan_root(review.get_box(), rebuild, review.get_changed_text())?;
-    let effect = plan.get_effect(review.get_changed_text().is_some());
+    let changed_text = review.get_changed_text();
+    let plan = plan_root(review.get_box(), rebuild, changed_text)?;
+    let effect = plan.get_effect(changed_text.is_some());
+    let trust = args.trust.trust_recipe.clone().into();
     let approval = if args.dry_run {
-        Approval::Reported
+        Approval::DryRun { trust }
     } else {
-        Approval::ChosenByHand {
-            trust_recipe: args.trust_recipe,
-        }
+        Approval::Apply { trust }
     };
     let mut approved = review.approve(&approval, effect, is_at_a_terminal)?;
     if args.dry_run {
-        // The refusals have run; the rest is the disk work a dry run exists
-        // not to do.
         eprintln!(
-            "terra: --dry-run: {}; nothing was changed",
-            describe_dry_run(&approved, plan)
+            "terra: --dry-run: {} (review hash {}). No recipe was applied or filesystem built.",
+            describe_dry_run(&approved, plan),
+            approved.review_hash
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -113,20 +112,15 @@ fn plan_root(bx: &BoxRef, rebuild: Rebuild, changed_text: Option<&str>) -> Resul
             RootPlan::Rebuild(RebuildReason::Asked)
         }
         (Rebuild::No, BoxSetupState::Unbaked) => RootPlan::Rebuild(RebuildReason::Unfinished),
-        (Rebuild::No, BoxSetupState::Stale | BoxSetupState::SetUp) => {
-            let (is_baked_for_it, reason) = match changed_text {
-                Some(text) => (bx.is_root_baked_for(text)?, RebuildReason::RecipeChanged),
-                None => (
-                    setup_state == BoxSetupState::SetUp,
-                    RebuildReason::NotBakedForAppliedRecipe,
-                ),
-            };
-            if is_baked_for_it {
-                RootPlan::Keep
-            } else {
-                RootPlan::Rebuild(reason)
+        (Rebuild::No, BoxSetupState::Stale | BoxSetupState::SetUp) => match changed_text {
+            Some(text) if !bx.is_root_baked_for(text)? => {
+                RootPlan::Rebuild(RebuildReason::RecipeChanged)
             }
-        }
+            None if setup_state == BoxSetupState::Stale => {
+                RootPlan::Rebuild(RebuildReason::NotBakedForAppliedRecipe)
+            }
+            Some(_) | None => RootPlan::Keep,
+        },
     })
 }
 
@@ -194,7 +188,7 @@ fn prepare_box(
         }
     }
     approved.write_applied_recipe(bx.get_dir())?;
-    install_or_grow_images(bx, &approved.recipe, rebuild)?;
+    install_or_grow_images(bx, &approved.recipe)?;
     Ok(PreparedBox { lock, plan })
 }
 
@@ -235,7 +229,7 @@ fn discard_root(bx: &BoxRef) -> Result<()> {
     Ok(())
 }
 
-fn install_or_grow_images(bx: &BoxRef, recipe: &Recipe, rebuild: Rebuild) -> Result<()> {
+fn install_or_grow_images(bx: &BoxRef, recipe: &Recipe) -> Result<()> {
     let img = bx.get_dir().join(state::ROOTFS_FILE);
     if !img.exists() {
         eprintln!("terra: creating {bx} ({} MiB)", recipe.hw.rootfs_mib);
@@ -250,32 +244,17 @@ fn install_or_grow_images(bx: &BoxRef, recipe: &Recipe, rebuild: Rebuild) -> Res
         }
     }
     let recipe_volumes: Vec<String> = recipe.volumes.iter().map(|v| v.name.clone()).collect();
-    sweep_or_keep_unused_volumes(bx, &recipe_volumes, rebuild)
+    report_unused_volume_images(bx, &recipe_volumes)
 }
 
-fn sweep_or_keep_unused_volumes(
-    bx: &BoxRef,
-    recipe_volumes: &[String],
-    rebuild: Rebuild,
-) -> Result<()> {
+fn report_unused_volume_images(bx: &BoxRef, recipe_volumes: &[String]) -> Result<()> {
     for img in bx.list_unused_volume_images(recipe_volumes)? {
-        if matches!(rebuild, Rebuild::No) {
-            eprintln!(
-                "terra: {} holds a volume the recipe no longer names - kept \
-                 (`terra {name} storage prune` removes it, and so does \
-                 `terra {name} setup --rebuild`)",
-                img.display(),
-                name = bx.get_name()
-            );
-            continue;
-        }
-        match std::fs::remove_file(&img) {
-            Ok(()) => eprintln!(
-                "terra: removed {} - the recipe no longer names that volume",
-                img.display()
-            ),
-            Err(e) => eprintln!("terra: warning: could not remove {}: {e}", img.display()),
-        }
+        eprintln!(
+            "terra: {} holds a volume the recipe no longer names - kept \
+             (`terra {} storage prune` removes it)",
+            img.display(),
+            bx.get_name()
+        );
     }
     Ok(())
 }
@@ -283,7 +262,7 @@ fn sweep_or_keep_unused_volumes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::approval::approve_by_hand;
+    use crate::approval::tests::approve_as_rebuild;
 
     /// Plan and carry out a setup's disk work, as `run` does.
     fn prepare(mut approved: ApprovedRecipe, rebuild: Rebuild) -> Result<File> {
@@ -305,7 +284,9 @@ mod tests {
         let original_pins = state::PinnedPaths::for_setup(&yaml_serde::from_str(original).unwrap());
         let command = "x".repeat(terra_protocol::MAX_PLAN_BYTES);
         let args = cli::SetupArgs {
-            trust_recipe: true,
+            trust: crate::cli::TrustRecipeArg {
+                trust_recipe: Some(None),
+            },
             rebuild: false,
             dry_run: false,
         };
@@ -387,7 +368,7 @@ mod tests {
             for name in [name, recipe_arg.as_str()] {
                 let error = run(
                     &cli::SetupArgs {
-                        trust_recipe: false,
+                        trust: crate::cli::TrustRecipeArg::default(),
                         rebuild: false,
                         dry_run: false,
                     },
@@ -411,7 +392,9 @@ mod tests {
             }
             let result = run(
                 &cli::SetupArgs {
-                    trust_recipe: true,
+                    trust: crate::cli::TrustRecipeArg {
+                        trust_recipe: Some(None),
+                    },
                     rebuild: false,
                     dry_run: false,
                 },
@@ -456,30 +439,40 @@ mod tests {
         )
         .unwrap();
         let bx = target.bx.clone();
-        let original = approve_by_hand(target, false, false).unwrap();
+        let original = approve_as_rebuild(target, true, false).unwrap();
+        let original_hash = original.review_hash.clone();
         drop(prepare(original, Rebuild::No).unwrap());
         bx.write_setup_stamp().unwrap();
         let original_pins = bx.load_pinned_paths().unwrap();
 
         let keep = cli::SetupArgs {
-            trust_recipe: false,
+            trust: crate::cli::TrustRecipeArg::default(),
             rebuild: false,
             dry_run: false,
         };
         let preview = cli::SetupArgs {
             dry_run: true,
-            ..keep
+            ..keep.clone()
         };
         let rebuild = cli::SetupArgs {
             rebuild: true,
-            ..keep
+            ..keep.clone()
         };
         let setup = async |args: &cli::SetupArgs| {
             run(args, Some("./dev.yaml"), &project, &project, false).await
         };
+        let pinned = cli::SetupArgs {
+            trust: cli::TrustRecipeArg {
+                trust_recipe: Some(Some(original_hash)),
+            },
+            ..preview.clone()
+        };
+        assert_eq!(setup(&pinned).await.unwrap(), ExitCode::SUCCESS);
         crate::sys::remove_directory_symlink(&source).unwrap();
         assert_eq!(setup(&keep).await.unwrap(), ExitCode::SUCCESS);
         assert_eq!(setup(&preview).await.unwrap(), ExitCode::SUCCESS);
+        let error = setup(&pinned).await.unwrap_err().to_string();
+        assert!(error.contains("symlink redirects"), "{error}");
         let error = setup(&rebuild).await.unwrap_err().to_string();
         assert!(error.contains("resolving mount host path"), "{error}");
         assert!(error.contains("sdk"), "{error}");
@@ -491,7 +484,13 @@ mod tests {
 
         let runtime_edit = format!("{text}workload: {{run: 'true'}}\n");
         std::fs::write(&recipe_path, &runtime_edit).unwrap();
-        assert_eq!(setup(&keep).await.unwrap(), ExitCode::SUCCESS);
+        let trusted_keep = cli::SetupArgs {
+            trust: crate::cli::TrustRecipeArg {
+                trust_recipe: Some(None),
+            },
+            ..keep.clone()
+        };
+        assert_eq!(setup(&trusted_keep).await.unwrap(), ExitCode::SUCCESS);
         assert_eq!(
             std::fs::read_to_string(bx.get_dir().join(state::RECIPE_FILE)).unwrap(),
             runtime_edit
@@ -501,10 +500,10 @@ mod tests {
         crate::sys::symlink_dir(&second, &source).unwrap();
         assert_eq!(setup(&keep).await.unwrap(), ExitCode::SUCCESS);
         let error = setup(&rebuild).await.unwrap_err().to_string();
-        assert!(
-            error.contains("target changed since the last setup"),
-            "{error}"
-        );
+        let old = std::fs::canonicalize(&first).unwrap();
+        let new = std::fs::canonicalize(&second).unwrap();
+        assert!(error.contains("setup.mounts[0] target changed"), "{error}");
+        assert!(error.contains(&format!("{old:?} -> {new:?}")), "{error}");
         assert!(error.contains("--trust-recipe"), "{error}");
 
         crate::sys::remove_directory_symlink(&source).unwrap();
@@ -545,7 +544,7 @@ mod tests {
                 manifest: None,
             };
             let approved =
-                approve_by_hand(target(resolve::Source::File(recipe())), false, true).unwrap();
+                approve_as_rebuild(target(resolve::Source::File(recipe())), true, false).unwrap();
             prepare(approved, Rebuild::No).unwrap();
 
             let path = if changed_env_file { "env" } else { "share" };
@@ -582,7 +581,7 @@ mod tests {
                     ..recipe()
                 }),
             ] {
-                let error = approve_by_hand(target(source), false, false)
+                let error = approve_as_rebuild(target(source), false, false)
                     .expect_err("changed targets require explicit trust")
                     .to_string();
                 assert!(
@@ -590,9 +589,16 @@ mod tests {
                     "{error}"
                 );
                 assert!(error.contains("--trust-recipe"), "{error}");
+                let old_target = std::fs::canonicalize(safe.join(path)).unwrap();
+                let new_target = std::fs::canonicalize(project.join(path)).unwrap();
+                assert!(
+                    error.contains(&format!("{old_target:?} -> {new_target:?}")),
+                    "{error}"
+                );
+                assert!(error.contains(&*new_target.to_string_lossy()), "{error}");
             }
 
-            let refreshed = approve_by_hand(target(resolve::Source::Applied), true, true)
+            let refreshed = approve_as_rebuild(target(resolve::Source::Applied), true, true)
                 .expect("explicit trust refreshes applied targets");
             prepare(refreshed, Rebuild::No).unwrap();
             target(resolve::Source::Applied)
@@ -602,36 +608,49 @@ mod tests {
     }
 
     /// A volume the recipe dropped keeps its image: deleting data is never a
-    /// side effect of an applied recipe or a boot - it used to be, loudly but with nobody
-    /// asked. `--rebuild` is the clean slate asked for by name, so only it
-    /// sweeps, and a volume the recipe still names survives even that.
+    /// side effect of setup, `--rebuild` included. `storage prune` is the one
+    /// command that removes it, so an approved setup cannot delete data its
+    /// page never named.
     #[test]
-    fn a_dropped_volume_s_image_is_kept_until_rebuild_asks_for_the_sweep() {
+    fn a_dropped_volume_s_image_survives_even_a_rebuild() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::sys::TestHome::new();
         let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
-        std::fs::create_dir_all(bx.get_dir()).unwrap();
-        for name in ["data", "old"] {
-            std::fs::write(bx.get_volume_image_path(name), b"image").unwrap();
-        }
-        let recipe_volumes = vec!["data".to_string()];
+        let target = || ResolvedRecipe {
+            bx: bx.clone(),
+            source: resolve::Source::File(resolve::RecipeFile {
+                from: dir.path().join("dev.yaml"),
+                text: "volumes: [{name: data, guest: /data, size_mib: 8}]\n".to_string(),
+            }),
+            manifest: None,
+        };
+        drop(
+            prepare(
+                approve_as_rebuild(target(), true, false).unwrap(),
+                Rebuild::No,
+            )
+            .unwrap(),
+        );
+        bx.write_setup_stamp().unwrap();
+        std::fs::write(bx.get_volume_image_path("old"), b"image").unwrap();
+        assert_eq!(
+            plan_root(&bx, Rebuild::Yes, None).unwrap(),
+            RootPlan::Rebuild(RebuildReason::Asked),
+            "this has to be the --rebuild branch, or it proves nothing"
+        );
 
-        sweep_or_keep_unused_volumes(&bx, &recipe_volumes, Rebuild::No).unwrap();
+        drop(
+            prepare(
+                approve_as_rebuild(target(), false, false).unwrap(),
+                Rebuild::Yes,
+            )
+            .unwrap(),
+        );
         assert!(
             bx.get_volume_image_path("old").exists(),
-            "a plain apply or boot deleted a volume's data"
+            "--rebuild deleted a dropped volume's data"
         );
         assert!(bx.get_volume_image_path("data").exists());
-
-        sweep_or_keep_unused_volumes(&bx, &recipe_volumes, Rebuild::Yes).unwrap();
-        assert!(
-            !bx.get_volume_image_path("old").exists(),
-            "--rebuild sweeps it"
-        );
-        assert!(
-            bx.get_volume_image_path("data").exists(),
-            "a named volume was swept"
-        );
     }
 
     /// Setup applies the recipe's sizes and start only uses them: setup makes
@@ -653,6 +672,7 @@ mod tests {
                 recipe,
                 changed_recipe: None,
                 pinned_paths: None,
+                review_hash: String::new(),
             };
             drop(prepare(approved, Rebuild::No).unwrap());
         };
@@ -690,6 +710,7 @@ mod tests {
             recipe: yaml_serde::from_str::<crate::recipe::Recipe>(recipe).unwrap(),
             changed_recipe: None,
             pinned_paths: None,
+            review_hash: String::new(),
         };
         drop(prepare(approved, rebuild).unwrap());
         (bx, dir, home)
@@ -761,6 +782,7 @@ mod tests {
                 recipe: yaml_serde::from_str::<crate::recipe::Recipe>("{}").unwrap(),
                 changed_recipe,
                 pinned_paths: None,
+                review_hash: String::new(),
             };
             drop(prepare(approved, Rebuild::No).unwrap());
             assert_eq!(stamp.exists(), is_set_up);
@@ -797,6 +819,7 @@ mod tests {
                 recipe: yaml_serde::from_str::<crate::recipe::Recipe>(recipe).unwrap(),
                 changed_recipe: None,
                 pinned_paths: None,
+                review_hash: String::new(),
             };
             drop(prepare(approved, Rebuild::No).unwrap());
             assert!(!bx.get_dir().join(state::SETUP_STAMP).exists(), "{recipe}");
@@ -837,6 +860,7 @@ mod tests {
                     text: candidate_text.clone(),
                 }),
                 pinned_paths: Some(pins(recipe, "mine")),
+                review_hash: String::new(),
             };
             let plan = plan_root(&bx, Rebuild::No, Some(&candidate_text)).unwrap();
             assert_eq!(plan, RootPlan::Create);
@@ -884,6 +908,7 @@ mod tests {
             recipe: Recipe::default(),
             changed_recipe: None,
             pinned_paths: None,
+            review_hash: String::new(),
         };
         let plan = plan_root(&bx, Rebuild::No, None).unwrap();
         assert_eq!(plan, RootPlan::Keep);
@@ -945,6 +970,7 @@ mod tests {
                     text: text.into(),
                 }),
                 pinned_paths: None,
+                review_hash: String::new(),
             };
             drop(prepare(approved, Rebuild::No).unwrap());
             let root = std::fs::read(bx.get_dir().join(state::ROOTFS_FILE)).unwrap();
@@ -974,6 +1000,7 @@ mod tests {
                     text: "hw: {cpus: 1}\n".into(),
                 }),
                 pinned_paths: None,
+                review_hash: String::new(),
             };
             let changed_text = approved
                 .changed_recipe
@@ -1007,6 +1034,7 @@ mod tests {
             recipe: yaml_serde::from_str("setup: {run: [true]}\n").unwrap(),
             changed_recipe: None,
             pinned_paths: None,
+            review_hash: String::new(),
         };
         let created_with_setup = describe_dry_run(&with_setup, RootPlan::Create);
         assert!(
@@ -1028,7 +1056,9 @@ mod tests {
         let _home = crate::sys::TestHome::new();
         let bx = BoxRef::resolve(&project, "dev").unwrap();
         let dry_run = cli::SetupArgs {
-            trust_recipe: false,
+            trust: crate::cli::TrustRecipeArg {
+                trust_recipe: Some(None),
+            },
             rebuild: false,
             dry_run: true,
         };
@@ -1088,7 +1118,9 @@ mod tests {
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         std::fs::write(project.join("dev.yaml"), "hw:\n  cpus: 1\n").unwrap();
         let dry_run = cli::SetupArgs {
-            trust_recipe: false,
+            trust: crate::cli::TrustRecipeArg {
+                trust_recipe: Some(None),
+            },
             rebuild: false,
             dry_run: true,
         };

@@ -11,7 +11,7 @@ mod lock;
 mod setup_state;
 
 pub use applied::{PINNED_PATHS_FILE, RECIPE_FILE};
-pub(crate) use applied::{PinnedPaths, list_applied_recipes_across_boxes, write_applied_recipe};
+pub(crate) use applied::{PinnedPaths, write_applied_recipe};
 pub(crate) use images::ROOTFS_FILE;
 pub(crate) use import::StagedImportFile;
 pub(crate) use lock::{HOST_PID_FILE, PID_FILE, SUPERVISOR_PID_FILE};
@@ -119,7 +119,7 @@ impl BoxRef {
         format!(
             "terra {} logs --project {}",
             self.name,
-            crate::render::quote_shell_word(&self.project_dir.to_string_lossy())
+            crate::render::quote_shell_word(&self.project_dir)
         )
     }
 

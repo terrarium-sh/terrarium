@@ -25,6 +25,14 @@ fn run_terra_in(dir: &std::path::Path, home: &std::path::Path, args: &[&str]) ->
     )
 }
 
+fn setup_trusted_fixture(
+    dir: &std::path::Path,
+    home: &std::path::Path,
+    box_selector: &str,
+) -> Output {
+    setup_without_vm(dir, home, &[box_selector, "setup", "--trust-recipe"])
+}
+
 /// Simulate setup completion after a pre-console VM failure, preserving host
 /// preparation for subsequent assertions. Boot tests cover real setup failures.
 fn setup_without_vm(dir: &std::path::Path, home: &std::path::Path, args: &[&str]) -> Output {
@@ -176,7 +184,7 @@ fn setup_by_path_warns_about_broken_entries_without_requiring_them() {
     let output = run_terra_in(
         dir.path(),
         home.path(),
-        &["./dev.yaml", "setup", "--dry-run"],
+        &["./dev.yaml", "setup", "--dry-run", "--trust-recipe"],
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
@@ -220,7 +228,7 @@ fn setup_applies_a_recipe_and_the_box_then_answers_from_it() {
     let home = tempfile::tempdir().unwrap();
 
     std::fs::write(dir.path().join("b.yaml"), "hw:\n  cpus: 1\n").unwrap();
-    let first = setup_without_vm(dir.path(), home.path(), &["./b.yaml", "setup"]);
+    let first = setup_trusted_fixture(dir.path(), home.path(), "./b.yaml");
     assert!(
         first.status.success(),
         "{}",
@@ -261,7 +269,7 @@ fn setup_adopts_recipe_edits_and_start_does_not() {
     let other = dir.path().join("other.yaml");
     std::fs::write(&other, "hw:\n  cpus: 3\n").unwrap();
 
-    let made = setup_without_vm(dir.path(), home.path(), &["./other.yaml", "setup"]);
+    let made = setup_trusted_fixture(dir.path(), home.path(), "./other.yaml");
     assert!(
         made.status.success(),
         "{}",
@@ -275,13 +283,14 @@ fn setup_adopts_recipe_edits_and_start_does_not() {
     // for `start`) still sees the old value.
     std::fs::write(&other, "hw:\n  cpus: 5\n").unwrap();
     let shown = run_terra_in(dir.path(), home.path(), &["other", "show"]);
+    assert!(shown.status.success(), "{shown:?}");
     assert!(
         String::from_utf8_lossy(&shown.stdout).contains("cpus: 3"),
         "start/show should answer from the applied copy"
     );
 
     // `setup` is the adopt step, and says so.
-    let adopted = setup_without_vm(dir.path(), home.path(), &["./other.yaml", "setup"]);
+    let adopted = setup_trusted_fixture(dir.path(), home.path(), "./other.yaml");
     assert!(adopted.status.success());
     assert!(String::from_utf8_lossy(&adopted.stderr).contains("from scratch: the recipe changed"));
     let recipe = std::fs::read_to_string(state.join("recipe.yaml")).unwrap();
@@ -296,9 +305,9 @@ fn setup_adopts_recipe_edits_and_start_does_not() {
 /// directory it is a box of - recipe included. That recipe - the most ordinary
 /// one there is - used to be refused outright.
 ///
-/// The counterpart: once such a box exists, its recipe file sits in a share its
-/// guest could write, so *applying* an edit is a question rather than a default.
-/// `start` never reads it, so the guest still chooses nothing.
+/// The counterpart: a changed recipe is put to the person, and without a
+/// terminal that is a refusal. `start` never reads it, so the guest still
+/// chooses nothing.
 #[test]
 fn a_box_can_share_the_directory_it_is_a_box_of() {
     let dir = tempfile::tempdir().unwrap();
@@ -306,7 +315,7 @@ fn a_box_can_share_the_directory_it_is_a_box_of() {
     let recipe = dir.path().join("sandbox.yaml");
     std::fs::write(&recipe, "workload:\n  mounts:\n    - .:/work:rw\n").unwrap();
 
-    let out = setup_without_vm(dir.path(), home.path(), &["./sandbox.yaml", "setup"]);
+    let out = setup_trusted_fixture(dir.path(), home.path(), "./sandbox.yaml");
     assert!(
         out.status.success(),
         "{}",
@@ -328,7 +337,7 @@ fn a_box_can_share_the_directory_it_is_a_box_of() {
     // An "edit" lands in the file - exactly what a guest of this box could have
     // done through the share. There is no terminal in a test, so the question
     // that would be asked becomes a refusal, and it shows what it refused to
-    // apply: the name of a recipe file is exactly what nobody can judge it by.
+    // apply.
     std::fs::write(
         &recipe,
         "workload:\n  network:\n    mode: unrestricted-public\n  mounts:\n    - .:/work:rw\nhw:\n  cpus: 4\n",
@@ -337,22 +346,14 @@ fn a_box_can_share_the_directory_it_is_a_box_of() {
     let refused = run_terra_in(dir.path(), home.path(), &["./sandbox.yaml", "setup"]);
     assert_eq!(refused.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("may be the author"), "{stderr}");
     assert!(stderr.contains("--trust-recipe"), "{stderr}");
     // The policy, not just the filename - this is the half that makes an
     // approval mean something.
-    assert!(
-        stderr.contains("egress:") && stderr.contains("unrestricted"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("mount:") && stderr.contains("/work"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("mode: unrestricted-public"), "{stderr}");
+    assert!(stderr.contains(":/work:rw"), "{stderr}");
 
-    // `--rebuild` decides the clean slate and the volume sweep, and says nothing
-    // about trust: it must NOT be a way past this. `--trust-recipe` alone decides
-    // whether to ask.
+    // `--rebuild` decides the clean slate and says nothing about trust: it must
+    // NOT be a way past this. `--trust-recipe` alone decides whether to ask.
     let forced = run_terra_in(
         dir.path(),
         home.path(),
@@ -375,19 +376,11 @@ fn a_box_can_share_the_directory_it_is_a_box_of() {
         "{}",
         String::from_utf8_lossy(&trusted.stderr)
     );
-    let said = String::from_utf8_lossy(&trusted.stderr);
-    assert!(said.contains("shares read-write"), "{said}");
-    assert!(said.contains("may be the author"), "{said}");
 }
 
-/// The gap this CLI split closed. A guest with a read-write share of the project
-/// can write both `terra.yaml` and the recipe it points at, naming a box that
-/// does not exist yet. That box has no previous recipe of its own, so asking
-/// only about *its* history asked nothing at all - and the old `terra run <name>`
-/// applied a guest-authored policy and booted it.
-///
-/// Now the sibling box that granted the share answers for it, and `start` cannot
-/// apply anything at all.
+/// A guest with a read-write share of the project can write both `terra.yaml`
+/// and the recipe it points at, naming a box that does not exist yet. `start`
+/// cannot apply anything, and `setup` of a new recipe is put to the person.
 #[test]
 fn a_recipe_a_sibling_box_could_have_written_is_not_applied_silently() {
     let dir = tempfile::tempdir().unwrap();
@@ -400,7 +393,7 @@ fn a_recipe_a_sibling_box_could_have_written_is_not_applied_silently() {
         "workload:\n  mounts:\n    - .:/work:rw\n",
     )
     .unwrap();
-    let dev = setup_without_vm(dir.path(), home.path(), &["./dev.yaml", "setup"]);
+    let dev = setup_trusted_fixture(dir.path(), home.path(), "./dev.yaml");
     assert!(
         dev.status.success(),
         "{}",
@@ -431,12 +424,10 @@ fn a_recipe_a_sibling_box_could_have_written_is_not_applied_silently() {
     assert!(stderr.contains("terra test setup"), "{stderr}");
 
     // …and `terra setup test`, which does read it, asks first - here, with no
-    // terminal, refuses - naming the share that could have authored it and what
-    // the recipe would grant.
+    // terminal, refuses - showing the recipe it would apply.
     let setup = run_terra_in(dir.path(), home.path(), &["test", "setup"]);
     assert_eq!(setup.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&setup.stderr);
-    assert!(stderr.contains("may be the author"), "{stderr}");
     assert!(
         stderr.contains(".ssh"),
         "the mount it would grant: {stderr}"
@@ -467,7 +458,7 @@ fn a_directory_can_hold_several_named_boxes() {
     std::fs::write(dir.path().join("ci.yaml"), "hw:\n  cpus: 2\n").unwrap();
 
     for r in ["./dev.yaml", "./ci.yaml"] {
-        let out = setup_without_vm(dir.path(), home.path(), &[r, "setup"]);
+        let out = setup_trusted_fixture(dir.path(), home.path(), r);
         assert!(
             out.status.success(),
             "{}",
@@ -534,7 +525,7 @@ fn prune_runs_from_a_deleted_working_directory() {
     let project = parent.path().join("project");
     std::fs::create_dir(&project).unwrap();
     std::fs::write(project.join("dev.yaml"), "hw:\n  cpus: 1\n").unwrap();
-    let setup = setup_without_vm(&project, home.path(), &["./dev.yaml", "setup"]);
+    let setup = setup_trusted_fixture(&project, home.path(), "./dev.yaml");
     assert!(
         setup.status.success(),
         "{}",
@@ -580,7 +571,7 @@ fn a_start_notes_a_manifest_recipe_that_changed_since_setup() {
     )
     .unwrap();
     std::fs::write(dir.path().join("terra.yaml"), "boxes:\n  dev: ./dev.yaml\n").unwrap();
-    let made = setup_without_vm(dir.path(), home.path(), &["dev", "setup"]);
+    let made = setup_trusted_fixture(dir.path(), home.path(), "dev");
     assert!(made.status.success());
 
     let boot = ["dev", "--foreground"];
@@ -626,7 +617,7 @@ fn a_show_notes_manifest_vars_that_changed_since_setup() {
         format!("boxes:\n  dev: {{recipe: ./box.yaml, vars: {{cpus: {cpus}, src: ./b}}}}\n")
     };
     std::fs::write(dir.path().join("terra.yaml"), manifest(2)).unwrap();
-    let made = setup_without_vm(dir.path(), home.path(), &["dev", "setup"]);
+    let made = setup_trusted_fixture(dir.path(), home.path(), "dev");
     assert!(
         made.status.success(),
         "{}",
@@ -646,14 +637,23 @@ fn a_show_notes_manifest_vars_that_changed_since_setup() {
 
     std::fs::write(dir.path().join("terra.yaml"), manifest(3)).unwrap();
     let shown = run_terra_in(dir.path(), home.path(), &["dev", "show"]);
+    assert!(shown.status.success(), "{shown:?}");
     let stdout = String::from_utf8_lossy(&shown.stdout);
     assert!(stdout.contains("cpus: 2"), "the applied values: {stdout}");
+    assert!(stdout.contains("# review hash: "), "{stdout}");
+    assert!(!stdout.contains("--trust-recipe"), "{stdout}");
     let stderr = String::from_utf8_lossy(&shown.stderr);
     assert!(
         stderr.contains("terra.yaml's dev entry (")
             && stderr.contains("now gives a different recipe"),
         "{stderr}"
     );
+
+    std::fs::remove_file(dir.path().join("box.yaml")).unwrap();
+    let missing = run_terra_in(dir.path(), home.path(), &["dev", "show"]);
+    assert!(missing.status.success(), "{missing:?}");
+    assert_eq!(missing.stdout, shown.stdout);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("recipe not found"));
 }
 
 /// `terra.yaml` maps the project's box names to recipes. A guest that can write
@@ -681,7 +681,7 @@ fn the_manifest_names_the_projects_boxes() {
     assert!(stderr.contains("dev") && stderr.contains("ci"), "{stderr}");
 
     // A manifest name resolves through its reference and names the box.
-    let made = setup_without_vm(dir.path(), home.path(), &["dev", "setup"]);
+    let made = setup_trusted_fixture(dir.path(), home.path(), "dev");
     assert!(
         made.status.success(),
         "{}",
@@ -745,7 +745,7 @@ fn ls_all_lists_boxes_by_the_directory_they_belong_to() {
     // call "stopped".
     for d in [one.path(), two.path()] {
         std::fs::write(d.join("b.yaml"), "hw:\n  cpus: 1\n").unwrap();
-        let out = setup_without_vm(d, home.path(), &["./b.yaml", "setup"]);
+        let out = setup_trusted_fixture(d, home.path(), "./b.yaml");
         assert!(
             out.status.success(),
             "{}",
@@ -795,7 +795,7 @@ fn exec_on_a_box_that_is_not_running_says_so() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("dev.yaml"), "hw:\n  cpus: 1\n").unwrap();
     assert!(
-        setup_without_vm(dir.path(), home.path(), &["./dev.yaml", "setup"])
+        setup_trusted_fixture(dir.path(), home.path(), "./dev.yaml")
             .status
             .success()
     );
@@ -876,7 +876,7 @@ fn a_bare_start_without_a_terminal_names_both_ways_to_run() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("dev.yaml"), "hw:\n  cpus: 1\n").unwrap();
     assert!(
-        setup_without_vm(dir.path(), home.path(), &["./dev.yaml", "setup"])
+        setup_trusted_fixture(dir.path(), home.path(), "./dev.yaml")
             .status
             .success()
     );
@@ -926,7 +926,7 @@ fn a_message_about_a_box_names_the_box() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("dev.yaml"), "hw:\n  cpus: 1\n").unwrap();
     assert!(
-        setup_without_vm(dir.path(), home.path(), &["./dev.yaml", "setup"])
+        setup_trusted_fixture(dir.path(), home.path(), "./dev.yaml")
             .status
             .success()
     );
@@ -975,7 +975,7 @@ fn a_terra_word_cannot_name_a_box() {
 
     // …and the names people actually give sandboxes still work.
     std::fs::write(dir.path().join("dev.yaml"), "hw:\n  cpus: 1\n").unwrap();
-    let ok = setup_without_vm(dir.path(), home.path(), &["./dev.yaml", "setup"]);
+    let ok = setup_trusted_fixture(dir.path(), home.path(), "./dev.yaml");
     assert!(
         ok.status.success(),
         "{}",
@@ -1015,7 +1015,7 @@ fn ls_reports_a_state_line_per_box() {
     assert!(!stdout.contains("files:"), "{stdout}");
 
     // Set up: created, not running.
-    let setup = setup_without_vm(dir.path(), home.path(), &["b", "setup"]);
+    let setup = setup_trusted_fixture(dir.path(), home.path(), "b");
     assert!(
         setup.status.success(),
         "{}",
@@ -1073,7 +1073,7 @@ fn ls_state_filters_apply_to_every_format() {
     )
     .unwrap();
     for (dir, name) in [(project.path(), "b"), (removed_project.path(), "./b.yaml")] {
-        let setup = setup_without_vm(dir, home.path(), &[name, "setup"]);
+        let setup = setup_trusted_fixture(dir, home.path(), name);
         assert!(
             setup.status.success(),
             "{}",
@@ -1213,7 +1213,7 @@ fn a_missing_recipe_path_is_an_error_even_when_the_box_exists() {
     let home = tempfile::tempdir().unwrap();
     let recipe = dir.path().join("ci.yaml");
     std::fs::write(&recipe, "hw:\n  cpus: 1\n").unwrap();
-    let first = setup_without_vm(dir.path(), home.path(), &["./ci.yaml", "setup"]);
+    let first = setup_trusted_fixture(dir.path(), home.path(), "./ci.yaml");
     assert!(
         first.status.success(),
         "{}",
@@ -1234,47 +1234,242 @@ fn a_missing_recipe_path_is_an_error_even_when_the_box_exists() {
     );
 }
 
-/// `show` prints the recipe a boot would run, with `env:` values redacted.
-/// Every other path a value takes into a box is deliberately contained - a pipe
-/// to the VM process rather than argv, host memory rather than a file - and
-/// this output is the one made to be redirected into a file and pasted into a
-/// bug report. The names stay: knowing `FOO` is set is the useful half.
 #[test]
-fn show_prints_the_resolved_recipe_without_env_values() {
+fn a_malformed_pin_cannot_inject_lines_into_the_error() {
+    let output = run_terra_command(&["dev", "setup", "--trust-recipe=bad\nforged"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains(r"bad\nforged"), "{error}");
+    assert!(!error.contains("\nforged"), "{error}");
+}
+
+fn review_note<'a>(shown: &'a serde_json::Value, at: &str) -> &'a str {
+    shown["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|note| note["at"] == at)
+        .and_then(|note| note["text"].as_str())
+        .unwrap_or_else(|| panic!("missing note for {at} in {shown}"))
+}
+
+#[test]
+fn show_prints_inline_env_but_never_env_file_values() {
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
-    let recipe = dir.path().join("box.yaml");
     std::fs::write(
-        &recipe,
-        "hw:\n  cpus: 3\n  mem_mib: 256\nenv:\n  FOO: sk-secret\n",
+        dir.path().join("box.yaml"),
+        "env: {FOO: visible}\nenv_file: ./secrets.env\n",
     )
     .unwrap();
-    let out = run_terra_in(dir.path(), home.path(), &["./box.yaml", "show"]);
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("cpus: 3"), "{stdout}");
-    assert!(
-        stdout.contains("FOO"),
-        "the name should still be shown: {stdout}"
-    );
-    assert!(
-        !stdout.contains("sk-secret"),
-        "the value was printed: {stdout}"
-    );
+    std::fs::write(dir.path().join("secrets.env"), "FOO=sk-secret\n").unwrap();
+    let show = |args: &[&str]| {
+        let out = run_terra_in(dir.path(), home.path(), args);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stdout.contains("sk-secret") && !stderr.contains("sk-secret"));
+        assert!(stderr.contains("inline env: values"), "{stderr}");
+        stdout
+    };
 
-    // …and `--with-env-values` is how you ask for them, on the same recipe.
-    let asked_for = run_terra_in(
+    let yaml = show(&["./box.yaml", "show"]);
+    assert!(yaml.contains("FOO: visible"), "{yaml}");
+    assert!(yaml.contains("Overrides matching env:"), "{yaml}");
+    assert!(yaml.contains("Check for secrets before sharing"), "{yaml}");
+
+    let json = show(&["./box.yaml", "show", "--json"]);
+    let shown: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(shown["recipe"]["env"]["FOO"], "visible");
+    assert!(review_note(&shown, "env").contains("Check for secrets before sharing"));
+}
+
+#[test]
+fn unattended_refusals_hide_inline_env_values_but_hash_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let file = dir.path().join("dev.yaml");
+    let run = |args: &[&str]| run_terra_in(dir.path(), home.path(), args);
+    std::fs::write(&file, "env: {TOKEN: first-secret}\n").unwrap();
+    let shown = run(&["./dev.yaml", "show", "--json"]);
+    assert!(shown.status.success(), "{shown:?}");
+    let json: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    let hash = json["review_hash"].as_str().unwrap();
+    let pin = format!("--trust-recipe={hash}");
+    let refusal = run(&["./dev.yaml", "setup", "--dry-run"]);
+    assert!(!refusal.status.success());
+    let error = String::from_utf8_lossy(&refusal.stderr);
+    assert!(error.contains("needs approval to create dev"), "{error}");
+    assert!(error.contains("TOKEN:") && error.contains(&pin), "{error}");
+    assert!(!error.contains("first-secret"), "{error}");
+
+    let accepted = run(&["./dev.yaml", "setup", "--dry-run", &pin]);
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert!(String::from_utf8_lossy(&accepted.stderr).contains(hash));
+    std::fs::write(&file, "env: {TOKEN: second-secret}\n").unwrap();
+    let stale = run(&["./dev.yaml", "setup", &pin]);
+    assert!(!stale.status.success());
+    let error = String::from_utf8_lossy(&stale.stderr);
+    assert!(error.contains("another review"), "{error}");
+    assert!(!error.contains("second-secret"), "{error}");
+}
+
+#[test]
+fn show_warns_when_setup_would_refuse_a_writable_env_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"), "A=1\n").unwrap();
+    std::fs::write(
+        dir.path().join("dev.yaml"),
+        "env_file: .env\nsetup: {mounts: ['.:/work:rw']}\n",
+    )
+    .unwrap();
+    let out = run_terra_in(dir.path(), home.path(), &["./dev.yaml", "show"]);
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("inside the writable mount"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("env_file: .env"), "{stdout}");
+    assert!(!stdout.contains("--trust-recipe"), "{stdout}");
+}
+
+#[test]
+fn show_and_setup_review_the_guest_paths_the_box_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let file = dir.path().join("dev.yaml");
+    let recipe = "setup: {mounts: ['./src:/tmp/../opt:ro'], workdir: /tmp/../opt}\n\
+                  workload: {mounts: ['./src:/work/../etc:ro'], workdir: /home/terri/../../etc}\n\
+                  volumes: [{name: data, guest: /tmp/../data, size_mib: 8}]\n";
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(&file, recipe).unwrap();
+    let shown = run_terra_in(dir.path(), home.path(), &["./dev.yaml", "show", "--json"]);
+    assert!(shown.status.success(), "{shown:?}");
+    let json: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    let review = &json["recipe"];
+    assert_eq!(review["setup"]["mounts"][0], "./src:/opt:ro");
+    assert_eq!(review["setup"]["workdir"], "/opt");
+    assert_eq!(review["workload"]["mounts"][0], "./src:/etc:ro");
+    assert_eq!(review["workload"]["workdir"], "/etc");
+    assert_eq!(review["volumes"][0]["guest"], "/data");
+
+    std::fs::write(&file, yaml_serde::to_string(review).unwrap()).unwrap();
+    let flag = format!("--trust-recipe={}", json["review_hash"].as_str().unwrap());
+    let accepted = run_terra_in(
         dir.path(),
         home.path(),
-        &["./box.yaml", "show", "--with-env-values"],
+        &["./dev.yaml", "setup", "--dry-run", &flag],
     );
-    assert!(asked_for.status.success());
-    let stdout = String::from_utf8_lossy(&asked_for.stdout);
-    assert!(stdout.contains("FOO: sk-secret"), "{stdout}");
+    assert!(accepted.status.success(), "{accepted:?}");
+}
+
+/// `show` prints the hash setup computes, alike in YAML and JSON, so a recipe
+/// can be pinned from it: `setup --dry-run --trust-recipe=HASH` passes on the
+/// box it was printed for.
+#[test]
+fn show_prints_the_review_hash_setup_asserts() {
+    let dir = tempfile::Builder::new()
+        .prefix("terra project ")
+        .tempdir()
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let file = dir.path().join("dev.yaml");
+    let recipe = "hw: {cpus: 3}\nworkload: {sudo: [' apk ']}\n";
+    std::fs::write(&file, recipe).unwrap();
+    setup_trusted_fixture(dir.path(), home.path(), "./dev.yaml");
+    let yaml = run_terra_in(dir.path(), home.path(), &["dev", "show"]);
+    assert!(yaml.status.success(), "{yaml:?}");
+    let yaml = String::from_utf8_lossy(&yaml.stdout);
+    let (_, hash) = yaml
+        .trim_end()
+        .rsplit_once("# terra dev setup --trust-recipe=")
+        .unwrap_or_else(|| panic!("no hash in: {yaml}"));
+    let json = run_terra_in(dir.path(), home.path(), &["dev", "show", "--json"]);
+    assert!(json.status.success(), "{json:?}");
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["review_hash"], hash);
+    assert_eq!(json["recipe"]["hw"]["cpus"], 3);
+    assert_eq!(json["recipe"]["workload"]["sudo"][0], "apk");
+    assert!(review_note(&json, "setup.network.mode").contains("allowlist"));
+    let project = dir.path().to_string_lossy();
+    let elsewhere = run_terra_in(
+        home.path(),
+        home.path(),
+        &["--project", &project, "dev", "show"],
+    );
+    assert!(elsewhere.status.success(), "{elsewhere:?}");
+    let elsewhere = String::from_utf8_lossy(&elsewhere.stdout);
     assert!(
-        stdout.contains("cpus: 3"),
-        "the rest is unchanged: {stdout}"
+        elsewhere.contains(&format!(
+            "# terra --project '{project}' dev setup --trust-recipe={hash}"
+        )),
+        "{elsewhere}"
     );
+
+    std::fs::write(&file, recipe.replace(" apk ", "apk")).unwrap();
+    let flag = format!("--trust-recipe={hash}");
+    let accepted = run_terra_in(
+        dir.path(),
+        home.path(),
+        &["./dev.yaml", "setup", "--dry-run", &flag],
+    );
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert!(
+        String::from_utf8_lossy(&accepted.stderr).contains(hash),
+        "{accepted:?}"
+    );
+}
+
+#[test]
+fn show_with_another_project_names_the_recipe_by_absolute_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project = dir.path().join("box project");
+    let source = dir.path().join("recipe files");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("dev.yaml"), "{}").unwrap();
+    let shown = run_terra_in(
+        &source,
+        home.path(),
+        &["--project", project.to_str().unwrap(), "./dev.yaml", "show"],
+    );
+    assert!(shown.status.success(), "{shown:?}");
+    let stdout = String::from_utf8_lossy(&shown.stdout);
+    let file = project_path(&source).join("dev.yaml");
+    assert!(
+        stdout.contains(&format!("'{}' setup --trust-recipe=", file.display())),
+        "{stdout}"
+    );
+
+    #[cfg(unix)]
+    {
+        let hint = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("# terra "))
+            .unwrap_or_else(|| panic!("no setup hint in: {stdout}"));
+        let accepted = Command::new("/bin/sh")
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .args([
+                "-c",
+                &format!("\"$1\" {hint} --dry-run"),
+                "sh",
+                env!("CARGO_BIN_EXE_terra"),
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&accepted.stderr);
+        assert!(accepted.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "--dry-run: setup would create dev ({})",
+                project.display()
+            )),
+            "{stderr}"
+        );
+    }
 }
 
 /// `show` answers for a boot, and a boot reads the *applied* recipe - so once a
@@ -1292,7 +1487,7 @@ fn show_answers_from_the_applied_recipe_not_the_source_it_came_from() {
     let source = shared.join("dev.yaml");
     std::fs::write(&source, "hw:\n  cpus: 3\n").unwrap();
 
-    let made = setup_without_vm(dir.path(), home.path(), &["~/.terra/dev.yaml", "setup"]);
+    let made = setup_trusted_fixture(dir.path(), home.path(), "~/.terra/dev.yaml");
     assert!(
         made.status.success(),
         "{}",
@@ -1314,6 +1509,7 @@ fn show_answers_from_the_applied_recipe_not_the_source_it_came_from() {
 
     // The file itself is still readable as a file.
     let by_path = run_terra_in(dir.path(), home.path(), &["~/.terra/dev.yaml", "show"]);
+    assert!(by_path.status.success(), "{by_path:?}");
     assert!(
         String::from_utf8_lossy(&by_path.stdout).contains("cpus: 4"),
         "{}",
@@ -1374,7 +1570,7 @@ fn stop_of_a_stopped_box_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("b.yaml"), "hw:\n  cpus: 1\n").unwrap();
-    setup_without_vm(dir.path(), home.path(), &["./b.yaml", "setup"]);
+    setup_trusted_fixture(dir.path(), home.path(), "./b.yaml");
     let out = run_terra_in(dir.path(), home.path(), &["stop"]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("already stopped"));
@@ -1385,7 +1581,7 @@ fn logs_without_a_log_errors() {
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("b.yaml"), "hw:\n  cpus: 1\n").unwrap();
-    setup_without_vm(dir.path(), home.path(), &["./b.yaml", "setup"]);
+    setup_trusted_fixture(dir.path(), home.path(), "./b.yaml");
     // Setup's VM may already have logged; this pins the box that has no log.
     let _ = std::fs::remove_file(find_only_box(home.path()).join("runtime-logs/terra.log"));
     let out = run_terra_in(dir.path(), home.path(), &["logs"]);
@@ -1405,7 +1601,7 @@ fn rm_is_repeatable_while_the_box_is_addressable_and_an_error_once_it_is_gone() 
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("b.yaml"), "hw:\n  cpus: 1\n").unwrap();
-    setup_without_vm(dir.path(), home.path(), &["./b.yaml", "setup"]);
+    setup_trusted_fixture(dir.path(), home.path(), "./b.yaml");
 
     // The recipe is kept, so the box is still there to remove again.
     for _ in 0..2 {
@@ -1481,7 +1677,7 @@ fn the_readme_quickstart_recipe_passes_preflight() {
     let out = run_terra_in(
         dir.path(),
         home.path(),
-        &["./dev.yaml", "setup", "--dry-run"],
+        &["./dev.yaml", "setup", "--dry-run", "--trust-recipe"],
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
@@ -1499,7 +1695,7 @@ fn old_applied_recipes_report_needs_setup_and_name_the_migration_path() {
         "workload: {network: {enabled: false}}\n",
     )
     .unwrap();
-    setup_without_vm(project.path(), home.path(), &["./dev.yaml", "setup"]);
+    setup_trusted_fixture(project.path(), home.path(), "./dev.yaml");
     let box_dir = find_only_box(home.path());
     let old_recipe =
         "mounts: []\nhooks: {on_create: [echo old]}\nworkload: {mounts: [{host: ., guest: /w}]}\n";
@@ -1544,6 +1740,7 @@ fn old_applied_recipes_report_needs_setup_and_name_the_migration_path() {
     std::fs::write(&manifest, "boxes: {other: ./dev.yaml}\n").unwrap();
     let output = run_terra_in(project.path(), home.path(), &["dev", "show"]);
     let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{error}");
     assert!(
         error.contains("add `dev: <recipe-path>` to terra.yaml's boxes and run `terra dev setup`"),
         "a path is refused beside a manifest, so the hint names the entry: {error}"
@@ -1563,10 +1760,6 @@ fn old_applied_recipes_report_needs_setup_and_name_the_migration_path() {
     assert!(!refused.status.success());
     let error = String::from_utf8_lossy(&refused.stderr);
     assert!(error.contains("--trust-recipe"), "{error}");
-    assert!(
-        error.contains("an applied recipe cannot be read to determine"),
-        "the gate cannot see the old object mount, so it asks: {error}"
-    );
     assert_eq!(
         std::fs::read_to_string(box_dir.join("recipe.yaml")).unwrap(),
         old_recipe
@@ -1582,10 +1775,10 @@ fn old_applied_recipes_report_needs_setup_and_name_the_migration_path() {
     assert_eq!(std::fs::read(volume).unwrap(), b"PRESERVE_VOLUME");
 }
 
-/// Show reads setup mount declarations and resolves workload mount targets.
+/// Reviews keep the mount declarations and note where the workload symlink leads.
 #[cfg(unix)]
 #[test]
-fn show_prints_setup_mounts_as_declarations() {
+fn show_keeps_setup_mount_declarations_when_their_sources_change() {
     let project = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     for directory in ["source", "replacement", "workload-target"] {
@@ -1598,22 +1791,24 @@ fn show_prints_setup_mounts_as_declarations() {
          workload: {mounts: [./workload:/work:rw]}\n",
     )
     .unwrap();
-    setup_without_vm(project.path(), home.path(), &["./dev.yaml", "setup"]);
+    setup_trusted_fixture(project.path(), home.path(), "./dev.yaml");
+    let workload_target = project_path(project.path()).join("workload-target");
+    let detour = format!(
+        "resolves to {} through a symlink",
+        workload_target.display()
+    );
     let show = || {
-        let project_dir = project_path(project.path());
         for name in ["dev", "./dev.yaml"] {
             let output = run_terra_in(project.path(), home.path(), &[name, "show", "--json"]);
             assert!(output.status.success(), "{output:?}");
             assert!(output.stderr.is_empty(), "{output:?}");
             let shown: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(shown["recipe"]["setup"]["mounts"][0], "./source:/setup:rw");
             assert_eq!(
-                shown["setup"]["mounts"][0],
-                format!("{}:/setup:rw", project_dir.join("source").display())
+                shown["recipe"]["workload"]["mounts"][0],
+                "./workload:/work:rw"
             );
-            assert_eq!(
-                shown["workload"]["mounts"][0],
-                format!("{}:/work:rw", project_dir.join("workload-target").display())
-            );
+            assert_eq!(review_note(&shown, "workload.mounts.0"), detour);
         }
     };
     show();
@@ -1636,10 +1831,10 @@ fn show_prints_setup_mounts_as_declarations() {
     }
 }
 
-/// A failed workload source review keeps every mount's original spelling.
+/// A missing workload source reports a setup refusal while the recipe remains readable.
 #[cfg(unix)]
 #[test]
-fn show_keeps_original_mount_spellings_when_resolution_fails() {
+fn show_keeps_mount_declarations_when_a_source_is_missing() {
     let project = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir(project.path().join("actual")).unwrap();
@@ -1663,16 +1858,28 @@ fn show_keeps_original_mount_spellings_when_resolution_fails() {
             &["./dev.yaml", "show", "--json"],
         );
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr).contains("would refuse"),
-            warns,
-            "{output:?}"
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if warns {
+            assert!(
+                stderr.contains("`terra setup` would refuse this recipe"),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("resolving mount host path") && stderr.contains("missing"),
+                "{stderr}"
+            );
+        } else {
+            assert!(stderr.is_empty(), "{stderr}");
+        }
         let shown: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let original_host = project_path(project.path()).join("source");
         assert_eq!(
-            shown[first_phase]["mounts"][0],
-            format!("{}:/first:rw", original_host.display())
+            shown["recipe"][first_phase]["mounts"][0],
+            "./source:/first:rw"
+        );
+        let missing_index = usize::from(first_phase == second_phase);
+        assert_eq!(
+            shown["recipe"][second_phase]["mounts"][missing_index],
+            "./missing:/second:rw"
         );
     }
 }
@@ -1683,7 +1890,7 @@ fn setup_refuses_a_file_mount_before_replacing_the_baked_root() {
     let home = tempfile::tempdir().unwrap();
     let recipe = project.path().join("dev.yaml");
     std::fs::write(&recipe, "workload: {network: {enabled: false}}\n").unwrap();
-    setup_without_vm(project.path(), home.path(), &["./dev.yaml", "setup"]);
+    setup_trusted_fixture(project.path(), home.path(), "./dev.yaml");
     let root = find_only_box(home.path()).join("rootfs.img");
     std::fs::write(&root, b"BAKED_ROOT").unwrap();
     for phase in ["setup", "workload"] {

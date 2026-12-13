@@ -5,7 +5,7 @@ use crate::recipe::{Mount, Recipe};
 use crate::state;
 use crate::state::BoxRef;
 use anyhow::{Context as _, Result};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::sys::canonicalize_existing_prefix;
 
@@ -81,6 +81,12 @@ pub(crate) fn resolve_workload_mounts(recipe: &mut Recipe, bx: &BoxRef) -> Resul
     resolve_phase_mounts(&mut recipe.workload.mounts, bx)
 }
 
+pub(crate) fn resolve_mount_prefixes(mounts: &mut [Mount]) {
+    for mount in mounts {
+        mount.host = canonicalize_existing_prefix(&mount.host);
+    }
+}
+
 fn resolve_phase_mounts(mounts: &mut [Mount], bx: &BoxRef) -> Result<()> {
     for mount in mounts.iter_mut() {
         mount.host = std::fs::canonicalize(&mount.host).with_context(|| {
@@ -96,6 +102,134 @@ fn resolve_phase_mounts(mounts: &mut [Mount], bx: &BoxRef) -> Result<()> {
         );
     }
     validate_mounts_against_terra_paths(mounts, bx)
+}
+
+/// Where a recipe's text puts a host path, reading `.`, `..` and `~` as text
+/// from the real project directory and home.
+fn locate_as_written(written: &Path, project_dir: &Path) -> Result<PathBuf> {
+    let (base, rest) = if let Ok(rest) = written.strip_prefix("~") {
+        (crate::sys::resolve_home_dir()?, rest)
+    } else if written.is_absolute() {
+        // From the top directory, which no guest can replace, so a system link
+        // such as macOS's `/tmp` is no detour.
+        let top = written
+            .ancestors()
+            .filter(|dir| dir.parent().is_some())
+            .last()
+            .unwrap_or(written);
+        (top.to_path_buf(), written.strip_prefix(top)?)
+    } else {
+        (project_dir.to_path_buf(), written)
+    };
+    let mut as_written = canonicalize_existing_prefix(&base);
+    for component in rest.components() {
+        match component {
+            Component::ParentDir => {
+                as_written.pop();
+            }
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                as_written.push(component);
+            }
+        }
+    }
+    Ok(as_written)
+}
+
+type PhaseMounts<'a> = (&'static str, &'a [Mount], &'a [Mount]);
+
+fn pair_mounts_by_phase<'a>(
+    written: &'a Recipe,
+    granted: &'a Recipe,
+) -> Result<[PhaseMounts<'a>; 2]> {
+    let phases: [PhaseMounts; 2] = [
+        ("setup", &written.setup.mounts, &granted.setup.mounts),
+        (
+            "workload",
+            &written.workload.mounts,
+            &granted.workload.mounts,
+        ),
+    ];
+    for (phase, written_mounts, granted_mounts) in phases {
+        anyhow::ensure!(
+            written_mounts.len() == granted_mounts.len(),
+            "cannot match {phase}.mounts: mount count changed during resolution"
+        );
+        for (mount, resolved) in written_mounts.iter().zip(granted_mounts) {
+            anyhow::ensure!(
+                mount.mode == resolved.mode
+                    && (mount.guest == resolved.guest
+                        || crate::recipe::normalize_guest_path(&mount.guest)? == resolved.guest),
+                "cannot match {phase}.mounts: guest path or mode changed during resolution"
+            );
+        }
+    }
+    Ok(phases)
+}
+
+// ponytail: paths compare as text, so a case-insensitive Linux filesystem
+// (casefold ext4, vfat) can alias `./Share` and `./share`; compare inodes if one matters.
+pub(crate) fn refuse_writable_env_file(
+    written: &Recipe,
+    granted: &Recipe,
+    project_dir: &Path,
+) -> Result<()> {
+    let (Some(file), Some(granted_file)) = (&written.env_file, &granted.env_file) else {
+        return Ok(());
+    };
+    let file_as_written = locate_as_written(file, project_dir)?;
+    let mounts = pair_mounts_by_phase(written, granted)?
+        .into_iter()
+        .flat_map(|(_, written_mounts, granted_mounts)| written_mounts.iter().zip(granted_mounts));
+    for (mount, granted_mount) in mounts.filter(|(mount, _)| mount.mode == MountMode::ReadWrite) {
+        if file_as_written.starts_with(locate_as_written(&mount.host, project_dir)?)
+            || file_as_written.starts_with(&granted_mount.host)
+            || granted_file.starts_with(&granted_mount.host)
+        {
+            anyhow::bail!(
+                "env_file {} is inside the writable mount {}, so the guest could rewrite the \
+                 variables the box runs with. Move env_file out of that directory, or mount it :ro.",
+                crate::render::escape_printable_path(file),
+                crate::render::format_mount_line(mount)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A host path a symlink redirects, at its [`crate::render::Note`] path.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Detour {
+    pub(crate) at: String,
+    pub(crate) resolved: PathBuf,
+}
+
+pub(crate) fn find_detours(
+    written: &Recipe,
+    granted: &Recipe,
+    project_dir: &Path,
+) -> Result<Vec<Detour>> {
+    let mut detours = Vec::new();
+    for (phase, written_mounts, granted_mounts) in pair_mounts_by_phase(written, granted)? {
+        for (index, (mount, granted_mount)) in written_mounts.iter().zip(granted_mounts).enumerate()
+        {
+            if locate_as_written(&mount.host, project_dir)? != granted_mount.host {
+                detours.push(Detour {
+                    at: format!("{phase}.mounts.{index}"),
+                    resolved: granted_mount.host.clone(),
+                });
+            }
+        }
+    }
+    if let (Some(file), Some(granted_file)) = (&written.env_file, &granted.env_file)
+        && locate_as_written(file, project_dir)? != *granted_file
+    {
+        detours.push(Detour {
+            at: "env_file".to_string(),
+            resolved: granted_file.clone(),
+        });
+    }
+    Ok(detours)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,18 +292,17 @@ fn sensitive_targets() -> Vec<SensitiveTarget> {
     targets
 }
 
-pub(crate) fn find_sensitive_mounts_with_targets<'a>(
-    mounts: impl IntoIterator<Item = (&'static str, &'a Path, MountMode)>,
+fn find_sensitive_mounts_with_targets<'a>(
+    resolved_mounts: impl IntoIterator<Item = (&'static str, &'a Path, MountMode)>,
     targets: &[SensitiveTarget],
 ) -> Vec<SensitiveMount<'a>> {
     let mut sensitive = Vec::new();
-    for (phase, mount, mode) in mounts {
-        let host = canonicalize_existing_prefix(mount);
+    for (phase, host, mode) in resolved_mounts {
         for target in targets {
-            if host.starts_with(&target.path) || target.path.starts_with(&host) {
+            if host.starts_with(&target.path) || target.path.starts_with(host) {
                 sensitive.push(SensitiveMount {
                     phase,
-                    host: mount,
+                    host,
                     mode,
                     category: target.category,
                 });
@@ -186,6 +319,7 @@ pub(crate) enum GrantPhases {
     Workload,
 }
 
+/// Mounts in the selected phases must already be resolved.
 pub(crate) fn find_sensitive_mounts(
     recipe: &Recipe,
     phases: GrantPhases,
@@ -450,11 +584,145 @@ mod tests {
         }
     }
 
+    /// A guest that can write the `env_file` sets the variables the box runs
+    /// with, so no `:rw` mount of either phase may reach it: as written, where
+    /// the guest could swap a symlink inside the share, or as resolved.
+    #[test]
+    fn an_env_file_a_writable_mount_reaches_is_refused() {
+        let _home = crate::sys::TestHome::new();
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.join("share")).unwrap();
+        std::fs::write(project.join(".env"), "").unwrap();
+        std::fs::write(outside.path().join("x.env"), "").unwrap();
+        std::fs::write(project.join("share/in.env"), "").unwrap();
+        crate::sys::symlink_dir(outside.path(), project.join("share/link")).unwrap();
+        crate::sys::symlink_file(project.join("share/in.env"), project.join("linked.env")).unwrap();
+        let bx = resolve_box_ref(project);
+        let check = |text: &str| {
+            let mut granted =
+                crate::recipe::parse_recipe(text, project, Path::new("r.yaml")).unwrap();
+            resolve_workload_mounts(&mut granted, &bx).unwrap();
+            resolve_setup_mounts(&mut granted, &bx).unwrap();
+            resolve_env_file(&mut granted).unwrap();
+            refuse_writable_env_file(&yaml_serde::from_str(text).unwrap(), &granted, project)
+        };
+        for refused in [
+            "env_file: .env\nworkload: {mounts: ['.:/work:rw']}",
+            "env_file: .env\nsetup: {mounts: ['.:/work:rw']}",
+            "env_file: ./share/link/x.env\nworkload: {mounts: ['./share:/s:rw']}",
+            "env_file: ./linked.env\nworkload: {mounts: ['./share:/s:rw']}",
+        ] {
+            let error = check(refused).expect_err(refused).to_string();
+            assert!(error.contains("is inside the writable mount"), "{error}");
+        }
+        crate::sys::symlink_dir(project.join("share"), project.join("linked-share")).unwrap();
+        let real_share = std::fs::canonicalize(project.join("share")).unwrap();
+        let through_link = format!(
+            "env_file: {}\nworkload: {{mounts: ['./linked-share:/s:rw']}}",
+            real_share.join("link/x.env").display()
+        );
+        let error = check(&through_link).expect_err(&through_link).to_string();
+        assert!(error.contains("is inside the writable mount"), "{error}");
+        for allowed in [
+            "env_file: .env\nworkload: {mounts: ['.:/work:ro']}",
+            "env_file: .env\nworkload: {mounts: ['./share:/s:rw']}",
+        ] {
+            check(allowed).expect(allowed);
+        }
+    }
+
+    #[test]
+    fn mount_policy_refuses_missing_or_reordered_mounts() {
+        let project = tempfile::tempdir().unwrap();
+        let written: Recipe = yaml_serde::from_str(
+            "env_file: .env\nsetup: {mounts: ['./setup:/setup:rw']}\n\
+             workload: {mounts: ['./a:/a:rw', './b:/b:rw']}",
+        )
+        .unwrap();
+        let mut missing_setup = written.clone();
+        let setup_mount = missing_setup.setup.mounts.pop().unwrap();
+        missing_setup.workload.mounts.push(setup_mount);
+        let mut reordered = written.clone();
+        reordered.workload.mounts.reverse();
+
+        for (phase, granted) in [("setup", missing_setup), ("workload", reordered)] {
+            let expected = format!("cannot match {phase}.mounts");
+            let env_error = refuse_writable_env_file(&written, &granted, project.path())
+                .unwrap_err()
+                .to_string();
+            let detour_error = find_detours(&written, &granted, project.path())
+                .unwrap_err()
+                .to_string();
+            assert!(env_error.contains(&expected), "{env_error}");
+            assert!(detour_error.contains(&expected), "{detour_error}");
+        }
+    }
+
+    /// A detour is a host path a symlink below the project directory or home
+    /// redirects, `..` after a link included. One above them is not (macOS
+    /// keeps `/tmp` behind one), and for an absolute path only a link below its
+    /// top directory counts. The path setup granted decides, not a later lookup
+    /// that a guest could race by toggling the link.
+    #[test]
+    fn only_a_symlink_below_the_project_or_home_is_a_detour() {
+        let home = crate::sys::TestHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let target = std::fs::canonicalize(dir.path()).unwrap().join("target");
+        for path in [
+            real.join("data"),
+            target.join("inner"),
+            home.get_path().join("data"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let project = dir.path().join("project");
+        crate::sys::symlink_dir(&real, &project).unwrap();
+        crate::sys::symlink_dir(&target, real.join("share")).unwrap();
+        crate::sys::symlink_dir(target.join("inner"), real.join("link")).unwrap();
+        crate::sys::symlink_dir(&target, home.get_path().join("linked")).unwrap();
+        let text = format!(
+            "setup: {{mounts: ['./data:/d:ro', './link/../x:/x:ro']}}\n\
+             workload: {{mounts: ['./share:/s:rw', '~/data:/h:ro', '~/linked:/l:ro', \
+             '{}/data:/a:ro']}}\n",
+            project.display()
+        );
+        let written: Recipe = yaml_serde::from_str(&text).unwrap();
+        let mut granted =
+            crate::recipe::parse_recipe(&text, &project, Path::new("r.yaml")).unwrap();
+        resolve_mount_prefixes(&mut granted.setup.mounts);
+        resolve_workload_mounts(&mut granted, &BoxRef::resolve(&project, "dev").unwrap()).unwrap();
+        let detours = || find_detours(&written, &granted, &project).unwrap();
+        let detour = |at: &str, resolved: PathBuf| Detour {
+            at: at.to_string(),
+            resolved,
+        };
+        let all = [
+            detour("setup.mounts.1", target.join("x")),
+            detour("workload.mounts.0", target.clone()),
+            detour("workload.mounts.2", target.clone()),
+            detour(
+                "workload.mounts.3",
+                std::fs::canonicalize(&real).unwrap().join("data"),
+            ),
+        ];
+        assert_eq!(detours(), all);
+
+        crate::sys::remove_directory_symlink(real.join("share")).unwrap();
+        let moved = dir.path().join("moved");
+        std::fs::rename(&target, &moved).unwrap();
+        crate::sys::symlink_dir(&moved, &target).unwrap();
+        assert_eq!(detours(), all);
+    }
+
     #[test]
     fn sensitive_mounts_are_detected() {
         let dir = tempfile::tempdir().unwrap();
         let ssh_dir = dir.path().join(".ssh");
         std::fs::create_dir_all(&ssh_dir).unwrap();
+        let ssh_dir = std::fs::canonicalize(ssh_dir).unwrap();
         let id_rsa = ssh_dir.join("id_rsa");
         std::fs::write(&id_rsa, "secret").unwrap();
         let project_dir = dir.path().join("project");
@@ -505,6 +773,7 @@ mod tests {
         let home = crate::sys::TestHome::new();
         let ssh_dir = home.get_path().join(".ssh");
         std::fs::create_dir_all(&ssh_dir).unwrap();
+        let ssh_dir = std::fs::canonicalize(ssh_dir).unwrap();
         let recipe = Recipe {
             setup: crate::recipe::Setup {
                 mounts: vec![Mount {

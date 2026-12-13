@@ -9,8 +9,8 @@ A key written twice in one mapping is refused, and so is a document whose
 aliases expand it past the 2 MiB recipe limit.
 
 Keep recipes and manifests out of writable shares, because the guest could edit
-them. If you must share them, review them before every setup, even after
-removing the share. See [where recipes live](security.md#where-recipes-live).
+them. Setup shows a new or changed recipe and asks before applying it. See
+[where recipes live](security.md#where-recipes-live).
 
 An empty recipe gives 2 vCPUs, 1024 MiB RAM, a 512 MiB root filesystem, an
 interactive shell and no setup or workload mounts. Networking is enabled with
@@ -37,7 +37,7 @@ volumes:
   #   lifetime: boot
 env:
   MODEL: example
-env_file: .env  # create this file, or omit env_file
+env_file: ~/.config/dev.env  # outside every :rw mount; create it, or omit env_file
 setup:
   run: [apk add --no-cache git]
   workdir: /setup
@@ -101,12 +101,12 @@ setup can write into volumes. Growing a
 is recreated at its configured size on every boot, so it can shrink as well as
 grow. Renaming a volume creates a new empty one and leaves the old image
 behind.
-`terra <box> storage prune` removes images no longer named by the recipe;
-`setup --rebuild` does too.
+`terra <box> storage prune` removes images no longer named by the recipe. To
+start with empty volumes, run `terra <box> rm` and set the box up again.
 `terra <box> storage export` writes the applied recipe, including inline `env:`
-values, and the images. `storage import` asks before applying that recipe
-(`--trust-recipe` skips the question). Import leaves the box stopped and ready
-to start with `terra <box>`.
+values, and the images. `storage import` asks before applying that recipe;
+without a terminal, pass the hash its refusal prints with `--trust-recipe=HASH`.
+Import leaves the box stopped and ready to start with `terra <box>`.
 The imported recipe's `workload.mounts` and `env_file` resolve against the
 importing project, so those paths must exist there. Import does not ask about
 setup, which already ran where the box was exported; the box's first rebuild on
@@ -215,10 +215,14 @@ Volumes and `terra sync` copies get no events.
 
 ## Environment
 
-`env` sets literal variables for both phases and guest processes. `env_file` is a
-dotenv file, relative to the project directory; its `KEY=VALUE` lines override
-`env`, and blank lines and `#` comments are allowed. `terra <box> show` hides
-values unless you pass `--with-env-values`.
+`env` sets literal variables for both phases and guest processes. Interactive
+reviews show the values. Unattended refusals hide them, but the hash still
+covers them. `env_file` names a dotenv file. Relative paths start at the project
+directory and `~/` starts at your home directory. The file's `KEY=VALUE` lines
+override `env`. Blank lines and `#` comments are allowed. Setup and import
+refuse an `env_file` that a `:rw` mount of either phase reaches, since the
+guest could rewrite it. A `:ro` mount is fine.
+`terra <box> show` prints inline `env` values but never the contents of `env_file`.
 
 ## Variables
 
@@ -280,8 +284,7 @@ filled again, so a literal `${{` goes in a var's value.
 Quote a placeholder inside `[ ]` or `{ }`. Shell syntax such as `${HOME}` is
 left alone, and a recipe without `vars` is used exactly as written. Setup
 applies the filled-in recipe, without `vars` and comments, so storage exports
-include the values, and so does `terra <box> show` outside `env` (whose values
-it prints only with `--with-env-values`); keep secrets in `env_file`.
+include the values. Keep secrets in `env_file` outside every `:rw` mount.
 
 ## Network
 
@@ -474,7 +477,7 @@ Stop the box after editing its recipe. In a project with a
 [manifest](manifest.md), run `terra <box> setup`. Without one, pass the recipe
 path again with `terra <recipe-path> setup`, which reads that file and names the
 box by its file stem: a box name alone reuses the applied copy.
-`--dry-run` checks the recipe without changing anything. A change that affects
+`--dry-run` checks the recipe without applying it. A change that affects
 the root filesystem rebuilds it from scratch and reruns setup. Terra keeps
 `lifetime: box` volumes.
 A change only to fields that do not shape the root filesystem is applied
@@ -489,6 +492,5 @@ quoting, key order and a field written with the value it has when left out
 (`cpus: 2`) are not changes. With an unchanged recipe, run `setup --rebuild`
 to pick up changes to values in `env_file` that setup uses, files a setup
 mount consumes, or a setup mount source symlink. A build that uses a different
-target for a previously approved setup mount asks for approval again.
-`--rebuild` also removes volume images the recipe no longer names. Read
+target for a previously approved setup mount asks for approval again. Read
 [usage](usage.md) and [security](security.md) before granting host access.
