@@ -14,7 +14,7 @@ WASM_TOOLS_VERSION := 1.264.0
 KANI_VERSION := 0.68.0
 CARGO_FUZZ_VERSION := 0.13.2
 CARGO_AUDIT_VERSION := 0.23.0
-WIT_BINDGEN_VERSION := 0.64.0
+WIT_BINDGEN_VERSION := 0.64.1
 ZIG_VERSION := 0.17.1
 # Host CPU, and therefore guest CPU: a box runs on the same hardware the host
 # does, so the kernel, rootfs, and agent are built for $(ARCH). Darwin's `uname
