@@ -67,22 +67,20 @@ mod tests {
         validate_leaf_for, validate_target,
     };
 
-    /// Names past `leaf_names_are_exactly_single_components`' six bytes: the limit counts bytes,
-    /// not characters, and spaces at either end are kept.
+    /// Non-ASCII byte limits and padded names past `leaf_names_are_exactly_single_components`' six
+    /// bytes; ASCII lengths around `MAX_LEAF_BYTES` are proved by
+    /// `leaf_names_past_the_byte_limit_are_too_long`.
     #[test]
     fn validate_leaf_bounds_names_by_bytes() {
         for rules in [LeafRules::Unix, LeafRules::Windows] {
             assert_eq!(
-                validate_leaf_for(&"a".repeat(MAX_LEAF_BYTES + 1), rules),
-                Err(FileError::NameTooLong)
-            );
-            assert_eq!(
                 validate_leaf_for(&"é".repeat(MAX_LEAF_BYTES / 2 + 1), rules),
                 Err(FileError::NameTooLong)
             );
-            for name in ["a".repeat(MAX_LEAF_BYTES), "é".repeat(MAX_LEAF_BYTES / 2)] {
-                assert_eq!(validate_leaf_for(&name, rules), Ok(()));
-            }
+            assert_eq!(
+                validate_leaf_for(&"é".repeat(MAX_LEAF_BYTES / 2), rules),
+                Ok(())
+            );
             for name in [" leading", "trailing "] {
                 assert_eq!(validate_leaf_for(name, rules), Ok(()), "{name:?}");
             }
@@ -99,25 +97,17 @@ mod tests {
         assert_eq!(validate_target(&"a".repeat(MAX_TARGET_BYTES)), Ok(()));
     }
 
+    /// Names past `dos_device_names_are_exactly_the_reserved_set`'s five ASCII bytes.
     #[test]
     fn dos_device_names_are_recognized_and_refused_only_on_windows() {
         for name in [
-            "CON",
-            "con",
-            "PRN",
-            "AUX",
-            "NUL",
             "CONIN$",
             "conout$",
             "CLOCK$",
-            "COM1",
-            "com9",
-            "LPT1",
             "COM¹",
             "lpt²",
             "COM³.txt",
             "CON.txt",
-            "nul ",
             "COM1.extra",
         ] {
             assert!(is_dos_device_name(name), "{name}");
@@ -128,9 +118,7 @@ mod tests {
                 "{name}"
             );
         }
-        for name in [
-            "console", "COM0", "LPT10", "COM⁴", "COM¹¹", "file", "dir.name",
-        ] {
+        for name in ["console", "COM⁴", "COM¹¹", "dir.name"] {
             assert!(!is_dos_device_name(name), "{name}");
             assert_eq!(validate_leaf_for(name, LeafRules::Unix), Ok(()), "{name}");
             assert_eq!(

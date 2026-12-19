@@ -56,6 +56,8 @@ fn open_parent<'a>(root: &File, path: &'a str) -> std::io::Result<(File, Relativ
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
 }
 
+const FIRST_NT_PATH_UNITS: usize = 512;
+
 #[allow(unsafe_code)]
 fn nt_final_path(directory: &File) -> std::io::Result<PathBuf> {
     use std::ffi::{OsStr, OsString};
@@ -63,7 +65,7 @@ fn nt_final_path(directory: &File) -> std::io::Result<PathBuf> {
     use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT};
 
     const MAX_NT_PATH_UNITS: usize = 32_768;
-    let mut path = vec![0_u16; 512];
+    let mut path = vec![0_u16; FIRST_NT_PATH_UNITS];
     let length = loop {
         // AppContainer denies DOS-volume translation even for granted directory handles.
         // SAFETY: the directory handle remains live and the buffer is writable for its full length.
@@ -886,6 +888,18 @@ pub(super) fn sync_data(file: &File) -> Result<(), FileError> {
     }
 }
 
+/// See [`NtOpen::directory_flush`]; `ReOpenFile` would refuse a directory with access denied. A
+/// removed directory has nothing to flush and syncs as on Linux; access denied stays an error,
+/// since rights other than the flush's may have changed the directory.
+pub(super) fn sync_directory(directory: &File) -> Result<(), FileError> {
+    use windows_sys::Win32::Foundation::{STATUS_DELETE_PENDING, STATUS_FILE_DELETED};
+    match nt_open_child_raw(directory, None, NtOpen::directory_flush()) {
+        Ok(flushable) => flushable.sync_all().map_err(map_io),
+        Err(NtError(STATUS_DELETE_PENDING | STATUS_FILE_DELETED)) => Ok(()),
+        Err(error) => Err(error.into_file_error()),
+    }
+}
+
 pub struct DirectoryReader {
     entries: std::fs::ReadDir,
 }
@@ -1052,6 +1066,26 @@ mod tests {
         let sibling = temp.path().join("sibling");
         std::fs::create_dir(&sibling).unwrap();
         assert!(!matches_canonical_root(&directory, &sibling).unwrap());
+    }
+
+    /// A share root whose NT path outgrows `nt_final_path`'s first buffer still opens, matches its
+    /// canonical path, and lists, so the retry returns the whole path.
+    #[test]
+    fn final_paths_longer_than_the_first_buffer_resolve_whole() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut deep = temp.path().canonicalize().unwrap();
+        for _ in 0..6 {
+            deep.push("d".repeat(100));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("file"), b"").unwrap();
+        let directory = open_share_root(&deep).unwrap();
+        assert!(nt_final_path(&directory).unwrap().as_os_str().len() > FIRST_NT_PATH_UNITS);
+        let names = read_base_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["file"]);
     }
 
     #[test]

@@ -129,7 +129,7 @@ fn leaf_names_past_the_byte_limit_are_too_long() {
 
 /// Every ASCII name of up to five bytes is a DOS device name exactly when its part before
 /// the first dot, without trailing spaces, is CON, PRN, AUX or NUL, or COM or LPT with a digit
-/// 1 to 9, in any letter case. `CONIN$`, `CONOUT$` and `CLOCK$` are longer and pinned by unit test.
+/// 1 to 9, in any letter case. Longer names and superscript digits are pinned by unit test.
 #[kani::proof]
 #[kani::unwind(7)]
 fn dos_device_names_are_exactly_the_reserved_set() {

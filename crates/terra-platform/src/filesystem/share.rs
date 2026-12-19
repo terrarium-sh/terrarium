@@ -379,7 +379,7 @@ impl ShareHandle {
         if self.access.is_read_only() {
             return Ok(());
         }
-        self.file.sync_all().map_err(native::map_io)
+        native::sync_directory(&self.file)
     }
 
     pub fn directory_reader(&self) -> Result<DirectoryReader, FileError> {

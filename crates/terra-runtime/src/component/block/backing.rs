@@ -186,8 +186,7 @@ impl BlockBacking for PackedDisk {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BackingError> {
-        let len = u64::try_from(buf.len()).map_err(|_| BackingError::OutOfRange)?;
-        check_range(self.capacity, offset, len)?;
+        check_range(self.capacity, offset, buf.len() as u64)?;
         self.image
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -244,7 +243,7 @@ impl BlockBacking for FileDisk {
 }
 
 #[cfg(kani)]
-mod proofs;
+pub(crate) mod proofs;
 
 #[cfg(test)]
 mod file_tests {

@@ -128,7 +128,10 @@
       "check_range_admits_exactly_the_ranges_inside_capacity",
       "discard_reaches_the_native_only_for_writable_handles_inside_capacity",
       "read_only_handle_reaches_no_mutating_native",
-      "a_packed_disk_is_read_only"
+      "a_packed_disk_is_read_only",
+      "discards_reach_the_disk_only_inside_the_grant",
+      "the_gate_takes_its_capacity_and_access_from_the_grant",
+      "an_unsupported_punch_counts_as_done"
     ]
   },
   "terra:host@0.1.0/disk#read-at": {
@@ -138,13 +141,17 @@
       "check_range_admits_exactly_the_ranges_inside_capacity",
       "read_at_reaches_the_native_only_inside_capacity",
       "a_packed_disk_reads_the_image_only_inside_capacity",
-      "read_at_indexes_only_inside_the_image"
+      "read_at_indexes_only_inside_the_image",
+      "reads_reach_the_disk_only_inside_the_grant",
+      "the_gate_takes_its_capacity_and_access_from_the_grant",
+      "a_block_is_accepted_only_when_it_decodes_to_its_chunk"
     ]
   },
   "terra:host@0.1.0/disk#sync": {
     "proofs": [
       "a_file_grant_hands_every_call_to_its_handle",
-      "read_only_handle_reaches_no_mutating_native"
+      "read_only_handle_reaches_no_mutating_native",
+      "a_sync_reaches_the_disk_only_as_a_sync"
     ]
   },
   "terra:host@0.1.0/disk#write-at": {
@@ -154,7 +161,9 @@
       "check_range_admits_exactly_the_ranges_inside_capacity",
       "write_at_reaches_the_native_only_for_writable_handles_inside_capacity",
       "read_only_handle_reaches_no_mutating_native",
-      "a_packed_disk_is_read_only"
+      "a_packed_disk_is_read_only",
+      "writes_reach_the_disk_only_inside_the_grant",
+      "the_gate_takes_its_capacity_and_access_from_the_grant"
     ]
   },
   "terra:host@0.1.0/interrupt#set-asserted": {

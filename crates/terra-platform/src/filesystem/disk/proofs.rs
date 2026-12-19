@@ -155,40 +155,52 @@ fn write_at_reaches_the_native_only_for_writable_handles_inside_capacity() {
 }
 
 /// `discard` for every u64 offset and length: a read-only handle is refused before anything
-/// else, and the native punches only a range inside the capacity.
+/// else, and the native punches only a non-empty range inside the capacity; an empty one
+/// succeeds without it.
 #[kani::proof]
 #[kani::unwind(1)]
 #[kani::stub(std::os::fd::OwnedFd::drop, close_model)]
-#[kani::stub(discard, discard_model)]
+#[kani::stub(discard_file, discard_model)]
 fn discard_reaches_the_native_only_for_writable_handles_inside_capacity() {
     let mut disk = handle(any_access());
     let (offset, len) = (kani::any(), kani::any());
     let result = disk.discard(offset, len);
     let inside = is_inside(disk.capacity, offset, len);
     let writable = !disk.access.is_read_only();
-    assert!(DISCARDS.load(Ordering::Relaxed) == usize::from(writable && inside));
+    assert!(DISCARDS.load(Ordering::Relaxed) == usize::from(writable && inside && len != 0));
     if !writable {
         assert!(result == Err(DiskError::ReadOnly));
     } else if !inside {
         assert!(result == Err(DiskError::OutOfRange));
+    } else if len == 0 {
+        assert!(result.is_ok());
     } else {
         assert_io_means_native_failure(result);
     }
-    kani::cover!(result.is_ok(), "a discard reaches the native and succeeds");
+    kani::cover!(
+        result.is_ok() && len != 0,
+        "a discard reaches the native and succeeds"
+    );
+    kani::cover!(
+        writable && inside && len == 0,
+        "an empty discard skips the native"
+    );
     kani::cover!(result == Err(DiskError::Io), "a native discard fails");
     kani::cover!(!writable, "a read-only handle refuses");
 }
 
-/// A read-only handle reaches neither mutating native, for any offset and length, and `sync`
-/// reports `Io` exactly when the file's sync fails.
+/// A read-only handle reports its access and capacity, reaches neither mutating native for any
+/// offset and length, and `sync` reports `Io` exactly when the file's sync fails.
 #[kani::proof]
 #[kani::unwind(5)]
 #[kani::stub(std::os::fd::OwnedFd::drop, close_model)]
 #[kani::stub(write_all_at, write_all_at_model)]
-#[kani::stub(discard, discard_model)]
+#[kani::stub(discard_file, discard_model)]
 #[kani::stub(std::fs::File::sync_all, sync_all_model)]
 fn read_only_handle_reaches_no_mutating_native() {
     let mut disk = handle(AccessMode::ReadOnly);
+    assert!(disk.access() == AccessMode::ReadOnly);
+    assert!(disk.capacity() == CAPACITY.load(Ordering::Relaxed));
     let (offset, len) = (kani::any(), kani::any());
     let bytes = [0; LONGEST_BUFFER];
     let write_len = kani::any_where(|len: &usize| *len <= LONGEST_BUFFER);
@@ -199,4 +211,29 @@ fn read_only_handle_reaches_no_mutating_native() {
     assert_io_means_native_failure(synced);
     kani::cover!(synced.is_ok(), "a sync succeeds");
     kani::cover!(synced == Err(DiskError::Io), "a sync fails");
+}
+
+/// A native punch the filesystem does not support counts as done; every other failure stays as
+/// it was.
+#[kani::proof]
+#[kani::unwind(7)]
+fn an_unsupported_punch_counts_as_done() {
+    let kinds = [
+        io::ErrorKind::Unsupported,
+        io::ErrorKind::Other,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::InvalidInput,
+        io::ErrorKind::NotFound,
+        io::ErrorKind::Interrupted,
+    ];
+    let kind = kinds[kani::any_where(|index: &usize| *index < kinds.len())];
+    let result = ignore_unsupported(io::Error::from(kind));
+    assert!(result.is_ok() == (kind == io::ErrorKind::Unsupported));
+    assert!(result.as_ref().is_ok() || result.as_ref().is_err_and(|error| error.kind() == kind));
+    kani::cover!(result.is_ok(), "an unsupported punch is done");
+    kani::cover!(
+        kind == io::ErrorKind::PermissionDenied && result.is_err(),
+        "another failure is kept"
+    );
+    core::mem::forget(result);
 }

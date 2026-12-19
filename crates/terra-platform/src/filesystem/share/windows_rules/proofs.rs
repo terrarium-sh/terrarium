@@ -37,13 +37,14 @@ fn any_text<const N: usize>(bytes: &[u8; N]) -> Option<&str> {
 /// and only opens or creates: no overwrite, supersede or open-if disposition exists. The pin is
 /// the one open without the flag, and it names a directory the share already granted.
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(9)]
 fn child_opens_never_follow_links() {
     let opens = [
         NtOpen::read_attributes(),
         NtOpen::write_attributes(),
         NtOpen::directory_metadata(),
         NtOpen::directory_listing(),
+        NtOpen::directory_flush(),
         NtOpen::new_directory(),
         NtOpen::new_symlink(),
         NtOpen::file(any_access(), any_opening()),
@@ -94,8 +95,8 @@ fn file_open_grants_only_the_requested_access() {
     kani::cover!(access == Access::ReadWrite && opening == Opening::CreateNew);
 }
 
-/// Opens that only inspect an entry hold no data-write right, and none but the symlink creator
-/// holds `DELETE`.
+/// Opens that only inspect an entry hold no data-write right, the directory flush holds only
+/// `FILE_ADD_FILE`, and none but the symlink creator holds `DELETE`.
 #[kani::proof]
 #[kani::unwind(6)]
 fn inspecting_opens_hold_no_write_data_right() {
@@ -109,6 +110,7 @@ fn inspecting_opens_hold_no_write_data_right() {
         assert!(open.access() & DATA_WRITE_RIGHTS == 0);
     }
     assert!(NtOpen::write_attributes().access() & (FILE_WRITE_DATA | DELETE) == 0);
+    assert!(NtOpen::directory_flush().access() == FILE_ADD_FILE);
     assert!(NtOpen::new_symlink().options() & FILE_NON_DIRECTORY_FILE != 0);
     kani::cover!(true, "every inspecting open is checked");
 }

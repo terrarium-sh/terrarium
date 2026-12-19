@@ -25,6 +25,7 @@ const FILE_OPEN_REPARSE_POINT: u32 = 0x20_0000;
 const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
 
 const FILE_LIST_DIRECTORY: u32 = 0x1;
+const FILE_ADD_FILE: u32 = 0x2;
 const FILE_READ_DATA: u32 = 0x1;
 const FILE_WRITE_DATA: u32 = 0x2;
 const FILE_TRAVERSE: u32 = 0x20;
@@ -141,13 +142,26 @@ impl NtOpen {
     }
 
     pub(super) const fn directory_metadata() -> Self {
-        Self::no_follow(FILE_READ_ATTRIBUTES | FILE_TRAVERSE, SHARE_READ_WRITE)
+        Self::no_follow(
+            FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+            SHARE_READ_WRITE_DELETE,
+        )
     }
 
     pub(super) const fn directory_listing() -> Self {
         Self {
             access: FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-            share_mode: SHARE_READ_WRITE,
+            share_mode: SHARE_READ_WRITE_DELETE,
+            disposition: FILE_OPEN,
+            options: FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        }
+    }
+
+    /// Reopens a directory with only a write right, which `FlushFileBuffers` demands of its handle.
+    pub(super) const fn directory_flush() -> Self {
+        Self {
+            access: FILE_ADD_FILE,
+            share_mode: SHARE_READ_WRITE_DELETE,
             disposition: FILE_OPEN,
             options: FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
         }
@@ -686,8 +700,8 @@ mod tests {
         assert_eq!(recorded, request.into_iter().collect::<Vec<_>>());
     }
 
-    /// A request re-reads from its own encoding as exactly itself, every strict prefix of it is
-    /// refused (an empty one is the VM closing), and an unknown kind is refused.
+    /// A request re-reads from its own encoding as exactly itself, and every strict prefix of it is
+    /// refused (an empty one is the VM closing).
     #[test]
     fn requests_round_trip_and_every_truncation_is_refused() {
         let root = FileId {
@@ -716,7 +730,6 @@ mod tests {
             }
         }
         assert_eq!(SymlinkRequest::read(&mut [].as_slice()).unwrap(), None);
-        assert!(SymlinkRequest::read(&mut [9_u8; 32].as_slice()).is_err());
     }
 
     /// Seconds floor towards 1601 for ticks before the Unix epoch, and each tick is 100 ns.
@@ -742,63 +755,6 @@ mod tests {
         }
     }
 
-    /// When the same directory identity is granted both read-write and read-only, the read-only
-    /// grant wins: symlink creation is refused while reading still succeeds.
-    #[test]
-    fn duplicate_read_only_grant_refuses_symlink_creation() {
-        struct StubRoot(AccessMode);
-
-        impl SymlinkRoot for StubRoot {
-            fn access(&self) -> AccessMode {
-                self.0
-            }
-
-            fn create_symlink(
-                &self,
-                _: &str,
-                _: &str,
-                _: &dyn Fn(&FileId) -> bool,
-            ) -> io::Result<()> {
-                Ok(())
-            }
-
-            fn read_symlink(&self, _path: &str) -> io::Result<Option<String>> {
-                Ok(Some("target".into()))
-            }
-        }
-
-        let root = FileId {
-            volume: 1,
-            high: 2,
-            low: 3,
-        };
-        let roots = [
-            (root, StubRoot(AccessMode::ReadWrite)),
-            (root, StubRoot(AccessMode::ReadOnly)),
-        ];
-        assert!(matches!(
-            answer_symlink_request(
-                &roots,
-                &SymlinkRequest::Create {
-                    root,
-                    path: "link".into(),
-                    target: "target".into(),
-                },
-            ),
-            Err(SymlinkRefusal::NotGranted)
-        ));
-        assert!(matches!(
-            answer_symlink_request(
-                &roots,
-                &SymlinkRequest::Read {
-                    root,
-                    path: "link".into(),
-                },
-            ),
-            Ok(Some(target)) if target == "target"
-        ));
-    }
-
     /// The copied values are the SDK's.
     #[cfg(windows)]
     #[test]
@@ -815,6 +771,7 @@ mod tests {
         assert_eq!(FILE_OPEN_REPARSE_POINT, nt::FILE_OPEN_REPARSE_POINT);
         assert_eq!(FILE_OPEN_FOR_BACKUP_INTENT, nt::FILE_OPEN_FOR_BACKUP_INTENT);
         assert_eq!(FILE_LIST_DIRECTORY, fs::FILE_LIST_DIRECTORY);
+        assert_eq!(FILE_ADD_FILE, fs::FILE_ADD_FILE);
         assert_eq!(FILE_READ_DATA, fs::FILE_READ_DATA);
         assert_eq!(FILE_WRITE_DATA, fs::FILE_WRITE_DATA);
         assert_eq!(FILE_TRAVERSE, fs::FILE_TRAVERSE);

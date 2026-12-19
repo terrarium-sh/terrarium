@@ -485,6 +485,10 @@ pub fn sync_data(file: &File) -> Result<(), FileError> {
     file.sync_data().map_err(map_io)
 }
 
+pub fn sync_directory(directory: &File) -> Result<(), FileError> {
+    directory.sync_all().map_err(map_io)
+}
+
 pub fn directory_reader(file: &File) -> Result<DirectoryReader, FileError> {
     let fd = rustix::fs::openat(
         file,

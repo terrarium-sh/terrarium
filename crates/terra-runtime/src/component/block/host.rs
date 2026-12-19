@@ -12,12 +12,32 @@ use wasmtime::Engine;
 use wasmtime::component::HasSelf;
 use wasmtime_wasi::{WasiCtxView, WasiView};
 
+// Kani cannot run tokio, so the proofs supply the blocking pool.
+#[cfg(kani)]
+use proofs::run_blocking;
+
 pub struct BlockHost {
     pub context: DeviceContext,
-    disk: Arc<Mutex<DiskGrant>>,
-    disk_capacity: u64,
-    disk_access: AccessMode,
-    disk_slot: Arc<tokio::sync::Semaphore>,
+    disk: DiskGate,
+}
+
+/// The device's one disk grant, with the capacity every request is checked against.
+struct DiskGate {
+    grant: Arc<Mutex<DiskGrant>>,
+    capacity: u64,
+    access: AccessMode,
+    slot: Arc<tokio::sync::Semaphore>,
+}
+
+impl DiskGate {
+    fn new(grant: DiskGrant) -> Self {
+        Self {
+            capacity: grant.capacity(),
+            access: grant.access(),
+            grant: Arc::new(Mutex::new(grant)),
+            slot: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
 }
 
 impl BlockHost {
@@ -25,16 +45,13 @@ impl BlockHost {
     pub fn new(ram: GuestRam, disk: DiskGrant) -> Self {
         Self {
             context: DeviceContext::with_ram(ram),
-            disk_capacity: disk.capacity(),
-            disk_access: disk.access(),
-            disk: Arc::new(Mutex::new(disk)),
-            disk_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            disk: DiskGate::new(disk),
         }
     }
 
     #[must_use]
     pub(crate) const fn disk_access(&self) -> AccessMode {
-        self.disk_access
+        self.disk.access
     }
 }
 
@@ -78,7 +95,7 @@ const fn guest_error(error: BackingError) -> disk::DiskError {
 }
 
 fn run_disk_job<T: Send + 'static, F>(
-    host: &mut BlockHost,
+    disk: &DiskGate,
     offset: u64,
     len: u64,
     max_len: u64,
@@ -87,21 +104,38 @@ fn run_disk_job<T: Send + 'static, F>(
 where
     F: FnOnce(&mut DiskGrant) -> Result<T, BackingError> + Send + 'static,
 {
-    let disk = Arc::clone(&host.disk);
-    let capacity = host.disk_capacity;
-    let disk_slot = Arc::clone(&host.disk_slot);
+    let grant = Arc::clone(&disk.grant);
+    let capacity = disk.capacity;
+    let slot = Arc::clone(&disk.slot);
     async move {
-        use disk::DiskError;
         check_request(offset, len, max_len, capacity)?;
-        let job = disk_slot.acquire_owned().await.map_err(|_| DiskError::Io)?;
-        tokio::task::spawn_blocking(move || {
-            let _job = job;
-            let mut disk = disk.lock().map_err(|_| DiskError::Io)?;
-            operation(&mut disk).map_err(guest_error)
-        })
-        .await
-        .map_err(|_| DiskError::Io)?
+        run_blocking(slot, move || run_on_grant(&grant, operation)).await
     }
+}
+
+#[cfg(not(kani))]
+async fn run_blocking<T: Send + 'static>(
+    slot: Arc<tokio::sync::Semaphore>,
+    job: impl FnOnce() -> Result<T, disk::DiskError> + Send + 'static,
+) -> Result<T, disk::DiskError> {
+    let permit = slot
+        .acquire_owned()
+        .await
+        .map_err(|_| disk::DiskError::Io)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|_| disk::DiskError::Io)?
+}
+
+fn run_on_grant<T>(
+    grant: &Mutex<DiskGrant>,
+    operation: impl FnOnce(&mut DiskGrant) -> Result<T, BackingError>,
+) -> Result<T, disk::DiskError> {
+    let mut grant = grant.lock().map_err(|_| disk::DiskError::Io)?;
+    operation(&mut grant).map_err(guest_error)
 }
 
 impl<T: Send + 'static> disk::HostWithStore<T> for HasSelf<BlockHost> {
@@ -110,79 +144,86 @@ impl<T: Send + 'static> disk::HostWithStore<T> for HasSelf<BlockHost> {
         offset: u64,
         len: u64,
     ) -> impl core::future::Future<Output = Result<Vec<u8>, disk::DiskError>> + Send {
-        host.with(|mut access| disk_read_at(access.get(), offset, len))
+        host.with(|mut access| disk_read_at(&access.get().disk, offset, len))
     }
     fn write_at(
         host: &wasmtime::component::Accessor<T, Self>,
         offset: u64,
         data: Vec<u8>,
     ) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send {
-        host.with(|mut access| disk_write_at(access.get(), offset, data))
+        host.with(|mut access| disk_write_at(&access.get().disk, offset, data))
     }
     fn discard(
         host: &wasmtime::component::Accessor<T, Self>,
         offset: u64,
         len: u64,
     ) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send {
-        host.with(|mut access| disk_discard(access.get(), offset, len))
+        host.with(|mut access| disk_discard(&access.get().disk, offset, len))
     }
     fn sync(
         host: &wasmtime::component::Accessor<T, Self>,
     ) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send {
-        host.with(|mut access| disk_sync(access.get()))
+        host.with(|mut access| disk_sync(&access.get().disk))
     }
 }
 
 fn disk_read_at(
-    host: &mut BlockHost,
+    disk: &DiskGate,
     offset: u64,
     len: u64,
 ) -> impl core::future::Future<Output = Result<Vec<u8>, disk::DiskError>> + Send + use<> {
-    run_disk_job(host, offset, len, MAX_BATCH_GUEST_COPY_BYTES, move |disk| {
-        let len = usize::try_from(len).map_err(|_| BackingError::OutOfRange)?;
-        let mut bytes = vec![0; len];
-        disk.read_at(offset, &mut bytes)?;
-        Ok(bytes)
-    })
+    run_disk_job(
+        disk,
+        offset,
+        len,
+        MAX_BATCH_GUEST_COPY_BYTES,
+        move |grant| {
+            // `check_request` admits at most `MAX_BATCH_GUEST_COPY_BYTES`, so the cast is lossless.
+            #[allow(clippy::cast_possible_truncation)]
+            let mut bytes = vec![0; len as usize];
+            grant.read_at(offset, &mut bytes)?;
+            Ok(bytes)
+        },
+    )
 }
 
 fn disk_write_at(
-    host: &mut BlockHost,
+    disk: &DiskGate,
     offset: u64,
     data: Vec<u8>,
 ) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send + use<> {
     run_disk_job(
-        host,
+        disk,
         offset,
         u64::try_from(data.len()).unwrap_or(u64::MAX),
         MAX_BATCH_GUEST_COPY_BYTES,
-        move |disk| disk.write_at(offset, &data),
+        move |grant| grant.write_at(offset, &data),
     )
 }
 
 fn disk_discard(
-    host: &mut BlockHost,
+    disk: &DiskGate,
     offset: u64,
     len: u64,
 ) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send + use<> {
     run_disk_job(
-        host,
+        disk,
         offset,
         len,
         terra_limits::MAX_GUEST_DISCARD_BYTES,
-        move |disk| disk.discard(offset, len),
+        move |grant| grant.discard(offset, len),
     )
 }
 
 fn disk_sync(
-    host: &mut BlockHost,
+    disk: &DiskGate,
 ) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send + use<> {
-    run_disk_job(host, 0, 0, MAX_BATCH_GUEST_COPY_BYTES, |disk| disk.sync())
+    run_disk_job(disk, 0, 0, MAX_BATCH_GUEST_COPY_BYTES, |grant| grant.sync())
 }
 
 impl disk::Host for BlockHost {
     fn capacity(&mut self) -> u64 {
-        self.disk_capacity
+        self.disk.capacity
     }
 }
 
@@ -204,83 +245,16 @@ mod tests {
     use crate::component::block::backing::BoundedDisk;
     use std::assert_matches;
     #[tokio::test]
-    async fn disk_imports_accept_one_bounded_batch() {
-        use super::{
-            BlockHost, DiskGrant, MAX_BATCH_GUEST_COPY_BYTES, disk, disk_read_at, disk_write_at,
-        };
-
-        let capacity = usize::try_from(MAX_BATCH_GUEST_COPY_BYTES).unwrap();
-        let mut host = BlockHost::new(
-            crate::memory::GuestRam::new(4096).unwrap(),
-            DiskGrant::Mem(BoundedDisk::new(capacity, AccessMode::ReadWrite)),
-        );
-        let bytes = vec![0xA5; capacity];
-        assert_eq!(disk_write_at(&mut host, 0, bytes.clone()).await, Ok(()));
-        assert_eq!(
-            disk_read_at(&mut host, 0, MAX_BATCH_GUEST_COPY_BYTES).await,
-            Ok(bytes)
-        );
-        assert_eq!(
-            disk_write_at(&mut host, 0, vec![0; capacity + 1]).await,
-            Err(disk::DiskError::TooLarge)
-        );
-    }
-
-    #[tokio::test]
-    async fn disk_imports_enforce_bounds_and_readonly_without_a_guest() {
-        use super::disk::DiskError;
-        use super::{BlockHost, DiskGrant, disk_discard, disk_read_at, disk_sync, disk_write_at};
-
-        let mut host = BlockHost::new(
-            crate::memory::GuestRam::new(4096).unwrap(),
-            DiskGrant::Mem(BoundedDisk::new(4096, AccessMode::ReadWrite)),
-        );
-        assert_eq!(disk_write_at(&mut host, 4095, vec![7]).await, Ok(()));
-        assert_eq!(disk_read_at(&mut host, 4095, 1).await, Ok(vec![7]));
-        assert_matches!(
-            disk_read_at(&mut host, 0, super::MAX_BATCH_GUEST_COPY_BYTES + 1).await,
-            Err(DiskError::TooLarge)
-        );
-        assert_matches!(
-            disk_write_at(&mut host, u64::MAX, vec![1]).await,
-            Err(DiskError::OutOfRange)
-        );
-        assert_matches!(
-            disk_read_at(&mut host, 4096, 1).await,
-            Err(DiskError::OutOfRange)
-        );
-        assert_eq!(disk_discard(&mut host, 4095, 1).await, Ok(()));
-        assert_eq!(disk_read_at(&mut host, 4095, 1).await, Ok(vec![0]));
-        assert_matches!(
-            disk_discard(&mut host, 0, terra_limits::MAX_GUEST_DISCARD_BYTES + 1).await,
-            Err(DiskError::TooLarge)
-        );
-        let mut host = BlockHost::new(
-            crate::memory::GuestRam::new(4096).unwrap(),
-            DiskGrant::Mem(BoundedDisk::new(4096, AccessMode::ReadOnly)),
-        );
-        assert_matches!(
-            disk_write_at(&mut host, 0, vec![1]).await,
-            Err(DiskError::Readonly)
-        );
-        assert_matches!(
-            disk_discard(&mut host, 0, 1).await,
-            Err(DiskError::Readonly)
-        );
-        assert_eq!(disk_sync(&mut host).await, Ok(()));
-    }
-
-    #[tokio::test]
     async fn cancelled_waiter_keeps_its_disk_slot_until_blocking_work_returns() {
         use super::{BlockHost, disk::DiskError, disk_read_at, disk_sync, run_disk_job};
 
-        let mut host = BlockHost::new(
+        let host = BlockHost::new(
             crate::memory::GuestRam::new(4096).unwrap(),
             crate::component::block::backing::DiskGrant::Mem(
                 crate::component::block::backing::BoundedDisk::new(0, AccessMode::ReadWrite),
             ),
         );
-        let mut other = BlockHost::new(
+        let other = BlockHost::new(
             crate::memory::GuestRam::new(4096).unwrap(),
             crate::component::block::backing::DiskGrant::Mem(
                 crate::component::block::backing::BoundedDisk::new(0, AccessMode::ReadWrite),
@@ -288,7 +262,7 @@ mod tests {
         );
         let (started, started_rx) = tokio::sync::oneshot::channel();
         let (release, release_rx) = std::sync::mpsc::sync_channel(0);
-        let operation = run_disk_job(&mut host, 0, 0, 0, move |_| {
+        let operation = run_disk_job(&host.disk, 0, 0, 0, move |_| {
             started.send(()).expect("work started");
             release_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
@@ -296,21 +270,21 @@ mod tests {
             Ok(())
         });
         assert_matches!(
-            disk_read_at(&mut host, u64::MAX, 1).await,
+            disk_read_at(&host.disk, u64::MAX, 1).await,
             Err(DiskError::OutOfRange)
         );
         let waiter = tokio::spawn(operation);
         started_rx.await.expect("work is running");
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
-        let sync = disk_sync(&mut host);
+        let sync = disk_sync(&host.disk);
         tokio::pin!(sync);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), &mut sync)
                 .await
                 .is_err()
         );
-        disk_sync(&mut other)
+        disk_sync(&other.disk)
             .await
             .expect("other disk stays available");
         release.send(()).expect("work unblocked");
@@ -331,7 +305,7 @@ mod tests {
             crate::memory::GuestRam::new(256 * 1024).unwrap(),
             DiskGrant::Mem(BoundedDisk::new(4096, AccessMode::ReadWrite)),
         );
-        let disk = std::sync::Arc::clone(&host.disk);
+        let disk = std::sync::Arc::clone(&host.disk.grant);
         assert!(
             std::panic::catch_unwind(|| {
                 let _guard = disk.lock().unwrap();
@@ -382,8 +356,8 @@ mod tests {
             crate::memory::GuestRam::new(256 * 1024).unwrap(),
             DiskGrant::Mem(backing),
         );
-        let disk = std::sync::Arc::clone(&host.disk);
-        let disk_slot = std::sync::Arc::clone(&host.disk_slot);
+        let disk = std::sync::Arc::clone(&host.disk.grant);
+        let disk_slot = std::sync::Arc::clone(&host.disk.slot);
         let engine = device_engine().unwrap();
         let component =
             wasmtime::component::Component::new(&engine, crate::test_fixtures::wasm::BLOCK)

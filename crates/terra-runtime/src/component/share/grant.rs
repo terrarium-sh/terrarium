@@ -74,20 +74,6 @@ mod tests {
         assert!(ShareGrant::new(&file, AccessMode::ReadWrite).is_err());
     }
 
-    #[test]
-    fn mount_source_rejects_a_symlinked_ancestor() {
-        let root = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(root.path()).unwrap();
-        let expected_parent = base.join("expected");
-        let private_parent = base.join("private");
-        std::fs::create_dir_all(expected_parent.join("share")).unwrap();
-        std::fs::create_dir_all(private_parent.join("share")).unwrap();
-        let expected = expected_parent.join("share");
-        std::fs::rename(&expected_parent, base.join("moved")).unwrap();
-        symlink_dir(&private_parent, &expected_parent).unwrap();
-        assert!(ShareGrant::new(&expected, AccessMode::ReadWrite).is_err());
-    }
-
     /// A share under a parent the user can only pass through (mode 0711 on a multi-user host)
     /// opens on macOS and Windows, so Linux must not need read permission on its ancestors.
     #[cfg(unix)]

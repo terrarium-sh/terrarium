@@ -1,23 +1,24 @@
 //! `DiskHandle` and `PackedImage::read_at` are models that record their calls and results; the
 //! handles and images are never used, so a handle is all zeros.
 use super::*;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 const LONGEST_BUFFER: usize = 4;
 const NONE: u8 = 0;
-const READ: u8 = 1;
-const WRITE: u8 = 2;
-const DISCARD: u8 = 3;
-const SYNC: u8 = 4;
+pub(crate) const READ: u8 = 1;
+pub(crate) const WRITE: u8 = 2;
+pub(crate) const DISCARD: u8 = 3;
+pub(crate) const SYNC: u8 = 4;
 
-static CALLS: AtomicUsize = AtomicUsize::new(0);
-static LAST_CALL: AtomicU8 = AtomicU8::new(NONE);
-static LAST_OFFSET: AtomicU64 = AtomicU64::new(0);
-static LAST_LENGTH: AtomicU64 = AtomicU64::new(0);
-static LAST_ERROR: AtomicU8 = AtomicU8::new(0);
+pub(crate) static CALLS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static LAST_CALL: AtomicU8 = AtomicU8::new(NONE);
+pub(crate) static LAST_OFFSET: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAST_LENGTH: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAST_ERROR: AtomicU8 = AtomicU8::new(0);
+pub(crate) static CAPACITY_ASKED: AtomicBool = AtomicBool::new(false);
 static IMAGE_READS: AtomicUsize = AtomicUsize::new(0);
 
-fn close_model(_descriptor: &mut std::os::fd::OwnedFd) {}
+pub(crate) fn close_model(_descriptor: &mut std::os::fd::OwnedFd) {}
 
 fn record(call: u8, offset: u64, len: u64) -> Result<(), DiskError> {
     CALLS.fetch_add(1, Ordering::Relaxed);
@@ -34,28 +35,41 @@ fn record(call: u8, offset: u64, len: u64) -> Result<(), DiskError> {
     }
 }
 
-fn handle_read_model(_: &DiskHandle, offset: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+pub(crate) fn handle_read_model(
+    _: &DiskHandle,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<(), DiskError> {
     record(READ, offset, buf.len() as u64)
 }
 
-fn handle_write_model(_: &mut DiskHandle, offset: u64, buf: &[u8]) -> Result<(), DiskError> {
+pub(crate) fn handle_write_model(
+    _: &mut DiskHandle,
+    offset: u64,
+    buf: &[u8],
+) -> Result<(), DiskError> {
     record(WRITE, offset, buf.len() as u64)
 }
 
-fn handle_discard_model(_: &mut DiskHandle, offset: u64, len: u64) -> Result<(), DiskError> {
+pub(crate) fn handle_discard_model(
+    _: &mut DiskHandle,
+    offset: u64,
+    len: u64,
+) -> Result<(), DiskError> {
     record(DISCARD, offset, len)
 }
 
-fn handle_sync_model(_: &DiskHandle) -> Result<(), DiskError> {
+pub(crate) fn handle_sync_model(_: &DiskHandle) -> Result<(), DiskError> {
     record(SYNC, 0, 0)
 }
 
-fn handle_capacity_model(_: &DiskHandle) -> u64 {
+pub(crate) fn handle_capacity_model(_: &DiskHandle) -> u64 {
+    CAPACITY_ASKED.store(true, Ordering::Relaxed);
     LAST_OFFSET.store(kani::any(), Ordering::Relaxed);
     LAST_OFFSET.load(Ordering::Relaxed)
 }
 
-fn handle_access_model(_: &DiskHandle) -> AccessMode {
+pub(crate) fn handle_access_model(_: &DiskHandle) -> AccessMode {
     if kani::any() {
         LAST_ERROR.store(1, Ordering::Relaxed);
         AccessMode::ReadOnly
@@ -66,7 +80,11 @@ fn handle_access_model(_: &DiskHandle) -> AccessMode {
 }
 
 /// The image's lifetime is early-bound, as on `PackedImage::read_at`, so Kani accepts the stub.
-fn image_read_model<'a>(_: &mut PackedImage<'a>, offset: u64, buf: &mut [u8]) -> std::io::Result<()>
+pub(crate) fn image_read_model<'a>(
+    _: &mut PackedImage<'a>,
+    offset: u64,
+    buf: &mut [u8],
+) -> std::io::Result<()>
 where
     'a: 'a,
 {
@@ -90,7 +108,7 @@ fn expected(error: u8) -> Result<(), BackingError> {
 }
 
 #[allow(unsafe_code)]
-fn file_grant() -> DiskGrant {
+pub(crate) fn file_grant() -> DiskGrant {
     const { assert!(AccessMode::ReadOnly as u8 == 0) };
     // SAFETY: DiskHandle holds a descriptor, an integer and AccessMode whose zero value is
     // `ReadOnly` (pinned above); the models never use it and the closing drop is stubbed out.
@@ -126,7 +144,8 @@ fn a_file_grant_hands_every_call_to_its_handle() {
         4 => {
             let capacity = grant.capacity();
             assert!(
-                capacity == LAST_OFFSET.load(Ordering::Relaxed)
+                CAPACITY_ASKED.load(Ordering::Relaxed)
+                    && capacity == LAST_OFFSET.load(Ordering::Relaxed)
                     && CALLS.load(Ordering::Relaxed) == 0
             );
             kani::cover!(operation == 4, "a handle's capacity comes back");

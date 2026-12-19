@@ -82,13 +82,37 @@ fn read_at_indexes_only_inside_the_image() {
     read_and_check(&mut image, LONGEST_READ);
 }
 
+/// `decode_block` with the real LZ4 decoder, for every block of up to three bytes and every chunk
+/// of one or two bytes: it succeeds exactly when the block decodes to the chunk's whole length,
+/// and it never panics, even on a corrupt block.
+#[kani::proof]
+#[kani::unwind(6)]
+fn a_block_is_accepted_only_when_it_decodes_to_its_chunk() {
+    let bytes: [u8; 3] = kani::any();
+    let block = &bytes[..kani::any_where(|len: &usize| *len <= 3)];
+    let mut expected_out = [0; MAX_CHUNK_BYTES];
+    let mut out = [0; MAX_CHUNK_BYTES];
+    let out_len = kani::any_where(|len: &usize| (1..=MAX_CHUNK_BYTES).contains(len));
+    let decoded = lz4_flex::block::decompress_into(block, &mut expected_out[..out_len]).ok();
+    let result = decode_block(block, &mut out[..out_len]);
+    assert!(result.is_ok() == (decoded == Some(out_len)));
+    kani::cover!(result.is_ok(), "a block that fills its chunk is accepted");
+    kani::cover!(
+        decoded.is_some_and(|decoded| decoded < out_len),
+        "a short block is refused"
+    );
+    kani::cover!(decoded.is_none(), "a corrupt block is refused");
+    // Skip `io::Error`'s drop glue in CBMC.
+    core::mem::forget(result);
+}
+
 fn read_and_check(image: &mut PackedImage<'_>, longest: usize) {
     let offset = kani::any();
     let mut bytes = [0; LONGEST_READ];
     let len = kani::any_where(|len: &usize| *len <= longest);
     let decodes_before = DECODES.load(Ordering::Relaxed);
     let result = image.read_at(offset, &mut bytes[..len]);
-    let is_inside = u128::from(offset) + len as u128 <= u128::from(image.image_bytes);
+    let is_inside = u128::from(offset) + len as u128 <= u128::from(image.image_bytes());
     if !is_inside {
         assert!(result.is_err() && DECODES.load(Ordering::Relaxed) == decodes_before);
     }

@@ -8,8 +8,8 @@ use std::time::Duration;
 use super::{Descriptor, MIN_OPERATION_DESCRIPTORS, SharePool, capacity_for_limit, lock};
 use crate::filesystem::AccessMode;
 use crate::filesystem::share::{
-    Access, Disposition, FileError as Error, Kind, MAX_LEAF_BYTES, MAX_TARGET_BYTES, ShareHandle,
-    Time, open_share_root,
+    Access, Disposition, FileError as Error, Kind, MAX_TARGET_BYTES, ShareHandle, Time,
+    open_share_root,
 };
 
 impl SharePool {
@@ -279,47 +279,35 @@ fn open_file_survives_unlink_and_recreation_of_its_name() {
     assert_eq!(stat.size, 12);
 }
 
+/// Each operation validates its names: without the check, both hosts would resolve or create
+/// `a\b` instead of answering `Invalid`. The validators' proofs pin which names are refused.
 #[test]
 fn hostile_names_and_targets_are_refused_by_every_operation() {
     let mounted = Mounted::new(AccessMode::ReadWrite);
     let root = &mounted.root;
     let file = create_file(root, "file");
-    let long = "a".repeat(MAX_LEAF_BYTES + 1);
-    let names = [
-        ("", Error::Invalid),
-        (".", Error::Invalid),
-        ("..", Error::Invalid),
-        ("a/b", Error::Invalid),
-        ("a\0b", Error::Invalid),
-        ("a\\b", Error::Invalid),
-        ("a:b", Error::Invalid),
-        (long.as_str(), Error::NameTooLong),
+    let name = "a\\b";
+    let refused = [
+        ("lookup", err(root.lookup(name))),
+        ("identity_at", err(root.identity_at(name))),
+        (
+            "create",
+            err(root.create(name, Access::Read, Disposition::Create, false, 0o644)),
+        ),
+        ("mkdir", err(root.mkdir(name, 0o755))),
+        ("symlink", err(root.symlink(name, "target"))),
+        ("link", err(file.link(root, name))),
+        ("rename old", err(root.rename(name, root, "moved"))),
+        ("rename new", err(root.rename("file", root, name))),
+        ("unlink", err(root.unlink(name))),
+        ("rmdir", err(root.rmdir(name))),
     ];
-    for (name, expected) in names {
-        let refused = [
-            ("lookup", err(root.lookup(name))),
-            ("identity_at", err(root.identity_at(name))),
-            (
-                "create",
-                err(root.create(name, Access::Read, Disposition::Create, false, 0o644)),
-            ),
-            ("mkdir", err(root.mkdir(name, 0o755))),
-            ("symlink", err(root.symlink(name, "target"))),
-            ("link", err(file.link(root, name))),
-            ("rename old", err(root.rename(name, root, "moved"))),
-            ("rename new", err(root.rename("file", root, name))),
-            ("unlink", err(root.unlink(name))),
-            ("rmdir", err(root.rmdir(name))),
-        ];
-        for (operation, error) in refused {
-            assert_eq!(error, expected, "{operation} {name:?}");
-        }
+    for (operation, error) in refused {
+        assert_eq!(error, Error::Invalid, "{operation} {name:?}");
     }
 
     let long_target = "a".repeat(MAX_TARGET_BYTES + 1);
     for (target, expected) in [
-        ("", Error::Invalid),
-        ("a\0b", Error::Invalid),
         (long_target.as_str(), Error::Invalid),
         ("/absolute", Error::NotPermitted),
         ("\\absolute", Error::NotPermitted),
@@ -506,8 +494,9 @@ fn rmdir_forgets_the_directory_so_its_name_can_be_reused() {
     mounted.assert_no_leaked_charges();
 }
 
-/// An open directory handle keeps answering for itself, but the pool stops serving the removed
-/// directory to walks, and the handle's descriptor is released when the open drops.
+/// An open directory handle keeps answering for itself, and a sync of it succeeds on every host as
+/// on Linux, but the pool stops serving the removed directory to walks, and the handle's
+/// descriptor is released when the open drops.
 #[test]
 fn eviction_while_a_directory_is_still_open_stops_walks_and_leaks_nothing() {
     let mounted = Mounted::new(AccessMode::ReadWrite);
@@ -518,6 +507,7 @@ fn eviction_while_a_directory_is_still_open_stops_walks_and_leaks_nothing() {
     mounted.root.rmdir("d").unwrap();
     assert!(mounted.pool.resident_count() < resident_before);
     assert_eq!(err(old.lookup("inner")), Error::Stale);
+    pin.sync_directory().unwrap();
     drop(pin);
     mounted.assert_no_leaked_charges();
 
