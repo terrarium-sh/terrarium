@@ -7,16 +7,20 @@ use crate::memory::{ReclaimError, ReclaimRange};
 /// The guest reports freed memory continually, so only the first host failure is logged.
 static FIRST_HOST_RECLAIM_FAILURE: std::sync::Once = std::sync::Once::new();
 
-fn reclaim_error(error: ReclaimError) -> terra::mem::host::Error {
+const fn map_reclaim_error(error: ReclaimError) -> terra::mem::host::Error {
     match error {
         ReclaimError::Invalid => terra::mem::host::Error::Invalid,
         ReclaimError::TooLarge => terra::mem::host::Error::TooLarge,
-        ReclaimError::Io | ReclaimError::Unsupported => {
-            FIRST_HOST_RECLAIM_FAILURE
-                .call_once(|| log::warn!("guest memory reclaim failed on the host: {error:?}"));
-            terra::mem::host::Error::Io
-        }
+        ReclaimError::Io | ReclaimError::Unsupported => terra::mem::host::Error::Io,
     }
+}
+
+fn reclaim_error(error: ReclaimError) -> terra::mem::host::Error {
+    if matches!(error, ReclaimError::Io | ReclaimError::Unsupported) {
+        FIRST_HOST_RECLAIM_FAILURE
+            .call_once(|| log::warn!("guest memory reclaim failed on the host: {error:?}"));
+    }
+    map_reclaim_error(error)
 }
 
 impl terra::mem::host::Host for DeviceContext {
@@ -42,4 +46,21 @@ pub fn mem_component_linker<T: crate::component::context::DeviceHost>(
     crate::component::context::add_device_imports(&mut linker, T::context)?;
     terra::mem::host::add_to_linker::<T, HasSelf<DeviceContext>>(&mut linker, T::context)?;
     Ok(linker)
+}
+
+#[cfg(kani)]
+mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::terra::mem::host::{Error, Host as _, Range};
+    use crate::component::context::DeviceContext;
+
+    #[test]
+    fn discard_import_rejects_oversized_batches() {
+        let mut host = DeviceContext::new(4096).unwrap();
+        let count = terra_limits::MAX_RECLAIM_REPORT_RANGES + 1;
+        let ranges = (0..count).map(|_| Range { addr: 0, len: 4096 }).collect();
+        assert_eq!(host.discard(ranges), Err(Error::TooLarge));
+    }
 }

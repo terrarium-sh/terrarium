@@ -1,33 +1,78 @@
 //! Host disk capabilities for the Wasm block device.
 
 use crate::component::AccessMode;
+use terra_platform::filesystem::disk::{DiskError, DiskHandle, check_range};
 use terra_protocol::packed_image::PackedImage;
 
-/// In-memory disk for tests: fixed capacity with the real read-only mode
-/// enforced on every mutation path.
 #[cfg(any(test, feature = "test-support"))]
-pub struct BoundedDisk {
-    data: Vec<u8>,
-    access: AccessMode,
-}
+pub use bounded_disk::BoundedDisk;
 
 #[cfg(any(test, feature = "test-support"))]
-impl BoundedDisk {
-    #[must_use]
-    pub fn new(capacity: usize, access: AccessMode) -> Self {
-        Self {
-            data: vec![0u8; capacity],
-            access,
+mod bounded_disk {
+    use super::{BackingError, BlockBacking, check_range};
+    use crate::component::AccessMode;
+
+    /// In-memory disk for tests: fixed capacity with the real read-only mode
+    /// enforced on every mutation path.
+    pub struct BoundedDisk {
+        data: Vec<u8>,
+        access: AccessMode,
+    }
+
+    impl BoundedDisk {
+        #[must_use]
+        pub fn new(capacity: usize, access: AccessMode) -> Self {
+            Self {
+                data: vec![0u8; capacity],
+                access,
+            }
+        }
+
+        fn range(&self, offset: u64, len: usize) -> Result<std::ops::Range<usize>, BackingError> {
+            let len_u64 = u64::try_from(len).map_err(|_| BackingError::OutOfRange)?;
+            check_range(self.capacity(), offset, len_u64)?;
+            let start = usize::try_from(offset).map_err(|_| BackingError::OutOfRange)?;
+            let end = start.checked_add(len).ok_or(BackingError::OutOfRange)?;
+            Ok(start..end)
         }
     }
 
-    fn range(&self, offset: u64, len: usize) -> Result<std::ops::Range<usize>, BackingError> {
-        let offset = usize::try_from(offset).map_err(|_| BackingError::OutOfRange)?;
-        let end = offset.checked_add(len).ok_or(BackingError::OutOfRange)?;
-        if end > self.data.len() {
-            return Err(BackingError::OutOfRange);
+    impl BlockBacking for BoundedDisk {
+        fn capacity(&self) -> u64 {
+            u64::try_from(self.data.len()).unwrap_or(u64::MAX)
         }
-        Ok(offset..end)
+
+        fn access(&self) -> AccessMode {
+            self.access
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BackingError> {
+            buf.copy_from_slice(&self.data[self.range(offset, buf.len())?]);
+            Ok(())
+        }
+
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), BackingError> {
+            if self.access.is_read_only() {
+                return Err(BackingError::ReadOnly);
+            }
+            let range = self.range(offset, buf.len())?;
+            self.data[range].copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn discard(&mut self, offset: u64, len: u64) -> Result<(), BackingError> {
+            if self.access.is_read_only() {
+                return Err(BackingError::ReadOnly);
+            }
+            let len = usize::try_from(len).map_err(|_| BackingError::OutOfRange)?;
+            let range = self.range(offset, len)?;
+            self.data[range].fill(0);
+            Ok(())
+        }
+
+        fn sync(&self) -> Result<(), BackingError> {
+            Ok(())
+        }
     }
 }
 
@@ -51,59 +96,49 @@ pub enum DiskGrant {
     Packed(PackedDisk),
 }
 
-impl BlockBacking for DiskGrant {
-    fn capacity(&self) -> u64 {
+impl DiskGrant {
+    fn as_backing(&self) -> &dyn BlockBacking {
         match self {
             #[cfg(any(test, feature = "test-support"))]
-            Self::Mem(disk) => BlockBacking::capacity(disk),
-            Self::File(disk) => BlockBacking::capacity(disk),
-            Self::Packed(disk) => BlockBacking::capacity(disk),
+            Self::Mem(disk) => disk,
+            Self::File(disk) => disk,
+            Self::Packed(disk) => disk,
         }
+    }
+
+    fn as_backing_mut(&mut self) -> &mut dyn BlockBacking {
+        match self {
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Mem(disk) => disk,
+            Self::File(disk) => disk,
+            Self::Packed(disk) => disk,
+        }
+    }
+}
+
+impl BlockBacking for DiskGrant {
+    fn capacity(&self) -> u64 {
+        self.as_backing().capacity()
     }
 
     fn access(&self) -> AccessMode {
-        match self {
-            #[cfg(any(test, feature = "test-support"))]
-            Self::Mem(disk) => disk.access(),
-            Self::File(disk) => disk.access(),
-            Self::Packed(disk) => disk.access(),
-        }
+        self.as_backing().access()
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BackingError> {
-        match self {
-            #[cfg(any(test, feature = "test-support"))]
-            Self::Mem(disk) => BlockBacking::read_at(disk, offset, buf),
-            Self::File(disk) => BlockBacking::read_at(disk, offset, buf),
-            Self::Packed(disk) => BlockBacking::read_at(disk, offset, buf),
-        }
+        self.as_backing().read_at(offset, buf)
     }
 
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), BackingError> {
-        match self {
-            #[cfg(any(test, feature = "test-support"))]
-            Self::Mem(disk) => BlockBacking::write_at(disk, offset, buf),
-            Self::File(disk) => BlockBacking::write_at(disk, offset, buf),
-            Self::Packed(disk) => BlockBacking::write_at(disk, offset, buf),
-        }
+        self.as_backing_mut().write_at(offset, buf)
     }
 
     fn discard(&mut self, offset: u64, len: u64) -> Result<(), BackingError> {
-        match self {
-            #[cfg(any(test, feature = "test-support"))]
-            Self::Mem(disk) => BlockBacking::discard(disk, offset, len),
-            Self::File(disk) => BlockBacking::discard(disk, offset, len),
-            Self::Packed(disk) => BlockBacking::discard(disk, offset, len),
-        }
+        self.as_backing_mut().discard(offset, len)
     }
 
     fn sync(&self) -> Result<(), BackingError> {
-        match self {
-            #[cfg(any(test, feature = "test-support"))]
-            Self::Mem(disk) => BlockBacking::sync(disk),
-            Self::File(disk) => BlockBacking::sync(disk),
-            Self::Packed(disk) => BlockBacking::sync(disk),
-        }
+        self.as_backing().sync()
     }
 }
 
@@ -114,42 +149,13 @@ pub enum BackingError {
     Io,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-impl BlockBacking for BoundedDisk {
-    fn capacity(&self) -> u64 {
-        u64::try_from(self.data.len()).unwrap_or(u64::MAX)
-    }
-
-    fn access(&self) -> AccessMode {
-        self.access
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BackingError> {
-        buf.copy_from_slice(&self.data[self.range(offset, buf.len())?]);
-        Ok(())
-    }
-
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), BackingError> {
-        if self.access.is_read_only() {
-            return Err(BackingError::ReadOnly);
+impl From<DiskError> for BackingError {
+    fn from(error: DiskError) -> Self {
+        match error {
+            DiskError::OutOfRange => Self::OutOfRange,
+            DiskError::ReadOnly => Self::ReadOnly,
+            DiskError::Io => Self::Io,
         }
-        let range = self.range(offset, buf.len())?;
-        self.data[range].copy_from_slice(buf);
-        Ok(())
-    }
-
-    fn discard(&mut self, offset: u64, len: u64) -> Result<(), BackingError> {
-        if self.access.is_read_only() {
-            return Err(BackingError::ReadOnly);
-        }
-        let len = usize::try_from(len).map_err(|_| BackingError::OutOfRange)?;
-        let range = self.range(offset, len)?;
-        self.data[range].fill(0);
-        Ok(())
-    }
-
-    fn sync(&self) -> Result<(), BackingError> {
-        Ok(())
     }
 }
 
@@ -170,14 +176,6 @@ impl PackedDisk {
     }
 }
 
-fn check_range(capacity: u64, offset: u64, len: u64) -> Result<(), BackingError> {
-    let end = offset.checked_add(len).ok_or(BackingError::OutOfRange)?;
-    if end > capacity {
-        return Err(BackingError::OutOfRange);
-    }
-    Ok(())
-}
-
 impl BlockBacking for PackedDisk {
     fn capacity(&self) -> u64 {
         self.capacity
@@ -188,7 +186,8 @@ impl BlockBacking for PackedDisk {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BackingError> {
-        check_range(self.capacity, offset, buf.len() as u64)?;
+        let len = u64::try_from(buf.len()).map_err(|_| BackingError::OutOfRange)?;
+        check_range(self.capacity, offset, len)?;
         self.image
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -209,66 +208,43 @@ impl BlockBacking for PackedDisk {
     }
 }
 
-/// File-backed grant: the image opened with its real read-only or
-/// read-write mode, capacity fixed at the pre-grown length. There is
-/// no resize or truncate path, so a compromised component cannot grow
-/// the image through this handle; writes are positional loops that
-/// either complete fully or report `Io`.
-pub struct FileDisk {
-    file: std::fs::File,
-    capacity: u64,
-    access: AccessMode,
-}
+/// File-backed grant; the boundary rules live in [`DiskHandle`].
+pub struct FileDisk(DiskHandle);
 
 impl FileDisk {
     pub fn open(path: &std::path::Path, access: AccessMode) -> std::io::Result<Self> {
-        let file = terra_platform::filesystem::disk::open_disk(path, access.is_read_only())?;
-        let capacity = file.metadata()?.len();
-        Ok(Self {
-            file,
-            capacity,
-            access,
-        })
+        DiskHandle::open(path, access).map(Self)
     }
 }
 
 impl BlockBacking for FileDisk {
     fn capacity(&self) -> u64 {
-        self.capacity
+        self.0.capacity()
     }
 
     fn access(&self) -> AccessMode {
-        self.access
+        self.0.access()
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BackingError> {
-        check_range(self.capacity, offset, buf.len() as u64)?;
-        terra_platform::filesystem::disk::read_exact_at(&self.file, offset, buf)
-            .map_err(|_| BackingError::Io)
+        self.0.read_at(offset, buf).map_err(Into::into)
     }
 
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), BackingError> {
-        if self.access.is_read_only() {
-            return Err(BackingError::ReadOnly);
-        }
-        check_range(self.capacity, offset, buf.len() as u64)?;
-        terra_platform::filesystem::disk::write_all_at(&self.file, offset, buf)
-            .map_err(|_| BackingError::Io)
+        self.0.write_at(offset, buf).map_err(Into::into)
     }
 
     fn discard(&mut self, offset: u64, len: u64) -> Result<(), BackingError> {
-        if self.access.is_read_only() {
-            return Err(BackingError::ReadOnly);
-        }
-        check_range(self.capacity, offset, len)?;
-        terra_platform::filesystem::disk::discard(&self.file, offset, len)
-            .map_err(|_| BackingError::Io)
+        self.0.discard(offset, len).map_err(Into::into)
     }
 
     fn sync(&self) -> Result<(), BackingError> {
-        self.file.sync_all().map_err(|_| BackingError::Io)
+        self.0.sync().map_err(Into::into)
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod file_tests {
@@ -312,17 +288,6 @@ mod file_tests {
         file.as_file().set_len(8192).unwrap();
         assert_eq!(disk.capacity(), 4096);
         assert_eq!(disk.write_at(4096, &[1]), Err(BackingError::OutOfRange));
-    }
-
-    #[test]
-    fn file_readonly_rejects_writes_and_discard() {
-        let file = backing_file();
-        let mut disk = FileDisk::open(file.path(), AccessMode::ReadOnly).unwrap();
-        assert_eq!(disk.write_at(0, &[1]), Err(BackingError::ReadOnly));
-        assert_eq!(disk.discard(0, 512), Err(BackingError::ReadOnly));
-        let mut bytes = [1; 512];
-        disk.read_at(0, &mut bytes).unwrap();
-        assert_eq!(bytes, [0; 512]);
     }
 }
 
@@ -383,31 +348,6 @@ mod packed_tests {
             disk.read_at(offset as u64, &mut bytes).unwrap();
             assert_eq!(bytes, image[offset..offset + len], "{offset}+{len}");
         }
-    }
-
-    /// Guest-chosen offsets and lengths past capacity, or that overflow, are
-    /// refused before any chunk is decoded: on a disk where every chunk is
-    /// corrupt, a decode would have reported `Io` instead.
-    #[test]
-    fn out_of_range_reads_are_refused() {
-        let disk = disk_with_corrupt_chunks(|_| true);
-        let capacity = disk.capacity();
-        let mut bytes = [0; 8];
-        for offset in [capacity - 7, capacity, u64::MAX - 3, u64::MAX] {
-            assert_eq!(
-                disk.read_at(offset, &mut bytes),
-                Err(BackingError::OutOfRange)
-            );
-        }
-    }
-
-    /// The disk is read-only on every mutation path.
-    #[test]
-    fn writes_and_discards_are_refused() {
-        let mut disk = disk();
-        assert_eq!(disk.write_at(0, &[1]), Err(BackingError::ReadOnly));
-        assert_eq!(disk.discard(0, 1), Err(BackingError::ReadOnly));
-        assert_eq!(disk.sync(), Ok(()));
     }
 
     /// A chunk that fails to decode surfaces as an I/O error, and the failed

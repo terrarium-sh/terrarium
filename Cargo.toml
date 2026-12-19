@@ -27,6 +27,7 @@ mimalloc = { version = "0.1.52", default-features = false, features = ["secure",
 [workspace.lints.rust]
 unsafe_code = "deny"
 warnings = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"

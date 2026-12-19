@@ -52,7 +52,7 @@ exit [int]$env:TERRA_BUILD_HOST_EXIT_CODE
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "build-host.ps1") -Destination $archiveToolchainDirectory
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "invoke-native.ps1") -Destination $archiveToolchainDirectory
         Set-Content -LiteralPath (Join-Path $archiveRoot "Makefile") -Value @(
-            "COMPONENTS := block agent vsock-frontend fs mem boot vmm interrupt-controller",
+            "COMPONENTS := block agent vsock-frontend share mem boot vmm interrupt-controller",
             "WASM_TOOLS_VERSION := 1.259.0"
         )
         Set-Content -LiteralPath (Join-Path $archiveRoot "components/rust-toolchain.toml") -Value 'channel = "nightly-test"'
@@ -118,7 +118,7 @@ exit /b 91
 
                 $prebuiltComponents = Join-Path $archiveRoot "portable-components"
                 New-Item -ItemType Directory -Path $prebuiltComponents | Out-Null
-                foreach ($component in @("block", "agent", "vsock-frontend", "fs", "mem", "boot", "interrupt-controller")) {
+                foreach ($component in @("block", "agent", "vsock-frontend", "share", "mem", "boot", "interrupt-controller")) {
                     $artifactName = "terra_$($component.Replace('-', '_'))_component.wasm"
                     [IO.File]::WriteAllBytes((Join-Path $prebuiltComponents $artifactName), [byte[]](1))
                 }
@@ -164,7 +164,7 @@ exit /b 91
                     @($toolInvocations | Where-Object { $_ -like "rustup *" -or $_ -like "wasm-tools *" }).Count -ne 0) {
                     throw "prebuilt component build invoked unexpected tools: $($toolInvocations -join '; ')"
                 }
-                foreach ($component in @("block", "agent", "vsock-frontend", "fs", "mem", "boot", "vmm", "interrupt-controller")) {
+                foreach ($component in @("block", "agent", "vsock-frontend", "share", "mem", "boot", "vmm", "interrupt-controller")) {
                     $artifactName = "terra_$($component.Replace('-', '_'))_component.wasm"
                     $sourceHash = (Get-FileHash -LiteralPath (Join-Path $prebuiltComponents $artifactName) -Algorithm SHA256).Hash
                     $stagedHash = (Get-FileHash -LiteralPath (Join-Path $archiveRoot "components/target/wasm-components/release/$artifactName") -Algorithm SHA256).Hash
@@ -178,7 +178,7 @@ exit /b 91
                     throw "host executable was not copied to dist"
                 }
 
-                foreach ($component in @("block", "agent", "vsock-frontend", "fs", "mem", "boot", "vmm", "interrupt-controller")) {
+                foreach ($component in @("block", "agent", "vsock-frontend", "share", "mem", "boot", "vmm", "interrupt-controller")) {
                     $componentTarget = if ($component -eq "agent") { "wasm32-wasip3" } else { "wasm32-unknown-unknown" }
                     $componentArtifactDirectory = Join-Path $archiveRoot "components/target/$componentTarget/release"
                     New-Item -ItemType Directory -Force $componentArtifactDirectory | Out-Null

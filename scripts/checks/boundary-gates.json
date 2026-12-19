@@ -1,0 +1,697 @@
+{
+  "exit-decode:hvf/aarch64": {
+    "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus HVF exit decoding"
+  },
+  "exit-decode:kvm/aarch64": {
+    "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus kvm/aarch64 exit decoding"
+  },
+  "exit-decode:kvm/x86_64": {
+    "unproved": "missing proofs: kvm/x86_64/machine.rs and kvm/x86_64.rs exit decoding"
+  },
+  "exit-decode:whp/aarch64": {
+    "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus WHP aarch64 exit loop"
+  },
+  "exit-decode:whp/x86_64": {
+    "unproved": "missing proofs: whp/x86_64.rs exit decoding and emulator callbacks"
+  },
+  "exit:Halt": {
+    "unproved": "new: stops or resumes only this VM"
+  },
+  "exit:Interrupted": {
+    "unproved": "new: stops or resumes only this VM"
+  },
+  "exit:IoApicAccess": {
+    "unproved": "missing proofs: component/interrupt_controller.rs"
+  },
+  "exit:IoApicEoi": {
+    "unproved": "missing proofs: component/interrupt_controller.rs"
+  },
+  "exit:MmioRead": {
+    "unproved": "missing proofs: component/mmio/bridge.rs, mmio.rs, and mmio/device.rs"
+  },
+  "exit:MmioWrite": {
+    "unproved": "missing proofs: component/mmio/bridge.rs, mmio.rs, and mmio/device.rs"
+  },
+  "exit:PioRead": {
+    "unproved": "new: PIO reaches only known ports"
+  },
+  "exit:PioWrite": {
+    "unproved": "new: PIO reaches only known ports"
+  },
+  "exit:Shutdown": {
+    "unproved": "new: stops or resumes only this VM"
+  },
+  "exit:Stopped": {
+    "unproved": "new: stops or resumes only this VM"
+  },
+  "host:images": {
+    "trusted": "never parsed on the host: resize2fs runs inside the guest, storage export copies bytes, and terra storage prune, rm, and prune delete them"
+  },
+  "host:recipe": {
+    "unproved": "new: a recipe or terra.yaml the guest changed never applies unapproved, and refuse_writable_env_file"
+  },
+  "host:run-lock": {
+    "unproved": "new: stop and rm --force never signal a pid read from the lock line the worker can write"
+  },
+  "host:runtime-logs": {
+    "trusted": "terra logs and the boot replay open the logs without following links and print them to the terminal; rm deletes them without following links"
+  },
+  "host:share-roots": {
+    "proofs": [
+      "mount_sources_yield_exactly_their_plain_absolute_names",
+      "the_root_walk_opens_each_name_below_the_previous_without_following_links",
+      "open_share_root_checks_then_walks_from_the_host_root",
+      "root_paths_match_exactly_name_for_name_in_any_ascii_casing"
+    ]
+  },
+  "host:sync-from-host": {
+    "unproved": "new: a link the guest planted never pulls in a host file outside the source"
+  },
+  "host:terminal": {
+    "trusted": "docs/security.md: guest output on the terminal is not protected"
+  },
+  "message:network/Open": {
+    "unproved": "missing proofs: terra-protocol network.rs, terra-policy address.rs and runtime.rs, and terra-network server/peer.rs and server/udp.rs"
+  },
+  "message:network/UdpRequest": {
+    "unproved": "missing proofs: terra-protocol network.rs, terra-policy address.rs and runtime.rs, and terra-network server/peer.rs and server/udp.rs"
+  },
+  "message:session/AgentOutput": {
+    "unproved": "missing proofs: terra-protocol frames.rs and bounded.rs"
+  },
+  "message:session/SessionControlReply": {
+    "unproved": "missing proofs: terra-protocol frames.rs and bounded.rs"
+  },
+  "message:supervisor/ready": {
+    "trusted": "one byte the supervisor compares with the ready notification, and the worker's exit status; both only report on this box"
+  },
+  "message:symlink-broker/SymlinkRequest": {
+    "proofs": [
+      "broker_runs_each_request_only_on_its_granted_root",
+      "broker_serves_only_granted_roots",
+      "broker_refuses_malformed_requests",
+      "broker_refuses_texts_past_their_length_field",
+      "child_opens_never_follow_links",
+      "only_name_surrogate_reparse_points_are_links",
+      "relative_names_are_single_leaves",
+      "walk_opens_the_parents_in_order_and_returns_the_leaf",
+      "walk_refuses_any_unvalidated_component",
+      "walk_stops_at_the_first_refused_directory",
+      "the_link_walk_never_enters_a_read_only_grant"
+    ]
+  },
+  "message:sync/SyncReply": {
+    "unproved": "missing proofs: cmd/sync/scan.rs and cmd/sync/security.rs"
+  },
+  "terra:agent@0.1.0/host-service#[method]client.connect": {
+    "unproved": "missing proofs: agent/host.rs"
+  },
+  "terra:agent@0.1.0/host-service#[resource-drop]client": {
+    "unproved": "missing proofs: agent/host.rs"
+  },
+  "terra:agent@0.1.0/host-service#listener": {
+    "unproved": "missing proofs: agent/host.rs"
+  },
+  "terra:agent@0.1.0/host-service#plan": {
+    "unproved": "missing proofs: agent/host.rs"
+  },
+  "terra:agent@0.1.0/host-service#stop": {
+    "unproved": "missing proofs: agent/host.rs"
+  },
+  "terra:host@0.1.0/disk#capacity": {
+    "trusted": "returns the configured capacity of the device's own disk; acts on nothing"
+  },
+  "terra:host@0.1.0/disk#discard": {
+    "proofs": [
+      "a_file_grant_hands_every_call_to_its_handle",
+      "a_request_is_admitted_only_inside_the_limits",
+      "check_range_admits_exactly_the_ranges_inside_capacity",
+      "discard_reaches_the_native_only_for_writable_handles_inside_capacity",
+      "read_only_handle_reaches_no_mutating_native",
+      "a_packed_disk_is_read_only"
+    ]
+  },
+  "terra:host@0.1.0/disk#read-at": {
+    "proofs": [
+      "a_file_grant_hands_every_call_to_its_handle",
+      "a_request_is_admitted_only_inside_the_limits",
+      "check_range_admits_exactly_the_ranges_inside_capacity",
+      "read_at_reaches_the_native_only_inside_capacity",
+      "a_packed_disk_reads_the_image_only_inside_capacity",
+      "read_at_indexes_only_inside_the_image"
+    ]
+  },
+  "terra:host@0.1.0/disk#sync": {
+    "proofs": [
+      "a_file_grant_hands_every_call_to_its_handle",
+      "read_only_handle_reaches_no_mutating_native"
+    ]
+  },
+  "terra:host@0.1.0/disk#write-at": {
+    "proofs": [
+      "a_file_grant_hands_every_call_to_its_handle",
+      "a_request_is_admitted_only_inside_the_limits",
+      "check_range_admits_exactly_the_ranges_inside_capacity",
+      "write_at_reaches_the_native_only_for_writable_handles_inside_capacity",
+      "read_only_handle_reaches_no_mutating_native",
+      "a_packed_disk_is_read_only"
+    ]
+  },
+  "terra:host@0.1.0/interrupt#set-asserted": {
+    "proofs": [
+      "the_line_follows_the_level_and_wakes_only_on_a_change_within_the_budget",
+      "signals_never_exceed_the_window_cap_and_refusals_are_counted"
+    ]
+  },
+  "terra:host@0.1.0/memory#address-limit": {
+    "proofs": [
+      "the_address_limit_is_the_memory_limit"
+    ]
+  },
+  "terra:host@0.1.0/memory#read": {
+    "proofs": [
+      "single_reads_copy_only_within_the_single_copy_limit",
+      "range_single",
+      "range_holey",
+      "empty_holey",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
+      "access_width_is_the_widest_aligned_access_that_fits",
+      "fields_cover_the_range_with_the_widest_aligned_accesses",
+      "read_single",
+      "read_holey",
+      "reads_copy_exactly_the_bytes_of_the_allocation_that_holds_them",
+      "read_append_keeps_the_vector_and_appends_the_copy"
+    ]
+  },
+  "terra:host@0.1.0/memory#read-ranges": {
+    "proofs": [
+      "batched_reads_copy_only_within_the_copy_limits",
+      "oversized_read_batches_of_any_length_are_refused_whole",
+      "range_single",
+      "range_holey",
+      "empty_holey",
+      "append_single",
+      "append_holey",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
+      "access_width_is_the_widest_aligned_access_that_fits",
+      "fields_cover_the_range_with_the_widest_aligned_accesses",
+      "reads_copy_exactly_the_bytes_of_the_allocation_that_holds_them",
+      "read_append_keeps_the_vector_and_appends_the_copy"
+    ]
+  },
+  "terra:host@0.1.0/memory#write": {
+    "proofs": [
+      "single_writes_copy_only_within_the_single_copy_limit",
+      "range_single",
+      "range_holey",
+      "empty_holey",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
+      "access_width_is_the_widest_aligned_access_that_fits",
+      "fields_cover_the_range_with_the_widest_aligned_accesses",
+      "write_single",
+      "write_holey",
+      "writes_change_exactly_the_bytes_of_the_allocation_that_holds_them"
+    ]
+  },
+  "terra:host@0.1.0/memory#write-ranges": {
+    "proofs": [
+      "batched_writes_write_only_within_the_copy_limits",
+      "batched_writes_stop_at_the_batch_limit",
+      "oversized_write_batches_of_any_length_are_refused_whole",
+      "range_single",
+      "range_holey",
+      "empty_holey",
+      "write_single",
+      "write_holey",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
+      "access_width_is_the_widest_aligned_access_that_fits",
+      "fields_cover_the_range_with_the_widest_aligned_accesses",
+      "writes_change_exactly_the_bytes_of_the_allocation_that_holds_them"
+    ]
+  },
+  "terra:mem@0.1.0/host#discard": {
+    "proofs": [
+      "discard_holey",
+      "full_host_pages_misses_no_whole_page",
+      "full_host_pages_returns_whole_pages_inside_the_range",
+      "discard_batch_reaches_backing_only_when_every_range_is_valid",
+      "oversized_discard_batches_of_any_length_are_refused_whole",
+      "validate_discard_ranges_enforces_alignment_limit_and_containment",
+      "discard_errors_map_to_their_reclaim_error",
+      "reclaim_errors_map_to_their_guest_error"
+    ]
+  },
+  "terra:network@0.1.0/broker#[method]listener.accept": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#[method]tcp.receive": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#[method]tcp.send": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#[method]udp.receive-from": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#[method]udp.send-to": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#[resource-drop]listener": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#[resource-drop]tcp": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#[resource-drop]udp": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#closed": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#open-tcp": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#open-udp": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#published-listener": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#published-udp": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/broker#resolve": {
+    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:share@0.1.0/host#[resource-drop]descriptor": {
+    "trusted": "releases the guest's reference to a share descriptor off the device worker; acts on nothing else"
+  },
+  "terra:share@0.1.0/host#[resource-drop]opened": {
+    "trusted": "drops the guest's handle, closing the share's own descriptor; acts on nothing else"
+  },
+  "terra:share@0.1.0/host#create": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "create_open_refuses_read_only_writes_and_creations",
+      "create_open_at_opens_a_validated_regular_file_with_masked_mode",
+      "set_size_refuses_read_only",
+      "open_plan_creates_only_when_asked",
+      "only_taken_name_statuses_are_create_collisions",
+      "file_open_grants_only_the_requested_access",
+      "stat_file_touches_only_its_handle"
+    ]
+  },
+  "terra:share@0.1.0/host#identity-at": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "stat_at_stats_a_validated_leaf_without_following_links",
+      "inspecting_opens_hold_no_write_data_right",
+      "reading_calls_get_the_handles_own_file"
+    ]
+  },
+  "terra:share@0.1.0/host#link": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "append_leaf_adds_exactly_one_component",
+      "link_refuses_other_shares_and_read_only",
+      "link_at_joins_two_validated_leaves_without_following_links",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory",
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
+      "stat_at_stats_a_validated_leaf_without_following_links",
+      "pin_directory_refuses_delete_sharing"
+    ]
+  },
+  "terra:share@0.1.0/host#lookup": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
+      "open_metadata_at_without_path_handles_makes_no_syscall",
+      "stat_at_stats_a_validated_leaf_without_following_links",
+      "inspecting_opens_hold_no_write_data_right",
+      "reading_calls_get_the_handles_own_file"
+    ]
+  },
+  "terra:share@0.1.0/host#mkdir": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "create_directory_refuses_read_only",
+      "create_directory_at_makes_a_validated_leaf_with_masked_mode",
+      "only_taken_name_statuses_are_create_collisions",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory",
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
+      "set_mode_file_changes_only_a_checked_handle_with_masked_mode",
+      "set_mode_file_by_fchmod_changes_only_a_checked_handle_with_masked_mode",
+      "modes_keep_only_their_permission_bits"
+    ]
+  },
+  "terra:share@0.1.0/host#open": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "open_refuses_read_only_writes",
+      "create_open_at_opens_a_validated_regular_file_with_masked_mode",
+      "set_size_refuses_read_only",
+      "file_open_grants_only_the_requested_access",
+      "open_plan_creates_only_when_asked",
+      "open_metadata_at_without_path_handles_makes_no_syscall"
+    ]
+  },
+  "terra:share@0.1.0/host#open-directory": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory",
+      "inspecting_opens_hold_no_write_data_right",
+      "reading_calls_get_the_handles_own_file"
+    ]
+  },
+  "terra:share@0.1.0/host#read": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "read_refuses_oversized_and_overflowing_requests",
+      "read_returns_at_most_the_length_and_is_short_only_at_the_end",
+      "read_accepts_exactly_the_bound",
+      "read_at_touches_only_its_handle",
+      "transfers_are_bounded_exactly"
+    ]
+  },
+  "terra:share@0.1.0/host#read-directory": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "a_listing_call_returns_the_first_deliverable_entry_or_error",
+      "a_listing_that_cannot_start_reports_its_error",
+      "directory_entries_are_utf8_names_statted_only_by_their_own_name",
+      "directory_reader_reopens_only_its_handle_through_dot",
+      "errnos_map_exactly_as_the_table_says",
+      "reading_calls_get_the_handles_own_file",
+      "pin_directory_refuses_delete_sharing"
+    ]
+  },
+  "terra:share@0.1.0/host#readlink": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "walk_opens_the_parents_in_order_and_returns_the_leaf",
+      "walk_refuses_any_unvalidated_component",
+      "walk_stops_at_the_first_refused_directory",
+      "readlink_refuses_other_shares",
+      "readlink_at_returns_only_a_validated_target",
+      "absolute_link_targets_are_refused",
+      "readlink_yields_only_guest_safe_targets",
+      "only_link_tags_are_readable",
+      "only_name_surrogate_reparse_points_are_links",
+      "find_data_links_come_only_from_std",
+      "reparse_paths_stay_inside_the_buffer",
+      "reparse_data_stays_inside_the_buffer",
+      "wsl_symlink_data_is_parsed_exactly",
+      "broker_runs_each_request_only_on_its_granted_root",
+      "reading_calls_get_the_handles_own_file",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory",
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle"
+    ]
+  },
+  "terra:share@0.1.0/host#rename": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "append_leaf_adds_exactly_one_component",
+      "rename_refuses_other_shares_and_read_only",
+      "rename_at_moves_between_two_validated_leaves",
+      "pin_directory_refuses_delete_sharing",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory",
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle"
+    ]
+  },
+  "terra:share@0.1.0/host#rmdir": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "append_leaf_adds_exactly_one_component",
+      "remove_directory_refuses_read_only",
+      "remove_directory_at_removes_a_validated_leaf_with_removedir",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory",
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
+      "pin_directory_refuses_delete_sharing"
+    ]
+  },
+  "terra:share@0.1.0/host#root": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "stat_file_touches_only_its_handle"
+    ]
+  },
+  "terra:share@0.1.0/host#set-attributes": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "set_mode_refuses_read_only",
+      "set_mode_at_refuses_read_only",
+      "set_size_refuses_read_only",
+      "set_times_refuses_read_only",
+      "set_times_at_refuses_read_only",
+      "modes_keep_only_their_permission_bits",
+      "set_mode_at_by_chmodat_changes_only_a_checked_validated_leaf_with_masked_mode",
+      "set_mode_at_changes_a_validated_leaf_through_its_own_handle",
+      "set_mode_file_by_fchmod_changes_only_a_checked_handle_with_masked_mode",
+      "set_mode_file_changes_only_a_checked_handle_with_masked_mode",
+      "set_times_at_sets_a_validated_leaf_without_following_links",
+      "set_times_file_by_futimens_sets_only_its_handle",
+      "set_times_file_sets_only_its_handle_through_an_empty_path",
+      "open_metadata_at_without_path_handles_makes_no_syscall",
+      "guest_times_convert_without_panicking",
+      "modes_map_exactly_and_chmod_changes_only_regular_files",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory",
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
+      "stat_at_stats_a_validated_leaf_without_following_links"
+    ]
+  },
+  "terra:share@0.1.0/host#stat": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "stat_file_touches_only_its_handle",
+      "modes_map_exactly_and_chmod_changes_only_regular_files",
+      "filetime_nanoseconds_are_whole_ticks_below_one_second",
+      "filetime_converts_the_extreme_ticks",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory",
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
+      "stat_at_stats_a_validated_leaf_without_following_links",
+      "inspecting_opens_hold_no_write_data_right",
+      "reading_calls_get_the_handles_own_file"
+    ]
+  },
+  "terra:share@0.1.0/host#statfs": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "statfs_touches_only_its_handle",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory",
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
+      "stat_at_stats_a_validated_leaf_without_following_links",
+      "inspecting_opens_hold_no_write_data_right",
+      "reading_calls_get_the_handles_own_file"
+    ]
+  },
+  "terra:share@0.1.0/host#symlink": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "walk_opens_the_parents_in_order_and_returns_the_leaf",
+      "walk_refuses_any_unvalidated_component",
+      "walk_stops_at_the_first_refused_directory",
+      "symlink_refuses_other_shares_and_read_only",
+      "symlink_at_links_only_a_validated_target_at_a_validated_leaf",
+      "absolute_link_targets_are_refused",
+      "targets_past_the_reparse_length_are_refused",
+      "wsl_symlink_buffer_has_the_layout_the_parsers_read",
+      "broker_runs_each_request_only_on_its_granted_root",
+      "the_link_walk_never_enters_a_read_only_grant",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory",
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle"
+    ]
+  },
+  "terra:share@0.1.0/host#sync-data": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "sync_data_skips_native_for_read_only",
+      "sync_data_touches_only_its_handle"
+    ]
+  },
+  "terra:share@0.1.0/host#sync-directory": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "sync_directory_skips_native_for_read_only"
+    ]
+  },
+  "terra:share@0.1.0/host#unlink": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "leaf_names_are_exactly_single_components",
+      "leaf_names_past_the_byte_limit_are_too_long",
+      "dos_device_names_are_exactly_the_reserved_set",
+      "relative_names_are_single_leaves",
+      "child_opens_never_follow_links",
+      "append_leaf_adds_exactly_one_component",
+      "unlink_refuses_read_only",
+      "unlink_file_at_unlinks_a_validated_leaf_without_removedir",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory",
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
+      "pin_directory_refuses_delete_sharing"
+    ]
+  },
+  "terra:share@0.1.0/host#write": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "write_refuses_read_only",
+      "write_refuses_oversized_and_overflowing_data",
+      "transfers_are_bounded_exactly"
+    ]
+  },
+  "terra:vmm@0.1.0/lifecycle-platform#next-event": {
+    "unproved": "missing proofs: vmm/vcpu.rs, vmm/virtualization.rs, and vmm/boot.rs"
+  },
+  "terra:vmm@0.1.0/lifecycle-platform#shutdown": {
+    "unproved": "missing proofs: vmm/vcpu.rs, vmm/virtualization.rs, and vmm/boot.rs"
+  },
+  "terra:vmm@0.1.0/platform#[method]vcpu.resume": {
+    "unproved": "missing proofs: vmm/vcpu.rs, vmm/virtualization.rs, and vmm/boot.rs"
+  },
+  "terra:vmm@0.1.0/platform#[resource-drop]vcpu": {
+    "unproved": "missing proofs: vmm/vcpu.rs, vmm/virtualization.rs, and vmm/boot.rs"
+  },
+  "terra:vmm@0.1.0/virtualization#[method]vm.request-stop": {
+    "unproved": "missing proofs: vmm/vcpu.rs, vmm/virtualization.rs, and vmm/boot.rs"
+  },
+  "terra:vmm@0.1.0/virtualization#[resource-drop]vm": {
+    "unproved": "missing proofs: vmm/vcpu.rs, vmm/virtualization.rs, and vmm/boot.rs"
+  },
+  "terra:vsock@0.1.0/frontend-stream#connect": {
+    "unproved": "missing proofs: vsock/streams.rs"
+  },
+  "terra:vsock@0.1.0/role-stream#accept": {
+    "unproved": "missing proofs: vsock/streams.rs"
+  },
+  "wasi:cli@0.3.0/environment#get-environment": {
+    "trusted": "isolated_wasi_ctx(): wasmtime-wasi's defaults give an empty environment, a closed stdin and discarded stdout and stderr"
+  },
+  "wasi:cli@0.3.0/exit#exit": {
+    "trusted": "wasmtime-wasi traps the agent's own instance; acts on nothing else"
+  },
+  "wasi:cli@0.3.0/exit#exit-with-code": {
+    "trusted": "wasmtime-wasi traps the agent's own instance; acts on nothing else"
+  },
+  "wasi:cli@0.3.0/stderr#write-via-stream": {
+    "trusted": "isolated_wasi_ctx(): wasmtime-wasi's defaults give an empty environment, a closed stdin and discarded stdout and stderr"
+  },
+  "wasi:cli@0.3.0/stdin#read-via-stream": {
+    "trusted": "isolated_wasi_ctx(): wasmtime-wasi's defaults give an empty environment, a closed stdin and discarded stdout and stderr"
+  },
+  "wasi:cli@0.3.0/stdout#write-via-stream": {
+    "trusted": "isolated_wasi_ctx(): wasmtime-wasi's defaults give an empty environment, a closed stdin and discarded stdout and stderr"
+  },
+  "wasi:cli@0.3.0/terminal-input#[resource-drop]terminal-input": {
+    "trusted": "isolated_wasi_ctx(): wasmtime-wasi's defaults give an empty environment, a closed stdin and discarded stdout and stderr"
+  },
+  "wasi:cli@0.3.0/terminal-output#[resource-drop]terminal-output": {
+    "trusted": "isolated_wasi_ctx(): wasmtime-wasi's defaults give an empty environment, a closed stdin and discarded stdout and stderr"
+  },
+  "wasi:cli@0.3.0/terminal-stderr#get-terminal-stderr": {
+    "trusted": "isolated_wasi_ctx(): wasmtime-wasi's defaults give an empty environment, a closed stdin and discarded stdout and stderr"
+  },
+  "wasi:cli@0.3.0/terminal-stdin#get-terminal-stdin": {
+    "trusted": "isolated_wasi_ctx(): wasmtime-wasi's defaults give an empty environment, a closed stdin and discarded stdout and stderr"
+  },
+  "wasi:cli@0.3.0/terminal-stdout#get-terminal-stdout": {
+    "trusted": "isolated_wasi_ctx(): wasmtime-wasi's defaults give an empty environment, a closed stdin and discarded stdout and stderr"
+  },
+  "wasi:clocks@0.3.1/monotonic-clock#now": {
+    "trusted": "reads the host clock; acts on nothing"
+  },
+  "wasi:clocks@0.3.1/monotonic-clock#wait-for": {
+    "trusted": "sleeps the calling task; acts on nothing"
+  },
+  "wasi:clocks@0.3.1/system-clock#now": {
+    "trusted": "reads the host clock; acts on nothing"
+  }
+}

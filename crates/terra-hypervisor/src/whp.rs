@@ -13,7 +13,7 @@ pub(crate) use aarch64::Vm;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86_64::Vm;
 
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, MemoryRange};
 use crate::vcpus::Kick;
 use crate::vm::GicConfig;
 use std::error::Error;
@@ -165,7 +165,8 @@ impl Machine {
         gic: Option<GicConfig>,
     ) -> Result<Self, MachineError> {
         check_available().map_err(MachineError::Availability)?;
-        if memory.ranges().iter().any(|range| {
+        let ranges = memory.ranges();
+        if ranges.iter().any(|range| {
             range.len == 0 || !range.addr.is_multiple_of(4096) || !range.len.is_multiple_of(4096)
         }) {
             return Err(MachineError::InvalidMemorySize);
@@ -218,7 +219,11 @@ impl Machine {
         partition.configure_interrupt_controller()?;
         // SAFETY: the configured partition handle is valid until Machine drops it.
         result(unsafe { WHvSetupPartition(partition.handle) }).map_err(MachineError::Api)?;
-        for (gpa, address, len) in partition.memory.host_ranges() {
+        for MemoryRange { addr: gpa, len } in ranges {
+            let address = partition
+                .memory
+                .host_address(gpa)
+                .ok_or(MachineError::InvalidMemorySize)?;
             // SAFETY: GuestMemory owns the page-aligned source range until the partition unmaps it.
             result(unsafe {
                 WHvMapGpaRange(

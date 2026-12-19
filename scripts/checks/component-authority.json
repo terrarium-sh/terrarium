@@ -72,62 +72,6 @@
     "terra:mmio@0.1.0/types": []
   },
   "terra-boot-component": {},
-  "terra-fs-component": {
-    "terra:fs@0.1.0/host": [
-      "file-events",
-      "get-mode",
-      "get-mode-at",
-      "open-metadata-at",
-      "release-descriptor",
-      "set-mode",
-      "set-mode-at",
-      "statfs"
-    ],
-    "terra:host@0.1.0/interrupt": [
-      "set-asserted"
-    ],
-    "terra:host@0.1.0/memory": [
-      "address-limit",
-      "read",
-      "read-ranges",
-      "write",
-      "write-ranges"
-    ],
-    "terra:mmio@0.1.0/types": [],
-    "wasi:clocks@0.3.1/monotonic-clock": [
-      "wait-for"
-    ],
-    "wasi:clocks@0.3.1/system-clock": [],
-    "wasi:clocks@0.3.1/types": [],
-    "wasi:filesystem@0.3.1/preopens": [
-      "get-directories"
-    ],
-    "wasi:filesystem@0.3.1/types": [
-      "[method]descriptor.create-directory-at",
-      "[method]descriptor.get-flags",
-      "[method]descriptor.get-type",
-      "[method]descriptor.link-at",
-      "[method]descriptor.metadata-hash",
-      "[method]descriptor.metadata-hash-at",
-      "[method]descriptor.open-at",
-      "[method]descriptor.read-directory",
-      "[method]descriptor.read-via-stream",
-      "[method]descriptor.readlink-at",
-      "[method]descriptor.remove-directory-at",
-      "[method]descriptor.rename-at",
-      "[method]descriptor.set-size",
-      "[method]descriptor.set-times",
-      "[method]descriptor.set-times-at",
-      "[method]descriptor.stat",
-      "[method]descriptor.stat-at",
-      "[method]descriptor.symlink-at",
-      "[method]descriptor.sync",
-      "[method]descriptor.sync-data",
-      "[method]descriptor.unlink-file-at",
-      "[method]descriptor.write-via-stream",
-      "[resource-drop]descriptor"
-    ]
-  },
   "terra-interrupt-controller-component": {},
   "terra-mem-component": {
     "terra:host@0.1.0/interrupt": [
@@ -142,6 +86,49 @@
       "discard"
     ],
     "terra:mmio@0.1.0/types": []
+  },
+  "terra-share-component": {
+    "terra:host@0.1.0/interrupt": [
+      "set-asserted"
+    ],
+    "terra:host@0.1.0/memory": [
+      "address-limit",
+      "read",
+      "read-ranges",
+      "write",
+      "write-ranges"
+    ],
+    "terra:mmio@0.1.0/types": [],
+    "terra:share@0.1.0/host": [
+      "[resource-drop]descriptor",
+      "[resource-drop]opened",
+      "create",
+      "identity-at",
+      "link",
+      "lookup",
+      "mkdir",
+      "open",
+      "open-directory",
+      "read",
+      "read-directory",
+      "readlink",
+      "rename",
+      "rmdir",
+      "root",
+      "set-attributes",
+      "stat",
+      "statfs",
+      "symlink",
+      "sync-data",
+      "sync-directory",
+      "unlink",
+      "write"
+    ],
+    "wasi:clocks@0.3.1/monotonic-clock": [
+      "now",
+      "wait-for"
+    ],
+    "wasi:clocks@0.3.1/types": []
   },
   "terra-vmm-component": {
     "terra:vmm@0.1.0/lifecycle-platform": [

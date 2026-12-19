@@ -247,7 +247,7 @@ mod tests {
             level(spec, "terra_runtime::orchestration"),
             Some(log::Level::Debug)
         );
-        assert_eq!(level(spec, "terra_runtime::component::fs"), None);
+        assert_eq!(level(spec, "terra_runtime::component::share"), None);
     }
 
     /// The log never passes its cap, keeps whole newest lines behind its trim marker, and the

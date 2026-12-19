@@ -440,8 +440,10 @@ fn exercise_exec(suite: &Suite) -> Result<()> {
 }
 
 fn exercise_shares(suite: &Suite, writable: &Path, readonly: &Path) -> Result<()> {
-    println!("guest suite: writable/read-only shares, file events and synchronization");
+    println!("guest suite: writable/read-only shares and synchronization");
     suite.execute(guest_script!("shares.sh"), &[])?;
+    fs::write(writable.join("host-update"), "LIVE_UPDATE")?;
+    suite.execute(guest_script!("host-update.sh"), &[])?;
     suite.execute(
         "host_result=$(/work/host-run); test \"$host_result\" = HOST_EXECUTABLE",
         &[],
@@ -456,18 +458,7 @@ fn exercise_shares(suite: &Suite, writable: &Path, readonly: &Path) -> Result<()
         readonly_names == [OsStr::new("seed")],
         "read-only share was modified: {readonly_names:?}"
     );
-    exercise_file_events(suite, writable)?;
     suite.execute(guest_script!("shares-persisted.sh"), &[])?;
-    Ok(())
-}
-
-fn exercise_file_events(suite: &Suite, writable: &Path) -> Result<()> {
-    suite.execute(guest_script!("watcher-ready.sh"), &["--root"])?;
-    fs::write(writable.join("host-update"), "LIVE_UPDATE")?;
-    fs::write(writable.join("host-created"), "CREATED")?;
-    suite.execute(guest_script!("file-events-created.sh"), &["--root"])?;
-    fs::remove_file(writable.join("host-created"))?;
-    suite.execute(guest_script!("file-events-deleted.sh"), &["--root"])?;
     Ok(())
 }
 
@@ -687,7 +678,7 @@ next: value",
         exercise["workload"]["network"]["ports"],
         serde_json::json!(["54321:18080", "54321:18082/udp"])
     );
-    assert!(parsed.workload.daemons[2].contains("200 OK\\r\\nContent-Length: 13"));
+    assert!(parsed.workload.daemons[1].contains("200 OK\\r\\nContent-Length: 13"));
     let hardware = serde_json::to_string(&exercise["hw"])?;
     for template in [
         include_str!("recipes/isolated.yaml"),

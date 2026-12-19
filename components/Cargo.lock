@@ -566,16 +566,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "terra-fs-component"
-version = "0.1.0"
-dependencies = [
- "futures",
- "terra-device-transport",
- "terra-limits",
- "wit-bindgen",
-]
-
-[[package]]
 name = "terra-interrupt-controller-component"
 version = "0.1.0"
 dependencies = [
@@ -613,6 +603,16 @@ dependencies = [
  "serde",
  "serde_bytes",
  "yamux",
+]
+
+[[package]]
+name = "terra-share-component"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "terra-device-transport",
+ "terra-limits",
+ "wit-bindgen",
 ]
 
 [[package]]

@@ -226,6 +226,9 @@ pub fn pack_fast_leaked(image: &[u8], kind: GuestImage) -> io::Result<PackedImag
     PackedImage::parse(pack(image, kind, compress_fast)?.leak(), kind)
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

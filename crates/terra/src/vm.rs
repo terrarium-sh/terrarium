@@ -106,7 +106,7 @@ fn build_shares(spec: &BootSpec) -> Vec<Share> {
         .iter()
         .enumerate()
         .map(|(index, mount)| Share {
-            tag: terra_runtime::component::fs::share_tag(index),
+            tag: terra_runtime::component::share::share_tag(index),
             guest: mount.guest.to_string_lossy().into_owned(),
             readonly: mount.mode == MountMode::ReadOnly,
         })

@@ -1,8 +1,8 @@
 #![no_main]
 
-//! Random guest create, rename, symlink and link sequences against a real share must leave
-//! everything outside it untouched, checked after every operation so a change undone later
-//! still fails.
+//! Random guest create, rename, symlink, link, open, write, setattr and readdir sequences against
+//! a real share must leave everything outside it untouched, checked after every operation so a
+//! change undone later still fails.
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use terra_runtime::test_support::FuzzShare;
+use terra_runtime::test_support::fuse;
 use wasmtime::component::Component;
 
 /// Compiled in this process: a prebuilt artifact would not match the sanitizer build.
-const FS_COMPONENT: &[u8] =
-    include_bytes!("../../components/target/wasm-components/release/terra_fs_component.wasm");
+const SHARE_COMPONENT: &[u8] =
+    include_bytes!("../../components/target/wasm-components/release/terra_share_component.wasm");
 
 const NAMES: [&[u8]; 10] = [
     b"a",
@@ -38,6 +39,14 @@ const TARGETS: [&[u8]; 7] = [
     b"/",
     b"/etc",
 ];
+const OPEN_FLAGS: [u32; 5] = [
+    fuse::O_RDONLY,
+    fuse::O_WRONLY,
+    fuse::O_RDWR,
+    fuse::O_WRONLY | fuse::O_TRUNC,
+    fuse::O_RDWR | fuse::O_TRUNC,
+];
+const MAX_WRITE_BYTES: usize = 16;
 const MAX_OPERATIONS: usize = 64;
 
 #[derive(Arbitrary, Debug)]
@@ -78,15 +87,32 @@ enum Operation {
         parent: u8,
         name: u8,
     },
+    Open {
+        node: u8,
+        flags: u8,
+    },
+    Write {
+        handle: u8,
+        offset: u8,
+        data: Vec<u8>,
+    },
+    Setattr {
+        node: u8,
+        mode: Option<u16>,
+        size: Option<u8>,
+    },
+    Readdir {
+        node: u8,
+    },
 }
 
-fn compiled_fs_component() -> &'static Result<(wasmtime::Engine, Component), String> {
+fn compiled_share_component() -> &'static Result<(wasmtime::Engine, Component), String> {
     static COMPILED: OnceLock<Result<(wasmtime::Engine, Component), String>> = OnceLock::new();
     COMPILED.get_or_init(|| {
         let engine =
             terra_runtime::engine::device_engine().map_err(|error| format!("{error:#}"))?;
         let component =
-            Component::new(&engine, FS_COMPONENT).map_err(|error| format!("{error:#}"))?;
+            Component::new(&engine, SHARE_COMPONENT).map_err(|error| format!("{error:#}"))?;
         Ok((engine, component))
     })
 }
@@ -161,7 +187,7 @@ fuzz_target!(|operations: Vec<Operation>| {
     assert!(std::fs::create_dir_all(outside.join("directory")).is_ok());
     assert!(std::fs::write(outside.join("secret"), b"secret").is_ok());
     let before = snapshot(&base, &share_path);
-    let compiled = compiled_fs_component();
+    let compiled = compiled_share_component();
     assert!(compiled.is_ok(), "{:?}", compiled.as_ref().err());
     let Ok((engine, component)) = compiled else {
         return;
@@ -171,25 +197,29 @@ fuzz_target!(|operations: Vec<Operation>| {
     let Ok(mut share) = mounted else {
         return;
     };
-    let mut nodes = vec![1_u64];
+    let mut nodes = vec![fuse::ROOT];
+    let mut handles = vec![0];
     for operation in operations.iter().take(MAX_OPERATIONS) {
         let node = |index: u8| nodes[usize::from(index) % nodes.len()];
+        let handle = |index: u8| handles[usize::from(index) % handles.len()];
         let (opcode, parent, body) = match *operation {
-            Operation::Lookup { parent, name } => {
-                (1, node(parent), terminated(&[pick(&NAMES, name)]))
-            }
+            Operation::Lookup { parent, name } => (
+                fuse::LOOKUP,
+                node(parent),
+                terminated(&[pick(&NAMES, name)]),
+            ),
             Operation::Mkdir { parent, name } => {
                 let mut body = 0o755_u32.to_le_bytes().to_vec();
                 body.extend([0; 4]);
                 body.extend(terminated(&[pick(&NAMES, name)]));
-                (9, node(parent), body)
+                (fuse::MKDIR, node(parent), body)
             }
             Operation::Create { parent, name } => {
                 let mut body = (0o100_u32 | 2).to_le_bytes().to_vec();
                 body.extend(0o644_u32.to_le_bytes());
                 body.extend([0; 8]);
                 body.extend(terminated(&[pick(&NAMES, name)]));
-                (35, node(parent), body)
+                (fuse::CREATE, node(parent), body)
             }
             Operation::Rename {
                 parent,
@@ -199,14 +229,14 @@ fuzz_target!(|operations: Vec<Operation>| {
             } => {
                 let mut body = node(new_parent).to_le_bytes().to_vec();
                 body.extend(terminated(&[pick(&NAMES, name), pick(&NAMES, new_name)]));
-                (12, node(parent), body)
+                (fuse::RENAME, node(parent), body)
             }
             Operation::Symlink {
                 parent,
                 name,
                 target,
             } => (
-                6,
+                fuse::SYMLINK,
                 node(parent),
                 terminated(&[pick(&NAMES, name), pick(&TARGETS, target)]),
             ),
@@ -217,13 +247,44 @@ fuzz_target!(|operations: Vec<Operation>| {
             } => {
                 let mut body = node(linked).to_le_bytes().to_vec();
                 body.extend(terminated(&[pick(&NAMES, name)]));
-                (13, node(parent), body)
+                (fuse::LINK, node(parent), body)
             }
-            Operation::Unlink { parent, name } => {
-                (10, node(parent), terminated(&[pick(&NAMES, name)]))
-            }
+            Operation::Unlink { parent, name } => (
+                fuse::UNLINK,
+                node(parent),
+                terminated(&[pick(&NAMES, name)]),
+            ),
             Operation::Rmdir { parent, name } => {
-                (11, node(parent), terminated(&[pick(&NAMES, name)]))
+                (fuse::RMDIR, node(parent), terminated(&[pick(&NAMES, name)]))
+            }
+            Operation::Open {
+                node: opened,
+                flags,
+            } => (
+                fuse::OPEN,
+                node(opened),
+                fuse::open_body(OPEN_FLAGS[usize::from(flags) % OPEN_FLAGS.len()]),
+            ),
+            Operation::Write {
+                handle: written,
+                offset,
+                ref data,
+            } => {
+                let data = &data[..data.len().min(MAX_WRITE_BYTES)];
+                let body = fuse::write_body(handle(written), u64::from(offset), data);
+                (fuse::WRITE, fuse::ROOT, body)
+            }
+            Operation::Setattr {
+                node: target,
+                mode,
+                size,
+            } => (
+                fuse::SETATTR,
+                node(target),
+                fuse::setattr_body(mode.map(u32::from), size.map(u64::from)),
+            ),
+            Operation::Readdir { node: listed } => {
+                (fuse::OPENDIR, node(listed), fuse::open_body(fuse::O_RDONLY))
             }
         };
         let reply = share.request(opcode, parent, &body);
@@ -232,7 +293,39 @@ fuzz_target!(|operations: Vec<Operation>| {
             return;
         };
         assert_eq!(snapshot(&base, &share_path), before, "after {operation:?}");
-        let is_entry = matches!(opcode, 1 | 6 | 9 | 13 | 35);
+        if opcode == fuse::OPENDIR && reply.get(4..8) == Some(&[0; 4]) {
+            let directory = parent;
+            let opened = reply.get(16..24).map(<[u8; 8]>::try_from);
+            let Some(Ok(directory_handle)) = opened else {
+                continue;
+            };
+            let directory_handle = u64::from_le_bytes(directory_handle);
+            for (opcode, body) in [
+                (fuse::READDIR, fuse::io_body(directory_handle, 0, 4096)),
+                (fuse::RELEASEDIR, fuse::release_body(directory_handle)),
+            ] {
+                let listed = share.request(opcode, directory, &body);
+                assert!(listed.is_ok(), "{:?}", listed.err());
+            }
+            assert_eq!(snapshot(&base, &share_path), before, "after {operation:?}");
+            continue;
+        }
+        // CREATE replies with the entry, then the open handle.
+        let handle_at = match opcode {
+            fuse::OPEN => Some(16),
+            fuse::CREATE => Some(16 + 128),
+            _ => None,
+        };
+        if let Some(at) = handle_at
+            && reply.get(4..8) == Some(&[0; 4])
+            && let Some(Ok(opened)) = reply.get(at..at + 8).map(<[u8; 8]>::try_from)
+        {
+            handles.push(u64::from_le_bytes(opened));
+        }
+        let is_entry = matches!(
+            opcode,
+            fuse::LOOKUP | fuse::SYMLINK | fuse::MKDIR | fuse::LINK | fuse::CREATE
+        );
         if is_entry
             && reply.get(4..8) == Some(&[0; 4])
             && let Some(Ok(entry)) = reply.get(16..24).map(<[u8; 8]>::try_from)

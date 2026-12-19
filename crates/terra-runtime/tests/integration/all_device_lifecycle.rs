@@ -7,8 +7,8 @@ use terra_runtime::box_runtime::{BoxHost, BoxRuntime};
 use terra_runtime::component::agent::Agent;
 use terra_runtime::component::block::backing::{BoundedDisk, DiskGrant};
 use terra_runtime::component::context::DeviceContext;
-use terra_runtime::component::fs::{FsHost, ShareGrant};
 use terra_runtime::component::network::start_test_broker;
+use terra_runtime::component::share::{ShareGrant, ShareHost, SharePool, root_handles};
 use terra_runtime::component::vsock::streams::{FrontendStreams, StreamEndpoint};
 use terra_runtime::component::{AccessMode, InterruptCallback};
 use terra_runtime::engine::device_engine;
@@ -43,9 +43,9 @@ fn reset_device(
 
 fn load_components(engine: &wasmtime::Engine) -> [Component; 3] {
     let block_component = component(engine, support::artifacts::wasm::BLOCK);
-    let fs_component = component(engine, support::artifacts::wasm::FS);
+    let share_component = component(engine, support::artifacts::wasm::SHARE);
     let mem_component = component(engine, support::artifacts::wasm::MEM);
-    [block_component, fs_component, mem_component]
+    [block_component, share_component, mem_component]
 }
 
 fn start_agent(runtime: &mut BoxRuntime, stream: StreamEndpoint) -> Agent {
@@ -66,7 +66,7 @@ fn start_agent(runtime: &mut BoxRuntime, stream: StreamEndpoint) -> Agent {
 #[allow(clippy::too_many_lines)]
 async fn every_device_resets_and_closes_in_one_box_runtime() {
     let engine = device_engine().expect("engine");
-    let [block_component, fs_component, mem_component] = load_components(&engine);
+    let [block_component, share_component, mem_component] = load_components(&engine);
     let ram = GuestRam::new(64 * 1024).expect("RAM");
     let root = tempfile::tempdir().expect("mount directory");
     let mount = std::fs::canonicalize(root.path()).expect("canonical mount directory");
@@ -84,18 +84,17 @@ async fn every_device_resets_and_closes_in_one_box_runtime() {
         no_interrupt(),
     )
     .expect("block");
-    let filesystem = terra_runtime::component::fs::register_device(
+    let grant = ShareGrant::new(&mount, AccessMode::ReadWrite).expect("mount grant");
+    let pool = SharePool::new(root_handles(&[grant])).expect("share pool");
+    let share = terra_runtime::component::share::register_device(
         &mut runtime,
-        FsHost::new(
-            DeviceContext::with_ram(ram.clone()),
-            ShareGrant::new(&mount, AccessMode::ReadWrite).expect("mount grant"),
-        ),
-        &fs_component,
+        ShareHost::new(DeviceContext::with_ram(ram.clone()), pool, 0),
+        &share_component,
         "test",
-        8192,
+        u32::try_from(terra_limits::MAX_SHARE_NODES).expect("MAX_SHARE_NODES fits u32"),
         no_interrupt(),
     )
-    .expect("filesystem");
+    .expect("share");
     let memory = terra_runtime::component::mem::register_device(
         &mut runtime,
         DeviceContext::with_ram(ram.clone()),
@@ -130,8 +129,8 @@ async fn every_device_resets_and_closes_in_one_box_runtime() {
             |offset, len| block.read(offset, len),
         );
         reset_device(
-            |offset, bytes| filesystem.write(offset, bytes),
-            |offset, len| filesystem.read(offset, len),
+            |offset, bytes| share.write(offset, bytes),
+            |offset, len| share.read(offset, len),
         );
         reset_device(
             |offset, bytes| memory.write(offset, bytes),
@@ -144,7 +143,7 @@ async fn every_device_resets_and_closes_in_one_box_runtime() {
     }
 
     block.close().expect("block close");
-    filesystem.close().expect("filesystem close");
+    share.close().expect("share close");
     memory.close().expect("memory close");
     vsock.close().expect("vsock close");
     agent.close_async().await.expect("agent close");

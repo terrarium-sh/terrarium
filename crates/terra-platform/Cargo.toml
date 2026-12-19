@@ -6,23 +6,26 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+terra-limits = { path = "../terra-limits" }
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-tokio = { version = "1", features = ["net", "io-util"] }
+tokio = { version = "1", features = ["net", "io-util", "rt", "time"] }
 rustix.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-cap-primitives = "=4.0.3"
 uds_windows = "1.2.1"
 tempfile.workspace = true
-tokio = { version = "1", features = ["io-util", "rt"] }
+tokio = { version = "1", features = ["io-util", "rt", "time"] }
 async-io = "2.6.0"
 tokio-util = { version = "0.7", features = ["compat"] }
 windows-sys = { version = "0.101", features = ["Wdk_Foundation", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_Networking_WinSock", "Wdk_Storage_FileSystem", "Wdk_System_SystemServices", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Console", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_Debug", "Win32_System_SystemServices"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "test-util"] }
 
 [lints]
 workspace = true

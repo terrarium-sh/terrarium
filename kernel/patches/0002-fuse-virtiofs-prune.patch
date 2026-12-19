@@ -1,0 +1,146 @@
+Subject: [PATCH] fuse: let terra share devices prune guest inode caches
+
+Terra's virtio-fs device keeps a bounded node table. Negotiate
+FUSE_TERRA_PRUNE at init and keep one FUSE_TERRA_RECEIVE_PRUNE request
+parked per mount. The device answers it with node IDs whose unused guest
+cache to drop: upstream offers /dev/fuse servers the same prune as
+FUSE_NOTIFY_PRUNE, which virtiofs has no queue to deliver. Unmount cancels
+the parked request; ordinary requests leave two virtqueue descriptors free
+so the cancellation never waits behind stalled I/O.
+---
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -1314,8 +1314,58 @@ struct fuse_init_args {
+ 	struct fuse_mount *fm;
+ };
+ 
++struct fuse_terra_prune {
++	struct fuse_args args;
++	struct fuse_mount *fm;
++	struct fuse_terra_prune_out out;
++};
++
++static void fuse_terra_prune_done(struct fuse_args *args, int error)
++{
++	struct fuse_terra_prune *prune = container_of(args, typeof(*prune), args);
++	struct fuse_conn *fc = prune->fm->fc;
++	u32 i, count = min_t(u32, prune->out.count, ARRAY_SIZE(prune->out.nodeids));
++
++	if (!error) {
++		down_read(&fc->killsb);
++		if (prune->fm->sb)
++			for (i = 0; i < count; i++)
++				fuse_try_prune_one_inode(fc, prune->out.nodeids[i]);
++		up_read(&fc->killsb);
++		error = fuse_simple_background(prune->fm, args, GFP_NOFS);
++		if (!error)
++			return;
++	}
++	if (error != -ENODEV && error != -ECONNABORTED && error != -ENOTCONN)
++		pr_warn_ratelimited("fuse: terra prune requests stopped (%d)\n", error);
++	kfree(prune);
++}
++
++static void fuse_terra_start_prune(struct fuse_mount *fm)
++{
++	struct fuse_terra_prune *prune = kzalloc(sizeof(*prune), GFP_KERNEL);
++	int error;
++
++	if (!prune)
++		return;
++	prune->fm = fm;
++	prune->args.opcode = FUSE_TERRA_RECEIVE_PRUNE;
++	prune->args.nodeid = FUSE_ROOT_ID;
++	prune->args.out_numargs = 1;
++	prune->args.out_args[0].size = sizeof(prune->out);
++	prune->args.out_args[0].value = &prune->out;
++	prune->args.force = true;
++	prune->args.nocreds = true;
++	prune->args.may_block = true;
++	prune->args.end = fuse_terra_prune_done;
++	error = fuse_simple_background(fm, &prune->args, GFP_KERNEL);
++	if (error)
++		fuse_terra_prune_done(&prune->args, error);
++}
++
+ static void process_init_reply(struct fuse_args *args, int error)
+ {
++	bool terra_prune = false;
+ 	struct fuse_init_args *ia = container_of(args, typeof(*ia), args);
+ 	struct fuse_mount *fm = ia->fm;
+ 	struct fuse_conn *fc = fm->fc;
+@@ -1336,6 +1386,8 @@ static void process_init_reply(struct fu
+ 			if (flags & FUSE_INIT_EXT)
+ 				flags |= (u64) arg->flags2 << 32;
+ 
++			terra_prune = flags & FUSE_TERRA_PRUNE;
++
+ 			ra_pages = arg->max_readahead / PAGE_SIZE;
+ 			if (flags & FUSE_ASYNC_READ)
+ 				fc->async_read = 1;
+@@ -1478,6 +1530,8 @@ static void process_init_reply(struct fu
+ 
+ 	fuse_set_initialized(fc);
+ 	wake_up_all(&fc->blocked_waitq);
++	if (ok && terra_prune)
++		fuse_terra_start_prune(fm);
+ }
+ 
+ static struct fuse_init_args *fuse_new_init(struct fuse_mount *fm)
+@@ -1520,6 +1574,7 @@ static struct fuse_init_args *fuse_new_i
+ 	if (fuse_uring_enabled())
+ 		flags |= FUSE_OVER_IO_URING;
+ 
++	flags |= FUSE_TERRA_PRUNE;
+ 	ia->in.flags = flags;
+ 	ia->in.flags2 = flags >> 32;
+ 
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -1489,6 +1489,13 @@ static int virtio_fs_enqueue_req(struct
+ 	}
+ 
+ 	vq = fsvq->vq;
++	/* Cancellation needs its header and reply even when ordinary I/O stalls. */
++	if (req->in.h.opcode != FUSE_TERRA_CANCEL_PRUNE &&
++	    vq->num_free < total_sgs + 2) {
++		spin_unlock(&fsvq->lock);
++		ret = -ENOSPC;
++		goto out;
++	}
+ 	ret = virtqueue_add_sgs(vq, sgs, out_sgs, in_sgs, req, GFP_ATOMIC);
+ 	if (ret < 0) {
+ 		spin_unlock(&fsvq->lock);
+@@ -1670,6 +1677,15 @@ static void virtio_fs_conn_destroy(struc
+ 	if (IS_ENABLED(CONFIG_FUSE_DAX))
+ 		fuse_dax_cancel_work(fc);
+ 
++	{
++		FUSE_ARGS(args);
++		args.opcode = FUSE_TERRA_CANCEL_PRUNE;
++		args.nodeid = FUSE_ROOT_ID;
++		args.force = true;
++		args.nocreds = true;
++		fuse_simple_request(fm, &args);
++	}
++
+ 	/* Stop forget queue. Soon destroy will be sent */
+ 	spin_lock(&fsvq->lock);
+ 	fsvq->connected = false;
+--- a/include/uapi/linux/fuse.h
++++ b/include/uapi/linux/fuse.h
+@@ -1308,4 +1308,14 @@ struct fuse_uring_cmd_req {
+ 	uint8_t padding[6];
+ };
+ 
++/* The device answers a parked FUSE_TERRA_RECEIVE_PRUNE with node IDs to prune. */
++#define FUSE_TERRA_PRUNE (1ULL << 63)
++#define FUSE_TERRA_RECEIVE_PRUNE 4096
++#define FUSE_TERRA_CANCEL_PRUNE 4097
++struct fuse_terra_prune_out {
++	uint32_t count;
++	uint32_t padding;
++	uint64_t nodeids[32];
++};
++
+ #endif /* _LINUX_FUSE_H */

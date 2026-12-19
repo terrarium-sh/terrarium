@@ -36,8 +36,9 @@ It decides what the box can reach:
 | `setup.run`, `workload` lifecycle commands, `workload.sudo`, `terra exec --root` | Root inside that box only. |
 | `terra sync` | A file copy you start, between a host path you choose and the guest. |
 
-Both mount lists enforce `:ro` on the host. A writable mount lets the guest
-create, change and delete files in that directory.
+Both mount lists enforce `:ro` on the host, and refuse mounts that share a host
+directory, so a writable mount cannot move a read-only one aside. A writable
+mount lets the guest create, change and delete files in that directory.
 Setup mount targets are checked and approved at build time. See
 [Mounts](recipe.md#mounts).
 
@@ -154,25 +155,34 @@ mounts and `lifetime: box` volumes still keep whatever the guest writes.
 
 ## Layers on the host
 
+A guest has to get through these layers to reach the host. Not every path
+crosses all of them; [README.dev.md](../README.dev.md#verification) maps the
+paths.
+
+- **Hardware virtualization.** KVM, Hypervisor.framework or WHP runs the guest.
+  Native code handles every vCPU exit: it validates MMIO routing and replies,
+  and accepts only granted interrupt lines.
 - **Wasm components.** Each device runs in its own Wasmtime store with its own
-  memory and only the host functions it is given. Components get no host
-  environment, arguments or standard streams. [Component
-  authority](component-authority.md) lists each one's imports.
-- **Native checks.** Native code owns the VM, guest RAM and host I/O. It checks
-  every guest-memory, disk and memory-reclaim request before acting. Disks have
-  a fixed size the guest cannot grow.
-- **Boot.** A short-lived component plans the kernel layout. Native code checks
-  every write it plans, then destroys it before the VM starts.
-- **Devices.** Native code validates MMIO routing and replies, and accepts only
-  granted interrupt lines. The network device validates every packet and frame
-  before passing bounded requests to the broker.
+  memory and only the host functions it is given. Components see an empty
+  environment, no arguments and closed standard streams. [Component
+  authority](component-authority.md) lists each one's imports. A short-lived
+  boot component plans the kernel layout; native code checks every write it
+  plans, then destroys it before the VM starts.
+- **Gates.** Every place guest-controlled data enters host code is a
+  gate: each component import, each vCPU exit, each message another host
+  process decodes, and what the host reads from where the guest can write.
+  Native code checks every guest-memory, disk and memory-reclaim request before
+  acting, and disks have a fixed size the guest cannot grow. Each gate is
+  proved with [Kani](https://model-checking.github.io/kani/), recorded as
+  trusted with its reason, or marked unproved with what is missing, in
+  `scripts/checks/boundary-gates.json`; `make kani` prints the tally.
 - **OS sandbox.** The VM and the broker always run as separate sandboxed
   processes; see [host process sandboxing](sandboxing.md). Release builds add a
   per-role syscall allowlist ([host sandbox policy](sandbox-policy.md)). A glibc
   development build has no allowlist, only the broader role filters.
 
 A device can read and corrupt its own VM's RAM. Component isolation protects
-the host and other boxes, not a guest from its own devices. A filesystem
+the host and other boxes, not a guest from its own devices. A share
 component that is compromised still reaches only the directories it was
 granted.
 

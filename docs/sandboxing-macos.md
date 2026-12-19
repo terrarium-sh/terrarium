@@ -33,7 +33,7 @@ the worker exec its own executable.
 
 | Worker | Allowed on top of the base |
 | --- | --- |
-| VM | Its granted files and shares, and the FSEvents daemon for share notifications; no network, no child processes |
+| VM | Its granted files and shares; no network, no child processes |
 | Broker | Name resolution through mDNSResponder, outbound connections to any IP (including host loopback), UDP binds and inbound UDP, socket creation, granted resolver files; no TCP binds, so it cannot open TCP listeners; no disks, shares or child processes |
 
 The broker accepts on listeners the supervisor binds and hands over, which
@@ -60,13 +60,9 @@ a successful profile call alone is not trusted.
 ## Files
 
 Grants are profile rules on canonical paths: Seatbelt matches resolved paths, so
-`/tmp` grants become `/private/tmp`. Each grant's ancestor directories also get
-a metadata-only rule, because the file-events watcher canonicalizes each share
-path. The VM can also send IPC to the FSEvents daemon, which that watcher
-subscribes through; the daemon delivers only events for paths the VM's file
-rules allow. A read-only grant inside a writable grant is still rejected; no
-caller needs it. The VM gets the box directory read-only plus writable disks and
-`runtime-logs/`. File rules do not grant Unix-socket
+`/tmp` grants become `/private/tmp`. A read-only grant inside a writable grant
+is still rejected; no caller needs it. The VM gets the box directory read-only
+plus writable disks and `runtime-logs/`. File rules do not grant Unix-socket
 authority, so the supervisor prebinds the agent and stop listeners and passes
 them to the VM as descriptors.
 

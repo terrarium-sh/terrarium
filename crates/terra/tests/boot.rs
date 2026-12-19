@@ -1239,138 +1239,322 @@ fn sequential_execs_reuse_agent_client_slots() {
     }
 }
 
-/// A looked-up share file holds one host descriptor. The guest looks a directory up again on
-/// every path walk; if each fresh directory descriptor stayed pinned by the child found through
-/// it, every file would cost two, the share's descriptor budget would run out at half as many
-/// files as it is sized for, and from then on every new lookup on the share would fail with
-/// EMFILE from the node table or EIO from the host's descriptor budget. At least one descriptor
-/// per file shows the count is real.
 #[cfg(target_os = "linux")]
-#[test]
-#[ignore = "boots a real microVM - requires a native hypervisor: cargo test --test boot -- --ignored"]
-fn share_lookups_hold_one_host_descriptor_per_file() {
-    const FILES: usize = 40;
-    let suite = Suite::new();
-    let project = suite.create_project_dir("server");
-    let shared = suite.get_work_dir().join("shared");
-    std::fs::create_dir_all(shared.join("lib")).unwrap();
-    let shared = shared.canonicalize().unwrap();
-    for index in 0..FILES {
-        std::fs::write(shared.join(format!("lib/{index}")), "x").unwrap();
-    }
-    let recipe = suite.get_work_dir().join("server.yaml");
-    std::fs::write(
-        &recipe,
-        format!(
-            "workload:\n  mounts:\n    - {}:/work:rw\n  run: exec /bin/sleep infinity\n",
-            shared.display()
-        ),
-    )
-    .unwrap();
-    let project_arg = project.to_str().unwrap();
-    assert_eq!(
-        suite
-            .run_terra_status(&trusted_setup_args(&recipe, project_arg))
-            .1,
-        0
-    );
-    assert_eq!(
-        suite
-            .run_terra_status(&["server", "-d", "--project", project_arg])
-            .1,
-        0
-    );
-    let (output, code) = suite.exec_in(
-        "server",
-        &project,
-        false,
-        &["/bin/sh", "-ec", "cat /work/lib/* > /dev/null"],
-    );
-    assert_eq!(code, 0, "{output}");
+mod linux_share_descriptor_tests {
+    use super::*;
 
-    let pid: u32 = std::fs::read_to_string(suite.get_box_files_path("server").join("terra.pid"))
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let held = std::fs::read_dir(format!("/proc/{pid}/fd"))
-        .unwrap()
-        .flatten()
-        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with(&shared)))
-        .count();
-    // The share root is opened twice (preopen/grant and the file-event watch); the margin
-    // covers that but still fails a second handle per file.
-    assert!(
-        (FILES..=FILES + 16).contains(&held),
-        "the VM holds {held} host descriptors on the share after looking up {FILES} files"
-    );
-}
+    fn read_vm_pid(suite: &Suite, name: &str) -> u32 {
+        std::fs::read_to_string(suite.get_box_files_path(name).join("terra.pid"))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
 
-/// A box started from a shell whose soft open-file limit is 1024 still holds hundreds of
-/// share files open at once: the VM used to inherit that limit, which split across five
-/// shares left ~60 nodes per share, and a build failed lookups with EMFILE after ~40 opens.
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "boots a real microVM - requires a native hypervisor: cargo test --test boot -- --ignored"]
-fn a_low_launcher_file_limit_still_holds_hundreds_of_share_files_open() {
-    use std::fmt::Write as _;
-    const FILES: usize = 200;
-    let suite = Suite::new();
-    let project = suite.create_project_dir("server");
-    let shares = suite.get_work_dir().join("shares");
-    let deep = shares.join("tree/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/dist");
-    std::fs::create_dir_all(&deep).unwrap();
-    for index in 0..FILES {
-        std::fs::write(deep.join(index.to_string()), "x").unwrap();
-    }
-    let mut mounts = format!("    - {}:/work:rw\n", shares.join("tree").display());
-    for index in 0..4 {
-        let other = shares.join(format!("other{index}"));
-        std::fs::create_dir_all(&other).unwrap();
-        writeln!(mounts, "    - {}:/other{index}:rw", other.display()).unwrap();
-    }
-    let recipe = suite.get_work_dir().join("server.yaml");
-    std::fs::write(
-        &recipe,
-        format!("workload:\n  mounts:\n{mounts}  run: exec /bin/sleep infinity\n"),
-    )
-    .unwrap();
-    let project_arg = project.to_str().unwrap();
-    assert_eq!(
-        suite
-            .run_terra_status(&trusted_setup_args(&recipe, project_arg))
-            .1,
-        0
-    );
-    let started = Command::new("/bin/sh")
-        .args(["-c", "ulimit -Sn 1024 && exec \"$@\"", "sh"])
-        .arg(&suite.terra)
-        .args(["server", "-d", "--project", project_arg])
-        .env("HOME", &suite.home)
-        .env_remove("RUST_LOG")
-        .stdin(Stdio::null())
-        .status()
+    /// Host descriptors on a share follow the directories the guest walks, not the file nodes it
+    /// caches, and idle directory descriptors close a few seconds later. A file the guest holds
+    /// open still costs one host descriptor each. The walk passes the share's node limit, so it
+    /// completes only if the guest kernel prunes nodes the device names (kernel patch 0002).
+    #[test]
+    #[ignore = "boots a real microVM - requires a native hypervisor: cargo test --test boot -- --ignored"]
+    fn share_host_descriptors_follow_directories_not_cached_files() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        fn count_share_descriptors(pid: u32, shared: &Path) -> usize {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .unwrap()
+                .flatten()
+                .filter(|fd| {
+                    std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with(shared))
+                })
+                .count()
+        }
+        const DIRECTORIES: usize = 60;
+        const FILES_PER_DIRECTORY: usize = 150;
+        const FILES: usize = DIRECTORIES * FILES_PER_DIRECTORY;
+        const HOLD_FILES: usize = 40;
+        // The share root is opened for the grant; the margin covers that and the walk's own
+        // handles while still failing a second handle per file.
+        const MARGIN: usize = 32;
+        const IDLE_DESCRIPTOR_CEILING: usize = 4;
+        const { assert!(FILES > terra_limits::MAX_SHARE_NODES) };
+        let suite = Suite::new();
+        let project = suite.create_project_dir("server");
+        let shared = suite.get_work_dir().join("shared");
+        let library = shared.join("lib");
+        std::fs::create_dir_all(&library).unwrap();
+        for directory in 0..DIRECTORIES {
+            let directory = library.join(directory.to_string());
+            std::fs::create_dir(&directory).unwrap();
+            for index in 0..FILES_PER_DIRECTORY {
+                std::fs::write(directory.join(format!("file-{index}")), "x").unwrap();
+            }
+        }
+        let held = shared.join("held");
+        std::fs::create_dir_all(&held).unwrap();
+        for index in 0..HOLD_FILES {
+            std::fs::write(held.join(format!("{index}")), "x").unwrap();
+        }
+        let shared = shared.canonicalize().unwrap();
+        let recipe = suite.get_work_dir().join("server.yaml");
+        std::fs::write(
+            &recipe,
+            format!(
+                "workload:\n  mounts:\n    - {}:/work:rw\n  run: exec /bin/sleep infinity\n",
+                shared.display()
+            ),
+        )
         .unwrap();
-    assert!(started.success());
-    let (output, code) = suite.exec_in(
-        "server",
-        &project,
-        false,
-        &[
-            "/bin/sh",
-            "-c",
-            "cd /work/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/dist && \
+        let project_arg = project.to_str().unwrap();
+        assert_eq!(
+            suite
+                .run_terra_status(&trusted_setup_args(&recipe, project_arg))
+                .1,
+            0
+        );
+        assert_eq!(
+            suite
+                .run_terra_status(&["server", "-d", "--project", project_arg])
+                .1,
+            0
+        );
+        let pid = read_vm_pid(&suite, "server");
+
+        let stop = AtomicBool::new(false);
+        let (output, code, peak) = std::thread::scope(|scope| {
+            let poller = scope.spawn(|| {
+                let mut peak = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    peak = peak.max(count_share_descriptors(pid, &shared));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                peak
+            });
+            let (output, code) = suite.exec_in(
+            "server",
+            &project,
+            false,
+            &[
+                "/bin/sh",
+                "-ec",
+                "for directory in /work/lib/*; do cat \"$directory\"/* > /dev/null || exit; done",
+            ],
+        );
+            stop.store(true, Ordering::Relaxed);
+            (output, code, poller.join().unwrap())
+        });
+        assert_eq!(code, 0, "{output}");
+        assert!(
+            peak <= DIRECTORIES + MARGIN,
+            "the VM held {peak} host descriptors on the share while the guest read {FILES} files"
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut held = count_share_descriptors(pid, &shared);
+        // Wait for cached directories to idle out before the held files add their own descriptors.
+        while held > IDLE_DESCRIPTOR_CEILING && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            held = count_share_descriptors(pid, &shared);
+        }
+        assert!(
+            held <= IDLE_DESCRIPTOR_CEILING,
+            "the VM still holds {held} host descriptors on the share after the guest read {FILES} files"
+        );
+
+        let (held, (output, code)) = std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                suite.exec_in(
+                "server",
+                &project,
+                false,
+                &[
+                    "/bin/sh",
+                    "-c",
+                    "timeout 60 tail -f /work/held/* > /dev/null & echo $! > /tmp/tail.pid; wait",
+                ],
+            )
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut held = count_share_descriptors(pid, &shared);
+            while held < HOLD_FILES && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                held = count_share_descriptors(pid, &shared);
+            }
+            // Count again once tail has opened every file, so a second descriptor per file shows.
+            std::thread::sleep(Duration::from_secs(1));
+            let held = count_share_descriptors(pid, &shared);
+            let killed = suite.exec_in(
+                "server",
+                &project,
+                false,
+                &[
+                    "/bin/sh",
+                    "-c",
+                    "until [ -s /tmp/tail.pid ]; do sleep 0.1; done; kill $(cat /tmp/tail.pid)",
+                ],
+            );
+            holder.join().unwrap();
+            (held, killed)
+        });
+        assert_eq!(code, 0, "{output}");
+        assert!(
+            (HOLD_FILES..=HOLD_FILES + MARGIN).contains(&held),
+            "the VM holds {held} host descriptors on the share while the guest holds {HOLD_FILES} files"
+        );
+    }
+
+    /// A box started from a shell whose soft open-file limit is 1024 still holds hundreds of
+    /// share files open at once: the VM used to inherit that limit, which split across five
+    /// shares left ~60 nodes per share, and a build failed lookups with EMFILE after ~40 opens.
+    #[test]
+    #[ignore = "boots a real microVM - requires a native hypervisor: cargo test --test boot -- --ignored"]
+    fn a_low_launcher_file_limit_still_holds_hundreds_of_share_files_open() {
+        use std::fmt::Write as _;
+        const FILES: usize = 200;
+        let suite = Suite::new();
+        let project = suite.create_project_dir("server");
+        let shares = suite.get_work_dir().join("shares");
+        let deep = shares.join("tree/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/dist");
+        std::fs::create_dir_all(&deep).unwrap();
+        for index in 0..FILES {
+            std::fs::write(deep.join(index.to_string()), "x").unwrap();
+        }
+        let mut mounts = format!("    - {}:/work:rw\n", shares.join("tree").display());
+        for index in 0..4 {
+            let other = shares.join(format!("other{index}"));
+            std::fs::create_dir_all(&other).unwrap();
+            writeln!(mounts, "    - {}:/other{index}:rw", other.display()).unwrap();
+        }
+        let recipe = suite.get_work_dir().join("server.yaml");
+        std::fs::write(
+            &recipe,
+            format!("workload:\n  mounts:\n{mounts}  run: exec /bin/sleep infinity\n"),
+        )
+        .unwrap();
+        let project_arg = project.to_str().unwrap();
+        assert_eq!(
+            suite
+                .run_terra_status(&trusted_setup_args(&recipe, project_arg))
+                .1,
+            0
+        );
+        let started = Command::new("/bin/sh")
+            .args(["-c", "ulimit -Sn 1024 && exec \"$@\"", "sh"])
+            .arg(&suite.terra)
+            .args(["server", "-d", "--project", project_arg])
+            .env("HOME", &suite.home)
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(started.success());
+        let (output, code) = suite.exec_in(
+            "server",
+            &project,
+            false,
+            &[
+                "/bin/sh",
+                "-c",
+                "cd /work/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/dist && \
              exec tail -f * > /dev/null & sleep 2; ls /proc/$!/fd | wc -l; kill $!",
-        ],
-    );
-    assert_eq!(code, 0, "{output}");
-    let held: usize = output.trim().parse().unwrap();
-    assert!(
-        held >= FILES,
-        "tail held {held} descriptors for {FILES} share files"
-    );
+            ],
+        );
+        assert_eq!(code, 0, "{output}");
+        let held: usize = output.trim().parse().unwrap();
+        assert!(
+            held >= FILES,
+            "tail held {held} descriptors for {FILES} share files"
+        );
+    }
+
+    /// A single `tail -f` holding files across two mounts under a low launcher hard
+    /// open-file limit reports no error, and sampling `/proc/<pid>/fd` shows the
+    /// VM's aggregate host descriptor count rises by at least 180 over idle. The box
+    /// is local-only: its network broker would refuse a hard limit this low.
+    #[test]
+    #[ignore = "boots a real microVM - requires a native hypervisor: cargo test --test boot -- --ignored"]
+    fn one_tail_across_two_mounts_raises_aggregate_vm_fds() {
+        use std::fmt::Write as _;
+        const FILES: usize = 100;
+        const HOST_LIMIT: usize = 512;
+        let suite = Suite::new();
+        let project = suite.create_project_dir("server");
+        let mut mounts = String::new();
+        for name in ["one", "two"] {
+            let mount = suite.get_work_dir().join(name);
+            std::fs::create_dir_all(&mount).unwrap();
+            for index in 0..FILES {
+                std::fs::write(mount.join(format!("file-{index}")), "x").unwrap();
+            }
+            let _ = writeln!(mounts, "    - {}:/{name}:rw", mount.display());
+        }
+        let recipe = suite.get_work_dir().join("server.yaml");
+        std::fs::write(
+            &recipe,
+            format!(
+                "workload:\n  network: {{enabled: false}}\n  mounts:\n{mounts}  run: exec /bin/sleep infinity\n"
+            ),
+        )
+        .unwrap();
+        let project_arg = project.to_str().unwrap();
+        assert_eq!(
+            suite
+                .run_terra_status(&trusted_setup_args(&recipe, project_arg))
+                .1,
+            0
+        );
+        let started = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("ulimit -Sn {HOST_LIMIT} && ulimit -Hn {HOST_LIMIT} && exec \"$@\""),
+                "sh",
+            ])
+            .arg(&suite.terra)
+            .args(["server", "-d", "--project", project_arg])
+            .env("HOME", &suite.home)
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(started.success());
+        let pid = read_vm_pid(&suite, "server");
+        let count_fds = || {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .unwrap()
+                .flatten()
+                .count()
+        };
+        let idle = count_fds();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (output, code, peak) = std::thread::scope(|scope| {
+            let poller = scope.spawn(|| {
+                let mut peak = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    peak = peak.max(count_fds());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                peak
+            });
+            let (output, code) = suite.exec_in(
+            "server",
+            &project,
+            false,
+            &[
+                "/bin/sh",
+                "-c",
+                "tail -f /one/* /two/* > /dev/null 2> /tmp/tail.err & pid=$!; sleep 2; kill $pid; wait $pid; ! cat /tmp/tail.err | grep .",
+            ],
+        );
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            (output, code, poller.join().unwrap())
+        });
+        assert_eq!(code, 0, "{output}");
+        assert!(
+            peak >= idle + 180,
+            "the two mounts only reached {peak} aggregate host descriptors from {idle} idle"
+        );
+    }
 }
 
 /// One sequential run: later groups lean on the detached server VM the ports
@@ -1803,6 +1987,7 @@ import errno
 import mmap
 import os
 import py_compile
+import time
 from pathlib import Path
 path = '/work/mapped'
 with open(path, 'wb') as file:
@@ -1829,6 +2014,19 @@ assert Path('/work/edited').read_text() == 'new'
 Path('/work/build.py').write_text('answer = 42\n')
 py_compile.compile('/work/build.py', cfile='/work/build.pyc', doraise=True)
 assert Path('/work/build.pyc').stat().st_size > 0
+Path('/work/kept').write_text('kept')
+os.link('/work/kept', '/work/alias')
+os.unlink('/work/alias')
+assert Path('/work/kept').read_text() == 'kept'
+os.unlink('/work/kept')
+with open('/work/scratch', 'w+b') as scratch:
+    os.unlink('/work/scratch')
+    scratch.write(b'scratch')
+    time.sleep(1.5)
+    scratch.seek(0)
+    assert scratch.read() == b'scratch'
+    os.ftruncate(scratch.fileno(), 3)
+    assert os.fstat(scratch.fileno()).st_size == 3
 
 def unsupported(name, operation):
     try:
@@ -1895,12 +2093,14 @@ echo REPOSITORY_READONLY_OK
 fn setup_and_workload_mounts_are_phase_scoped() {
     let suite = Suite::new();
     let setup_input = suite.get_work_dir().join("setup-input");
+    let setup_only = suite.get_work_dir().join("setup-only");
     let runtime_input = suite.get_work_dir().join("runtime-input");
     let setup_output = suite.get_work_dir().join("setup-output");
-    for directory in [&setup_input, &runtime_input, &setup_output] {
+    for directory in [&setup_input, &setup_only, &runtime_input, &setup_output] {
         std::fs::create_dir(directory).unwrap();
     }
     std::fs::write(setup_input.join("seed"), "SETUP_SEED").unwrap();
+    std::fs::write(setup_only.join("seed"), "SETUP_SEED").unwrap();
     std::fs::write(runtime_input.join("seed"), "RUNTIME_SEED").unwrap();
     std::fs::write(runtime_input.join("runtime-only"), "RUNTIME_ONLY").unwrap();
     let recipe = suite.get_work_dir().join("phases.yaml");
@@ -1947,7 +2147,7 @@ workload:
     exec sleep 600
 ",
             setup_input.display(),
-            setup_input.display(),
+            setup_only.display(),
             setup_output.display(),
             runtime_input.display(),
         ),
@@ -2188,8 +2388,11 @@ setup:
 fn setup_detaches_shares_before_restoring_per_boot_links() {
     let suite = Suite::new();
     let source = suite.get_work_dir().join("setup-input");
-    std::fs::create_dir(&source).unwrap();
-    std::fs::write(source.join("README.md"), "HOST_INPUT").unwrap();
+    let detached = suite.get_work_dir().join("detached-input");
+    for directory in [&source, &detached] {
+        std::fs::create_dir(directory).unwrap();
+        std::fs::write(directory.join("README.md"), "HOST_INPUT").unwrap();
+    }
     let recipe = suite.get_work_dir().join("per-boot-links.yaml");
     std::fs::write(
         &recipe,
@@ -2219,7 +2422,7 @@ workload:
     echo PER_BOOT_LINKS_OK
 ",
             source.display(),
-            source.display(),
+            detached.display(),
             source.display(),
         ),
     )

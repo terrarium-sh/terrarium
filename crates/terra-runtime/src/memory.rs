@@ -76,29 +76,37 @@ impl<'a> BoundedMemory<'a> {
             .map_err(map_memory_error)
     }
 
-    pub fn read_ranges(&self, ranges: &[MemoryRange]) -> Result<Vec<u8>, MemoryError> {
-        if ranges.len() > MAX_BATCH_GUEST_COPY_RANGES {
+    fn check_batch_count(count: usize) -> Result<(), MemoryError> {
+        if count > MAX_BATCH_GUEST_COPY_RANGES {
             return Err(MemoryError::TooLarge);
         }
+        Ok(())
+    }
+
+    pub fn read_ranges(&self, ranges: &[MemoryRange]) -> Result<Vec<u8>, MemoryError> {
+        Self::check_batch_count(ranges.len())?;
         let mut total = 0_u64;
+        let mut resolved = Vec::with_capacity(ranges.len());
         for range in ranges {
             Self::copy_len(range.len)?;
             total = total.checked_add(range.len).ok_or(MemoryError::TooLarge)?;
             if total > MAX_BATCH_GUEST_COPY_BYTES {
                 return Err(MemoryError::TooLarge);
             }
-            self.ram
-                .memory()
-                .validate_range(range.addr, range.len)
-                .map_err(map_memory_error)?;
+            resolved.push(
+                self.ram
+                    .memory()
+                    .resolve_range(range.addr, range.len)
+                    .map_err(map_memory_error)?,
+            );
         }
         let mut bytes =
             Vec::with_capacity(usize::try_from(total).map_err(|_| MemoryError::TooLarge)?);
         fence(Ordering::SeqCst);
-        for range in ranges {
+        for range in resolved {
             self.ram
                 .memory()
-                .read_append(range.addr, Self::copy_len(range.len)?, &mut bytes)
+                .read_resolved_append(range, &mut bytes)
                 .map_err(map_memory_error)?;
         }
         Ok(bytes)
@@ -115,10 +123,9 @@ impl<'a> BoundedMemory<'a> {
     }
 
     pub fn write_ranges(&self, ranges: &[(u64, &[u8])]) -> Result<(), MemoryError> {
-        if ranges.len() > MAX_BATCH_GUEST_COPY_RANGES {
-            return Err(MemoryError::TooLarge);
-        }
+        Self::check_batch_count(ranges.len())?;
         let mut total = 0_u64;
+        let mut resolved = Vec::with_capacity(ranges.len());
         for &(offset, data) in ranges {
             let len = u64::try_from(data.len()).map_err(|_| MemoryError::TooLarge)?;
             Self::copy_len(len)?;
@@ -126,13 +133,21 @@ impl<'a> BoundedMemory<'a> {
             if total > MAX_BATCH_GUEST_COPY_BYTES {
                 return Err(MemoryError::TooLarge);
             }
+            resolved.push(
+                self.ram
+                    .memory()
+                    .resolve_range(offset, len)
+                    .map_err(map_memory_error)?,
+            );
+        }
+        for (range, &(_, data)) in resolved.into_iter().zip(ranges) {
+            // Each range publishes after the ones before it, as `write` does: a used-ring index
+            // must not become visible before its entries.
+            fence(Ordering::Release);
             self.ram
                 .memory()
-                .validate_range(offset, len)
+                .write_resolved(range, data)
                 .map_err(map_memory_error)?;
-        }
-        for &(offset, data) in ranges {
-            self.write(offset, data)?;
         }
         Ok(())
     }
@@ -157,6 +172,13 @@ pub enum ReclaimError {
 }
 
 impl GuestRam {
+    fn check_discard_count(count: usize) -> Result<(), ReclaimError> {
+        if count > MAX_RANGES {
+            return Err(ReclaimError::TooLarge);
+        }
+        Ok(())
+    }
+
     pub fn discard(&self, ranges: &[ReclaimRange]) -> Result<(), ReclaimError> {
         validate_ranges(self, ranges)?;
         let ranges = ranges
@@ -171,9 +193,7 @@ impl GuestRam {
 }
 
 fn validate_ranges(ram: &GuestRam, ranges: &[ReclaimRange]) -> Result<(), ReclaimError> {
-    if ranges.len() > MAX_RANGES {
-        return Err(ReclaimError::TooLarge);
-    }
+    GuestRam::check_discard_count(ranges.len())?;
 
     let mut total: u64 = 0;
     for &range in ranges {
@@ -205,6 +225,9 @@ const fn map_discard_error(error: DiscardError) -> ReclaimError {
         DiscardError::Io => ReclaimError::Io,
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -282,7 +305,10 @@ mod tests {
             Err(MemoryError::TooLarge)
         );
         assert_eq!(
-            memory.read_ranges(&vec![MemoryRange { addr: 0, len: 1 }; 33]),
+            memory.read_ranges(&vec![
+                MemoryRange { addr: 0, len: 1 };
+                MAX_BATCH_GUEST_COPY_RANGES + 1
+            ]),
             Err(MemoryError::TooLarge)
         );
         assert_eq!(
@@ -295,23 +321,6 @@ mod tests {
             ]),
             Err(MemoryError::OutOfRange)
         );
-    }
-
-    #[test]
-    fn read_ranges_enforces_aggregate_limit() {
-        let ram = GuestRam::new(128 * 1024).expect("RAM");
-        let memory = BoundedMemory::new(&ram);
-        let full = vec![
-            MemoryRange {
-                addr: 0,
-                len: MAX_SINGLE_GUEST_COPY_BYTES,
-            };
-            4
-        ];
-        assert_eq!(memory.read_ranges(&full).unwrap().len(), 64 * 1024);
-        let mut oversized = full;
-        oversized.push(MemoryRange { addr: 0, len: 1 });
-        assert_eq!(memory.read_ranges(&oversized), Err(MemoryError::TooLarge));
     }
 
     #[test]
@@ -344,26 +353,31 @@ mod tests {
         assert_eq!(memory.read(0, 4).unwrap(), b"seed");
     }
 
+    /// The proofs stop at five ranges; a batch of exactly the range limit is accepted in both
+    /// directions, and a full single-copy range fills a quarter of the batch limit.
     #[test]
-    fn write_ranges_enforce_aggregate_and_range_count_limits() {
+    fn batches_at_the_range_limit_are_accepted() {
         let ram = GuestRam::new(128 * 1024).expect("RAM");
         let memory = BoundedMemory::new(&ram);
-        memory.write(0, b"seed").unwrap();
-        let payload = vec![9; usize::try_from(MAX_SINGLE_GUEST_COPY_BYTES).unwrap()];
-        let full = vec![(0, payload.as_slice()); 4];
-        let mut oversized = full.clone();
-        oversized.push((0, b"x"));
-        assert_eq!(memory.write_ranges(&oversized), Err(MemoryError::TooLarge));
-        assert_eq!(memory.read(0, 4).unwrap(), b"seed");
-        memory.write_ranges(&full).unwrap();
+        let reads = vec![MemoryRange { addr: 0, len: 1 }; MAX_BATCH_GUEST_COPY_RANGES];
         assert_eq!(
-            memory.read(0, MAX_SINGLE_GUEST_COPY_BYTES).unwrap(),
-            payload
+            memory.read_ranges(&reads).unwrap().len(),
+            MAX_BATCH_GUEST_COPY_RANGES
         );
         memory
             .write_ranges(&vec![(0, b"x".as_slice()); MAX_BATCH_GUEST_COPY_RANGES])
             .unwrap();
-        assert_eq!(memory.read(0, 1).unwrap(), b"x");
+        let full = vec![
+            MemoryRange {
+                addr: 0,
+                len: MAX_SINGLE_GUEST_COPY_BYTES,
+            };
+            4
+        ];
+        assert_eq!(
+            memory.read_ranges(&full).unwrap().len(),
+            usize::try_from(MAX_BATCH_GUEST_COPY_BYTES).unwrap()
+        );
     }
 
     #[test]

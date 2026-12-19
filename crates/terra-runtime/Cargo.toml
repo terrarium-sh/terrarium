@@ -20,7 +20,6 @@ terra-network = { path = "../terra-network" }
 terra-protocol = { path = "../terra-protocol", features = ["packed-image", "mux"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
-notify = "9.0"
 terra-limits = { path = "../terra-limits" }
 log = "0.4.35"
 target-lexicon = "0.13"

@@ -12,7 +12,7 @@ d2573acb0e1c929fb9a9cb79ca6655da42015d70.
 Copyright 2024-2025 smolvm contributors; licensed under Apache-2.0.
 The upstream license is in packaging/licenses/smolvm-network-Apache-2.0.txt.
 
-This product includes WASI filesystem, socket, clock, and random interface
+This product includes WASI socket, clock, and random interface
 specifications from WebAssembly/WASI v0.3.1, commit
 59e48bfe3fae9bf2480eb15abd8f55999eb3b395
 (https://github.com/WebAssembly/WASI). The upstream license notice is included
