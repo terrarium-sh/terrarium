@@ -1,7 +1,11 @@
 //! Guest symlinks the trusted launcher creates and reads for a sandboxed VM, because an
 //! `AppContainer` may neither set nor read reparse points.
 
-use super::super::{FileIdentity, file_identity};
+use super::super::windows_rules::{
+    SymlinkRefusal, SymlinkRequest, SymlinkRoot, answer_symlink_request, read_text, write_text,
+};
+use super::super::{FileId, file_identity};
+use crate::filesystem::AccessMode;
 use crate::local_socket::LocalStream;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -10,92 +14,15 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_A_REPARSE_POINT,
+    ERROR_NOT_A_REPARSE_POINT, ERROR_PRIVILEGE_NOT_HELD,
 };
 
 pub const SYMLINK_BROKER_ENV: &str = "TERRA_WINDOWS_SANDBOX_SYMLINKS";
 
-const CREATE: u8 = 1;
-const READ: u8 = 2;
-
 /// A share root the launcher validated; links are created only beneath writable ones.
 pub struct ShareRoot {
     pub directory: File,
-    pub is_writable: bool,
-}
-
-/// One request naming a share by identity and a path beneath it; anything else ends the channel.
-#[derive(Debug, PartialEq, Eq)]
-enum Request {
-    Create {
-        root: FileIdentity,
-        path: String,
-        target: String,
-    },
-    Read {
-        root: FileIdentity,
-        path: String,
-    },
-}
-
-impl Request {
-    fn encode(&self) -> io::Result<Vec<u8>> {
-        let (kind, root, texts) = match self {
-            Self::Create { root, path, target } => (CREATE, root, vec![path, target]),
-            Self::Read { root, path } => (READ, root, vec![path]),
-        };
-        let mut bytes = vec![kind];
-        bytes.extend(root.volume_serial.to_le_bytes());
-        bytes.extend(root.file_id);
-        for text in texts {
-            write_text(&mut bytes, text)?;
-        }
-        Ok(bytes)
-    }
-
-    /// Reads one request; `Ok(None)` is the VM closing the channel.
-    fn read(channel: &mut impl Read) -> io::Result<Option<Self>> {
-        let mut kind = [0];
-        match channel.read_exact(&mut kind) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(error) => return Err(error),
-        }
-        let mut volume_serial = [0; 8];
-        channel.read_exact(&mut volume_serial)?;
-        let mut file_id = [0; 16];
-        channel.read_exact(&mut file_id)?;
-        let root = FileIdentity {
-            volume_serial: u64::from_le_bytes(volume_serial),
-            file_id,
-        };
-        let path = read_text(channel)?;
-        match kind[0] {
-            CREATE => Ok(Some(Self::Create {
-                root,
-                path,
-                target: read_text(channel)?,
-            })),
-            READ => Ok(Some(Self::Read { root, path })),
-            _ => Err(io::ErrorKind::InvalidData.into()),
-        }
-    }
-}
-
-fn write_text(bytes: &mut Vec<u8>, text: &str) -> io::Result<()> {
-    let length =
-        u16::try_from(text.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    bytes.extend(length.to_le_bytes());
-    bytes.extend(text.as_bytes());
-    Ok(())
-}
-
-fn read_text(channel: &mut impl Read) -> io::Result<String> {
-    let mut length = [0; 2];
-    channel.read_exact(&mut length)?;
-    let mut text = vec![0; usize::from(u16::from_le_bytes(length))];
-    channel.read_exact(&mut text)?;
-    String::from_utf8(text).map_err(|_| io::ErrorKind::InvalidData.into())
+    pub access: AccessMode,
 }
 
 /// Answers the VM's requests on `channel` until it closes the channel or misbehaves.
@@ -111,9 +38,9 @@ pub fn serve(
         .name("sandbox-launcher-symlinks".into())
         .spawn(move || {
             let mut channel = channel;
-            while let Ok(Some(request)) = Request::read(&mut channel) {
+            while let Ok(Some(request)) = SymlinkRequest::read(&mut channel) {
                 let mut reply = Vec::new();
-                match answer(&roots, &request) {
+                match answer_symlink_request(&roots, &request).map_err(refusal_error) {
                     Ok(target) => {
                         reply.extend(0_u32.to_le_bytes());
                         if let Some(target) = target
@@ -131,24 +58,36 @@ pub fn serve(
         })
 }
 
-fn answer(roots: &[(FileIdentity, ShareRoot)], request: &Request) -> io::Result<Option<String>> {
-    let (Request::Create { root, .. } | Request::Read { root, .. }) = request;
-    let (_, share) = roots
-        .iter()
-        .find(|(identity, _)| identity == root)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
-    match request {
-        Request::Create { path, target, .. } => {
-            if !share.is_writable {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            super::symlink_at(&share.directory, Path::new(path), target).map(|()| None)
+impl SymlinkRoot for ShareRoot {
+    fn access(&self) -> AccessMode {
+        self.access
+    }
+
+    fn create_symlink(
+        &self,
+        path: &str,
+        target: &str,
+        is_read_only_grant: &dyn Fn(&FileId) -> bool,
+    ) -> io::Result<()> {
+        super::symlink_path_at(&self.directory, path, target, is_read_only_grant)
+    }
+
+    fn read_symlink(&self, path: &str) -> io::Result<Option<String>> {
+        super::read_wsl_symlink_at(&self.directory, path)
+    }
+}
+
+fn refusal_error(refusal: SymlinkRefusal) -> io::Error {
+    match refusal {
+        SymlinkRefusal::NotGranted => io::Error::from(io::ErrorKind::PermissionDenied),
+        SymlinkRefusal::NotASymlink => not_a_symlink(),
+        SymlinkRefusal::TargetRefused => {
+            io::Error::from_raw_os_error(ERROR_PRIVILEGE_NOT_HELD.cast_signed())
         }
-        Request::Read { path, .. } => {
-            super::read_wsl_symlink_at(&share.directory, Path::new(path))?
-                .map(Some)
-                .ok_or_else(not_a_symlink)
+        SymlinkRefusal::InvalidTarget => {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid symlink target")
         }
+        SymlinkRefusal::Io(error) => error,
     }
 }
 
@@ -157,10 +96,7 @@ fn not_a_symlink() -> io::Error {
 }
 
 fn error_code(error: &io::Error) -> u32 {
-    if let Some(code) = error
-        .raw_os_error()
-        .and_then(|code| u32::try_from(code).ok())
-    {
+    if let Some(code) = super::win32_error_code(error) {
         return code;
     }
     match error.kind() {
@@ -190,7 +126,6 @@ impl SymlinkBroker {
             .as_ref()
     }
 
-    /// Creates the link at `path` beneath `directory`, which lies in the share opened as `root`.
     pub fn symlink_at(
         &self,
         root: &File,
@@ -199,7 +134,7 @@ impl SymlinkBroker {
         target: &str,
     ) -> io::Result<()> {
         let (root, path) = locate(root, directory, path)?;
-        self.exchange(&Request::Create {
+        self.exchange(&SymlinkRequest::Create {
             root,
             path,
             target: target.to_owned(),
@@ -207,8 +142,7 @@ impl SymlinkBroker {
         .map(drop)
     }
 
-    /// Reads the link at `path` like [`super::read_wsl_symlink_at`]; `Ok(None)` means the entry
-    /// is not such a link.
+    /// `Ok(None)` means the entry is not a WSL link.
     pub fn readlink_at(
         &self,
         root: &File,
@@ -216,21 +150,21 @@ impl SymlinkBroker {
         path: &Path,
     ) -> io::Result<Option<String>> {
         let (root, path) = locate(root, directory, path)?;
-        match self.exchange(&Request::Read { root, path }) {
+        match self.exchange(&SymlinkRequest::Read { root, path }) {
             Err(error) if error.raw_os_error() == not_a_symlink().raw_os_error() => Ok(None),
             result => result,
         }
     }
 
-    fn exchange(&self, request: &Request) -> io::Result<Option<String>> {
+    fn exchange(&self, request: &SymlinkRequest) -> io::Result<Option<String>> {
         let bytes = request.encode()?;
         let mut channel = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         channel.write_all(&bytes)?;
         let mut status = [0; 4];
         channel.read_exact(&mut status)?;
         match (u32::from_le_bytes(status), request) {
-            (0, Request::Create { .. }) => Ok(None),
-            (0, Request::Read { .. }) => read_text(&mut *channel).map(Some),
+            (0, SymlinkRequest::Create { .. }) => Ok(None),
+            (0, SymlinkRequest::Read { .. }) => read_text(&mut *channel).map(Some),
             (code, _) => Err(io::Error::from_raw_os_error(
                 i32::try_from(code).unwrap_or(i32::MAX),
             )),
@@ -238,8 +172,7 @@ impl SymlinkBroker {
     }
 }
 
-/// Names `path` beneath `directory` by its share's identity and its path from the share root.
-fn locate(root: &File, directory: &File, path: &Path) -> io::Result<(FileIdentity, String)> {
+fn locate(root: &File, directory: &File, path: &Path) -> io::Result<(FileId, String)> {
     let beneath_root = super::nt_final_path(directory)?
         .strip_prefix(super::nt_final_path(root)?)
         .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?
@@ -255,29 +188,46 @@ mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
 
+    /// A read-only share nested in a writable one stays read-only for links: the launcher's own
+    /// token could write beneath it, but a creation that walks into it through the writable share
+    /// is refused, while one beside it is made.
     #[test]
-    fn requests_round_trip_and_truncation_is_an_error() {
-        let root = FileIdentity {
-            volume_serial: 7,
-            file_id: [3; 16],
+    fn nested_read_only_grant_refuses_symlink_creation() {
+        let writable = tempfile::tempdir().unwrap();
+        let nested = writable.path().join("secrets");
+        std::fs::create_dir(&nested).unwrap();
+        let open = |path: &Path| {
+            crate::filesystem::share::open_share_root(&path.canonicalize().unwrap()).unwrap()
         };
-        for request in [
-            Request::Create {
-                root,
-                path: "nested/link".into(),
-                target: "../base".into(),
-            },
-            Request::Read {
-                root,
-                path: "nested/link".into(),
-            },
-        ] {
-            let bytes = request.encode().unwrap();
-            assert_eq!(Request::read(&mut bytes.as_slice()).unwrap(), Some(request));
-            assert!(Request::read(&mut &bytes[..bytes.len() - 1]).is_err());
-        }
-        assert_eq!(Request::read(&mut [].as_slice()).unwrap(), None);
-        assert!(Request::read(&mut [9_u8; 32].as_slice()).is_err());
+        let (vm, launcher) = crate::local_socket::create_local_pair().unwrap();
+        let _serving = serve(
+            launcher,
+            vec![
+                ShareRoot {
+                    directory: open(writable.path()),
+                    access: AccessMode::ReadWrite,
+                },
+                ShareRoot {
+                    directory: open(&nested),
+                    access: AccessMode::ReadOnly,
+                },
+            ],
+        )
+        .unwrap();
+        let broker = SymlinkBroker(Mutex::new(vm));
+        let root = open(writable.path());
+        assert_eq!(
+            broker
+                .symlink_at(&root, &open(&nested), Path::new("link"), "target")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(std::fs::symlink_metadata(nested.join("link")).is_err());
+        broker
+            .symlink_at(&root, &root, Path::new("link"), "target")
+            .unwrap();
+        assert!(std::fs::symlink_metadata(writable.path().join("link")).is_ok());
     }
 
     /// The launcher creates links only beneath writable roots and reads them beneath any root
@@ -293,18 +243,18 @@ mod tests {
         let open = |path: &Path| {
             crate::filesystem::share::open_share_root(&path.canonicalize().unwrap()).unwrap()
         };
-        super::super::symlink_at(&open(read_only.path()), Path::new("link"), "host").unwrap();
+        super::super::symlink_path_at(&open(read_only.path()), "link", "host", &|_| false).unwrap();
         let (vm, launcher) = crate::local_socket::create_local_pair().unwrap();
         let _serving = serve(
             launcher,
             vec![
                 ShareRoot {
                     directory: open(writable.path()),
-                    is_writable: true,
+                    access: AccessMode::ReadWrite,
                 },
                 ShareRoot {
                     directory: open(read_only.path()),
-                    is_writable: false,
+                    access: AccessMode::ReadOnly,
                 },
             ],
         )

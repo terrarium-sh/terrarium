@@ -153,7 +153,7 @@ pub struct TrustedArtifacts {
     pub block: TrustedArtifact,
     pub agent: TrustedArtifact,
     pub vsock_frontend: TrustedArtifact,
-    pub fs: TrustedArtifact,
+    pub share: TrustedArtifact,
     pub mem: TrustedArtifact,
     pub boot: TrustedArtifact,
     pub vmm: TrustedArtifact,

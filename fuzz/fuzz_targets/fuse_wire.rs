@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use terra_fs_component::wire::{self, EINVAL, HEADER, OUT_HEADER};
+use terra_share_component::wire::{self, EINVAL, HEADER, OUT_HEADER};
 
 fn u32_at(bytes: &[u8], start: usize) -> Option<u32> {
     bytes

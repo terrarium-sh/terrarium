@@ -1,18 +1,14 @@
 //! Native guest RAM allocation and access.
 
 use std::sync::Arc;
-#[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicBool, Ordering};
 
+mod allocations;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(unix)]
-use unix::Backing;
-#[cfg(windows)]
-use windows::Backing;
+use allocations::Backing;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryRange {
@@ -38,8 +34,6 @@ pub enum DiscardError {
 pub struct GuestMemory {
     backing: Arc<Backing>,
     limit: u64,
-    #[cfg(target_os = "macos")]
-    is_hypervisor_mapped: Arc<AtomicBool>,
 }
 
 impl GuestMemory {
@@ -71,8 +65,6 @@ impl GuestMemory {
         Some(Self {
             backing: Arc::new(Backing::new(&ranges)?),
             limit: range_end(last_base, last_size)?,
-            #[cfg(target_os = "macos")]
-            is_hypervisor_mapped: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -98,10 +90,15 @@ impl GuestMemory {
         self.backing.ranges().collect()
     }
 
+    /// Whether one region holds the range; an empty range only needs to start at or below the
+    /// limit, even in a hole.
     #[must_use]
     pub fn contains_range(&self, addr: u64, len: u64) -> bool {
-        addr.checked_add(len).is_some_and(|end| end <= self.limit)
-            && self.backing.contains(addr, len)
+        if len == 0 {
+            addr <= self.limit
+        } else {
+            self.backing.resolve_region(addr, len).is_some()
+        }
     }
 
     pub fn validate_range(&self, addr: u64, len: u64) -> Result<(), MemoryError> {
@@ -111,14 +108,92 @@ impl GuestMemory {
             Err(self.range_error(addr, len))
         }
     }
+}
+
+/// A guest range confirmed to lie in one allocation of the borrowed [`GuestMemory`], or an empty
+/// range at or below its limit.
+#[derive(Clone, Copy)]
+pub struct ResolvedRange<'a> {
+    location: ResolvedLocation,
+    len: usize,
+    _memory: core::marker::PhantomData<&'a Backing>,
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedLocation {
+    Empty,
+    Region {
+        allocation_index: usize,
+        offset: usize,
+    },
+}
+
+impl GuestMemory {
+    pub fn resolve_range(&self, addr: u64, len: u64) -> Result<ResolvedRange<'_>, MemoryError> {
+        if len == 0 {
+            return if addr <= self.limit {
+                Ok(ResolvedRange {
+                    location: ResolvedLocation::Empty,
+                    len: 0,
+                    _memory: core::marker::PhantomData,
+                })
+            } else {
+                Err(self.range_error(addr, 0))
+            };
+        }
+        let (allocation_index, offset) = self
+            .backing
+            .resolve_region(addr, len)
+            .ok_or_else(|| self.range_error(addr, len))?;
+        let len = usize::try_from(len).map_err(|_| MemoryError::OutOfRange)?;
+        Ok(ResolvedRange {
+            location: ResolvedLocation::Region {
+                allocation_index,
+                offset,
+            },
+            len,
+            _memory: core::marker::PhantomData,
+        })
+    }
+
+    pub fn read_resolved_append(
+        &self,
+        range: ResolvedRange<'_>,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), MemoryError> {
+        match range.location {
+            ResolvedLocation::Empty => Ok(()),
+            ResolvedLocation::Region {
+                allocation_index,
+                offset,
+            } => self
+                .backing
+                .read_resolved_append(allocation_index, offset, range.len, bytes),
+        }
+    }
+
+    pub fn write_resolved(
+        &self,
+        range: ResolvedRange<'_>,
+        bytes: &[u8],
+    ) -> Result<(), MemoryError> {
+        match range.location {
+            ResolvedLocation::Empty if bytes.is_empty() => Ok(()),
+            ResolvedLocation::Region {
+                allocation_index,
+                offset,
+            } if bytes.len() == range.len => {
+                self.backing.write_resolved(allocation_index, offset, bytes)
+            }
+            ResolvedLocation::Empty | ResolvedLocation::Region { .. } => {
+                Err(MemoryError::OutOfRange)
+            }
+        }
+    }
 
     pub fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, MemoryError> {
-        self.validate_range(
-            addr,
-            u64::try_from(len).map_err(|_| MemoryError::OutOfRange)?,
-        )?;
-        let mut bytes = Vec::with_capacity(len);
-        self.backing.read_append(addr, len, &mut bytes)?;
+        let mut bytes = Vec::new();
+        self.read_append(addr, len, &mut bytes)?;
         Ok(bytes)
     }
 
@@ -128,52 +203,31 @@ impl GuestMemory {
         len: usize,
         bytes: &mut Vec<u8>,
     ) -> Result<(), MemoryError> {
-        self.validate_range(
+        let range = self.resolve_range(
             addr,
             u64::try_from(len).map_err(|_| MemoryError::OutOfRange)?,
         )?;
-        self.backing.read_append(addr, len, bytes)
+        self.read_resolved_append(range, bytes)
     }
 
     pub fn write(&self, addr: u64, bytes: &[u8]) -> Result<(), MemoryError> {
-        self.validate_range(
+        let range = self.resolve_range(
             addr,
             u64::try_from(bytes.len()).map_err(|_| MemoryError::OutOfRange)?,
         )?;
-        self.backing.write(addr, bytes)
+        self.write_resolved(range, bytes)
     }
 
     /// Discards complete host pages after validating the full batch. The guest
     /// must not touch the ranges until this returns: on macOS they leave the VM.
-    #[cfg_attr(target_os = "macos", allow(unsafe_code))]
     pub fn discard(&self, ranges: &[MemoryRange]) -> Result<(), DiscardError> {
         let ranges = ranges
             .iter()
             .map(|&range| self.discard_host_range(range))
             .collect::<Result<Vec<_>, _>>()?;
         for (guest_address, host_address, len) in ranges {
-            // Discarded pages that Hypervisor.framework still maps stay charged to this process.
-            #[cfg(target_os = "macos")]
-            if self.is_hypervisor_mapped.load(Ordering::Relaxed) {
-                crate::hvf::unmap_guest_ram(guest_address, len).map_err(|_| DiscardError::Io)?;
-                let discarded = Backing::discard_host_pages(host_address, len);
-                // SAFETY: `discard_host_range` keeps this range inside the VM's own RAM at its
-                // own guest address, and the VM's machine holds that RAM until it is destroyed.
-                if let Err(error) =
-                    unsafe { crate::hvf::map_guest_ram(host_address, guest_address, len) }
-                {
-                    // The guest would read zeros and lose writes in the hole, so the VM stops.
-                    log::error!(
-                        "guest RAM {guest_address:#x}+{len:#x} could not be remapped after a discard: {error}"
-                    );
-                    std::process::abort();
-                }
-                discarded?;
-                continue;
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = guest_address;
-            Backing::discard_host_pages(host_address, len)?;
+            self.backing
+                .discard_host_pages(guest_address, host_address, len)?;
         }
         Ok(())
     }
@@ -181,17 +235,11 @@ impl GuestMemory {
     /// Routes later discards through the Hypervisor.framework VM's mapping.
     #[cfg(target_os = "macos")]
     pub(crate) fn mark_hypervisor_mapped(&self) {
-        self.is_hypervisor_mapped.store(true, Ordering::Relaxed);
+        self.backing.mark_hypervisor_mapped();
     }
 
-    #[cfg(unix)]
     pub(crate) fn host_address(&self, addr: u64) -> Option<*mut u8> {
         self.backing.host_address_within_region(addr, 1)
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn host_ranges(&self) -> impl ExactSizeIterator<Item = (u64, *mut u8, u64)> + '_ {
-        self.backing.host_ranges()
     }
 
     fn range_error(&self, addr: u64, len: u64) -> MemoryError {
@@ -207,7 +255,7 @@ impl GuestMemory {
         &self,
         range: MemoryRange,
     ) -> Result<(u64, *mut u8, usize), DiscardError> {
-        if range.len == 0 || !self.contains_range(range.addr, range.len) {
+        if range.len == 0 {
             return Err(DiscardError::Invalid);
         }
         let length = usize::try_from(range.len).map_err(|_| DiscardError::Invalid)?;
@@ -249,14 +297,6 @@ mod tests {
     }
 
     #[test]
-    fn nonzero_base_rejects_addresses_before_the_mapping() {
-        let memory = GuestMemory::from_ranges(&[(0x1000, 0x1000)]).expect("RAM");
-        assert!(!memory.contains_range(0, 1));
-        assert_eq!(memory.read(0, 1), Err(MemoryError::OutOfRange));
-        assert_eq!(memory.read(0x2000, 1), Err(MemoryError::OutOfRange));
-    }
-
-    #[test]
     fn ranges_reject_empty_overlapping_and_overflowing_mappings() {
         assert!(GuestMemory::from_ranges(&[]).is_none());
         assert!(GuestMemory::from_ranges(&[(0, 0)]).is_none());
@@ -282,12 +322,16 @@ mod tests {
         );
     }
 
+    /// Two regions that touch in guest space are separate host allocations, and one copy never
+    /// spans two. `terra_limits` never makes adjacent regions, and the Kani proofs leave them out.
     #[test]
-    fn holes_reject_crossing_access() {
-        let memory = GuestMemory::from_ranges(&[(0, 0x1000), (0x2000, 0x1000)]).expect("RAM");
+    fn adjacent_regions_refuse_a_range_across_the_seam() {
+        let memory = GuestMemory::from_ranges(&[(0, 0x1000), (0x1000, 0x1000)]).expect("RAM");
+        assert_eq!(memory.write(0xff0, &[0x42; 32]), Err(MemoryError::Unmapped));
+        assert_eq!(memory.read(0xff0, 32), Err(MemoryError::Unmapped));
         memory.write(0xff0, &[0x42; 16]).expect("write");
-        assert_eq!(memory.write(0xff0, &[0x99; 32]), Err(MemoryError::Unmapped));
-        assert_eq!(memory.read(0xff0, 16).expect("read"), vec![0x42; 16]);
+        memory.write(0x1000, &[0x42; 16]).expect("write");
+        assert!(!memory.contains_range(0x1ff0, 17));
     }
 
     /// Guest RAM starts on a host huge-page boundary even when its size is not a huge-page
@@ -331,39 +375,6 @@ mod tests {
             Err(DiscardError::Invalid)
         );
         assert_eq!(memory.read(0, 64).expect("read"), vec![0x5a; 64]);
-    }
-
-    #[test]
-    fn discard_keeps_only_complete_host_pages() {
-        assert_eq!(full_host_pages(0x1000, 0x1000, 0x4000), None);
-        assert_eq!(
-            full_host_pages(0x1000, 0x8000, 0x4000),
-            Some((0x4000, 0x4000))
-        );
-        assert_eq!(
-            full_host_pages(0x4000, 0x8000, 0x4000),
-            Some((0x4000, 0x8000))
-        );
-    }
-
-    /// The macOS discard unmaps the guest range of exactly the host pages it
-    /// discards, so the guest address must round up with the host address.
-    #[cfg(unix)]
-    #[test]
-    fn discard_range_keeps_guest_and_host_pages_aligned() {
-        let page = Backing::host_page_bytes();
-        let base = (page * 4) as u64;
-        let memory = GuestMemory::from_ranges(&[(base, page * 4)]).expect("RAM");
-        let host_base = memory.host_address(base).expect("host address") as usize;
-        let (guest, host, len) = memory
-            .discard_host_range(MemoryRange {
-                addr: base + 1,
-                len: (page * 3) as u64,
-            })
-            .expect("range");
-        assert_eq!(guest, base + page as u64);
-        assert_eq!(host as usize, host_base + page);
-        assert_eq!(len, page * 2);
     }
 
     #[test]
@@ -419,15 +430,21 @@ mod tests {
         assert_eq!(second.read(0, 64).expect("read second"), vec![0xa5; 64]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn discard_rejects_a_range_that_crosses_a_hole() {
-        let memory = GuestMemory::from_ranges(&[(0, 4096), (8192, 4096)]).expect("RAM");
-        memory.write(0, &[0x5a; 4096]).expect("write");
+        let page = Backing::host_page_bytes();
+        let memory = GuestMemory::from_ranges(&[(0, page), (2 * page as u64, page)]).expect("RAM");
+        memory.write(0, &vec![0x5a; page]).expect("write");
         assert_eq!(
-            memory.discard(&[MemoryRange { addr: 0, len: 8192 }]),
+            memory.discard(&[MemoryRange {
+                addr: 0,
+                len: 2 * page as u64
+            }]),
             Err(DiscardError::Invalid)
         );
-        assert_eq!(memory.read(0, 4096).expect("read"), vec![0x5a; 4096]);
+        assert_eq!(memory.read(0, page).expect("read"), vec![0x5a; page]);
     }
 }
+
+#[cfg(kani)]
+pub mod proofs;

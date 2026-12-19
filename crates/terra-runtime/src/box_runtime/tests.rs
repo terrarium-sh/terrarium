@@ -670,14 +670,16 @@ fn dropping_a_box_moves_filesystem_resource_cleanup_off_the_caller() {
     let root = tempfile::tempdir().unwrap();
     let engine = device_engine().unwrap();
     let runtime = BoxRuntime::new(&engine, BoxHost::new()).unwrap();
-    let mut filesystem = crate::component::fs::FsHost::new(
-        DeviceContext::new(4096).unwrap(),
-        crate::component::fs::ShareGrant::new(
-            &root.path().canonicalize().unwrap(),
-            AccessMode::ReadWrite,
-        )
-        .unwrap(),
-    );
+    let grant = crate::component::share::ShareGrant::new(
+        &root.path().canonicalize().unwrap(),
+        AccessMode::ReadWrite,
+    )
+    .unwrap();
+    let pool =
+        crate::component::share::SharePool::new(crate::component::share::root_handles(&[grant]))
+            .unwrap();
+    let mut filesystem =
+        crate::component::share::ShareHost::new(DeviceContext::new(4096).unwrap(), pool, 0);
     let (started, ready) = std::sync::mpsc::channel();
     let (release, blocked) = std::sync::mpsc::channel();
     filesystem

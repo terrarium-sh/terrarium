@@ -1,12 +1,13 @@
 //! Host disk capabilities and block component linker.
 
-use super::backing::{BlockBacking, DiskGrant};
+use super::backing::{BackingError, BlockBacking, DiskGrant};
 use super::bindings::disk;
 use crate::component::AccessMode;
 use crate::component::context::{DeviceContext, DeviceHost, add_device_imports};
 use crate::memory::GuestRam;
 use std::sync::{Arc, Mutex};
 use terra_limits::MAX_BATCH_GUEST_COPY_BYTES;
+use terra_platform::filesystem::disk::check_range;
 use wasmtime::Engine;
 use wasmtime::component::HasSelf;
 use wasmtime_wasi::{WasiCtxView, WasiView};
@@ -30,9 +31,7 @@ impl BlockHost {
             disk_slot: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
-}
 
-impl BlockHost {
     #[must_use]
     pub(crate) const fn disk_access(&self) -> AccessMode {
         self.disk_access
@@ -58,6 +57,26 @@ impl AsMut<BlockHost> for BlockHost {
 
 impl crate::box_runtime::store::StoreHost for BlockHost {}
 
+fn check_request(
+    offset: u64,
+    len: u64,
+    max_len: u64,
+    capacity: u64,
+) -> Result<(), disk::DiskError> {
+    if len > max_len {
+        return Err(disk::DiskError::TooLarge);
+    }
+    check_range(capacity, offset, len).map_err(|_| disk::DiskError::OutOfRange)
+}
+
+const fn guest_error(error: BackingError) -> disk::DiskError {
+    match error {
+        BackingError::OutOfRange => disk::DiskError::OutOfRange,
+        BackingError::ReadOnly => disk::DiskError::Readonly,
+        BackingError::Io => disk::DiskError::Io,
+    }
+}
+
 fn run_disk_job<T: Send + 'static, F>(
     host: &mut BlockHost,
     offset: u64,
@@ -66,29 +85,19 @@ fn run_disk_job<T: Send + 'static, F>(
     operation: F,
 ) -> impl core::future::Future<Output = Result<T, disk::DiskError>> + Send + use<T, F>
 where
-    F: FnOnce(&mut DiskGrant) -> Result<T, super::backing::BackingError> + Send + 'static,
+    F: FnOnce(&mut DiskGrant) -> Result<T, BackingError> + Send + 'static,
 {
     let disk = Arc::clone(&host.disk);
     let capacity = host.disk_capacity;
     let disk_slot = Arc::clone(&host.disk_slot);
     async move {
-        use super::backing::BackingError;
         use disk::DiskError;
-        if len > max_len {
-            return Err(DiskError::TooLarge);
-        }
-        if offset.checked_add(len).is_none_or(|end| end > capacity) {
-            return Err(DiskError::OutOfRange);
-        }
+        check_request(offset, len, max_len, capacity)?;
         let job = disk_slot.acquire_owned().await.map_err(|_| DiskError::Io)?;
         tokio::task::spawn_blocking(move || {
             let _job = job;
             let mut disk = disk.lock().map_err(|_| DiskError::Io)?;
-            operation(&mut disk).map_err(|error| match error {
-                BackingError::OutOfRange => DiskError::OutOfRange,
-                BackingError::ReadOnly => DiskError::Readonly,
-                BackingError::Io => DiskError::Io,
-            })
+            operation(&mut disk).map_err(guest_error)
         })
         .await
         .map_err(|_| DiskError::Io)?
@@ -130,7 +139,7 @@ fn disk_read_at(
     len: u64,
 ) -> impl core::future::Future<Output = Result<Vec<u8>, disk::DiskError>> + Send + use<> {
     run_disk_job(host, offset, len, MAX_BATCH_GUEST_COPY_BYTES, move |disk| {
-        let len = usize::try_from(len).map_err(|_| super::backing::BackingError::OutOfRange)?;
+        let len = usize::try_from(len).map_err(|_| BackingError::OutOfRange)?;
         let mut bytes = vec![0; len];
         disk.read_at(offset, &mut bytes)?;
         Ok(bytes)
@@ -145,7 +154,7 @@ fn disk_write_at(
     run_disk_job(
         host,
         offset,
-        data.len() as u64,
+        u64::try_from(data.len()).unwrap_or(u64::MAX),
         MAX_BATCH_GUEST_COPY_BYTES,
         move |disk| disk.write_at(offset, &data),
     )
@@ -185,6 +194,9 @@ pub fn block_component_linker<T: WasiView + AsMut<BlockHost> + 'static>(
     add_device_imports(&mut linker, |host: &mut T| host.as_mut().context())?;
     Ok(linker)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

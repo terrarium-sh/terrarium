@@ -44,3 +44,116 @@ pub use sync::{
     MAX_SYNC_FILE_BYTES, MAX_SYNC_PATH_BYTES, RootStatus, SyncEntry, SyncEntryKind, SyncReply,
     SyncRequest, sync_file_times, truncate_nanos, validate_relative_path,
 };
+
+#[cfg(test)]
+mod tests {
+    /// The types of the `impl Message for` blocks at the top of `source`, each header read up to
+    /// its `{` even when rustfmt breaks it across lines.
+    fn message_types(source: &str) -> Vec<String> {
+        let mut types = Vec::new();
+        let mut lines = source.lines();
+        while let Some(line) = lines.next() {
+            if !line.starts_with("impl") {
+                continue;
+            }
+            let mut header = line.to_owned();
+            while !header.contains('{') {
+                let Some(next) = lines.next() else { break };
+                header.push(' ');
+                header.push_str(next);
+            }
+            let header = header.split_whitespace().collect::<Vec<_>>().join(" ");
+            if let Some((head, rest)) = header.split_once("Message for ")
+                && head.ends_with([' ', ':'])
+            {
+                let (ty, _) = rest.split_once(" where ").unwrap_or((rest, ""));
+                types.push(ty.trim_end_matches('{').trim_end().to_owned());
+            }
+        }
+        types
+    }
+
+    fn rust_sources(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(rust_sources(&path));
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    /// The gate of the frame message `message`, or `None` for a message only the guest or the VM
+    /// worker decodes. Panics for a message nobody has classified.
+    fn message_gate(message: &str) -> Option<&'static str> {
+        match message {
+            "Open" => Some("message:network/Open"),
+            "UdpRequest" => Some("message:network/UdpRequest"),
+            "AgentOutput" => Some("message:session/AgentOutput"),
+            "SessionControlReply" => Some("message:session/SessionControlReply"),
+            "SyncReply" => Some("message:sync/SyncReply"),
+            // The VM worker decodes the network process's replies.
+            "Result<Resolved, Error>"
+            | "Result<(), Error>"
+            | "TcpEvent"
+            | "UdpReply"
+            // The guest agent decodes what the host sends it.
+            | "ClientInput"
+            | "SessionControlRequest"
+            | "ExecRequest"
+            | "SyncRequest"
+            | "AgentService"
+            | "AgentCommand"
+            | "HostState"
+            | "Plan"
+            // The guest agent and the VM worker's components exchange these inside the worker.
+            | "DnsQuery"
+            | "FrontendControl"
+            | "Publication"
+            | "LifecycleEvent"
+            // The supervisor reads the network process's startup report before the VM runs.
+            | "Ready" => None,
+            other => panic!("classify who decodes the frame message `{other}`"),
+        }
+    }
+
+    /// Every type the frame codec decodes (each `impl Message` in a workspace crate's sources) is
+    /// classified: a gate in `scripts/checks/boundary-gates.json` when a host process outside the
+    /// VM worker decodes it from bytes the guest or the worker controls, otherwise named in
+    /// `message_gate` with who decodes it. A new message type fails here until it is classified,
+    /// and the record names no other gate of these protocols.
+    #[test]
+    fn every_decoded_message_is_a_recorded_boundary_gate() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut messages = std::collections::BTreeSet::new();
+        for krate in std::fs::read_dir(crates).unwrap() {
+            let sources = krate.unwrap().path().join("src");
+            if sources.is_dir() {
+                for file in rust_sources(&sources) {
+                    messages.extend(message_types(&std::fs::read_to_string(file).unwrap()));
+                }
+            }
+        }
+        assert!(messages.contains("Open") && messages.contains("Ready"));
+        let gates: std::collections::BTreeSet<_> = messages
+            .iter()
+            .filter_map(|message| message_gate(message))
+            .collect();
+        let record: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(include_str!("../../../scripts/checks/boundary-gates.json"))
+                .unwrap();
+        let recorded = record
+            .keys()
+            .map(String::as_str)
+            .filter(|key| {
+                ["message:network/", "message:session/", "message:sync/"]
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
+            })
+            .collect();
+        assert_eq!(gates, recorded);
+    }
+}

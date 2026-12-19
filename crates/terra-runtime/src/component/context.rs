@@ -27,7 +27,7 @@ impl InterruptSignals {
 
     pub fn signal(&mut self) -> bool {
         if self.window_count >= MAX_SIGNALS_PER_WINDOW {
-            self.dropped += 1;
+            self.dropped = self.dropped.saturating_add(1);
             return false;
         }
         self.window_count += 1;
@@ -60,6 +60,23 @@ pub(crate) fn isolated_wasi_ctx() -> WasiCtx {
         .build()
 }
 
+#[cfg(test)]
+use tests::MemoryReadCounters;
+#[cfg(not(test))]
+struct MemoryReadCounters;
+
+#[cfg(not(test))]
+#[allow(clippy::unused_self)]
+impl MemoryReadCounters {
+    fn new() -> Self {
+        Self
+    }
+
+    fn record_read(&self) {}
+
+    fn record_read_ranges(&self) {}
+}
+
 /// Common WASI, guest memory and interrupt state for one device.
 pub struct DeviceContext {
     ctx: WasiCtx,
@@ -68,8 +85,7 @@ pub struct DeviceContext {
     irq: InterruptSignals,
     interrupt_asserted: bool,
     interrupt_notification: Arc<tokio::sync::Notify>,
-    #[cfg(test)]
-    memory_read_calls: Arc<[std::sync::atomic::AtomicU64; 2]>,
+    memory_read_calls: MemoryReadCounters,
 }
 
 impl DeviceContext {
@@ -90,11 +106,7 @@ impl DeviceContext {
             irq: InterruptSignals::new(),
             interrupt_asserted: false,
             interrupt_notification: Arc::new(tokio::sync::Notify::new()),
-            #[cfg(test)]
-            memory_read_calls: Arc::new([
-                std::sync::atomic::AtomicU64::new(0),
-                std::sync::atomic::AtomicU64::new(0),
-            ]),
+            memory_read_calls: MemoryReadCounters::new(),
         }
     }
 
@@ -122,11 +134,6 @@ impl DeviceContext {
         data: &[u8],
     ) -> Result<(), crate::memory::MemoryError> {
         self.memory().write(offset, data)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn memory_read_import_counters(&self) -> Arc<[std::sync::atomic::AtomicU64; 2]> {
-        Arc::clone(&self.memory_read_calls)
     }
 
     pub(crate) fn interrupt_asserted(&self) -> bool {
@@ -169,10 +176,7 @@ fn memory_error(error: crate::memory::MemoryError) -> memory::MemoryError {
 
 impl memory::Host for DeviceContext {
     fn read(&mut self, offset: u64, len: u64) -> Result<Vec<u8>, memory::MemoryError> {
-        #[cfg(test)]
-        {
-            self.memory_read_calls[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.memory_read_calls.record_read();
         self.memory().read(offset, len).map_err(memory_error)
     }
 
@@ -180,13 +184,7 @@ impl memory::Host for DeviceContext {
         &mut self,
         ranges: Vec<memory::ReadRange>,
     ) -> Result<Vec<u8>, memory::MemoryError> {
-        if ranges.len() > terra_limits::MAX_BATCH_GUEST_COPY_RANGES {
-            return Err(memory::MemoryError::TooLarge);
-        }
-        #[cfg(test)]
-        {
-            self.memory_read_calls[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.memory_read_calls.record_read_ranges();
         let ranges = ranges
             .into_iter()
             .map(|range| terra_hypervisor::memory::MemoryRange {
@@ -202,9 +200,6 @@ impl memory::Host for DeviceContext {
     }
 
     fn write_ranges(&mut self, ranges: Vec<memory::WriteRange>) -> Result<(), memory::MemoryError> {
-        if ranges.len() > terra_limits::MAX_BATCH_GUEST_COPY_RANGES {
-            return Err(memory::MemoryError::TooLarge);
-        }
         let ranges = ranges
             .iter()
             .map(|range| (range.offset, range.data.as_slice()))
@@ -217,13 +212,24 @@ impl memory::Host for DeviceContext {
     }
 }
 
+/// Sets the device's one line and returns whether a wakeup is due: only a change spends the
+/// signal budget, and a refused signal still leaves the line at its new level.
+fn record_line_level(
+    is_asserted: &mut bool,
+    signals: &mut InterruptSignals,
+    asserted: bool,
+) -> bool {
+    if *is_asserted == asserted {
+        return false;
+    }
+    *is_asserted = asserted;
+    signals.signal()
+}
+
 impl interrupt::Host for DeviceContext {
     fn set_asserted(&mut self, asserted: bool) {
-        if self.interrupt_asserted != asserted {
-            self.interrupt_asserted = asserted;
-            if self.irq.signal() {
-                self.interrupt_notification.notify_one();
-            }
+        if record_line_level(&mut self.interrupt_asserted, &mut self.irq, asserted) {
+            self.interrupt_notification.notify_one();
         }
     }
 }
@@ -237,6 +243,9 @@ pub fn add_device_imports<T: Send + 'static>(
     interrupt::add_to_linker::<T, HasSelf<DeviceContext>>(linker, context)?;
     Ok(())
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -419,5 +428,56 @@ mod tests {
             std::pin::pin!(wake.notified()).poll(&mut context),
             Poll::Ready(())
         );
+    }
+
+    #[derive(Default)]
+    pub(super) struct MemoryReadCounters(std::sync::Arc<[std::sync::atomic::AtomicU64; 2]>);
+
+    impl MemoryReadCounters {
+        pub(super) fn new() -> Self {
+            Self::default()
+        }
+
+        pub(super) fn record_read(&self) {
+            self.0[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        pub(super) fn record_read_ranges(&self) {
+            self.0[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn device_memory_import_rejects_oversized_batches() {
+        use super::memory::{Host as _, MemoryError, ReadRange, WriteRange};
+        let mut host = super::DeviceContext::new(4096).unwrap();
+        let count = terra_limits::MAX_BATCH_GUEST_COPY_RANGES + 1;
+        assert_eq!(
+            host.read_ranges(
+                (0..count)
+                    .map(|_| ReadRange { offset: 0, len: 0 })
+                    .collect()
+            ),
+            Err(MemoryError::TooLarge)
+        );
+        assert_eq!(
+            host.write_ranges(
+                (0..count)
+                    .map(|_| WriteRange {
+                        offset: 0,
+                        data: Vec::new(),
+                    })
+                    .collect()
+            ),
+            Err(MemoryError::TooLarge)
+        );
+    }
+
+    impl super::DeviceContext {
+        pub(crate) fn memory_read_import_counters(
+            &self,
+        ) -> std::sync::Arc<[std::sync::atomic::AtomicU64; 2]> {
+            std::sync::Arc::clone(&self.memory_read_calls.0)
+        }
     }
 }

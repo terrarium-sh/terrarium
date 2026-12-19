@@ -7,7 +7,7 @@ set -eu
 
 usage="usage: run.sh [--terra PATH] [--suite DIR]"
 repo="terrarium-sh/terrarium"
-boxes="probe setup-mounts setup-workdir setup-bad-workdir nested-mounts isolated offline podman wireguard readonly overlay bad-bake rebuild"
+boxes="probe setup-mounts setup-workdir setup-bad-workdir nested-mounts overlapping-mounts isolated offline podman wireguard readonly overlay bad-bake rebuild"
 
 terra=terra
 suite=
@@ -374,6 +374,16 @@ expect_contains "$failed" "mount at separate paths"
 expect_unlisted nested-mounts
 passed
 
+begin "overlapping mount host directories are refused before setup"
+if failed=$(output ./overlapping-mounts.yaml setup --trust-recipe); then
+  note "setup with overlapping mount host directories succeeded"
+  false
+fi
+expect_contains "$failed" "overlap on the host"
+expect_contains "$failed" "Mount separate host directories"
+expect_unlisted overlapping-mounts
+passed
+
 begin "a detached box runs on_start commands, daemons and its workload"
 run probe -d
 guest_check exercise-ready.sh
@@ -413,21 +423,14 @@ passed
 
 begin "shares: read-write, read-only, links"
 guest_check shares.sh
+printf LIVE_UPDATE > work/host-update
+guest_check host-update.sh
 host_run_output=$(output probe exec --no-tty -- /work/host-run)
 expect "$host_run_output" HOST_EXECUTABLE
 expect_file work/host linked
 expect_file work/after renamed
 readonly_entries=$(ls -A readonly 2>> "$log")
 expect "$readonly_entries" seed
-passed
-
-begin "shares: host edits reach the guest as file events"
-guest_check watcher-ready.sh --root
-printf LIVE_UPDATE > work/host-update
-printf CREATED > work/host-created
-guest_check file-events-created.sh --root
-rm work/host-created
-guest_check file-events-deleted.sh --root
 guest_check shares-persisted.sh
 passed
 

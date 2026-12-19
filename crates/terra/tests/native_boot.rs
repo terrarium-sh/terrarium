@@ -197,6 +197,14 @@ fn native_boot_executes_shell() {
     }
 }
 
+/// A guest shell command that retries `condition` for 3 s: shares send no change notifications,
+/// so another box's edits show once the guest's one-second name and attribute cache expires.
+fn within_share_cache(condition: &str) -> String {
+    format!(
+        "tries=0; until {condition}; do tries=$((tries + 1)); test $tries -lt 30; sleep 0.1; done"
+    )
+}
+
 #[test]
 #[ignore = "requires a release binary and usable KVM, Hypervisor.framework, or WHP"]
 fn native_boot_shares_host_changes_between_running_boxes() {
@@ -233,9 +241,9 @@ fn native_boot_shares_host_changes_between_running_boxes() {
             "--",
             "sh",
             "-ec",
-            &format!(
-                "test \"$(cat /shared/value)\" = {value}; test \"$(cat /shared/new)\" = {value}"
-            ),
+            &within_share_cache(&format!(
+                "test \"$(cat /shared/value)\" = {value} && test \"$(cat /shared/new)\" = {value}"
+            )),
         ]);
         writer.successful(&[
             "exec",
@@ -245,8 +253,16 @@ fn native_boot_shares_host_changes_between_running_boxes() {
             "printf guest > /shared/value; rm /shared/new; sync",
         ]);
         reader.successful(&[
-            "exec", "--", "sh", "-ec",
-            "test \"$(cat /shared/value)\" = guest; test ! -e /shared/new; if echo forbidden > /shared/value; then exit 1; fi",
+            "exec",
+            "--",
+            "sh",
+            "-ec",
+            &format!(
+                "{}; if echo forbidden > /shared/value; then exit 1; fi",
+                within_share_cache(
+                    "test \"$(cat /shared/value)\" = guest && test ! -e /shared/new"
+                )
+            ),
         ]);
         assert_eq!(
             std::fs::read_to_string(shared.join("value")).unwrap(),
@@ -439,173 +455,6 @@ fn serve_request(listener: &TcpListener, body: &[u8]) {
             Err(error) => panic!("accepting guest connection: {error}"),
         }
     }
-}
-
-#[test]
-#[ignore = "requires a release binary, a file-events probe or Zig, and usable KVM, Hypervisor.framework, or WHP"]
-fn native_boot_forwards_shared_file_events() {
-    let writer = BoxFixture::new("native");
-    let reader = BoxFixture::new("native");
-    let shared = writer.directory.path().join("shared");
-    std::fs::create_dir(&shared).unwrap();
-    let probe = shared.join("probe");
-    prepare_file_events_probe(&probe);
-    for (fixture, readonly) in [(&writer, false), (&reader, true)] {
-        let recipe_json = serde_json::json!({
-            "workload": {
-                "mounts": [format!("{}:/shared:{}", shared.display(), if readonly { "ro" } else { "rw" })],
-                "run": "exec /bin/sleep 300"
-            }
-        });
-        fixture.setup(&recipe_json);
-        fixture.successful(&["-d"]);
-    }
-    std::fs::create_dir(shared.join("nested")).unwrap();
-    for (index, (name, expected)) in [
-        ("value", "host"),
-        ("value", "atomic"),
-        ("value", "guest"),
-        ("created", "new"),
-        ("created", "absent"),
-        ("nested/value", "nested"),
-        ("value", "resumed"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if index == 0 {
-            std::fs::write(shared.join(name), "initial").unwrap();
-        }
-        let (parent, basename) = name.rsplit_once('/').unwrap_or(("", name));
-        reader.successful(&["exec", "--", "rm", "-f", "/tmp/event-ready"]);
-        std::thread::scope(|scope| {
-            let probe = scope.spawn(|| {
-                reader.successful(&[
-                    "exec",
-                    "--",
-                    "/shared/probe",
-                    &format!("/shared/{parent}"),
-                    basename,
-                    "/tmp/event-ready",
-                    expected,
-                ])
-            });
-            reader.successful(&["exec", "--", "sh", "-ec", "for i in $(seq 1 100); do test ! -e /tmp/event-ready || exit 0; sleep .1; done; exit 1"]);
-            match index {
-                0 | 3 | 5 => std::fs::write(shared.join(name), expected).unwrap(),
-                1 => {
-                    std::fs::write(shared.join("replacement"), expected).unwrap();
-                    std::fs::rename(shared.join("replacement"), shared.join(name)).unwrap();
-                }
-                2 => {
-                    assert_guest_write_notifies_host(&writer, &shared);
-                }
-                4 => std::fs::remove_file(shared.join(name)).unwrap(),
-                6 => {
-                    for value in 0..10_000 {
-                        std::fs::write(shared.join("flood"), value.to_string()).unwrap();
-                    }
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while !probe.is_finished() && Instant::now() < deadline {
-                        std::fs::write(shared.join(name), expected).unwrap();
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                }
-                _ => unreachable!(),
-            }
-            let output = probe.join().unwrap();
-            assert!(output.contains("FILE_EVENTS_OK"), "{output}");
-        });
-    }
-    assert_eq!(
-        std::fs::read_to_string(shared.join("value")).unwrap(),
-        "resumed"
-    );
-    writer.successful(&["stop"]);
-    reader.successful(&["stop"]);
-}
-
-fn prepare_file_events_probe(probe: &std::path::Path) {
-    if let Some(prebuilt) = std::env::var_os("TERRA_FILE_EVENTS_PROBE") {
-        std::fs::copy(prebuilt, probe).unwrap();
-    } else {
-        let status = Command::new("zig")
-            .args([
-                "cc",
-                "-target",
-                &format!("{}-linux-musl", std::env::consts::ARCH),
-                "-static",
-                "-O2",
-                "-o",
-            ])
-            .arg(probe)
-            .arg(
-                std::env::var_os("TERRA_TEST_ASSETS")
-                    .map_or_else(
-                        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/assets"),
-                        PathBuf::from,
-                    )
-                    .join("file_events_probe.c"),
-            )
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-}
-
-fn assert_guest_write_notifies_host(writer: &BoxFixture, shared: &std::path::Path) {
-    use notify::Watcher as _;
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let mut watcher = notify::recommended_watcher(sender).unwrap();
-    watcher
-        .watch(shared, notify::RecursiveMode::Recursive)
-        .unwrap();
-    writer.successful(&["exec", "--", "sh", "-ec", "printf guest > /shared/value"]);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let event = receiver
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap()
-            .unwrap();
-        if !matches!(event.kind, notify::EventKind::Access(_))
-            && event.paths.iter().any(|path| path.ends_with("value"))
-        {
-            break;
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires a release binary, package downloads, and usable KVM, Hypervisor.framework, or WHP"]
-fn native_boot_reloads_node_server_from_host_events() {
-    let fixture = BoxFixture::new("native");
-    let shared = fixture.directory.path().join("shared");
-    std::fs::create_dir(&shared).unwrap();
-    let script = |value| {
-        format!(
-            "require('node:http').createServer((req,res)=>res.end('{value}')).listen(3000,'127.0.0.1');\n"
-        )
-    };
-    std::fs::write(shared.join("server.js"), script("initial")).unwrap();
-    let recipe_json = serde_json::json!({
-        "setup": {"network": {"mode": "unrestricted-public"}, "run": ["apk add --no-cache nodejs"]},
-        "workload": {
-            "mounts": [format!("{}:/shared:ro", shared.display())],
-            "run": "exec /usr/bin/node --watch /shared/server.js"
-        }
-    });
-    fixture.setup(&recipe_json);
-    fixture.successful(&["-d"]);
-    for value in ["initial", "edited", "replaced"] {
-        if value == "edited" {
-            std::fs::write(shared.join("server.js"), script(value)).unwrap();
-        } else if value == "replaced" {
-            std::fs::write(shared.join("replacement.js"), script(value)).unwrap();
-            std::fs::rename(shared.join("replacement.js"), shared.join("server.js")).unwrap();
-        }
-        fixture.successful(&["exec", "--", "sh", "-ec", &format!("for i in $(seq 1 150); do if test \"$(wget -q -T 1 -O - http://127.0.0.1:3000/ || true)\" = {value}; then exit 0; fi; sleep .1; done; exit 1")]);
-    }
-    fixture.successful(&["stop"]);
 }
 
 #[cfg(windows)]

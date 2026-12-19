@@ -17,7 +17,7 @@ Install the separate component toolchain and validator:
 
 ```sh
 git submodule update --init --recursive
-rustup toolchain install nightly-2026-12-09 --component rustfmt,clippy --target wasm32-unknown-unknown --target wasm32-wasip3
+rustup toolchain install nightly-2026-12-19 --component rustfmt,clippy --target wasm32-unknown-unknown --target wasm32-wasip3
 cargo install wasm-tools --version 1.264.0 --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
 make dist
 ```
@@ -284,25 +284,36 @@ read-only.
 
 Each mount runs up to 32 filesystem requests at once and queues up to 256,
 counting reads, writes, flushes and metadata calls individually; requests on
-one file run in order. Event resolution keeps one reserved slot, and
-cancellation bypasses the queue through reserved virtio-fs ring capacity. Each
+one file run in order. Cancellation bypasses the queue through reserved virtio-fs ring capacity. Each
 mount has its own runtime with at most 33 blocking threads, so a stalled mount
-does not starve other mounts or disks. Descriptor cleanup runs off the worker
-and holds its reservation until it finishes; teardown waits at most one second
+does not starve other mounts or disks. A released file closes off the worker
+and keeps its pool slot until it has closed; teardown waits at most one second
 for remaining tasks.
+
+Host edits reach the guest only through the share's one-second name and
+attribute cache, never as guest inotify events. To keep the node table bounded, the
+component answers the guest kernel's parked `FUSE_TERRA_RECEIVE_PRUNE` request
+with up to 32 nodes to drop.
 
 The VM sets its open-file limit to the host's hard `NOFILE` capped at
 `MAX_VM_OPEN_FILES`. 128 descriptors are held back and three quarters of the
-rest is split evenly across mounts, and the guest can hold about half of a
-mount's share at once: open files, their ancestor directories and process
-working directories. At the 10240 cap with five mounts that is 750 per mount.
-Past it, lookups fail in the guest with `EMFILE`, so a low hard limit
-(`LimitNOFILE`, `ulimit -Hn`) shows up there; only a limit too low to size one
-node per mount refuses the boot.
+rest form one descriptor pool shared by every mount: 2,976 slots at 4,096 and
+7,584 at 10,240. Each mounted root reserves one slot, and open files and cached
+directories share the rest; a cached directory closes after three idle seconds.
+An idle, unborrowed directory cached by one mount
+can be evicted for another mount's open or lookup, so a busy mount reclaims
+capacity instead of stranding it behind a per-mount partition. The VM refuses a
+limit too low for its roots plus the minimum working set for a single
+operation. Each mount keeps independent limits of 8,192 nodes, 2,048 file opens,
+2,048 directory opens and a 4 MiB directory snapshot budget. The guest sees `ENFILE`
+when the shared pool is spent and `EMFILE` when a store's local limits or
+resource table are exhausted; a low hard limit (`LimitNOFILE`, `ulimit -Hn`)
+shrinks the pool and so shows up as `ENFILE`.
 
-Host edits do not invalidate pages the guest has mapped. On macOS, objects the
-guest cannot read are tracked by a parent-relative reference; a host rename or
-delete makes it return not-found until the guest looks it up again.
+Host edits do not invalidate pages the guest has mapped. An object no host
+descriptor holds open is reopened through its parent and name and checked
+against its recorded identity, so a host rename or delete makes it report a
+stale handle until the guest looks it up again.
 
 ## Sync
 
@@ -311,7 +322,7 @@ it creates temporary name-only entries in the destination to find collisions
 between incoming and existing names and to resolve aliases in symlink chains;
 missing directories are modeled under their nearest existing ancestor. Probes
 are removed and parent modification times restored before transfers begin, but
-file events and change times can still show them. Directories whose comparison
+change times can still show them. Directories whose comparison
 settings the probes would not inherit are refused. Windows refuses names and
 link targets containing `~` because DOS short-name aliases cannot be reproduced
 in a temporary directory.
@@ -338,8 +349,8 @@ images manually:
 
 ```sh
 cargo run --locked -p terra-protocol --example package-kernel -- build/vmlinux build/vmlinux.gz
-cargo run --locked -p terra-protocol --features packer --example pack-guest-image -- kernel build/vmlinux.gz build/vmlinux.tlz4
-cargo run --locked -p terra-protocol --features packer --example pack-guest-image -- boot build/boot.img build/boot.img.tlz4
+cargo run --locked -p terra-protocol --features packed-image --example pack-guest-image -- kernel build/vmlinux.gz build/vmlinux.tlz4
+cargo run --locked -p terra-protocol --features packed-image --example pack-guest-image -- boot build/boot.img build/boot.img.tlz4
 ```
 
 The kernel's 7-byte standard gzip `TK` subfield records the little-endian kernel
@@ -457,6 +468,68 @@ git diff crates/terra-sandbox/src/linux/policy/
 [Host sandbox policy](docs/sandbox-policy.md) explains the analysis and what makes
 it refuse a site. New host operations also need boot-test coverage, which runs
 under the allowlists, as [AGENTS.md](AGENTS.md) requires.
+
+`make kani` proves the VM boundary with
+[Kani](https://model-checking.github.io/kani/). Four walls stand between a
+guest and the host:
+
+1. hardware virtualization: KVM, Hypervisor.framework, WHP;
+2. the device sandbox: each device is a Wasm component in its own Wasmtime
+   store, reaching the host only through the imports
+   `scripts/checks/component-authority.json` pins;
+3. gates, the host code that takes guest-controlled data, which the proofs
+   cover;
+4. the process jail: the VM worker, network process and supervisor run
+   sandboxed by role (bubblewrap with a generated seccomp allowlist on Linux,
+   AppContainer on Windows, Seatbelt on macOS).
+
+Not every path crosses all four. A device import crosses wall 1, an exit gate,
+wall 2, an import gate and the VM worker's jail. vCPU exit handling runs
+outside Wasmtime, so it crosses wall 1, an exit gate and the jail. A message to
+the network process or the supervisor crosses a message gate and that role's
+jail. Guest data that unjailed code acts on (session replies, `terra sync`, the
+recipe, share roots at boot, the Windows symlink broker) has only its gate. A
+hypervisor bug crosses wall 1 alone.
+
+Every gate comes from a derived list, and `scripts/checks/boundary-gates.json`
+records each one as proved (its harnesses), trusted (its reason) or unproved
+(what is missing); `make kani` prints the tally:
+
+- the device imports in `component-authority.json`;
+- each backend's exit decoding (`crates/terra-hypervisor/src/<hypervisor>/<arch>.rs`)
+  and each `VcpuExit` variant;
+- the messages a host process outside the VM worker decodes;
+- what the host reads from where the guest or the VM worker can write: beneath
+  writable shares (share roots at boot, the recipe, `terra sync`), the runtime
+  logs, the disk images, the run lock and the terminal.
+
+The check script derives the import and backend gates; unit tests named
+`…_is_a_recorded_boundary_gate` and
+`symlink_requests_are_a_recorded_boundary_gate` pin the rest to their enums,
+grants and CLI verbs in both directions. Every gate proves one contract: for every value the
+guest controls, the host effect stays inside this VM's grants (its RAM, disks,
+shares, interrupt lines and vCPUs, what its egress policy admits, the paths a
+sync names and its own host processes), and the gate does not panic. Denial of
+service is out of scope. Each harness's doc comment says what it shows.
+
+`make kani` runs every crate's harnesses into `build/kani.log`, then
+`scripts/checks/check-boundary-gates.py` checks the log and the record. It fails
+when a run or harness fails, leaves a `kani::cover!` unreached or has none, when the
+record's keys differ from the derived gates, and when a harness the record
+names is missing from the log. It prints the tally:
+
+```
+gates: P proved, T trusted, U unproved of M
+```
+
+CI runs `make kani` in its own job, alongside the builds. To run one harness, use
+`cargo kani -p <crate> -Z stubbing --harness <name>` with `TMPDIR` on disk and a
+memory cap (`ulimit -v 16000000`).
+
+Stated, not proved: the host kernel (KVM, HVF, WHP, namespaces, seccomp,
+AppContainer, Seatbelt), bubblewrap, Wasmtime and wasmtime-wasi, kvm-ioctls and
+applevisor, Rust std with rustix's and windows-sys's syscall wrappers, the
+build, and the syscalls themselves.
 
 Two weekly workflows open pin-update PRs: `Guest pins bump` checks same-series
 kernel LTS patches, stable e2fsprogs releases, and Alpine releases with doas and
@@ -577,10 +650,6 @@ $env:TERRA_BIN = (Resolve-Path ./dist/terra.exe).Path
 cargo test --locked -p terra --test native_boot --test boot --test memory -- --ignored --test-threads=1 --nocapture
 ```
 
-The native file-events test can use `TERRA_FILE_EVENTS_PROBE` instead of Zig:
-point it to a static Linux binary built from `crates/terra/tests/assets/file_events_probe.c`
-for the guest architecture.
-
 Those gates cover guest CPUs, setup and workload lifecycle commands, writable
 and read-only mounts, granted networking, volume persistence, and rootless
 Podman image import/run/stop on a private disk.
@@ -591,8 +660,8 @@ Network policy coverage and boundary fuzzing use the existing tools:
 
 ```sh
 python3 scripts/checks/coverage-network-policy.py
-cargo +nightly-2026-12-09 fuzz run network_policy -- -max_total_time=60 -max_len=4096
-cargo +nightly-2026-12-09 fuzz run native_memory -- -max_total_time=60 -max_len=32768
+cargo +nightly-2026-12-19 fuzz run network_policy -- -max_total_time=60 -max_len=4096
+cargo +nightly-2026-12-19 fuzz run native_memory -- -max_total_time=60 -max_len=32768
 ```
 
 Coverage requires matching LLVM tools (`LLVM_COV` and `LLVM_PROFDATA` can override
@@ -604,8 +673,9 @@ minimized findings in `fuzz/corpus/` and add regressions for the violated proper
 Runtime versions are pinned in [terra-runtime/Cargo.toml](crates/terra-runtime/Cargo.toml),
 component bindings in the component manifests, and component build commands in
 [Makefile](Makefile). Vendored [WASI interfaces](components/wit/wasi/README.md)
-are version 0.3.1. The `wasi_version` runtime integration test checks the actual
-filesystem component's imports and linkage; update that test, the WIT and host
+are version 0.3.1. The `wasi_version` runtime integration test checks that the
+share component imports no WASI filesystem interface and that the Terra share
+linker grants enough to instantiate it; update that test, the WIT and host
 bindings together when changing runtime versions.
 
 ## Performance tools

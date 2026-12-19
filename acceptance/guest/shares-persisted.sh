@@ -1,4 +1,3 @@
-test "$(cat /work/host-update)" = LIVE_UPDATE
 for i in $(seq 1 100); do
     test $(wc -l < /work/daemon) -lt 2 || break
     sleep .1

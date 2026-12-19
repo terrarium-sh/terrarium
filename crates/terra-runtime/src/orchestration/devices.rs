@@ -92,56 +92,41 @@ fn filesystems(
     interrupt: impl Fn(usize) -> Result<crate::component::InterruptCallback, String>,
 ) -> Result<(), String> {
     use crate::component::context::DeviceContext;
+    use std::sync::Arc;
     if input.shares.is_empty() {
         return Ok(());
     }
     let component = input
         .artifacts
-        .fs
+        .share
         .deserialize(runtime.store.engine())
         .map_err(|error| error.to_string())?;
-    let resource_capacity = filesystem_resource_capacity(input.shares.len());
-    let max_nodes = u32::try_from(filesystem_max_nodes(resource_capacity)).unwrap_or(u32::MAX);
-    if max_nodes == 0 {
-        return Err("file descriptor limit is too low for configured shares; raise the host open-file limit or reduce shares".into());
-    }
-    let mut grants = input.shares.clone();
-    crate::component::fs::share_notification_budgets(&mut grants);
+    let max_nodes = u32::try_from(terra_limits::MAX_SHARE_NODES).unwrap_or(u32::MAX);
+    let count = input.shares.len();
+    let pool = crate::component::share::SharePool::new(crate::component::share::root_handles(
+        &input.shares,
+    ))?;
     let ram = ram.into();
-    for (index, grant) in grants.into_iter().enumerate() {
+    for index in 0..count {
         let ram = ram.clone();
-        crate::component::fs::register_device_with_host_factory(
+        let pool = Arc::clone(&pool);
+        crate::component::share::register_device_with_host_factory(
             runtime,
             move || {
-                Ok(crate::component::fs::FsHost::with_resource_capacity(
+                Ok(crate::component::share::ShareHost::new(
                     DeviceContext::with_ram(ram.resolve()?),
-                    grant,
-                    resource_capacity,
+                    pool,
+                    index,
                 ))
             },
             &component,
-            &crate::component::fs::share_tag(index),
+            &crate::component::share::share_tag(index),
             max_nodes,
             interrupt(index)?,
         )
         .map_err(|error| error.to_string())?;
     }
     Ok(())
-}
-
-fn filesystem_resource_capacity(shares: usize) -> usize {
-    let limit = terra_platform::filesystem::open_file_limit()
-        .unwrap_or(terra_limits::MAX_VM_OPEN_FILES as u64)
-        .min(terra_limits::MAX_VM_OPEN_FILES as u64);
-    filesystem_resource_capacity_for(usize::try_from(limit).unwrap_or(usize::MAX), shares)
-}
-
-fn filesystem_resource_capacity_for(limit: usize, shares: usize) -> usize {
-    limit.saturating_sub(128) / 4 * 3 / shares
-}
-
-fn filesystem_max_nodes(resource_capacity: usize) -> usize {
-    resource_capacity.saturating_sub(16) / 2
 }
 
 fn memory(
@@ -188,20 +173,6 @@ fn agent(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    #[test]
-    fn filesystem_resources_stay_within_the_vm_file_limit() {
-        assert_eq!(super::filesystem_resource_capacity_for(4096, 1), 2976);
-        assert_eq!(super::filesystem_resource_capacity_for(4096, 32), 93);
-        assert_eq!(super::filesystem_resource_capacity_for(128, 32), 0);
-    }
-
-    /// The fs component refuses a configuration above its node table.
-    #[test]
-    fn a_single_share_stays_within_the_filesystem_node_table() {
-        let capacity = super::filesystem_resource_capacity_for(terra_limits::MAX_VM_OPEN_FILES, 1);
-        assert!(super::filesystem_max_nodes(capacity) <= terra_limits::MAX_SHARE_NODES);
-    }
-
     fn build_input(artifacts: crate::TrustedArtifacts) -> super::VmInput {
         super::VmInput {
             component_memory_limits: crate::box_runtime::ComponentMemoryLimits::default(),
@@ -254,10 +225,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn empty_shares_do_not_load_the_filesystem_artifact() {
+    async fn empty_shares_do_not_load_the_share_artifact() {
         let fixtures = crate::test_fixtures::trusted_artifacts();
         let input = build_input(crate::TrustedArtifacts {
-            fs: fixtures.block,
+            share: fixtures.block,
             ..fixtures
         });
         let engine = crate::engine::device_engine().unwrap();

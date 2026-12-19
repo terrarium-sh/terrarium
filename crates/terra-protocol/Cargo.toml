@@ -14,27 +14,27 @@ tokio = { version = "1", default-features = false, features = ["io-util"], optio
 futures-util = { version = "0.3", default-features = false, features = ["std", "io"], optional = true }
 yamux = { version = "=0.14.1", optional = true }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"], optional = true }
-lz4 = { version = "1", optional = true }
 
 [features]
 tokio = ["dep:tokio"]
 futures-io = ["dep:futures-util"]
 mux = ["dep:yamux"]
 packed-image = ["dep:lz4_flex"]
-packer = ["packed-image", "dep:lz4"]
 test-support = []
 
 [[example]]
 name = "pack-guest-image"
-required-features = ["packer"]
+required-features = ["packed-image"]
 
 [[example]]
 name = "guest-identity"
 test = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lz4 = "1"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt"] }
 
 [lints]

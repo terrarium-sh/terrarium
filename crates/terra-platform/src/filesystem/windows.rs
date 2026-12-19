@@ -1,14 +1,5 @@
-use std::{fs::File, os::windows::io::AsRawHandle as _, ptr::null_mut};
-
-use windows_sys::Wdk::Storage::FileSystem::{
-    FileFsFullSizeInformation, NtQueryVolumeInformationFile,
-};
-use windows_sys::Wdk::System::SystemServices::FILE_FS_FULL_SIZE_INFORMATION;
-use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
-use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-
 use std::os::windows::ffi::OsStrExt as _;
-use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
 use windows_sys::Win32::Security::{
     ACL, ACL_REVISION, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
@@ -17,85 +8,6 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-use super::{Error, FilesystemStat};
-#[allow(unsafe_code)]
-pub(super) fn stat(file: &File) -> Result<FilesystemStat, Error> {
-    let mut status = IO_STATUS_BLOCK::default();
-    let mut size = FILE_FS_FULL_SIZE_INFORMATION::default();
-    // SAFETY: WASI opens synchronous handles; both output buffers stay live for the query.
-    let result = unsafe {
-        NtQueryVolumeInformationFile(
-            file.as_raw_handle(),
-            &raw mut status,
-            (&raw mut size).cast(),
-            u32::try_from(size_of_val(&size)).map_err(|_| Error::Io)?,
-            FileFsFullSizeInformation,
-        )
-    };
-    if result != 0 || status.Information < size_of_val(&size) {
-        return Err(Error::Io);
-    }
-    let mut name_max = 0;
-    // SAFETY: the handle stays open, name_max is writable, and the unused outputs are optional.
-    let result = unsafe {
-        GetVolumeInformationByHandleW(
-            file.as_raw_handle(),
-            null_mut(),
-            0,
-            null_mut(),
-            &raw mut name_max,
-            null_mut(),
-            null_mut(),
-            0,
-        )
-    };
-    if result == 0 {
-        return Err(Error::Io);
-    }
-    let block_size = size
-        .SectorsPerAllocationUnit
-        .checked_mul(size.BytesPerSector)
-        .filter(|bytes| *bytes != 0)
-        .ok_or(Error::Io)?;
-    Ok(FilesystemStat {
-        blocks: u64::try_from(size.TotalAllocationUnits).map_err(|_| Error::Io)?,
-        blocks_free: u64::try_from(size.ActualAvailableAllocationUnits).map_err(|_| Error::Io)?,
-        blocks_available: u64::try_from(size.CallerAvailableAllocationUnits)
-            .map_err(|_| Error::Io)?,
-        files: 0,
-        files_free: 0,
-        block_size,
-        name_max,
-    })
-}
-
-#[allow(unsafe_code)]
-pub(super) fn set_readonly(file: &File, readonly: bool) -> Result<(), Error> {
-    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_ATTRIBUTES, ReOpenFile,
-    };
-    // SAFETY: reopening the retained handle preserves the granted object without resolving a path.
-    let handle = unsafe {
-        ReOpenFile(
-            file.as_raw_handle(),
-            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            0,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(Error::Access);
-    }
-    // SAFETY: ReOpenFile returned a new owned handle, consumed exactly once here.
-    let writable = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
-    let mut permissions = writable.metadata().map_err(|_| Error::Io)?.permissions();
-    permissions.set_readonly(readonly);
-    writable.set_permissions(permissions).map_err(|_| Error::Io)
-}
 
 #[allow(unsafe_code)]
 pub fn set_owner_only(path: &std::path::Path, directory: bool) -> std::io::Result<()> {
@@ -115,7 +27,7 @@ pub fn set_owner_only(path: &std::path::Path, directory: bool) -> std::io::Resul
     unsafe {
         win_ok(InitializeAcl(
             acl_ptr,
-            u32::try_from(acl_size).unwrap_or(u32::MAX),
+            u32::try_from(acl_size).map_err(std::io::Error::other)?,
             ACL_REVISION,
         ))?;
         win_ok(AddAccessAllowedAceEx(

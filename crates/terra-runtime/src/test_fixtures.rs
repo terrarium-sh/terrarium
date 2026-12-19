@@ -13,8 +13,8 @@ pub mod wasm {
     pub const VSOCK: &[u8] = include_bytes!(
         "../../../components/target/wasm-components/release/terra_vsock_frontend_component.wasm"
     );
-    pub const FS: &[u8] = include_bytes!(
-        "../../../components/target/wasm-components/release/terra_fs_component.wasm"
+    pub const SHARE: &[u8] = include_bytes!(
+        "../../../components/target/wasm-components/release/terra_share_component.wasm"
     );
     pub const MEM: &[u8] = include_bytes!(
         "../../../components/target/wasm-components/release/terra_mem_component.wasm"
@@ -58,7 +58,7 @@ pub fn trusted_artifacts() -> TrustedArtifacts {
             block: load("block"),
             agent: load("agent"),
             vsock_frontend: load("vsock-frontend"),
-            fs: load("fs"),
+            share: load("share"),
             mem: load("mem"),
             boot: load("boot"),
             vmm: load("vmm"),

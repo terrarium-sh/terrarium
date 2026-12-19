@@ -101,7 +101,24 @@ fn resolve_phase_mounts(mounts: &mut [Mount], bx: &BoxRef) -> Result<()> {
             crate::render::escape_printable_path(&mount.host)
         );
     }
+    refuse_overlapping_host_directories(mounts)?;
     validate_mounts_against_terra_paths(mounts, bx)
+}
+
+fn refuse_overlapping_host_directories(mounts: &[Mount]) -> Result<()> {
+    for (index, mount) in mounts.iter().enumerate() {
+        for earlier in &mounts[..index] {
+            anyhow::ensure!(
+                !mount.host.starts_with(&earlier.host) && !earlier.host.starts_with(&mount.host),
+                "mounts {} and {} overlap on the host, so through the outer one the guest could \
+                 move the inner one's directory aside before the next boot. Mount separate host \
+                 directories.",
+                crate::render::format_mount_line(earlier),
+                crate::render::format_mount_line(mount),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Where a recipe's text puts a host path, reading `.`, `..` and `~` as text
@@ -660,6 +677,63 @@ mod tests {
         }
     }
 
+    /// One phase may not mount a host directory twice or one inside another, in any modes: through
+    /// the outer mount the guest could rename the inner one's parent and pick what the next boot
+    /// mounts. Separate directories, and the two phases between them, may share.
+    #[test]
+    fn mounts_that_share_host_directories_are_refused_in_one_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().canonicalize().unwrap();
+        let inner = outer.join("a").join("inner");
+        let sibling = outer.join("sibling");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let mount = |host: &Path, guest: &str, mode| Mount {
+            host: host.to_path_buf(),
+            guest: PathBuf::from(guest),
+            mode,
+        };
+        let modes = [MountMode::ReadOnly, MountMode::ReadWrite];
+        for (first, second) in modes
+            .into_iter()
+            .flat_map(|first| modes.map(|second| (first, second)))
+        {
+            for (a, b) in [(&outer, &inner), (&inner, &outer), (&inner, &inner)] {
+                let mounts = [mount(a, "/a", first), mount(b, "/b", second)];
+                let error = refuse_overlapping_host_directories(&mounts)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("overlap on the host"), "{error}");
+            }
+        }
+        let separate = [
+            mount(&inner, "/a", MountMode::ReadWrite),
+            mount(&sibling, "/b", MountMode::ReadOnly),
+        ];
+        assert!(refuse_overlapping_host_directories(&separate).is_ok());
+
+        let bx = resolve_box_ref(dir.path());
+        let recipe = |workload: String| -> Recipe {
+            yaml_serde::from_str(&format!(
+                "setup: {{mounts: ['{}:/setup:rw']}}\nworkload: {{mounts: [{workload}]}}",
+                outer.display()
+            ))
+            .unwrap()
+        };
+        let mut across_phases = recipe(format!("'{}:/a:ro'", inner.display()));
+        resolve_setup_mounts(&mut across_phases, &bx).unwrap();
+        resolve_workload_mounts(&mut across_phases, &bx).unwrap();
+        let mut within_a_phase = recipe(format!(
+            "'{}:/a:rw', '{}:/b:ro'",
+            outer.display(),
+            inner.display()
+        ));
+        let error = resolve_workload_mounts(&mut within_a_phase, &bx)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("overlap on the host"), "{error}");
+    }
+
     /// Only redirects below the project, home or top directory count.
     /// Use the path setup granted so a guest cannot race a later lookup.
     #[test]
@@ -668,9 +742,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");
         let target = std::fs::canonicalize(dir.path()).unwrap().join("target");
+        let other = std::fs::canonicalize(dir.path()).unwrap().join("other");
         for path in [
             real.join("data"),
             target.join("inner"),
+            other.clone(),
             home.get_path().join("data"),
         ] {
             std::fs::create_dir_all(path).unwrap();
@@ -679,7 +755,7 @@ mod tests {
         crate::sys::symlink_dir(&real, &project).unwrap();
         crate::sys::symlink_dir(&target, real.join("share")).unwrap();
         crate::sys::symlink_dir(target.join("inner"), real.join("link")).unwrap();
-        crate::sys::symlink_dir(&target, home.get_path().join("linked")).unwrap();
+        crate::sys::symlink_dir(&other, home.get_path().join("linked")).unwrap();
         let text = format!(
             "setup: {{mounts: ['./data:/d:ro', './link/x:/x:ro', './link/../x:/y:ro']}}\n\
              workload: {{mounts: ['./share:/s:rw', '~/data:/h:ro', '~/linked:/l:ro', \
@@ -702,7 +778,7 @@ mod tests {
             #[cfg(unix)]
             detour("setup.mounts.2", target.join("x")),
             detour("workload.mounts.0", target.clone()),
-            detour("workload.mounts.2", target.clone()),
+            detour("workload.mounts.2", other),
             detour(
                 "workload.mounts.3",
                 std::fs::canonicalize(&real).unwrap().join("data"),

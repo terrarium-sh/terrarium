@@ -12,7 +12,7 @@ $ErrorActionPreference = "Stop"
 $repo = "terrarium-sh/terrarium"
 $isWindowsHost = $env:OS -eq "Windows_NT"
 $curl = if ($isWindowsHost) { "curl.exe" } else { "curl" }
-$boxes = "probe", "setup-mounts", "setup-workdir", "setup-bad-workdir", "nested-mounts", "isolated", "offline", "podman", "wireguard", "readonly", "overlay", "bad-bake", "rebuild"
+$boxes = "probe", "setup-mounts", "setup-workdir", "setup-bad-workdir", "nested-mounts", "overlapping-mounts", "isolated", "offline", "podman", "wireguard", "readonly", "overlay", "bad-bake", "rebuild"
 
 if (Test-Path -LiteralPath $Terra -PathType Leaf) {
     $Terra = (Resolve-Path -LiteralPath $Terra).Path
@@ -347,6 +347,13 @@ try {
     Assert-Unlisted "nested-mounts"
     Complete-Step
 
+    Start-Step "overlapping mount host directories are refused before setup"
+    $failed = Get-TerraOutput @("./overlapping-mounts.yaml", "setup", "--trust-recipe") -Fails
+    Assert-Contains $failed "overlap on the host"
+    Assert-Contains $failed "Mount separate host directories"
+    Assert-Unlisted "overlapping-mounts"
+    Complete-Step
+
     Start-Step "a detached box runs on_start commands, daemons and its workload"
     Invoke-Terra @("probe", "-d")
     Invoke-GuestCheck "exercise-ready.sh"
@@ -383,19 +390,12 @@ try {
 
     Start-Step "shares: read-write, read-only, links"
     Invoke-GuestCheck "shares.sh"
+    Write-Text "work/host-update" "LIVE_UPDATE"
+    Invoke-GuestCheck "host-update.sh"
     Assert-Equal (Get-TerraOutput @("probe", "exec", "--no-tty", "--", "/work/host-run")) "HOST_EXECUTABLE"
     Assert-Equal (Read-Text "work/host") "linked"
     Assert-Equal (Read-Text "work/after") "renamed"
     Assert-Equal ((Get-ChildItem -Force -LiteralPath (Join-Path $project "readonly")).Name -join " ") "seed"
-    Complete-Step
-
-    Start-Step "shares: host edits reach the guest as file events"
-    Invoke-GuestCheck "watcher-ready.sh" @("--root")
-    Write-Text "work/host-update" "LIVE_UPDATE"
-    Write-Text "work/host-created" "CREATED"
-    Invoke-GuestCheck "file-events-created.sh" @("--root")
-    Remove-Item -LiteralPath (Join-Path $project "work/host-created")
-    Invoke-GuestCheck "file-events-deleted.sh" @("--root")
     Invoke-GuestCheck "shares-persisted.sh"
     Complete-Step
 

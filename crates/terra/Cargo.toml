@@ -58,9 +58,8 @@ terra-build = { path = "../terra-build" }
 
 [dev-dependencies]
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
-notify = "9.0"
 clap_mangen = "0.3"
-wasmtime = { version = "=51.0.1", default-features = false }
+wasmtime = { version = "=51.0.2", default-features = false }
 
 [lints]
 workspace = true

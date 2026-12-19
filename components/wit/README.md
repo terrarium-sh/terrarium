@@ -24,7 +24,7 @@ shared host definitions but receives no disk, filesystem, socket or VM interface
 | Component | Component-specific host capabilities |
 | --- | --- |
 | block | Bounded guest RAM, its interrupt, its disk grant |
-| fs | Bounded guest RAM, its interrupt, preopened filesystem grants |
+| share | Bounded guest RAM, its interrupt, Terra share host interface (`descriptor` and `opened` resources) for one mounted grant, monotonic clock for cache, prune and retry timers |
 | mem | Bounded guest RAM, its interrupt, bounded page discard |
 | vsock-frontend | Bounded guest RAM, its interrupt, fixed agent pipe, policy-controlled TCP/UDP and DNS, trusted listener grants |
 | agent | Fixed agent stream, prebound authorized local clients, host-enriched plan, stop stream and clocks |
@@ -34,8 +34,7 @@ shared host definitions but receives no disk, filesystem, socket or VM interface
 
 Frontend timers bound opening deadlines; the native broker owns peer and DNS
 expiry. Agent uses timers and system time for guest clock synchronization. The
-host validates the boot plan and adds its clock and random seed. Filesystem WIT depends
-on clock types for timestamps; that dependency alone does not grant a clock call.
+host validates the boot plan and adds its clock and random seed.
 
 Components except agent build for `wasm32-unknown-unknown` to avoid implicit WASI
 services from the Rust standard library. Agent targets `wasm32-wasip3` so upstream
@@ -46,7 +45,7 @@ only where protocol timers or guest clock synchronization require it.
 The [component authority inventory](../../docs/component-authority.md) records each
 remaining imported function and resource scope. `component_imports` checks every
 built component artifact. `component_grants` probes native linkers: only VMM receives VM/vCPU
-resources, boot and the interrupt controller require no host functions, and device-specific filesystem,
+resources, boot and the interrupt controller require no host functions, and device-specific share descriptor/opened,
 socket and local-client resources remain restricted.
 
 The combined device/network frontend and agent use separate stores. Agent
