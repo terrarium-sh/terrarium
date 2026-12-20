@@ -172,7 +172,13 @@ fn read_link_target(path: &Path) -> Result<String> {
 }
 
 pub(super) fn scan_host_directory(root_path: &Path) -> Result<BTreeMap<String, SyncEntry>> {
-    let mut entries = single_host_entry_map(root_path, &std::fs::symlink_metadata(root_path)?)?;
+    let root_meta = std::fs::symlink_metadata(root_path)?;
+    anyhow::ensure!(
+        root_meta.is_dir(),
+        "sync root must be a directory: {}",
+        root_path.display()
+    );
+    let mut entries = single_host_entry_map(root_path, &root_meta)?;
     let mut queue = VecDeque::new();
     queue.push_back(String::new());
     let mut budget = SyncManifestBudget::with_existing_entries(entries.len());
@@ -252,6 +258,39 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
         assert!(checked_host_path(root.path(), "link/file").is_err());
         assert!(checked_host_path(root.path(), "link").is_ok());
+    }
+
+    /// A link the guest planted in a host source through a writable share is scanned as the
+    /// link itself: the scan neither descends into a linked directory nor takes a linked file
+    /// for a file, so no host file outside the source can be planned for the guest.
+    #[test]
+    fn host_links_are_scanned_as_links_and_never_followed() {
+        let source = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "host only").unwrap();
+        std::os::unix::fs::symlink(outside.path(), source.path().join("directory")).unwrap();
+        std::os::unix::fs::symlink(&secret, source.path().join("file")).unwrap();
+
+        let entries = scan_host_directory(source.path()).unwrap();
+        assert_eq!(
+            entries.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["", "directory", "file"]
+        );
+        for (name, target) in [("directory", outside.path()), ("file", secret.as_path())] {
+            assert_eq!(
+                entries[name].kind,
+                SyncEntryKind::Symlink {
+                    target: target.to_str().unwrap().to_owned()
+                },
+                "{name}"
+            );
+        }
+        let error = scan_host_directory(&source.path().join("directory")).unwrap_err();
+        assert!(
+            error.to_string().contains("sync root must be a directory"),
+            "{error:#}"
+        );
     }
 }
 

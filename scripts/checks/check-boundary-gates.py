@@ -27,6 +27,9 @@ TESTED_PREFIXES = (
 )
 # docs/todo.md tracks flipping this to False.
 ALLOWS_UNPROVED = True
+# A test name of four or more words, as trusted reasons cite them.
+CITED_TEST = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+){3,}\b")
+RUST_SOURCES = ("crates/*/src/**/*.rs", "crates/*/tests/**/*.rs", "components/*/src/**/*.rs")
 # Kani appends `(N unreachable)` or other notes after the counts.
 COVER_SUMMARY = re.compile(r"\*\* (\d+) of (\d+) cover properties satisfied")
 
@@ -115,6 +118,27 @@ def record_errors(record, derived):
     )
 
 
+def rust_functions(root=ROOT):
+    """Every function name the repository's Rust sources define."""
+    return {
+        name
+        for pattern in RUST_SOURCES
+        for path in root.glob(pattern)
+        for name in re.findall(r"\bfn ([a-z_][a-z0-9_]*)", path.read_text(encoding="utf-8"))
+    }
+
+
+def cited_test_errors(record, functions):
+    """Each test a trusted reason cites that no Rust function defines, as a renamed test leaves."""
+    return [
+        f"{key}: cites {name}, which no Rust function defines"
+        for key, entry in sorted(record.items())
+        if entry_kind(entry) == "trusted"
+        for name in CITED_TEST.findall(entry["trusted"])
+        if name not in functions
+    ]
+
+
 def check(record, derived, log):
     """The tally line and every problem with the run and the record."""
     results, errors = harness_results(log)
@@ -138,6 +162,7 @@ def main():
     record = json.loads(RECORD.read_text(), object_pairs_hook=reject_duplicate_keys)
     derived = derived_keys(json.loads(AUTHORITY.read_text()), BACKENDS)
     tally, errors = check(record, derived, Path(sys.argv[1]).read_text())
+    errors += cited_test_errors(record, rust_functions())
     print(tally)
     if errors:
         raise SystemExit("boundary gate record:\n  " + "\n  ".join(errors))

@@ -515,14 +515,16 @@ service is out of scope. Each harness's doc comment says what it shows.
 `make kani` runs every crate's harnesses into `build/kani.log`, then
 `scripts/checks/check-boundary-gates.py` checks the log and the record. It fails
 when a run or harness fails, leaves a `kani::cover!` unreached or has none, when the
-record's keys differ from the derived gates, and when a harness the record
-names is missing from the log. It prints the tally:
+record's keys differ from the derived gates, when a harness the record
+names is missing from the log, and when a trusted reason cites a test that no
+Rust function defines. It prints the tally:
 
 ```
 gates: P proved, T trusted, U unproved of M
 ```
 
-CI runs `make kani` in its own job, alongside the builds. To run one harness, use
+CI runs `make kani` in its own job once the guest assets are built, alongside the
+host builds. To run one harness, use
 `cargo kani -p <crate> -Z stubbing --harness <name>` with `TMPDIR` on disk and a
 memory cap (`ulimit -v 16000000`).
 

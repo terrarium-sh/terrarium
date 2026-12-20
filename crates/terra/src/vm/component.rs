@@ -6,7 +6,6 @@ use crate::policy::network::rules;
 use crate::state::BoxRef;
 use crate::{logs, sys};
 use anyhow::{Context, Result};
-use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
 use terra_platform::code_memory::PageAligned;
@@ -107,12 +106,7 @@ fn relay_stop(listener: LocalListener, mut control: LocalStream) {
 }
 
 #[allow(clippy::too_many_lines)]
-pub async fn run(
-    spec: &BootSpec,
-    bx: &BoxRef,
-    lock: Option<&File>,
-    on_ready: impl FnOnce() + Send,
-) -> Result<ExitCode> {
+pub async fn run(spec: &BootSpec, bx: &BoxRef, on_ready: impl FnOnce() + Send) -> Result<ExitCode> {
     prepare_vm_process(bx, spec.mode)?;
     let component_memory_limits = spec.recipe.components.memory_limits()?;
 
@@ -156,14 +150,6 @@ pub async fn run(
         PlanMode::Setup => None,
     };
 
-    if !spec.host_publishes_pid {
-        BoxRef::publish_pid(
-            lock.context("missing VM run lock")?,
-            std::process::id(),
-            spec.mode,
-        )
-        .context("publishing the VM process identity")?;
-    }
     let prepared = terra_runtime::orchestration::prepare(VmInput {
         component_memory_limits,
         kernel,
@@ -258,7 +244,6 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         assert_eq!(
@@ -363,7 +348,6 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let error = prepare_network_backend(&spec).err().unwrap();
@@ -422,7 +406,6 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let grants = open_shares(&spec).unwrap();
@@ -460,7 +443,6 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         assert!(open_shares(&spec).is_ok());
@@ -516,7 +498,6 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let grants = open_shares(&spec).unwrap();
@@ -561,7 +542,6 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let grants = open_shares(&spec).unwrap();

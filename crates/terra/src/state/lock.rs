@@ -38,8 +38,7 @@ pub struct ProcessIdentity {
     pub pid: u32,
     /// The process start identity when the pid was published, by which
     /// [`crate::sys::terminate_process`] tells this process from a stranger later
-    /// recycled onto the pid. `None` - an old line, or the host had no
-    /// identity - cannot be signalled.
+    /// recycled onto the pid. `None` cannot be signalled.
     pub process_identity: Option<u64>,
 }
 
@@ -97,12 +96,9 @@ impl BoxRef {
         std::fs::read_to_string(self.dir.join(PID_FILE)).unwrap_or_default()
     }
 
+    /// See `the_run_lock_line_is_never_read_as_the_vm_process`.
     pub fn read_vm_process(&self) -> Option<ProcessIdentity> {
-        let line = match std::fs::read_to_string(self.dir.join(HOST_PID_FILE)) {
-            Ok(line) => line,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.read_lock_line(),
-            Err(_) => return None,
-        };
+        let line = std::fs::read_to_string(self.dir.join(HOST_PID_FILE)).ok()?;
         let mut words = line.split_whitespace();
         let pid = words.next()?.parse().ok().filter(|pid| *pid > 0)?;
         let process_identity = Some(words.next()?.parse().ok()?);
@@ -160,7 +156,7 @@ impl BoxRef {
     }
 
     /// Rewrites the lock metadata without replacing the inode.
-    pub(crate) fn rewrite_lock_line(mut file: &File, line: &str) -> std::io::Result<()> {
+    fn rewrite_lock_line(mut file: &File, line: &str) -> std::io::Result<()> {
         use std::io::{Seek as _, Write as _};
         file.seek(std::io::SeekFrom::Start(0))?;
         file.set_len(0)?;
@@ -260,6 +256,7 @@ impl BoxRef {
 mod tests {
     use super::*;
     use crate::state::PID_FILE;
+    use crate::state::tests::publish_host_pid;
     use crate::state::{self, resolve_box_ref, wait_until_free};
     use crate::sys::TestHome;
     use std::fs::OpenOptions;
@@ -352,7 +349,7 @@ mod tests {
         std::fs::create_dir_all(b.get_dir()).unwrap();
 
         let lock = b.lock_run().unwrap();
-        BoxRef::publish_pid(&lock, std::process::id(), PlanMode::Run).unwrap();
+        publish_host_pid(&b, std::process::id(), PlanMode::Run);
         let err = b.lock_run().expect_err("the box is held").to_string();
         assert!(
             err.contains(&format!(
@@ -403,112 +400,57 @@ mod tests {
         assert_eq!(b.get_holder().unwrap(), Holder::Free);
     }
 
-    /// The lock, the pid and the setup mark are one file: taking the lock empties
-    /// whatever the last run left, so a dead pid can never be read as a live one
-    /// and a mark a killed setup left behind can never make the next boot read as
-    /// a setup. What is signalled must also *be* a pid (signalling `0` reaches
-    /// the process group).
+    /// The lock and the setup mark are one file: taking the lock empties whatever
+    /// the last run left, so a mark a killed setup left behind can never make the
+    /// next boot read as a setup.
     ///
-    /// [`BoxRef::holder`] is the whole of the answer, so it is read here rather
+    /// [`BoxRef::get_holder`] is the whole of the answer, so it is read here rather
     /// than the mark: a mark nobody is holding the lock over is nobody's, which
     /// is what a setup killed between writing it and taking the lock leaves.
     #[test]
-    fn the_lock_is_the_pid_file_and_taking_it_empties_what_the_last_run_left() {
+    fn the_lock_carries_the_setup_mark_and_taking_it_empties_what_the_last_run_left() {
         let _home = TestHome::new();
         let dir = tempfile::tempdir().unwrap();
         let b = resolve_box_ref(dir.path());
         std::fs::create_dir_all(b.get_dir()).unwrap();
 
-        assert_eq!(b.read_vm_process(), None, "no pid file at all");
-        for bad in ["", "  ", "0", "-1", "nonsense", SETUP_MARK] {
-            std::fs::write(b.get_dir().join(PID_FILE), bad).unwrap();
-            assert_eq!(b.read_vm_process(), None, "{bad:?} is not a pid");
+        for line in ["", "  ", "nonsense", SETUP_MARK] {
+            std::fs::write(b.get_dir().join(PID_FILE), line).unwrap();
             assert_eq!(
                 b.get_holder().unwrap(),
                 Holder::Free,
-                "{bad:?} under no lock"
+                "{line:?} under no lock"
             );
         }
 
         let lock = b.lock_run().unwrap();
-        assert_eq!(
-            b.read_vm_process(),
-            None,
-            "the last run's pid outlived its lock"
-        );
         assert_eq!(
             b.get_holder().unwrap(),
             Holder::Running,
             "a killed setup's mark outlived its lock"
         );
 
-        BoxRef::publish_pid(&lock, std::process::id(), PlanMode::Run).unwrap();
-        let published = b.read_vm_process().unwrap();
-        assert_eq!(published.pid, std::process::id());
-        assert_eq!(
-            published.process_identity,
-            crate::sys::read_process_start_time(std::process::id()),
-            "the start identity is read from the host and round-trips"
-        );
-        BoxRef::publish_pid(&lock, std::process::id(), PlanMode::Setup).unwrap();
-        let marked = b.read_vm_process().unwrap();
-        assert_eq!(
-            marked.pid,
-            std::process::id(),
-            "a marked line still names its pid"
-        );
-        assert_eq!(
-            marked.process_identity, published.process_identity,
-            "the mark rides behind the start identity"
-        );
-
-        for line in ["4242", "4242 setup", "4242 7 other"] {
-            BoxRef::rewrite_lock_line(&lock, line).unwrap();
-            assert_eq!(
-                b.read_vm_process(),
-                None,
-                "a lock line without a start identity, or with trailing words, names no process: {line}"
-            );
-        }
-
         // Still the same inode being locked, not a fresh file beside it.
         assert!(b.get_dir().join(PID_FILE).exists());
         assert!(b.lock_run().is_err(), "a second run got the same box");
 
         // A setup that has not spawned its child yet: marked, with no pid to
-        // signal - which is what `terra stop` waits out rather than mistaking
-        // for a stopped box. The guard puts the file back however it ended.
+        // signal - which `terra stop` refuses rather than mistaking for a
+        // stopped box. The guard puts the file back however it ended.
         let marked = BoxRef::mark_setting_up(&lock).unwrap();
         assert_eq!(
             b.get_holder().unwrap(),
             Holder::SettingUp,
             "the mark alone is a mark"
         );
-        assert_eq!(
-            b.read_vm_process(),
-            None,
-            "a setup marks the box before it has a pid"
-        );
         BoxRef::publish_pid(&lock, std::process::id(), PlanMode::Setup).unwrap();
-        assert_eq!(b.get_holder().unwrap(), Holder::SettingUp);
         assert_eq!(
-            b.read_vm_process().map(|vm| vm.pid),
-            Some(std::process::id()),
-            "and publishes both once it has one"
+            b.get_holder().unwrap(),
+            Holder::SettingUp,
+            "the mark rides behind a published pid"
         );
         drop(marked);
         assert_eq!(b.get_holder().unwrap(), Holder::Running);
-        assert_eq!(
-            b.read_vm_process(),
-            None,
-            "the setup child's pid outlived the setup"
-        );
-
-        BoxRef::publish_pid(&lock, std::process::id(), PlanMode::Run).unwrap();
-        assert_eq!(
-            b.read_vm_process().map(|vm| vm.pid),
-            Some(std::process::id())
-        );
 
         drop(lock);
         wait_until_free(&b);
@@ -547,23 +489,40 @@ mod tests {
         assert!(!redirected.exists());
     }
 
+    /// `host.pid` names the VM process with its start identity, which round-trips from the host,
+    /// and a setup's mark may ride behind it. A record without a start identity, with trailing
+    /// words, or with something other than a pid names no process: signalling `0` reaches the
+    /// process group.
     #[test]
-    fn protected_host_pid_takes_precedence_and_invalid_records_fail_closed() {
+    fn host_pid_names_the_vm_process_and_invalid_records_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let bx = BoxRef::from_state_dir(dir.path().to_owned(), dir.path());
-        let lock = bx.lock_run().unwrap();
-        BoxRef::rewrite_lock_line(&lock, "42 7").unwrap();
         let host_pid = bx.get_dir().join(HOST_PID_FILE);
+        assert_eq!(bx.read_vm_process(), None, "no host.pid at all");
 
-        std::fs::write(&host_pid, "123 456").unwrap();
-        assert_eq!(
-            bx.read_vm_process(),
-            Some(ProcessIdentity {
-                pid: 123,
-                process_identity: Some(456),
-            })
-        );
-        for invalid in ["", "123", "123 invalid", "123 456 stranger"] {
+        for mode in [PlanMode::Run, PlanMode::Setup] {
+            publish_host_pid(&bx, std::process::id(), mode);
+            assert_eq!(
+                bx.read_vm_process(),
+                Some(ProcessIdentity {
+                    pid: std::process::id(),
+                    process_identity: crate::sys::read_process_start_time(std::process::id()),
+                }),
+                "{mode:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "  ",
+            "0 1",
+            "-1 1",
+            "nonsense",
+            SETUP_MARK,
+            "4242",
+            "4242 invalid",
+            "4242 setup",
+            "4242 7 other",
+        ] {
             std::fs::write(&host_pid, invalid).unwrap();
             assert_eq!(bx.read_vm_process(), None, "{invalid:?}");
         }
@@ -572,23 +531,35 @@ mod tests {
         assert_eq!(bx.read_vm_process(), None);
         assert!(bx.clear_host_pid().is_err());
         std::fs::remove_dir(&host_pid).unwrap();
+    }
 
-        bx.clear_host_pid().unwrap();
-        assert_eq!(
-            bx.read_vm_process(),
-            Some(ProcessIdentity {
-                pid: 42,
-                process_identity: Some(7),
-            })
-        );
+    /// The VM worker holds the run lock writable, so the lock's line holds whatever pid the
+    /// worker writes there, while `host.pid` is the supervisor's. With `host.pid` missing, as
+    /// after `rm --force` removed a wedged box without its lock, or empty, as while the
+    /// supervisor spawns the worker, the VM process is still not read from the line, or a stop
+    /// would kill whichever process the worker chose.
+    #[test]
+    fn the_run_lock_line_is_never_read_as_the_vm_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let bx = BoxRef::from_state_dir(dir.path().to_owned(), dir.path());
+        let lock = bx.lock_run().unwrap();
+        for mode in [PlanMode::Run, PlanMode::Setup] {
+            BoxRef::publish_pid(&lock, std::process::id(), mode).unwrap();
+            assert_eq!(bx.read_vm_process(), None, "{mode:?}");
+            for host_pid in ["", "nonsense"] {
+                std::fs::write(bx.get_dir().join(HOST_PID_FILE), host_pid).unwrap();
+                assert_eq!(bx.read_vm_process(), None, "{mode:?} {host_pid:?}");
+            }
+            bx.clear_host_pid().unwrap();
+        }
     }
 
     #[test]
     fn supervisor_identity_is_separate_validated_and_cleared_before_boot() {
         let directory = tempfile::tempdir().unwrap();
         let bx = BoxRef::from_state_dir(directory.path().into(), directory.path());
-        let lock = bx.lock_run().unwrap();
-        BoxRef::rewrite_lock_line(&lock, "42 7").unwrap();
+        let _lock = bx.lock_run().unwrap();
+        std::fs::write(bx.get_dir().join(HOST_PID_FILE), "42 7").unwrap();
         let supervisor_pid = bx.get_dir().join(SUPERVISOR_PID_FILE);
         std::fs::write(&supervisor_pid, "123 456").unwrap();
         assert_eq!(

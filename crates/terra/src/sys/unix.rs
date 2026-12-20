@@ -9,6 +9,10 @@ use terra_platform::process::{VmChildGuard, pass_descriptor};
 #[cfg(target_os = "macos")]
 mod macos;
 
+pub(crate) fn open_regular_file_for_read_no_follow(path: &Path) -> Result<File> {
+    super::open_regular_file_no_follow(path, std::fs::OpenOptions::new().read(true))
+}
+
 pub(crate) fn file_link_count(file: &File) -> Result<u64> {
     use std::os::unix::fs::MetadataExt;
     Ok(file.metadata()?.nlink())
@@ -338,9 +342,7 @@ pub fn terminate_process(
 ) -> Result<super::SignalResult> {
     let Ok(target) = i32::try_from(pid) else {
         return Err(std::io::Error::other(format!(
-            "{pid} is not a process id, so nothing was signalled \
-             (the box's {} holds something that is not a pid)",
-            crate::state::PID_FILE
+            "{pid} is not a process id, so nothing was signalled"
         )));
     };
     let Some(target) = rustix::process::Pid::from_raw(target) else {

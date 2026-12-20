@@ -81,7 +81,6 @@ fn read_host_timezone() -> Option<Vec<u8>> {
 pub async fn run(
     _spec: &BootSpec,
     _bx: &crate::state::BoxRef,
-    _lock: Option<&File>,
     _on_ready: impl FnOnce() + Send,
 ) -> Result<std::process::ExitCode> {
     bail!(
@@ -319,7 +318,6 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         }
     }
@@ -354,7 +352,6 @@ mod tests {
                     root: false,
                     mode,
                     foreground: false,
-                    host_publishes_pid: false,
                     network_broker: None,
                 },
                 "dev",
@@ -449,7 +446,6 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let mut spec = spec;
@@ -511,7 +507,6 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let plan = build_plan(&spec, "dev").unwrap();
@@ -561,7 +556,6 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let plan = build_plan(&spec, "dev").unwrap();
@@ -582,7 +576,6 @@ mod tests {
                 root: false,
                 mode,
                 foreground: false,
-                host_publishes_pid: false,
                 network_broker: None,
             }
         };
@@ -616,7 +609,6 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         assert!(build_plan(&spec, "dev").unwrap().await_initial_session);
@@ -634,7 +626,6 @@ mod tests {
             root,
             mode,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let plan = |root, mode| build_plan(&spec(root, mode), "dev").unwrap().as_root;
@@ -682,7 +673,6 @@ mod tests {
             root: false,
             mode,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         }
     }

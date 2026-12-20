@@ -391,10 +391,11 @@ verify-wit:
 ## Prove every crate's harnesses into one log, then check it: every run and harness verified with
 ## each `kani::cover!` satisfied (Kani only reports an unsatisfied one), and the gate record holds.
 ## `cargo kani` takes no `--locked`, and `cargo --locked kani` does not pass it on, so a locked
-## `cargo metadata` refuses a stale lockfile first.
+## `cargo metadata` refuses a stale lockfile first. The terra crate embeds the guest assets and
+## component artifacts, so proving it needs them built.
 KANI_LOG := $(BUILD)/kani.log
 KANI_RUN = { $(CARGO) kani $(1) 2>&1 || echo "kani failed"; } | tee -a $(KANI_LOG)
-kani:
+kani: check-guest-assets $(COMPONENT_AOT_TARGETS)
 	mkdir -p $(BUILD) && : > $(KANI_LOG)
 	$(CARGO_LOCKED) metadata --format-version 1 > /dev/null
 	$(CARGO_LOCKED) metadata --format-version 1 --manifest-path $(COMPONENT_MANIFEST) > /dev/null
@@ -402,6 +403,7 @@ kani:
 	$(call KANI_RUN,-p terra-hypervisor -Z stubbing)
 	$(call KANI_RUN,-p terra-protocol --features packed-image -Z stubbing)
 	$(call KANI_RUN,-p terra-runtime --lib -Z stubbing)
+	$(call KANI_RUN,-p terra --lib)
 	$(call KANI_RUN,--manifest-path $(COMPONENT_MANIFEST) -p terra-share-component)
 	python3 -B scripts/checks/check-boundary-gates.py $(KANI_LOG)
 

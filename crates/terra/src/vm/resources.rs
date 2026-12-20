@@ -137,7 +137,6 @@ mod tests {
             root: false,
             mode: terra_protocol::PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         // A box-lifetime image is setup's to make; a boot without one is refused.

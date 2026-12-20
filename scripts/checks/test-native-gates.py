@@ -358,6 +358,17 @@ class BoundaryGateCheckTests(unittest.TestCase):
             self.gates.BACKENDS,
         )
         self.assertEqual(self.gates.record_errors(record, derived), [])
+        self.assertEqual(self.gates.cited_test_errors(record, self.gates.rust_functions()), [])
+
+    def test_a_trusted_reason_cites_only_tests_that_exist(self):
+        record = {
+            'p:i@1/x#f': {'trusted': 'pinned by (a_test_that_exists, a_test_since_renamed)'},
+            'p:i@1/x#g': {'unproved': 'needs a_proof_nobody_wrote_yet'},
+        }
+        self.assertEqual(
+            self.gates.cited_test_errors(record, {'a_test_that_exists'}),
+            ['p:i@1/x#f: cites a_test_since_renamed, which no Rust function defines'],
+        )
 
 if __name__ == '__main__':
     unittest.main()

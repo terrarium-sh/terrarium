@@ -139,11 +139,12 @@ cannot reach outside it. Grant only the tree the workload needs, never device
 directories or your whole home directory.
 
 `env_file` reads the host path you give it. `terra sync` checks guest paths,
-link targets and destination folders for symlinks before touching them. These
-checks assume nothing else changes the destination at the same time, including
-the guest through a writable share. Metadata-only copies skip files with
-several hard links, so they cannot change another path's permissions or
-timestamps. `--delete` removes extra files only inside the destination tree.
+link targets, source entries and destination folders for symlinks before touching
+them. These checks assume nothing else changes the source or the destination at
+the same time, including the guest through a writable share. Metadata-only copies
+skip files with several hard links, so they cannot change another path's
+permissions or timestamps. `--delete` removes extra files only inside the
+destination tree.
 
 With `hw.rootfs_readonly: true`, every boot after setup opens `rootfs.img`
 read-only on the host and flags the disk read-only, so guest root cannot change

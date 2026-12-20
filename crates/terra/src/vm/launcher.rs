@@ -132,8 +132,15 @@ mod tests {
         let share = base.join("share");
         std::fs::create_dir_all(&box_dir).unwrap();
         std::fs::create_dir_all(&share).unwrap();
-        let recipe = box_dir.join(state::RECIPE_FILE);
-        std::fs::write(&recipe, "{}").unwrap();
+        let metadata = [
+            state::RECIPE_FILE,
+            state::HOST_PID_FILE,
+            state::SUPERVISOR_PID_FILE,
+        ]
+        .map(|name| box_dir.join(name));
+        for file in &metadata {
+            std::fs::write(file, "{}").unwrap();
+        }
         let bx = BoxRef::from_state_dir(box_dir, &base);
         std::fs::write(bx.get_volume_image_path("stale"), "").unwrap();
         let mut spec = spec(&base, terra_protocol::PlanMode::Run);
@@ -153,9 +160,17 @@ mod tests {
         assert!(grants.iter().any(|grant| {
             grant.path == share && grant.access == Access::ReadOnly && grant.directory.is_some()
         }));
-        assert!(grants.iter().any(|grant| {
-            grant.path == recipe && grant.access == Access::ReadOnly && grant.directory.is_none()
-        }));
+        for file in &metadata {
+            assert!(
+                grants.iter().any(|grant| {
+                    &grant.path == file
+                        && grant.access == Access::ReadOnly
+                        && grant.directory.is_none()
+                }),
+                "{}",
+                file.display()
+            );
+        }
         assert!(grants.iter().any(|grant| {
             grant.path == bx.get_volume_image_path("scratch") && grant.access == Access::ReadWrite
         }));
@@ -417,7 +432,6 @@ mod tests {
             root: false,
             mode,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         }
     }

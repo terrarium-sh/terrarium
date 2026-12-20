@@ -30,13 +30,11 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) fn spawn(bx: &BoxRef, spec: &BootSpec, lock: &File, exe: &Path) -> Result<LaunchedVm> {
     super::resources::prepare_volumes(spec, bx)?;
-    let mut child_spec = spec.clone();
-    child_spec.host_publishes_pid = true;
     ensure!(
-        child_spec.network_broker.is_none(),
+        spec.network_broker.is_none(),
         "broker metadata must be supplied by the supervisor"
     );
-    let bytes = boot::encode_boot_spec(&child_spec)?;
+    let bytes = boot::encode_boot_spec(spec)?;
     let diagnostics = sys::create_regular_file(&bx.get_dir().join("launcher.log"))?;
     let mut command = Command::new(exe);
     command
@@ -611,7 +609,6 @@ mod tests {
             root: false,
             mode: terra_protocol::PlanMode::Setup,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         for mode in [
@@ -645,7 +642,6 @@ mod tests {
             root: false,
             mode: terra_protocol::PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let expected = sys::host_addresses().unwrap();
@@ -673,7 +669,6 @@ mod tests {
             root: false,
             mode: terra_protocol::PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         assert!(

@@ -98,6 +98,13 @@ async fn sync_host_to_guest(
     if args.delete && !src_meta.is_dir() {
         anyhow::bail!("--delete is valid only when synchronizing a directory");
     }
+    let is_dir_sync = src_meta.is_dir();
+    // see the_source_is_scanned_before_the_guest_is_asked_anything
+    let source_entries = if is_dir_sync {
+        scan_host_directory(src_path)?
+    } else {
+        single_host_entry_map(src_path, &src_meta)?
+    };
 
     let initial_root_status = begin_session(stream, dst_path_str).await?;
 
@@ -110,7 +117,6 @@ async fn sync_host_to_guest(
         anyhow::bail!("destination {dst_path_str} ends in a separator but is an existing file");
     }
 
-    let is_dir_sync = src_meta.is_dir();
     let src_name = file_name_str(src_path, "source")?;
 
     let effective_guest_root = resolve_placement(
@@ -130,12 +136,6 @@ async fn sync_host_to_guest(
         initial_root_status
     } else {
         begin_session(stream, &effective_guest_root).await?
-    };
-
-    let source_entries = if is_dir_sync {
-        scan_host_directory(src_path)?
-    } else {
-        single_host_entry_map(src_path, &src_meta)?
     };
 
     let target_entries = scan_guest_entries(stream).await?;
@@ -464,6 +464,118 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("symlink"), "{error:#}");
         assert!(std::fs::symlink_metadata(&destination).is_err());
+    }
+
+    /// A host source that is itself a link, as a guest can plant through a writable share, is
+    /// sent as that link rather than following it to a file in the directory it names.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_host_source_that_is_a_link_is_sent_as_the_link() {
+        use terra_protocol::{read_frame_async, write_frame_async};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let outside = scratch.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "host only").unwrap();
+        let source = scratch.path().join("source");
+        std::os::unix::fs::symlink(&outside, &source).unwrap();
+        let args = SyncArgs {
+            src: source.to_str().unwrap().into(),
+            dst: ":/copy".into(),
+            delete: false,
+            checksum: false,
+            dry_run: false,
+            agent: crate::cli::AgentTimeoutArg {
+                agent_timeout: None,
+            },
+        };
+        let Transfer::Upload {
+            host: src,
+            guest: dst,
+        } = parse_endpoints(&args.src, &args.dst).unwrap()
+        else {
+            panic!("expected upload transfer");
+        };
+        let expected_target = outside.to_str().unwrap().to_owned();
+        let (mut host, mut guest) = tokio::io::duplex(4096);
+        let serve = tokio::spawn(async move {
+            let begin: SyncRequest = read_frame_async(&mut guest).await.unwrap().unwrap();
+            assert!(matches!(begin, SyncRequest::BeginSession { .. }));
+            write_frame_async(
+                &mut guest,
+                &SyncReply::SessionReady {
+                    root_status: RootStatus::Missing,
+                },
+            )
+            .await
+            .unwrap();
+            let scan: SyncRequest = read_frame_async(&mut guest).await.unwrap().unwrap();
+            assert!(matches!(scan, SyncRequest::ScanEntries));
+            write_frame_async(&mut guest, &SyncReply::ScanComplete)
+                .await
+                .unwrap();
+            let create: SyncRequest = read_frame_async(&mut guest).await.unwrap().unwrap();
+            assert!(matches!(
+                create,
+                SyncRequest::CreateSymlink {
+                    ref relative_path,
+                    ref target,
+                } if relative_path.is_empty() && *target == expected_target
+            ));
+            write_frame_async(&mut guest, &SyncReply::Success)
+                .await
+                .unwrap();
+            let end: SyncRequest = read_frame_async(&mut guest).await.unwrap().unwrap();
+            assert!(matches!(end, SyncRequest::EndSession));
+            write_frame_async(&mut guest, &SyncReply::Success)
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            sync_host_to_guest(&mut host, &src, &dst, &args)
+                .await
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+        serve.await.unwrap();
+    }
+
+    /// The source is scanned before the guest is first asked anything. Through a writable share
+    /// a guest can swap the source directory for a link while the host awaits its reply to
+    /// `BeginSession`, and a scan after that reply would list the directory the link names.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn the_source_is_scanned_before_the_guest_is_asked_anything() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let _unsupported = std::os::unix::net::UnixListener::bind(source.join("socket")).unwrap();
+        let args = SyncArgs {
+            src: source.to_str().unwrap().into(),
+            dst: ":/copy".into(),
+            delete: false,
+            checksum: false,
+            dry_run: false,
+            agent: crate::cli::AgentTimeoutArg {
+                agent_timeout: None,
+            },
+        };
+        let Transfer::Upload {
+            host: src,
+            guest: dst,
+        } = parse_endpoints(&args.src, &args.dst).unwrap()
+        else {
+            panic!("expected upload transfer");
+        };
+        let (mut host, guest) = tokio::io::duplex(4096);
+        drop(guest);
+        let error = sync_host_to_guest(&mut host, &src, &dst, &args)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported special file"),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]

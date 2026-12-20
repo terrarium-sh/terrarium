@@ -1,8 +1,6 @@
 use super::SyncDirection;
 use super::plan::PlanAction;
-use super::scan::{
-    checked_host_path, join_relative, meta_mtime_nanos, meta_mtime_secs, optional_metadata,
-};
+use super::scan::{checked_host_path, meta_mtime_nanos, meta_mtime_secs, optional_metadata};
 use super::security::{
     printable_guest_error, to_guest_mode, to_safe_mode, validate_download_symlink_target,
 };
@@ -114,6 +112,7 @@ fn update_host_metadata(path: &Path, mode: u32, mtime_secs: i64, mtime_nanos: u3
 
 async fn send_file_into_guest(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    mut file: std::fs::File,
     host_path: &Path,
     rel_path: &str,
     meta: &std::fs::Metadata,
@@ -147,8 +146,6 @@ async fn send_file_into_guest(
         other => anyhow::bail!("expected WriteFileReady from agent, got {other:?}"),
     }
 
-    let mut file = sys::open_regular_file(host_path)
-        .with_context(|| format!("opening {}", host_path.display()))?;
     let mut buf = vec![0u8; 16 * 1024];
     let mut sent = 0u64;
     while sent < size {
@@ -380,6 +377,30 @@ async fn execute_create_dirs(
     Ok(())
 }
 
+fn open_planned_upload(
+    source: &Path,
+    rel_path: &str,
+    expected: &(u64, u32, i64, u32),
+) -> Result<(std::path::PathBuf, std::fs::File, std::fs::Metadata)> {
+    let local_file = checked_host_path(source, rel_path)?;
+    // see an_upload_keeps_the_opened_file_if_swapped_for_a_link_before_write_file_ready
+    let file = sys::open_regular_file_for_read_no_follow(&local_file)
+        .with_context(|| format!("opening {}", local_file.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("reading {}", local_file.display()))?;
+    anyhow::ensure!(
+        (
+            meta.len(),
+            to_guest_mode(&meta),
+            meta_mtime_secs(&meta),
+            meta_mtime_nanos(&meta)
+        ) == *expected,
+        "host source changed since planning"
+    );
+    Ok((local_file, file, meta))
+}
+
 async fn execute_transfers_and_symlinks(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     transfers_and_symlinks: &[TransferItem<'_>],
@@ -391,21 +412,10 @@ async fn execute_transfers_and_symlinks(
         stats.copied_count += 1;
         match (item, direction) {
             (TransferItem::File { rel_path, expected }, SyncDirection::HostToGuest { source }) => {
-                let local_file = join_relative(source, rel_path);
-                let meta = std::fs::symlink_metadata(&local_file)
-                    .with_context(|| format!("reading {}", local_file.display()))?;
-                anyhow::ensure!(
-                    meta.is_file()
-                        && (
-                            meta.len(),
-                            to_guest_mode(&meta),
-                            meta_mtime_secs(&meta),
-                            meta_mtime_nanos(&meta)
-                        ) == *expected,
-                    "host source changed since planning"
-                );
+                let (local_file, file, meta) = open_planned_upload(source, rel_path, expected)?;
                 let sent =
-                    send_file_into_guest(stream, &local_file, rel_path, &meta, deadline).await?;
+                    send_file_into_guest(stream, file, &local_file, rel_path, &meta, deadline)
+                        .await?;
                 stats.transferred_bytes += sent;
             }
             (
@@ -650,6 +660,121 @@ mod tests {
         let after = std::fs::metadata(&outside).unwrap();
         assert_eq!(after.permissions().mode() & 0o777, 0o644);
         assert_eq!(meta_mtime_secs(&after), 200);
+    }
+
+    /// A guest can swap a planned upload, or a directory above it, for a link through a
+    /// writable share, so the send refuses a link in either place before it reads anything,
+    /// even when the file the link reaches matches the plan.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn an_upload_refuses_a_link_in_place_of_the_planned_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let outside = scratch.path().join("outside");
+        std::fs::write(&outside, b"private").unwrap();
+        let source = scratch.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::os::unix::fs::symlink(&outside, source.join("planned")).unwrap();
+        let named = std::fs::metadata(&outside).unwrap();
+        let actions = [PlanAction::TransferFile {
+            rel_path: "planned".into(),
+            size: named.len(),
+            mode: to_guest_mode(&named),
+            mtime_secs: meta_mtime_secs(&named),
+            mtime_nanos: meta_mtime_nanos(&named),
+        }];
+        let Err(error) = execute_plan(
+            &actions,
+            SyncDirection::HostToGuest { source: &source },
+            &mut peer(&[]),
+            false,
+        )
+        .await
+        else {
+            panic!("an upload through a link was sent");
+        };
+        assert!(error.to_string().contains("opening"), "{error:#}");
+
+        std::os::unix::fs::symlink(scratch.path(), source.join("sub")).unwrap();
+        let nested = [PlanAction::TransferFile {
+            rel_path: "sub/outside".into(),
+            size: named.len(),
+            mode: to_guest_mode(&named),
+            mtime_secs: meta_mtime_secs(&named),
+            mtime_nanos: meta_mtime_nanos(&named),
+        }];
+        let Err(error) = execute_plan(
+            &nested,
+            SyncDirection::HostToGuest { source: &source },
+            &mut peer(&[]),
+            false,
+        )
+        .await
+        else {
+            panic!("an upload through a symlink ancestor was sent");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("sync parent must be a directory"),
+            "{error:#}"
+        );
+    }
+
+    /// A guest receives `WriteFile` before replying `WriteFileReady`, giving it a window to swap
+    /// the source entry for a symlink. Opening the regular file without following links before
+    /// `WriteFile` ensures the transfer reads the planned file instead of the link target.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn an_upload_keeps_the_opened_file_if_swapped_for_a_link_before_write_file_ready() {
+        use terra_protocol::{read_frame_async, write_frame_async};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let outside = scratch.path().join("outside");
+        std::fs::write(&outside, b"private!").unwrap();
+        let source = scratch.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let planned = source.join("planned");
+        std::fs::write(&planned, b"original").unwrap();
+        let meta = std::fs::symlink_metadata(&planned).unwrap();
+        let actions = [PlanAction::TransferFile {
+            rel_path: "planned".into(),
+            size: meta.len(),
+            mode: to_guest_mode(&meta),
+            mtime_secs: meta_mtime_secs(&meta),
+            mtime_nanos: meta_mtime_nanos(&meta),
+        }];
+        let (mut host, mut guest) = tokio::io::duplex(4096);
+        let swap_and_receive = tokio::spawn(async move {
+            let request: SyncRequest = read_frame_async(&mut guest).await.unwrap().unwrap();
+            assert!(matches!(request, SyncRequest::WriteFile { .. }));
+            std::fs::remove_file(&planned).unwrap();
+            std::os::unix::fs::symlink(&outside, &planned).unwrap();
+            write_frame_async(&mut guest, &SyncReply::WriteFileReady)
+                .await
+                .unwrap();
+            let mut uploaded = [0u8; 8];
+            guest.read_exact(&mut uploaded).await.unwrap();
+            let commit: SyncRequest = read_frame_async(&mut guest).await.unwrap().unwrap();
+            assert!(matches!(commit, SyncRequest::CommitFile));
+            write_frame_async(&mut guest, &SyncReply::Success)
+                .await
+                .unwrap();
+            let end: SyncRequest = read_frame_async(&mut guest).await.unwrap().unwrap();
+            assert!(matches!(end, SyncRequest::EndSession));
+            write_frame_async(&mut guest, &SyncReply::Success)
+                .await
+                .unwrap();
+            uploaded
+        });
+        execute_plan(
+            &actions,
+            SyncDirection::HostToGuest { source: &source },
+            &mut host,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(&swap_and_receive.await.unwrap(), b"original");
     }
 
     #[tokio::test]

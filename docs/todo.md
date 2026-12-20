@@ -81,8 +81,8 @@ VM behavior.
 - [ ] **Unproved boundary gates:** prove or justify every gate
   [`boundary-gates.json`](../scripts/checks/boundary-gates.json) still marks
   `unproved` (vCPU exits and their decoding, the agent, vsock,
-  network broker and VMM imports, the `network`, `session` and `sync` messages,
-  `terra sync`, the recipe and the run lock), then set `ALLOWS_UNPROVED = False`
+  network broker and VMM imports, the `network`, `session` and `sync` messages),
+  then set `ALLOWS_UNPROVED = False`
   in [`check-boundary-gates.py`](../scripts/checks/check-boundary-gates.py) so
   `make kani` refuses a new unproved gate.
 

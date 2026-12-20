@@ -199,10 +199,12 @@ pub(crate) fn refuse_writable_env_file(
         .into_iter()
         .flat_map(|(_, written_mounts, granted_mounts)| written_mounts.iter().zip(granted_mounts));
     for (mount, granted_mount) in mounts.filter(|(mount, _)| mount.mode == MountMode::ReadWrite) {
-        if file_as_written.starts_with(locate_as_written(&mount.host, project_dir)?)
-            || file_as_written.starts_with(&granted_mount.host)
-            || granted_file.starts_with(&granted_mount.host)
-        {
+        if mount_reaches_env_file(
+            &locate_as_written(&mount.host, project_dir)?,
+            &granted_mount.host,
+            &file_as_written,
+            granted_file,
+        ) {
             anyhow::bail!(
                 "env_file {} is inside the writable mount {}, so the guest could rewrite the \
                  variables the box runs with. Move env_file out of that directory, or mount it :ro.",
@@ -213,6 +215,20 @@ pub(crate) fn refuse_writable_env_file(
     }
     Ok(())
 }
+
+fn mount_reaches_env_file(
+    mount_as_written: &Path,
+    granted_mount: &Path,
+    file_as_written: &Path,
+    granted_file: &Path,
+) -> bool {
+    file_as_written.starts_with(mount_as_written)
+        || file_as_written.starts_with(granted_mount)
+        || granted_file.starts_with(granted_mount)
+}
+
+#[cfg(kani)]
+mod proofs;
 
 /// A host path a symlink redirects, at its [`crate::render::Note`] path.
 #[derive(Debug, PartialEq, Eq)]

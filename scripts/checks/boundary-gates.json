@@ -56,10 +56,10 @@
     "trusted": "never parsed on the host: resize2fs runs inside the guest, storage export copies bytes, and terra storage prune, rm, and prune delete them"
   },
   "host:recipe": {
-    "unproved": "new: a recipe or terra.yaml the guest changed never applies unapproved, and refuse_writable_env_file"
+    "trusted": "proved: the action each approval gets (a_review_applies_only_when_approved), that an import or an unapplied recipe counts as changed (an_import_or_an_unapplied_recipe_is_always_changed), and the three mount comparisons on fixed paths (a_writable_mount_reaches_the_env_files_under_it); tested, not proved: acting on the action (keeping_or_importing_the_root_grants_workload_access, every_changed_recipe_is_put_to_the_person, a_reviewed_hash_must_match_an_applied_recipe, only_a_yes_applies_and_a_bare_enter_refuses), the parsed-recipe digest that finds the text applied (the_setup_state_reads_the_image_and_its_stamp), the review hash over every shown field and symlink detour (every_changed_recipe_is_put_to_the_person, a_retargeted_share_is_another_review, a_changed_target_needs_explicit_trust_before_any_source_can_boot_it), and the env_file paths a writable mount is matched against (an_env_file_a_writable_mount_reaches_is_refused, a_dry_run_refuses_a_writable_env_file)"
   },
   "host:run-lock": {
-    "unproved": "new: stop and rm --force never signal a pid read from the lock line the worker can write"
+    "trusted": "stop and rm --force signal only the pids in supervisor.pid and host.pid, which the VM worker's sandbox grants read-only in the ungranted box directory (sandbox_grants_keep_metadata_readonly_and_exclude_workload_shares_during_setup); the run lock's line is never read as the VM process (the_run_lock_line_is_never_read_as_the_vm_process), only for the setup mark, which the worker can set or clear: that at most alters reported state, makes stop, start, or exec refuse, makes rm --force skip graceful stop, lets stop and rm --force end a running setup, or lets start, exec, or sync talk to the setup VM, all on this box (denial of service)"
   },
   "host:runtime-logs": {
     "trusted": "terra logs and the boot replay open the logs without following links and print them to the terminal; rm deletes them without following links"
@@ -73,7 +73,7 @@
     ]
   },
   "host:sync-from-host": {
-    "unproved": "new: a link the guest planted never pulls in a host file outside the source"
+    "trusted": "sync scans the source before the guest is first asked anything, inspects host entries with symlink_metadata, descends only into directories, checks source ancestors with checked_host_path, opens uploaded and checksummed files without following links before naming them to the guest, and sends a link as its target text, so a link the guest planted is never followed (the_source_is_scanned_before_the_guest_is_asked_anything, host_links_are_scanned_as_links_and_never_followed, a_host_source_that_is_a_link_is_sent_as_the_link, a_symlink_is_never_read_as_a_file, an_upload_refuses_a_link_in_place_of_the_planned_file, an_upload_keeps_the_opened_file_if_swapped_for_a_link_before_write_file_ready, checksum_refuses_a_link_or_symlink_ancestor); docs/security.md: a change to the source or destination during a sync is out of scope"
   },
   "host:terminal": {
     "trusted": "docs/security.md: guest output on the terminal is not protected"

@@ -414,6 +414,25 @@ pub(crate) fn file_handle_matches_path(handle: *mut std::ffi::c_void, expected: 
     }
 }
 
+/// Opened as its own reparse point, a cloud placeholder or deduplicated file bypasses the filter
+/// that supplies its data and reads as its local stub, so a non-surrogate reparse point is
+/// reopened normally and matched by file identity.
+pub(crate) fn open_regular_file_for_read_no_follow(path: &Path) -> Result<File> {
+    use std::os::windows::fs::MetadataExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let file = super::open_regular_file_no_follow(path, std::fs::OpenOptions::new().read(true))?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(file);
+    }
+    let expected = terra_platform::filesystem::share::file_identity(&file)?;
+    let reopened = terra_platform::filesystem::open_regular_file(path)?;
+    if terra_platform::filesystem::share::file_identity(&reopened)? != expected {
+        return Err(Error::other("file changed while opening"));
+    }
+    Ok(reopened)
+}
+
 pub(crate) fn file_link_count(file: &File) -> Result<u64> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{

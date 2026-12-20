@@ -1,7 +1,7 @@
 use super::SyncDirection;
 use super::exec::{COPY_DATA_TIMEOUT, read_reply, send_request};
 use super::names::HostNames;
-use super::scan::{join_relative, optional_metadata, scan_host_directory};
+use super::scan::{checked_host_path, optional_metadata, scan_host_directory};
 use super::security::{effective_mode, validate_download_links, validate_manifest};
 use crate::sys;
 use anyhow::{Context, Result};
@@ -75,8 +75,7 @@ pub(super) fn validate_plan_conflicts(
     Ok(())
 }
 
-fn hash_file_worker(path: &Path) -> Result<[u8; 32]> {
-    let mut file = sys::open_regular_file(path)?;
+fn hash_file_worker(mut file: std::fs::File) -> Result<[u8; 32]> {
     let before = file.metadata()?;
     let deadline = Instant::now() + COPY_DATA_TIMEOUT;
     let mut total_bytes = 0_u64;
@@ -111,6 +110,9 @@ async fn compute_checksum_pair(
     host_file_path: &Path,
     guest_is_source: bool,
 ) -> Result<([u8; 32], [u8; 32])> {
+    // see checksum_refuses_a_link_or_symlink_ancestor
+    let file = sys::open_regular_file_for_read_no_follow(host_file_path)
+        .with_context(|| format!("opening {}", host_file_path.display()))?;
     send_request(
         stream,
         &SyncRequest::ComputeDigest {
@@ -119,8 +121,7 @@ async fn compute_checksum_pair(
     )
     .await?;
 
-    let local_path = host_file_path.to_path_buf();
-    let host_hash = tokio::task::spawn_blocking(move || hash_file_worker(&local_path));
+    let host_hash = tokio::task::spawn_blocking(move || hash_file_worker(file));
 
     let deadline = Instant::now() + COPY_DATA_TIMEOUT;
     let guest_sha = loop {
@@ -171,8 +172,8 @@ async fn plan_file_update(
 
     let is_identical = if is_checksum {
         let (host_file_path, guest_is_src) = match direction {
-            SyncDirection::HostToGuest { source } => (join_relative(source, rel_path), false),
-            SyncDirection::GuestToHost { target } => (join_relative(target, rel_path), true),
+            SyncDirection::HostToGuest { source } => (checked_host_path(source, rel_path)?, false),
+            SyncDirection::GuestToHost { target } => (checked_host_path(target, rel_path)?, true),
         };
         let (src_sha, dst_sha) =
             compute_checksum_pair(stream, rel_path, &host_file_path, guest_is_src).await?;
@@ -240,6 +241,7 @@ pub(super) async fn build_plan(
     {
         let standalone_source;
         let sibling_entries;
+        let canonical_parent;
         let (link_root, link_source, link_target) = if let Some(entry) = source_entries
             .get("")
             .filter(|entry| matches!(entry.kind, SyncEntryKind::Symlink { .. }))
@@ -255,12 +257,16 @@ pub(super) async fn build_plan(
             let mut entry = entry.clone();
             name.clone_into(&mut entry.relative_path);
             standalone_source = BTreeMap::from([(name.to_owned(), entry)]);
-            sibling_entries = if optional_metadata(parent)?.is_some() {
-                scan_host_directory(parent)?
+            let link_parent = if optional_metadata(parent)?.is_some() {
+                canonical_parent = std::fs::canonicalize(parent)
+                    .with_context(|| format!("resolving {}", parent.display()))?;
+                sibling_entries = scan_host_directory(&canonical_parent)?;
+                canonical_parent.as_path()
             } else {
-                BTreeMap::new()
+                sibling_entries = BTreeMap::new();
+                parent
             };
-            (parent, &standalone_source, &sibling_entries)
+            (link_parent, &standalone_source, &sibling_entries)
         } else {
             (host_target_root, source_entries, target_entries)
         };
@@ -820,5 +826,114 @@ mod tests {
                 mtime_nanos: 0,
             }]
         );
+    }
+
+    /// A lone guest link downloads beside the links already in its destination folder, and that
+    /// folder may be reached through a link of the host's own, as macOS's `/tmp` is.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_lone_link_downloads_into_a_folder_reached_through_a_link() {
+        use super::super::test_support::entry;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink("..", folder.join("up")).unwrap();
+        let linked_folder = scratch.path().join("linked");
+        std::os::unix::fs::symlink(&folder, &linked_folder).unwrap();
+        let source = BTreeMap::from([(
+            String::new(),
+            entry(
+                "",
+                SyncEntryKind::Symlink {
+                    target: "elsewhere".into(),
+                },
+            ),
+        )]);
+        build_plan(
+            &source,
+            &BTreeMap::new(),
+            false,
+            false,
+            SyncDirection::GuestToHost {
+                target: &linked_folder.join("link"),
+            },
+            &mut peer(&[]),
+        )
+        .await
+        .unwrap();
+        let escaping = BTreeMap::from([(
+            String::new(),
+            entry(
+                "",
+                SyncEntryKind::Symlink {
+                    target: "up/outside".into(),
+                },
+            ),
+        )]);
+        let error = build_plan(
+            &escaping,
+            &BTreeMap::new(),
+            false,
+            false,
+            SyncDirection::GuestToHost {
+                target: &linked_folder.join("link"),
+            },
+            &mut peer(&[]),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("escapes"), "{error:#}");
+    }
+
+    /// A checksum hashes only the host file itself: it refuses a link in its place before the
+    /// guest learns which file is hashed, so the guest cannot swap one in after the request, and
+    /// it refuses a linked directory above the file.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn checksum_refuses_a_link_or_symlink_ancestor() {
+        use super::super::test_support::entry;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let outside = scratch.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let secret = outside.join("secret");
+        std::fs::write(&secret, b"private").unwrap();
+        let root = scratch.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+
+        let (mut host, guest) = tokio::io::duplex(64);
+        drop(guest);
+        let error = compute_checksum_pair(&mut host, "link", &link, false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("opening"), "{error:#}");
+
+        let file = entry("sub/secret", SyncEntryKind::File { size: 7 });
+        for direction in [
+            SyncDirection::HostToGuest { source: &root },
+            SyncDirection::GuestToHost { target: &root },
+        ] {
+            let error = plan_file_update(
+                "sub/secret",
+                &file,
+                7,
+                &file,
+                true,
+                direction,
+                &mut peer(&[]),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("sync parent must be a directory"),
+                "{error:#}"
+            );
+        }
     }
 }

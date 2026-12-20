@@ -14,13 +14,13 @@ mod imp;
 #[path = "sys/windows.rs"]
 mod imp;
 
-pub(crate) use imp::file_link_count;
 pub use imp::is_host_root;
 pub use imp::{
     MAX_SOCK_PATH, allocated_size, claim_inherited_lock, find_terminating_signal, holds_run_lock,
     host_addresses, install_stop_signal_handlers, make_sparse, pass_lock, read_process_start_time,
     restrict_new_files, set_open_file_mode, terminate_process, try_lock_run, wait_for_input,
 };
+pub(crate) use imp::{file_link_count, open_regular_file_for_read_no_follow};
 pub use terra_platform::filesystem::{open_regular_file, set_owner_only};
 #[cfg(unix)]
 pub use terra_platform::process::supervise_vm_child;
@@ -289,6 +289,28 @@ mod tests {
         let mut status = [0];
         std::io::stdin().read_exact(&mut status).unwrap();
         std::process::exit(i32::from(status[0]));
+    }
+
+    /// A no-follow read reaches a reparse point that is not a link only through the normal open
+    /// that runs its filter, never as the raw stub. A socket, which nothing serves as a file and
+    /// which is such a reparse point on Windows, is refused on every OS instead of read as empty.
+    #[test]
+    fn a_socket_is_never_read_as_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let _listener = terra_platform::local_socket::LocalListener::bind(&path).unwrap();
+        assert!(open_regular_file_for_read_no_follow(&path).is_err());
+    }
+
+    #[test]
+    fn a_symlink_is_never_read_as_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret");
+        let link = dir.path().join("link");
+        symlink_file(&target, &link).unwrap();
+        assert!(open_regular_file_for_read_no_follow(&link).is_err());
+        std::fs::write(&target, b"private").unwrap();
+        assert!(open_regular_file_for_read_no_follow(&link).is_err());
     }
 
     #[test]
