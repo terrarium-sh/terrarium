@@ -171,6 +171,8 @@ fn assert_unchanged(buffers: &Buffers, original: &[u8; 2 * REGION_BYTES]) {
 
 static HOLEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DISCARD_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The native discard call, counted from one, that fails; the harness chooses it.
+static DISCARD_FAILS_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The layout the stubbed backing checks its ranges against.
 #[allow(dead_code)]
@@ -396,19 +398,26 @@ fn record_discard(_: &Backing, addr: u64, host: *mut u8, len: usize) -> Result<(
     assert!(len > 0 && len % PAGE_BYTES == 0 && host as usize % PAGE_BYTES == 0);
     assert!(Layout::Holey.covers(addr, len as u64));
     assert!(Layout::Holey.region(addr) == Layout::Holey.region(addr + len as u64 - 1));
-    DISCARD_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok(())
+    let call = DISCARD_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if call == DISCARD_FAILS_AT.load(std::sync::atomic::Ordering::Relaxed) {
+        Err(DiscardError::Io)
+    } else {
+        Ok(())
+    }
 }
 
 /// For two symbolic ranges over holey RAM, `GuestMemory::discard` calls the backing only when
 /// every range yields complete host pages in one region; if any range fails validation, the
-/// backing is called zero times and `DiscardError::Invalid` is returned.
+/// backing is called zero times and `DiscardError::Invalid` is returned. A backing failure stops
+/// the batch and is returned.
 #[kani::proof]
 #[kani::unwind(4)]
 #[kani::stub(Backing::host_page_bytes, page_bytes)]
 #[kani::stub(Backing::discard_host_pages, record_discard)]
 fn discard_batch_reaches_backing_only_when_every_range_is_valid() {
     DISCARD_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let fails_at: usize = kani::any();
+    DISCARD_FAILS_AT.store(fails_at, std::sync::atomic::Ordering::Relaxed);
     let mut buffers = Buffers::any();
     let memory = Layout::Holey.memory(&mut buffers);
     let ranges = [
@@ -426,18 +435,47 @@ fn discard_batch_reaches_backing_only_when_every_range_is_valid() {
     let all_valid = first_valid && second_valid;
     let result = memory.discard(&ranges);
     let calls = DISCARD_CALLS.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(result.is_ok() == all_valid);
+    let fails = (1..=ranges.len()).contains(&fails_at);
     if all_valid {
-        assert!(calls == ranges.len());
+        assert!(calls == if fails { fails_at } else { ranges.len() });
+        assert!(result == if fails { Err(DiscardError::Io) } else { Ok(()) });
     } else {
         assert!(result == Err(DiscardError::Invalid));
         assert!(calls == 0);
     }
-    kani::cover!(all_valid);
+    kani::cover!(all_valid && !fails);
+    kani::cover!(all_valid && fails_at == 1, "a failure stops the batch");
     kani::cover!(first_valid && !second_valid);
     kani::cover!(!first_valid);
     std::mem::forget(memory);
 }
+
+#[allow(dead_code)]
+fn backing_never_written(_: &Backing, _: usize, _: usize, _: &[u8]) -> Result<(), MemoryError> {
+    panic!("a buffer of another length reached the backing")
+}
+
+/// A resolved range writes only a buffer of its own length: any other buffer is refused as out of
+/// range before the backing is reached.
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(Backing::write_resolved, backing_never_written)]
+fn a_resolved_range_writes_only_a_buffer_of_its_own_length() {
+    let mut buffers = Buffers::any();
+    let memory = Layout::Holey.memory(&mut buffers);
+    let addr: u64 = kani::any();
+    let len = kani::any_where(|len: &usize| *len <= MAX_LEN);
+    let other = kani::any_where(|other: &usize| *other <= MAX_LEN && *other != len);
+    let source = [0_u8; MAX_LEN];
+    if let Ok(range) = memory.resolve_range(addr, len as u64) {
+        assert!(memory.write_resolved(range, &source[..other]) == Err(MemoryError::OutOfRange));
+        kani::cover!(len == 0, "an empty range");
+        kani::cover!(len > 0 && other < len, "a shorter buffer");
+        kani::cover!(len > 0 && other > len, "a longer buffer");
+    }
+    std::mem::forget(memory);
+}
+
 macro_rules! stubbed_copy {
     ($($name:ident: $layout:expr, $copy:expr);+) => {$(
         #[kani::proof]

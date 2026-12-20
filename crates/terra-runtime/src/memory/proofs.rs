@@ -1,15 +1,15 @@
 //! The batch limits and mapping checks of the guest-memory imports.
 use super::{
-    BoundedMemory, GuestRam, MAX_DISCARD_BYTES, MAX_RANGES, MemoryError, PAGE_BYTES, ReclaimError,
-    ReclaimRange, map_discard_error, validate_ranges,
+    BoundedMemory, GuestRam, MemoryError, ReadRange, ReclaimError, WriteRange, validate_ranges,
 };
 use std::sync::Mutex;
 use terra_hypervisor::memory::proofs::{stub_resolved_range, stub_resolved_token};
 use terra_hypervisor::memory::{
-    DiscardError, GuestMemory, MemoryError as PlatformMemoryError, MemoryRange, ResolvedRange,
+    GuestMemory, MemoryError as PlatformMemoryError, MemoryRange, ResolvedRange,
 };
 use terra_limits::{
-    MAX_BATCH_GUEST_COPY_BYTES, MAX_BATCH_GUEST_COPY_RANGES, MAX_SINGLE_GUEST_COPY_BYTES,
+    MAX_BATCH_GUEST_COPY_BYTES, MAX_BATCH_GUEST_COPY_RANGES, MAX_RECLAIM_REPORT_RANGES,
+    MAX_SINGLE_GUEST_COPY_BYTES, RAM_PAGE_SIZE,
 };
 
 /// Four full single copies fill the batch limit, so five ranges can exceed it.
@@ -18,6 +18,8 @@ const MAPPED_RANGES: usize = 2;
 
 /// Every guest range a native copy reached, in call order.
 static COPIED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Where the bytes of each native write came from, in call order.
+static WRITTEN_FROM: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Every range the mapping check was asked about and the answer it gave, in call order.
 static VALIDATED: Mutex<Vec<(u64, u64, Result<(), PlatformMemoryError>)>> = Mutex::new(Vec::new());
 
@@ -44,6 +46,7 @@ fn record_write(
     let (addr, validated_len, answer) = VALIDATED.lock().unwrap()[token];
     assert!(answer.is_ok() && len == bytes.len() && len as u64 == validated_len);
     COPIED.lock().unwrap().push((addr, bytes.len() as u64));
+    WRITTEN_FROM.lock().unwrap().push(bytes.as_ptr().addr());
     Ok(())
 }
 
@@ -72,7 +75,7 @@ fn any_validation(
 /// real one runs the solver out of memory here; terra-hypervisor's containment proof pins it.
 const REGION_BASE: u64 = 4096;
 
-fn any_guest_ram() -> GuestRam {
+pub(crate) fn any_guest_ram() -> GuestRam {
     // Every copy this module reaches is stubbed and the mapping check is stubbed or never
     // asked, so one byte stands behind the region.
     let host: &'static mut u8 = Box::leak(Box::new(0));
@@ -86,6 +89,22 @@ fn any_ranges<const N: usize>() -> [MemoryRange; N] {
         addr: kani::any(),
         len: kani::any(),
     })
+}
+
+/// A guest's write of `len` zero bytes, each in its own allocation, so a write's source shows
+/// which range it came from.
+fn write_of(offset: u64, len: usize) -> WriteRange {
+    let mut data = vec![0; MAX_SINGLE_GUEST_COPY_BYTES as usize + 1];
+    data.truncate(len);
+    WriteRange { offset, data }
+}
+
+/// Every native write took its bytes from its own range's data, in range order.
+fn check_write_sources(requests: &[WriteRange]) {
+    let sources = WRITTEN_FROM.lock().unwrap();
+    for (source, request) in sources.iter().zip(requests) {
+        assert!(*source == request.data.as_ptr().addr());
+    }
 }
 
 /// What a copy batch must return: its checks replayed in range order against the answers the
@@ -149,7 +168,11 @@ fn total_bytes(ranges: &[MemoryRange]) -> u128 {
 fn batched_reads_copy_only_within_the_copy_limits() {
     let ram = any_guest_ram();
     let ranges: [MemoryRange; LIMIT_RANGES] = any_ranges();
-    let result = BoundedMemory::new(&ram).read_ranges(&ranges);
+    let requests = ranges.map(|range| ReadRange {
+        offset: range.addr,
+        len: range.len,
+    });
+    let result = BoundedMemory::new(&ram).read_ranges(&requests);
     let expected = expected_copy_result(&ranges);
     assert!(result.as_ref().err().copied() == expected.err());
     check_copy_batch_outcome(result.is_ok(), expected.is_ok(), &ranges);
@@ -166,26 +189,26 @@ fn batched_reads_copy_only_within_the_copy_limits() {
 
 /// For two guest-chosen writes of up to one byte past the single-copy limit and every mapping
 /// outcome, a batched write writes exactly when each write fits the single-copy limit and
-/// every range is mapped, and then writes every range in order; otherwise it writes nothing
-/// and reports its first refusal in range order, `TooLarge` for a limit and the mapping
-/// check's own refusal, `OutOfRange` or `Unmapped`, for a range that check refused.
+/// every range is mapped, and then writes every range in order from that range's own bytes;
+/// otherwise it writes nothing and reports its first refusal in range order, `TooLarge` for a
+/// limit and the mapping check's own refusal, `OutOfRange` or `Unmapped`, for a range that
+/// check refused.
 #[kani::proof]
 #[kani::stub(GuestMemory::write_resolved, record_write)]
 #[kani::stub(GuestMemory::resolve_range, any_validation)]
 #[kani::unwind(4)]
 fn batched_writes_write_only_within_the_copy_limits() {
     let ram = any_guest_ram();
-    let data = vec![0_u8; MAX_SINGLE_GUEST_COPY_BYTES as usize + 1];
     let ranges: [MemoryRange; MAPPED_RANGES] = std::array::from_fn(|_| MemoryRange {
         addr: kani::any(),
-        len: kani::any_where(|len: &u64| *len <= data.len() as u64),
+        len: kani::any_where(|len: &u64| *len <= MAX_SINGLE_GUEST_COPY_BYTES + 1),
     });
-    let requests: [(u64, &[u8]); MAPPED_RANGES] =
-        std::array::from_fn(|index| (ranges[index].addr, &data[..ranges[index].len as usize]));
+    let requests = ranges.map(|range| write_of(range.addr, range.len as usize));
     let result = BoundedMemory::new(&ram).write_ranges(&requests);
     let expected = expected_copy_result(&ranges);
     assert!(result == expected);
     check_copy_batch_outcome(result.is_ok(), expected.is_ok(), &ranges);
+    check_write_sources(&requests);
     kani::cover!(result.is_ok());
     kani::cover!(result == Err(MemoryError::OutOfRange));
     kani::cover!(result == Err(MemoryError::Unmapped));
@@ -216,15 +239,15 @@ fn always_mapped(
 #[kani::unwind(7)]
 fn batched_writes_stop_at_the_batch_limit() {
     let ram = any_guest_ram();
-    let data = vec![0_u8; MAX_SINGLE_GUEST_COPY_BYTES as usize];
-    let last_len = kani::any_where(|len: &usize| *len <= data.len());
-    let requests: [(u64, &[u8]); LIMIT_RANGES] = std::array::from_fn(|index| {
+    let full = MAX_SINGLE_GUEST_COPY_BYTES as usize;
+    let last_len = kani::any_where(|len: &usize| *len <= full);
+    let requests: [WriteRange; LIMIT_RANGES] = std::array::from_fn(|index| {
         let len = if index + 1 == LIMIT_RANGES {
             last_len
         } else {
-            data.len()
+            full
         };
-        (kani::any(), &data[..len])
+        write_of(kani::any(), len)
     });
     let result = BoundedMemory::new(&ram).write_ranges(&requests);
     assert!(result.is_ok() == (last_len == 0));
@@ -271,7 +294,7 @@ fn oversized_read_batches_of_any_length_are_refused_whole() {
         count > MAX_BATCH_GUEST_COPY_RANGES
     );
     let ram = any_guest_ram();
-    let reads = [MemoryRange { addr: 0, len: 0 }; MAX_BATCH_GUEST_COPY_RANGES + 1];
+    let reads = [ReadRange { offset: 0, len: 0 }; MAX_BATCH_GUEST_COPY_RANGES + 1];
     assert!(BoundedMemory::new(&ram).read_ranges(&reads) == Err(MemoryError::TooLarge));
     kani::cover!(count == MAX_BATCH_GUEST_COPY_RANGES + 1);
     kani::cover!(count > 1 << 20);
@@ -282,7 +305,7 @@ fn oversized_read_batches_of_any_length_are_refused_whole() {
 #[kani::proof]
 #[kani::stub(GuestMemory::resolve_range, validation_never_asked)]
 #[kani::stub(GuestMemory::write_resolved, native_write_never_reached)]
-#[kani::unwind(2)]
+#[kani::unwind(35)]
 fn oversized_write_batches_of_any_length_are_refused_whole() {
     let count: usize = kani::any();
     assert_eq!(
@@ -290,7 +313,11 @@ fn oversized_write_batches_of_any_length_are_refused_whole() {
         count > MAX_BATCH_GUEST_COPY_RANGES
     );
     let ram = any_guest_ram();
-    let writes = [(0_u64, [].as_slice()); MAX_BATCH_GUEST_COPY_RANGES + 1];
+    let writes: [WriteRange; MAX_BATCH_GUEST_COPY_RANGES + 1] =
+        std::array::from_fn(|_| WriteRange {
+            offset: 0,
+            data: Vec::new(),
+        });
     assert!(BoundedMemory::new(&ram).write_ranges(&writes) == Err(MemoryError::TooLarge));
     kani::cover!(count == MAX_BATCH_GUEST_COPY_RANGES + 1);
     kani::cover!(count > 1 << 20);
@@ -416,136 +443,30 @@ fn single_writes_copy_only_within_the_single_copy_limit() {
     check_single_copy_outcome(result, native_answer, offset, len as u64);
 }
 
-const DISCARD_RANGES: usize = 2;
-
-static CONTAINED: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
-
-fn any_containment(_: &GuestMemory, addr: u64, len: u64) -> bool {
-    let answer: bool = kani::any();
-    CONTAINED.lock().unwrap().push((addr, len, answer));
-    answer
-}
-
 fn containment_never_asked(_: &GuestMemory, _: u64, _: u64) -> bool {
     panic!("a refused discard batch reached the mapping check")
 }
 
-fn expected_discard_result(ranges: &[ReclaimRange]) -> Result<(), ReclaimError> {
-    let contained = CONTAINED.lock().unwrap();
-    let mut total = 0_u128;
-    let mut asked = 0;
-    let mut expected = Ok(());
-    for &range in ranges {
-        if range.len == 0 || range.addr % PAGE_BYTES != 0 || range.len % PAGE_BYTES != 0 {
-            expected = Err(ReclaimError::Invalid);
-            break;
-        }
-        total += u128::from(range.len);
-        if total > u128::from(MAX_DISCARD_BYTES) {
-            expected = Err(ReclaimError::TooLarge);
-            break;
-        }
-        assert!(asked < contained.len());
-        let (addr, len, answer) = contained[asked];
-        assert!((addr, len) == (range.addr, range.len));
-        asked += 1;
-        if !answer {
-            expected = Err(ReclaimError::Invalid);
-            break;
-        }
-    }
-    assert!(asked == contained.len());
-    expected
-}
-
-/// Every batch length past `MAX_RANGES` is refused by `check_discard_count`, and
+/// Every batch length past `MAX_RECLAIM_REPORT_RANGES` is refused by `check_discard_count`, and
 /// `validate_ranges` refuses a batch one past the limit without asking containment.
 #[kani::proof]
 #[kani::stub(GuestMemory::contains_range, containment_never_asked)]
 #[kani::unwind(2)]
 fn oversized_discard_batches_of_any_length_are_refused_whole() {
     let count: usize = kani::any();
-    let expected = if count > MAX_RANGES {
+    let expected = if count > MAX_RECLAIM_REPORT_RANGES {
         Err(ReclaimError::TooLarge)
     } else {
         Ok(())
     };
     assert!(GuestRam::check_discard_count(count) == expected);
     let ram = any_guest_ram();
-    let ranges = [ReclaimRange {
+    let ranges = [MemoryRange {
         addr: 0,
-        len: PAGE_BYTES,
-    }; MAX_RANGES + 1];
+        len: RAM_PAGE_SIZE,
+    }; MAX_RECLAIM_REPORT_RANGES + 1];
     assert!(validate_ranges(&ram, &ranges) == Err(ReclaimError::TooLarge));
-    kani::cover!(count == MAX_RANGES);
-    kani::cover!(count == MAX_RANGES + 1);
+    kani::cover!(count == MAX_RECLAIM_REPORT_RANGES);
+    kani::cover!(count == MAX_RECLAIM_REPORT_RANGES + 1);
     kani::cover!(count == usize::MAX);
-}
-
-/// For two symbolic discard ranges and every containment outcome, `validate_ranges` accepts the
-/// batch exactly when every range is non-empty, page-aligned, and contained, and the cumulative
-/// byte count fits in `MAX_DISCARD_BYTES`; otherwise it returns the first refusal without asking
-/// containment about invalid or later ranges.
-#[kani::proof]
-#[kani::stub(GuestMemory::contains_range, any_containment)]
-#[kani::unwind(4)]
-fn validate_discard_ranges_enforces_alignment_limit_and_containment() {
-    let ram = any_guest_ram();
-    let ranges: [ReclaimRange; DISCARD_RANGES] = std::array::from_fn(|_| ReclaimRange {
-        addr: kani::any(),
-        len: kani::any(),
-    });
-    let result = validate_ranges(&ram, &ranges);
-    let expected = expected_discard_result(&ranges);
-    let all_well_formed = ranges
-        .iter()
-        .all(|range| range.len > 0 && range.addr % PAGE_BYTES == 0 && range.len % PAGE_BYTES == 0);
-    assert!(result == expected);
-    kani::cover!(
-        result.is_ok() && ranges[0].len.saturating_add(ranges[1].len) == MAX_DISCARD_BYTES
-    );
-    kani::cover!(result == Err(ReclaimError::Invalid) && ranges[0].len == 0);
-    kani::cover!(
-        result == Err(ReclaimError::Invalid)
-            && ranges[0].len > 0
-            && ranges[0].addr % PAGE_BYTES != 0
-    );
-    kani::cover!(
-        result == Err(ReclaimError::Invalid)
-            && ranges[0].len > 0
-            && ranges[0].addr % PAGE_BYTES == 0
-            && ranges[0].len % PAGE_BYTES != 0
-    );
-    kani::cover!(
-        result == Err(ReclaimError::TooLarge) && ranges[0].len.checked_add(ranges[1].len).is_none()
-    );
-    kani::cover!(
-        result == Err(ReclaimError::TooLarge)
-            && ranges[0]
-                .len
-                .checked_add(ranges[1].len)
-                .is_some_and(|total| total > MAX_DISCARD_BYTES)
-    );
-    kani::cover!(result == Err(ReclaimError::Invalid) && all_well_formed);
-}
-
-/// Every hypervisor discard error maps to its own runtime reclaim error.
-#[kani::proof]
-#[kani::unwind(2)]
-fn discard_errors_map_to_their_reclaim_error() {
-    let all = [
-        DiscardError::Invalid,
-        DiscardError::Unsupported,
-        DiscardError::Io,
-    ];
-    let error = all[kani::any_where(|index: &usize| *index < all.len())];
-    let expected = match error {
-        DiscardError::Invalid => ReclaimError::Invalid,
-        DiscardError::Unsupported => ReclaimError::Unsupported,
-        DiscardError::Io => ReclaimError::Io,
-    };
-    assert!(map_discard_error(error) == expected);
-    kani::cover!(error == DiscardError::Invalid);
-    kani::cover!(error == DiscardError::Unsupported);
-    kani::cover!(error == DiscardError::Io);
 }

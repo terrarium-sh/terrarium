@@ -198,6 +198,45 @@ fn writes_change_exactly_the_bytes_of_the_allocation_that_holds_them() {
     );
 }
 
+/// A copy handed an allocation and offset this backing did not resolve, as a range resolved on
+/// another guest memory would carry, is refused as unmapped unless that allocation holds the
+/// whole range, and a refused copy reads and writes nothing.
+#[kani::proof]
+#[kani::unwind(3)]
+fn copies_no_allocation_holds_are_refused_and_touch_nothing() {
+    let (mut first, mut second): (Host, Host) = (kani::any(), kani::any());
+    let originals = [first.0, second.0];
+    let backing = backing(&mut first, &mut second);
+    let (index, offset): (usize, usize) = (kani::any(), kani::any());
+    let len = kani::any_where(|len: &usize| *len <= ALLOCATION_BYTES + 1);
+    let is_held = index < backing.allocations.len()
+        && offset
+            .checked_add(len)
+            .is_some_and(|end| end <= ALLOCATION_BYTES);
+    kani::assume(!is_held);
+    let kept = kani::any::<u8>();
+    let mut bytes = vec![kept];
+    let read = backing.read_resolved_append(index, offset, len, &mut bytes);
+    assert!(read == Err(MemoryError::Unmapped) && bytes.len() == 1 && bytes[0] == kept);
+    let input = [0_u8; ALLOCATION_BYTES + 1];
+    let written = backing.write_resolved(index, offset, &input[..len]);
+    assert!(written == Err(MemoryError::Unmapped));
+    // One symbolic byte of either allocation stands for every host byte.
+    let (allocation, byte): (usize, usize) = (kani::any(), kani::any());
+    if allocation < 2 && byte < ALLOCATION_BYTES {
+        assert!([first.0, second.0][allocation][byte] == originals[allocation][byte]);
+    }
+    kani::cover!(index >= 2, "no such allocation");
+    kani::cover!(
+        index < 2 && offset.checked_add(len).is_none(),
+        "the range end overflows"
+    );
+    kani::cover!(
+        index < 2 && offset < ALLOCATION_BYTES && len > 0,
+        "a range past the allocation's end"
+    );
+}
+
 /// A copy moves each guest field in the widest naturally aligned access that fits: a power of two
 /// up to a word that divides the address and fits what is left, and no wider one does. So every
 /// aligned 2-, 4- or 8-byte field a copy covers moves in one access and cannot tear.

@@ -145,7 +145,9 @@ impl GuestMemory {
             .backing
             .resolve_region(addr, len)
             .ok_or_else(|| self.range_error(addr, len))?;
-        let len = usize::try_from(len).map_err(|_| MemoryError::OutOfRange)?;
+        // One region holds the range, and a region's size is a usize, so the cast is lossless.
+        #[allow(clippy::cast_possible_truncation)]
+        let len = len as usize;
         Ok(ResolvedRange {
             location: ResolvedLocation::Region {
                 allocation_index,
@@ -203,18 +205,12 @@ impl GuestMemory {
         len: usize,
         bytes: &mut Vec<u8>,
     ) -> Result<(), MemoryError> {
-        let range = self.resolve_range(
-            addr,
-            u64::try_from(len).map_err(|_| MemoryError::OutOfRange)?,
-        )?;
+        let range = self.resolve_range(addr, len as u64)?;
         self.read_resolved_append(range, bytes)
     }
 
     pub fn write(&self, addr: u64, bytes: &[u8]) -> Result<(), MemoryError> {
-        let range = self.resolve_range(
-            addr,
-            u64::try_from(bytes.len()).map_err(|_| MemoryError::OutOfRange)?,
-        )?;
+        let range = self.resolve_range(addr, bytes.len() as u64)?;
         self.write_resolved(range, bytes)
     }
 
@@ -258,14 +254,16 @@ impl GuestMemory {
         if range.len == 0 {
             return Err(DiscardError::Invalid);
         }
-        let length = usize::try_from(range.len).map_err(|_| DiscardError::Invalid)?;
         let address = self
             .backing
             .host_address_within_region(range.addr, range.len)
             .ok_or(DiscardError::Invalid)?;
+        // One region holds the range, and a region's size is a usize, so the cast is lossless.
+        #[allow(clippy::cast_possible_truncation)]
+        let length = range.len as usize;
         let (start, length) = full_host_pages(address as usize, length, Backing::host_page_bytes())
             .ok_or(DiscardError::Invalid)?;
-        let skipped = u64::try_from(start - address as usize).map_err(|_| DiscardError::Invalid)?;
+        let skipped = (start - address as usize) as u64;
         Ok((range.addr + skipped, start as *mut u8, length))
     }
 }
@@ -279,7 +277,7 @@ fn full_host_pages(address: usize, len: usize, page: usize) -> Option<(usize, us
         return None;
     }
     let end = address.checked_add(len)?;
-    let start = address.checked_add(page.checked_sub(1)?)? / page * page;
+    let start = address.checked_add(page - 1)? / page * page;
     let end = end / page * page;
     (end > start).then(|| (start, end - start))
 }
@@ -356,42 +354,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn invalid_batch_does_not_discard_an_earlier_page() {
-        let page = Backing::host_page_bytes();
-        let memory = GuestMemory::from_ranges(&[(0, page * 2)]).expect("RAM");
-        memory.write(0, &[0x5a; 64]).expect("write");
-        assert_eq!(
-            memory.discard(&[
-                MemoryRange {
-                    addr: 0,
-                    len: page as u64
-                },
-                MemoryRange {
-                    addr: page as u64,
-                    len: 0
-                },
-            ]),
-            Err(DiscardError::Invalid)
-        );
-        assert_eq!(memory.read(0, 64).expect("read"), vec![0x5a; 64]);
-    }
-
-    #[test]
-    fn sub_host_page_discard_is_rejected_without_modifying_memory() {
-        let page = Backing::host_page_bytes();
-        if page <= 4096 {
-            return;
-        }
-        let memory = GuestMemory::from_ranges(&[(0, page * 2)]).expect("RAM");
-        memory.write(0, &[0x5a; 4096]).expect("write");
-        assert_eq!(
-            memory.discard(&[MemoryRange { addr: 0, len: 4096 }]),
-            Err(DiscardError::Invalid)
-        );
-        assert_eq!(memory.read(0, 4096).expect("read"), vec![0x5a; 4096]);
-    }
-
     #[cfg(unix)]
     #[test]
     fn discard_zeroes_shared_memory() {
@@ -428,21 +390,6 @@ mod tests {
         }
         result.expect("discard");
         assert_eq!(second.read(0, 64).expect("read second"), vec![0xa5; 64]);
-    }
-
-    #[test]
-    fn discard_rejects_a_range_that_crosses_a_hole() {
-        let page = Backing::host_page_bytes();
-        let memory = GuestMemory::from_ranges(&[(0, page), (2 * page as u64, page)]).expect("RAM");
-        memory.write(0, &vec![0x5a; page]).expect("write");
-        assert_eq!(
-            memory.discard(&[MemoryRange {
-                addr: 0,
-                len: 2 * page as u64
-            }]),
-            Err(DiscardError::Invalid)
-        );
-        assert_eq!(memory.read(0, page).expect("read"), vec![0x5a; page]);
     }
 }
 

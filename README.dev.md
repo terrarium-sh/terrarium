@@ -527,9 +527,9 @@ CI runs `make kani` in its own job, alongside the builds. To run one harness, us
 memory cap (`ulimit -v 16000000`).
 
 Stated, not proved: the host kernel (KVM, HVF, WHP, namespaces, seccomp,
-AppContainer, Seatbelt), bubblewrap, Wasmtime and wasmtime-wasi, kvm-ioctls and
-applevisor, Rust std with rustix's and windows-sys's syscall wrappers, the
-build, and the syscalls themselves.
+AppContainer, Seatbelt), bubblewrap, Wasmtime and wasmtime-wasi, tokio,
+kvm-ioctls and applevisor, Rust std with rustix's and windows-sys's syscall
+wrappers, the build, and the syscalls themselves.
 
 Two weekly workflows open pin-update PRs: `Guest pins bump` checks same-series
 kernel LTS patches, stable e2fsprogs releases, and Alpine releases with doas and

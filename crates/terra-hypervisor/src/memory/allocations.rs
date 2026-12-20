@@ -164,7 +164,7 @@ unsafe fn read_from(guest: *mut u8, target: &mut [MaybeUninit<u8>]) {
 
 pub(super) fn offset_in_region(base: u64, size: usize, addr: u64, len: u64) -> Option<usize> {
     let offset = addr.checked_sub(base)?;
-    if offset.checked_add(len)? > u64::try_from(size).ok()? {
+    if offset.checked_add(len)? > size as u64 {
         return None;
     }
     usize::try_from(offset).ok()
@@ -226,12 +226,7 @@ unsafe fn load_field(guest: *mut u8, width: usize) -> [u8; WORD_BYTES] {
                     .load(Ordering::Relaxed)
                     .to_ne_bytes(),
             ),
-            8 => {
-                field = AtomicU64::from_ptr(guest.cast())
-                    .load(Ordering::Relaxed)
-                    .to_ne_bytes();
-            }
-            _ => unreachable!("access_width returns 1, 2, 4 or 8"),
+            _ => unreachable!("a head or tail field is narrower than a word"),
         }
     }
     field
@@ -255,11 +250,7 @@ unsafe fn store_field(guest: *mut u8, field: &[u8]) {
                 .store(u16::from_ne_bytes([b0, b1]), Ordering::Relaxed),
             4 => AtomicU32::from_ptr(guest.cast())
                 .store(u32::from_ne_bytes([b0, b1, b2, b3]), Ordering::Relaxed),
-            8 => {
-                AtomicU64::from_ptr(guest.cast())
-                    .store(u64::from_ne_bytes(word), Ordering::Relaxed);
-            }
-            _ => unreachable!("access_width returns 1, 2, 4 or 8"),
+            _ => unreachable!("a head or tail field is narrower than a word"),
         }
     }
 }

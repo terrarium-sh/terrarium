@@ -26,12 +26,16 @@ struct ControllerHost;
 
 impl StoreHost for ControllerHost {}
 
-fn validate_x86_interrupts(interrupts: &[X86Interrupt], vcpus: u8) -> wasmtime::Result<()> {
+fn inject_x86_interrupts(
+    interrupts: Vec<X86Interrupt>,
+    vcpus: u8,
+    inject: impl Fn(X86Interrupt) -> wasmtime::Result<()>,
+) -> wasmtime::Result<()> {
     wasmtime::ensure!(
         interrupts.len() <= IOAPIC_PINS,
         "IOAPIC interrupt batch exceeds pins"
     );
-    for interrupt in interrupts {
+    for interrupt in &interrupts {
         wasmtime::ensure!(
             interrupt.vector >= 32,
             "IOAPIC interrupt vector is reserved"
@@ -41,19 +45,23 @@ fn validate_x86_interrupts(interrupts: &[X86Interrupt], vcpus: u8) -> wasmtime::
             "IOAPIC interrupt destination outside vCPU grant"
         );
     }
-    Ok(())
+    interrupts.into_iter().try_for_each(inject)
 }
 
-fn validate_irq_line(
+fn inject_irq_level(
     slot: u8,
-    change: controller::IrqLevel,
+    change: Option<controller::IrqLevel>,
     routes: &[u32],
+    inject: impl Fn(u32, bool) -> wasmtime::Result<()>,
 ) -> wasmtime::Result<()> {
+    let Some(change) = change else {
+        return Ok(());
+    };
     wasmtime::ensure!(
         routes.get(usize::from(slot)) == Some(&change.gsi),
         "interrupt GSI outside device line grant"
     );
-    Ok(())
+    inject(change.gsi, change.asserted)
 }
 
 type CompletionSender = watch::Sender<Option<Result<(), String>>>;
@@ -366,10 +374,7 @@ impl BoxRuntime {
                                     (reply.value, reply.interrupts)
                                 }
                             };
-                            validate_x86_interrupts(&interrupts, vcpus)?;
-                            for interrupt in interrupts {
-                                inject(interrupt)?;
-                            }
+                            inject_x86_interrupts(interrupts, vcpus, &inject)?;
                             Ok(value)
                         }
                         .await;
@@ -416,10 +421,8 @@ impl BoxRuntime {
                     while let Some(GsiCommand(slot, level)) = receiver.recv().await {
                         let (result,) =
                             call_bounded(line.call_concurrent(accessor, (slot, level))).await?;
-                        if let Some(change) = result.map_err(controller_error)? {
-                            validate_irq_line(slot, change, &worker_routes)?;
-                            worker_inject(change.gsi, change.asserted)?;
-                        }
+                        let change = result.map_err(controller_error)?;
+                        inject_irq_level(slot, change, &worker_routes, &*worker_inject)?;
                     }
                     Ok(())
                 },
@@ -440,6 +443,9 @@ impl BoxRuntime {
 fn controller_error(error: controller::Error) -> wasmtime::Error {
     wasmtime::Error::msg(format!("interrupt controller: {error:?}"))
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -564,74 +570,6 @@ mod tests {
         let (queue, receiver, _completion) = interrupt_queue::<()>();
         drop(receiver);
         assert!(queue.send_if_open(()).is_err());
-    }
-
-    #[test]
-    fn interrupt_output_stays_within_native_vcpu_grants() {
-        let interrupt = X86Interrupt {
-            vector: 32,
-            destination: 0,
-            level_triggered: false,
-        };
-        assert!(validate_x86_interrupts(&[interrupt], 1).is_ok());
-        assert!(
-            validate_x86_interrupts(
-                &[X86Interrupt {
-                    vector: 31,
-                    ..interrupt
-                }],
-                1
-            )
-            .is_err()
-        );
-        assert!(
-            validate_x86_interrupts(
-                &[X86Interrupt {
-                    destination: 1,
-                    ..interrupt
-                }],
-                1
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn gsi_output_needs_a_native_line_grant() {
-        assert!(
-            validate_irq_line(
-                0,
-                controller::IrqLevel {
-                    gsi: 3,
-                    asserted: true
-                },
-                &[3]
-            )
-            .is_ok()
-        );
-        for gsi in [0, 8, 12, 24] {
-            assert!(
-                validate_irq_line(
-                    0,
-                    controller::IrqLevel {
-                        gsi,
-                        asserted: true
-                    },
-                    &[11, 23]
-                )
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn gsi_line_output_stays_bound_to_its_device() {
-        let change = controller::IrqLevel {
-            gsi: 4,
-            asserted: true,
-        };
-        assert!(validate_irq_line(1, change, &[3, 4]).is_ok());
-        assert!(validate_irq_line(0, change, &[3, 4]).is_err());
     }
 
     #[tokio::test]

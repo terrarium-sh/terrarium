@@ -21,10 +21,18 @@
     "unproved": "new: stops or resumes only this VM"
   },
   "exit:IoApicAccess": {
-    "unproved": "missing proofs: component/interrupt_controller.rs"
+    "proofs": [
+      "x86_interrupts_are_injected_only_when_the_whole_batch_is_granted",
+      "x86_interrupt_batches_beyond_the_ioapic_pins_inject_nothing",
+      "x86_interrupt_batches_of_one_per_ioapic_pin_are_injected"
+    ]
   },
   "exit:IoApicEoi": {
-    "unproved": "missing proofs: component/interrupt_controller.rs"
+    "proofs": [
+      "x86_interrupts_are_injected_only_when_the_whole_batch_is_granted",
+      "x86_interrupt_batches_beyond_the_ioapic_pins_inject_nothing",
+      "x86_interrupt_batches_of_one_per_ioapic_pin_are_injected"
+    ]
   },
   "exit:MmioRead": {
     "unproved": "missing proofs: component/mmio/bridge.rs, mmio.rs, and mmio/device.rs"
@@ -169,7 +177,10 @@
   "terra:host@0.1.0/interrupt#set-asserted": {
     "proofs": [
       "the_line_follows_the_level_and_wakes_only_on_a_change_within_the_budget",
-      "signals_never_exceed_the_window_cap_and_refusals_are_counted"
+      "x86_interrupts_are_injected_only_when_the_whole_batch_is_granted",
+      "x86_interrupt_batches_beyond_the_ioapic_pins_inject_nothing",
+      "x86_interrupt_batches_of_one_per_ioapic_pin_are_injected",
+      "irq_levels_reach_the_vm_only_on_the_gsi_granted_to_their_slot"
     ]
   },
   "terra:host@0.1.0/memory#address-limit": {
@@ -180,6 +191,7 @@
   "terra:host@0.1.0/memory#read": {
     "proofs": [
       "single_reads_copy_only_within_the_single_copy_limit",
+      "memory_refusals_reach_the_guest_as_their_own_error",
       "range_single",
       "range_holey",
       "empty_holey",
@@ -189,12 +201,14 @@
       "read_single",
       "read_holey",
       "reads_copy_exactly_the_bytes_of_the_allocation_that_holds_them",
-      "read_append_keeps_the_vector_and_appends_the_copy"
+      "read_append_keeps_the_vector_and_appends_the_copy",
+      "copies_no_allocation_holds_are_refused_and_touch_nothing"
     ]
   },
   "terra:host@0.1.0/memory#read-ranges": {
     "proofs": [
       "batched_reads_copy_only_within_the_copy_limits",
+      "memory_refusals_reach_the_guest_as_their_own_error",
       "oversized_read_batches_of_any_length_are_refused_whole",
       "range_single",
       "range_holey",
@@ -205,12 +219,14 @@
       "access_width_is_the_widest_aligned_access_that_fits",
       "fields_cover_the_range_with_the_widest_aligned_accesses",
       "reads_copy_exactly_the_bytes_of_the_allocation_that_holds_them",
-      "read_append_keeps_the_vector_and_appends_the_copy"
+      "read_append_keeps_the_vector_and_appends_the_copy",
+      "copies_no_allocation_holds_are_refused_and_touch_nothing"
     ]
   },
   "terra:host@0.1.0/memory#write": {
     "proofs": [
       "single_writes_copy_only_within_the_single_copy_limit",
+      "memory_refusals_reach_the_guest_as_their_own_error",
       "range_single",
       "range_holey",
       "empty_holey",
@@ -219,12 +235,15 @@
       "fields_cover_the_range_with_the_widest_aligned_accesses",
       "write_single",
       "write_holey",
-      "writes_change_exactly_the_bytes_of_the_allocation_that_holds_them"
+      "writes_change_exactly_the_bytes_of_the_allocation_that_holds_them",
+      "copies_no_allocation_holds_are_refused_and_touch_nothing",
+      "a_resolved_range_writes_only_a_buffer_of_its_own_length"
     ]
   },
   "terra:host@0.1.0/memory#write-ranges": {
     "proofs": [
       "batched_writes_write_only_within_the_copy_limits",
+      "memory_refusals_reach_the_guest_as_their_own_error",
       "batched_writes_stop_at_the_batch_limit",
       "oversized_write_batches_of_any_length_are_refused_whole",
       "range_single",
@@ -235,19 +254,21 @@
       "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
       "access_width_is_the_widest_aligned_access_that_fits",
       "fields_cover_the_range_with_the_widest_aligned_accesses",
-      "writes_change_exactly_the_bytes_of_the_allocation_that_holds_them"
+      "writes_change_exactly_the_bytes_of_the_allocation_that_holds_them",
+      "copies_no_allocation_holds_are_refused_and_touch_nothing",
+      "a_resolved_range_writes_only_a_buffer_of_its_own_length"
     ]
   },
   "terra:mem@0.1.0/host#discard": {
     "proofs": [
+      "reported_ranges_reach_the_native_discard_only_when_the_whole_batch_is_valid",
+      "range_holey",
+      "range_single",
       "discard_holey",
       "full_host_pages_misses_no_whole_page",
       "full_host_pages_returns_whole_pages_inside_the_range",
       "discard_batch_reaches_backing_only_when_every_range_is_valid",
-      "oversized_discard_batches_of_any_length_are_refused_whole",
-      "validate_discard_ranges_enforces_alignment_limit_and_containment",
-      "discard_errors_map_to_their_reclaim_error",
-      "reclaim_errors_map_to_their_guest_error"
+      "oversized_discard_batches_of_any_length_are_refused_whole"
     ]
   },
   "terra:network@0.1.0/broker#[method]listener.accept": {

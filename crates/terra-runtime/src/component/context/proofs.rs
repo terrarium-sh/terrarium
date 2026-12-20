@@ -1,81 +1,55 @@
 //! The interrupt line of a device and the signal budget that bounds its wakeups.
-use super::{InterruptSignals, MAX_SIGNALS_PER_WINDOW, memory_error, record_line_level};
+use super::{InterruptLine, MAX_SIGNALS_PER_WINDOW, memory_error};
 use crate::component::bindings::memory;
 use crate::memory::MemoryError;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-fn any_signals() -> InterruptSignals {
-    InterruptSignals {
-        window_count: kani::any_where(|count: &u32| *count <= MAX_SIGNALS_PER_WINDOW),
-        dropped: kani::any(),
-    }
-}
+/// How often the device loop was woken.
+static WAKES: AtomicU32 = AtomicU32::new(0);
 
-/// No sequence of signals and window ends lets a device spend more than `MAX_SIGNALS_PER_WINDOW`
-/// signals in one window: a fresh budget is empty, and from any budget within the cap, one
-/// `signal` is delivered exactly when the window has room, a refused one is counted as dropped,
-/// and a window end clears only the window count. Sequential only; the budget is plain data
-/// behind `&mut`.
-#[kani::proof]
-#[kani::unwind(2)]
-fn signals_never_exceed_the_window_cap_and_refusals_are_counted() {
-    let fresh = InterruptSignals::new();
-    assert_eq!((fresh.window_count, fresh.dropped()), (0, 0));
-
-    let mut signals = any_signals();
-    let (before_count, before_dropped) = (signals.window_count, signals.dropped());
-    if kani::any() {
-        let delivered = signals.signal();
-        assert_eq!(delivered, before_count < MAX_SIGNALS_PER_WINDOW);
-        assert_eq!(signals.window_count, before_count + u32::from(delivered));
-        assert_eq!(
-            signals.dropped(),
-            before_dropped.saturating_add(u64::from(!delivered))
-        );
-        kani::cover!(delivered);
-        kani::cover!(!delivered);
-        kani::cover!(
-            !delivered && before_dropped == u64::MAX,
-            "dropped saturates"
-        );
-    } else {
-        signals.end_window();
-        assert_eq!(
-            (signals.window_count, signals.dropped()),
-            (0, before_dropped)
-        );
-        kani::cover!(before_count > 0, "window end clears the count");
-    }
-    assert!(signals.window_count <= MAX_SIGNALS_PER_WINDOW);
+fn record_wake(_: &tokio::sync::Notify) {
+    WAKES.fetch_add(1, Ordering::Relaxed);
 }
 
 /// `set-asserted` takes a level and no line number, so it can only move the calling device's own
-/// line. For any level and budget, the line ends at the requested level, and a wakeup is due
-/// exactly when the level changed and the budget had room; an unchanged level leaves the budget
-/// untouched, and a changed one spends exactly one signal.
+/// line. A fresh line is deasserted with an empty window. From any level and any budget within
+/// the cap, the line ends at the requested level; a change wakes the device loop exactly once and
+/// spends one signal while the window has room, a change past the budget wakes nothing, and an
+/// unchanged level touches neither. A window end empties the window and nothing else. So no
+/// window spends more than `MAX_SIGNALS_PER_WINDOW` wakeups.
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::stub(tokio::sync::Notify::notify_one, record_wake)]
+#[kani::unwind(4)]
 fn the_line_follows_the_level_and_wakes_only_on_a_change_within_the_budget() {
-    let was_asserted: bool = kani::any();
-    let asserted: bool = kani::any();
-    let mut is_asserted = was_asserted;
-    let mut signals = any_signals();
-    let (before_count, before_dropped) = (signals.window_count, signals.dropped());
-    let has_room = before_count < MAX_SIGNALS_PER_WINDOW;
-    let wakes = record_line_level(&mut is_asserted, &mut signals, asserted);
-    assert!(is_asserted == asserted);
-    assert!(wakes == (was_asserted != asserted && has_room));
-    if was_asserted == asserted {
-        assert!((signals.window_count, signals.dropped()) == (before_count, before_dropped));
-    } else {
-        assert!(signals.window_count == before_count + u32::from(has_room));
-        assert!(signals.dropped() == before_dropped.saturating_add(u64::from(!has_room)));
+    let fresh = InterruptLine::new();
+    assert!(!fresh.is_asserted && fresh.window_count == 0);
+    let mut line = InterruptLine {
+        is_asserted: kani::any(),
+        window_count: kani::any_where(|count: &u32| *count <= MAX_SIGNALS_PER_WINDOW),
+        wake: Arc::clone(&fresh.wake),
+    };
+    let (was_asserted, before) = (line.is_asserted, line.window_count);
+    if kani::any() {
+        line.end_window();
+        assert!(line.is_asserted == was_asserted && line.window_count == 0);
+        assert!(WAKES.load(Ordering::Relaxed) == 0);
+        kani::cover!(before > 0, "a window end empties the window");
+        return;
     }
-    assert!(signals.window_count <= MAX_SIGNALS_PER_WINDOW);
-    kani::cover!(wakes, "a change wakes the device");
+    let asserted: bool = kani::any();
+    line.set_asserted(asserted);
+    let wakes = WAKES.load(Ordering::Relaxed);
+    let has_room = before < MAX_SIGNALS_PER_WINDOW;
+    assert!(line.is_asserted == asserted);
+    assert!(wakes == u32::from(was_asserted != asserted && has_room));
+    assert!(line.window_count == before + wakes);
+    assert!(line.window_count <= MAX_SIGNALS_PER_WINDOW);
+    kani::cover!(wakes == 1, "a change wakes the device");
     kani::cover!(was_asserted == asserted, "no change, no wakeup");
     kani::cover!(
         was_asserted != asserted && !has_room,
-        "a change past the budget is dropped"
+        "a change past the budget moves the line without a wakeup"
     );
 }
 
