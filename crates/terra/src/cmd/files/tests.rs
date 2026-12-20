@@ -527,11 +527,16 @@ async fn a_source_that_changes_during_a_put_never_completes_the_stream() {
                 .await
                 .unwrap()
                 .unwrap();
-            let file = File::options().append(true).open(&changed).unwrap();
             if is_growing {
-                std::io::Write::write_all(&mut &file, b"more").unwrap();
+                let mut file = File::options().append(true).open(&changed).unwrap();
+                std::io::Write::write_all(&mut file, b"more").unwrap();
             } else {
-                file.set_len(1).unwrap();
+                File::options()
+                    .write(true)
+                    .open(&changed)
+                    .unwrap()
+                    .set_len(1)
+                    .unwrap();
             }
             write_frame_async(&mut guest, &FileReply::Accepted)
                 .await
