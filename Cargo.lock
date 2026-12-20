@@ -1843,7 +1843,6 @@ dependencies = [
  "mimalloc",
  "pty-process",
  "rustix",
- "sha2 0.11.3",
  "terra-protocol",
  "tokio",
  "tokio-util",

@@ -296,7 +296,7 @@ fn finalize_setup_root(plan: &Plan) -> Result<()> {
         .context("restoring the per-boot links setup replaced");
     let mount_points = crate::mounts::prepare_mount_points(plan);
     let workdir = plan.workload_workdir.as_ref().map_or(Ok(()), |workdir| {
-        crate::sync::ensure_directory(Path::new(workdir), GuestUser::Workload)
+        crate::workload::ensure_directory(Path::new(workdir), GuestUser::Workload)
             .with_context(|| format!("creating workdir {workdir}"))
     });
     links.and(mount_points).and(workdir)

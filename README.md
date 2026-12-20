@@ -135,15 +135,15 @@ To change tools, access or the workload, see the [recipe reference](docs/recipe.
 - **One narrow path, less to trust.** Every box boots the same kernel and the
   same Alpine release, built for your machine's CPU. There are no OCI images,
   registries or architecture matrix to configure, or to get wrong.
-- **Your work stays put.** Detach and rejoin, run commands, or sync files without
-  rebuilding. The box's storage persists across restarts.
+- **Your work stays put.** Detach and rejoin, run commands, or copy files in
+  and out without rebuilding. The box's storage persists across restarts.
 
 To learn what Terrarium protects against and where it stops, read the
 [security model](docs/security.md).
 
 ## Learn more
 
-- [Usage guide](docs/usage.md): install options, commands, file sync and storage.
+- [Usage guide](docs/usage.md): install options, commands, file copies and storage.
 - [Recipe reference](docs/recipe.md): network access, mounts, packages and workloads.
 - [Project manifest](docs/manifest.md): manage several boxes with `terra.yaml`.
 - [Agent skill](docs/usage.md#let-an-agent-build-the-box): let your coding agent

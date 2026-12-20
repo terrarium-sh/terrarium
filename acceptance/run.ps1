@@ -399,21 +399,25 @@ try {
     Invoke-GuestCheck "shares-persisted.sh"
     Complete-Step
 
-    Start-Step "sync copies files both ways and mirrors deletions"
-    New-Item -ItemType Directory -Path (Join-Path $project "sync-source/nested") | Out-Null
+    Start-Step "put and get copy one file each way"
     $payload = New-Object byte[] 65536
     (New-Object Random).NextBytes($payload)
-    [IO.File]::WriteAllBytes((Join-Path $project "sync-source/nested/binary"), $payload)
-    Write-Text "sync-source/value" "first"
-    Invoke-Terra @("probe", "sync", "./sync-source/", ":/tmp/synced/")
-    Invoke-Terra @("probe", "sync", ":/tmp/synced/", "./sync-back/")
-    Assert-Equal (Get-FileSha256 "sync-back/nested/binary") (Get-FileSha256 "sync-source/nested/binary")
-    Assert-Equal (Read-Text "sync-back/value") "first"
-    Invoke-Terra @("probe", "exec", "--no-tty", "--", "sh", "-c", "printf extra > /tmp/synced/extra")
-    Invoke-Terra @("probe", "sync", "--delete", "--checksum", "./sync-source/", ":/tmp/synced/")
-    Invoke-Terra @("probe", "exec", "--no-tty", "--", "sh", "-c", "test ! -e /tmp/synced/extra")
-    Invoke-Terra @("probe", "sync", "./sync-source/", ":/tmp/owned/deep/")
-    Invoke-Terra @("probe", "exec", "--no-tty", "--", "sh", "-ec", 'owner=$(stat -c %u /tmp/owned); user=$(id -u); test $owner = $user')
+    [IO.File]::WriteAllBytes((Join-Path $project "put-source.bin"), $payload)
+    Invoke-Terra @("probe", "put", "./put-source.bin", "/tmp/")
+    Invoke-Terra @("probe", "exec", "--no-tty", "--", "sh", "-ec", 'test $(stat -c %a:%u /tmp/put-source.bin) = 644:$(id -u)')
+    Invoke-Terra @("probe", "put", "--root", "./put-source.bin", "/tmp/root-copy.bin")
+    Invoke-Terra @("probe", "exec", "--no-tty", "--", "sh", "-ec", 'test $(stat -c %u /tmp/root-copy.bin) = 0')
+    Invoke-Terra @("probe", "put", "./put-source.bin", "/tmp/root-copy.bin") -ExitCode 1
+    Invoke-Terra @("probe", "exec", "--root", "--no-tty", "--", "sh", "-ec", 'umask 077; printf secret > /tmp/root-secret')
+    Invoke-Terra @("probe", "get", "/tmp/root-secret", "./got-secret") -ExitCode 1
+    Invoke-Terra @("probe", "get", "--root", "/tmp/root-secret", "./got-secret")
+    Assert-Equal (Read-Text "got-secret") "secret"
+    New-Item -ItemType Directory -Path (Join-Path $project "got") | Out-Null
+    Invoke-Terra @("probe", "get", "/tmp/put-source.bin", "./got/")
+    Assert-Equal (Get-FileSha256 "got/put-source.bin") (Get-FileSha256 "put-source.bin")
+    Invoke-Terra @("probe", "exec", "--no-tty", "--", "ln", "-s", "/tmp/put-source.bin", "/tmp/put-link")
+    Invoke-Terra @("probe", "put", "./put-source.bin", "/tmp/put-link") -ExitCode 1
+    Invoke-Terra @("probe", "exec", "--no-tty", "--", "test", "-L", "/tmp/put-link")
     Complete-Step
 
     Start-Step "network: published ports, allowlist, local DNS, denial"

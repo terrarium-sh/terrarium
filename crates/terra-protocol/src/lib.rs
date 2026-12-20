@@ -6,6 +6,7 @@ pub mod application;
 mod bounded;
 mod control;
 pub mod dns;
+mod files;
 mod frames;
 pub mod guest_image;
 pub mod guest_root;
@@ -19,12 +20,15 @@ pub mod packed_image;
 mod plan;
 mod session;
 pub mod socket;
-mod sync;
 pub mod vsock;
 
 pub use control::{
     AGENT_HELLO, AGENT_PROTOCOL_VERSION, AgentCommand, AgentService, DEFAULT_STOP_GRACE_SECS,
     HostState, HostTime, LifecycleEvent, MAX_DIAGNOSTIC_EVENT_BYTES, STOP_SIGNAL,
+};
+pub use files::{
+    FileReply, FileRequest, MAX_FILE_ERROR_BYTES, MAX_FILE_NAME_BYTES, MAX_GUEST_PATH_BYTES,
+    MAX_TRANSFER_FILE_BYTES, copy_mode, is_executable, validate_file_name, validate_guest_path,
 };
 #[cfg(feature = "futures-io")]
 pub use frames::read_frame_futures;
@@ -39,10 +43,6 @@ pub use plan::{
 pub use session::{
     AgentOutput, ClientInput, DetachOutcome, ExecRequest, MAX_TERMINAL_CHUNK_BYTES, SessionClient,
     SessionControlReply, SessionControlRequest, TermSize,
-};
-pub use sync::{
-    MAX_SYNC_FILE_BYTES, MAX_SYNC_PATH_BYTES, RootStatus, SyncEntry, SyncEntryKind, SyncReply,
-    SyncRequest, sync_file_times, truncate_nanos, validate_relative_path,
 };
 
 #[cfg(test)]
@@ -94,7 +94,7 @@ mod tests {
             "UdpRequest" => Some("message:network/UdpRequest"),
             "AgentOutput" => Some("message:session/AgentOutput"),
             "SessionControlReply" => Some("message:session/SessionControlReply"),
-            "SyncReply" => Some("message:sync/SyncReply"),
+            "FileReply" => Some("message:files/FileReply"),
             // The VM worker decodes the network process's replies.
             "Result<Resolved, Error>"
             | "Result<(), Error>"
@@ -104,7 +104,7 @@ mod tests {
             | "ClientInput"
             | "SessionControlRequest"
             | "ExecRequest"
-            | "SyncRequest"
+            | "FileRequest"
             | "AgentService"
             | "AgentCommand"
             | "HostState"
@@ -149,7 +149,7 @@ mod tests {
             .keys()
             .map(String::as_str)
             .filter(|key| {
-                ["message:network/", "message:session/", "message:sync/"]
+                ["message:files/", "message:network/", "message:session/"]
                     .iter()
                     .any(|prefix| key.starts_with(prefix))
             })

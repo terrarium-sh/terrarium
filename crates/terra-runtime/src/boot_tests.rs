@@ -729,23 +729,17 @@ fn begin_stalled_download(
     path: &std::path::Path,
 ) -> std::io::Result<terra_platform::local_socket::LocalStream> {
     use std::io::Write as _;
-    use terra_protocol::{AgentService, SyncReply, SyncRequest, encode_frame, read_frame};
+    use terra_protocol::{AgentService, FileReply, FileRequest, encode_frame, read_frame};
 
     let mut stream = connect_agent(path)?;
-    stream.write_all(&encode_frame(&AgentService::Sync)?)?;
-    stream.write_all(&encode_frame(&SyncRequest::BeginSession {
-        guest_root: "/work".into(),
+    stream.write_all(&encode_frame(&AgentService::Files)?)?;
+    stream.write_all(&encode_frame(&FileRequest::Get {
+        path: "/work/pressure-file".into(),
+        as_root: false,
     })?)?;
     assert_matches!(
-        read_frame::<SyncReply>(&mut stream)?,
-        Some(SyncReply::SessionReady { .. })
-    );
-    stream.write_all(&encode_frame(&SyncRequest::ReadFile {
-        relative_path: "pressure-file".into(),
-    })?)?;
-    assert_matches!(
-        read_frame::<SyncReply>(&mut stream)?,
-        Some(SyncReply::ReadFileReady {
+        read_frame::<FileReply>(&mut stream)?,
+        Some(FileReply::Sending {
             size: STALLED_FILE_BYTES,
             ..
         })

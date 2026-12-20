@@ -18,9 +18,9 @@ ARCHES = (
 # Keys the `…_is_a_recorded_boundary_gate` and `symlink_requests_are_a_recorded_boundary_gate` unit tests derive and pin in both directions.
 TESTED_PREFIXES = (
     "exit:",
+    "message:files/",
     "message:network/",
     "message:session/",
-    "message:sync/",
     "message:symlink-broker/",
     "message:supervisor/",
     "host:",

@@ -315,18 +315,6 @@ descriptor holds open is reopened through its parent and name and checked
 against its recorded identity, so a host rename or delete makes it report a
 stale handle until the guest looks it up again.
 
-## Sync
-
-Sync compares modification times at microsecond precision. Before a download,
-it creates temporary name-only entries in the destination to find collisions
-between incoming and existing names and to resolve aliases in symlink chains;
-missing directories are modeled under their nearest existing ancestor. Probes
-are removed and parent modification times restored before transfers begin, but
-change times can still show them. Directories whose comparison
-settings the probes would not inherit are refused. Windows refuses names and
-link targets containing `~` because DOS short-name aliases cannot be reproduced
-in a temporary directory.
-
 ## Guest kernel and images
 
 [pins.mk](pins.mk) records source URLs and SHA-256 hashes for the kernel,
@@ -487,7 +475,7 @@ Not every path crosses all four. A device import crosses wall 1, an exit gate,
 wall 2, an import gate and the VM worker's jail. vCPU exit handling runs
 outside Wasmtime, so it crosses wall 1, an exit gate and the jail. A message to
 the network process or the supervisor crosses a message gate and that role's
-jail. Guest data that unjailed code acts on (session replies, `terra sync`, the
+jail. Guest data that unjailed code acts on (session replies, `terra put` and `get`, the
 recipe, share roots at boot, the Windows symlink broker) has only its gate. A
 hypervisor bug crosses wall 1 alone.
 
@@ -500,17 +488,17 @@ records each one as proved (its harnesses), trusted (its reason) or unproved
   and each `VcpuExit` variant;
 - the messages a host process outside the VM worker decodes;
 - what the host reads from where the guest or the VM worker can write: beneath
-  writable shares (share roots at boot, the recipe, `terra sync`), the runtime
-  logs, the disk images, the run lock and the terminal.
+  writable shares (share roots at boot, the recipe, `put`'s source and `get`'s
+  destination), the runtime logs, the disk images, the run lock and the terminal.
 
 The check script derives the import and backend gates; unit tests named
 `…_is_a_recorded_boundary_gate` and
 `symlink_requests_are_a_recorded_boundary_gate` pin the rest to their enums,
 grants and CLI verbs in both directions. Every gate proves one contract: for every value the
 guest controls, the host effect stays inside this VM's grants (its RAM, disks,
-shares, interrupt lines and vCPUs, what its egress policy admits, the paths a
-sync names and its own host processes), and the gate does not panic. Denial of
-service is out of scope. Each harness's doc comment says what it shows.
+shares, interrupt lines and vCPUs, what its egress policy admits, the file a
+`put` or `get` names and its own host processes), and the gate does not panic.
+Denial of service is out of scope. Each harness's doc comment says what it shows.
 
 `make kani` runs every crate's harnesses into `build/kani.log`, then
 `scripts/checks/check-boundary-gates.py` checks the log and the record. It fails

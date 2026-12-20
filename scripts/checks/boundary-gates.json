@@ -52,14 +52,20 @@
   "exit:Stopped": {
     "unproved": "new: stops or resumes only this VM"
   },
+  "host:get-destination": {
+    "trusted": "get reads the entry it would write with symlink_metadata before the agent is reached and refuses a link, directory or special file there (a_get_refuses_anything_but_a_file_at_the_entry, a_refused_get_never_reaches_the_guest); it writes a file created exclusively beside the entry and renames it over the entry, which replaces a link raced into its place instead of following it (a_link_raced_into_the_destination_is_replaced_not_followed), only after every announced byte and the guest's Done (a_failed_get_leaves_the_destination_untouched, a_get_replaces_the_destination_with_the_announced_bytes, a_get_writes_only_the_bytes_each_read_returns); a directory the person typed, a link to one included, is written into under the guest file's name from the source path the person typed (a_get_lands_inside_an_existing_directory_or_at_the_path_typed), and only as one plain path component, the host's filesystem deciding whether it can store it (a_get_names_its_copy_only_with_one_path_component); a link above the entry, one the guest planted in a writable share included, resolves as typed, and docs/security.md scopes out a change to the destination during a get"
+  },
   "host:images": {
     "trusted": "never parsed on the host: resize2fs runs inside the guest, storage export copies bytes, and terra storage prune, rm, and prune delete them"
+  },
+  "host:put-source": {
+    "trusted": "put reads the source with symlink_metadata and opens it without following a link before the agent is reached, so a link the guest plants at the source itself is never read and a swap after the guest learns of the copy changes nothing (a_put_refuses_anything_but_a_file_before_the_guest_is_reached, the_source_is_opened_before_the_guest_is_reached, a_symlink_is_never_read_as_a_file, a_socket_is_never_read_as_a_file); a link above the source in the path the person typed resolves, one the guest planted in a writable share included, and docs/security.md scopes out a change to the source during a put"
   },
   "host:recipe": {
     "trusted": "proved: the action each approval gets (a_review_applies_only_when_approved), that an import or an unapplied recipe counts as changed (an_import_or_an_unapplied_recipe_is_always_changed), and the three mount comparisons on fixed paths (a_writable_mount_reaches_the_env_files_under_it); tested, not proved: acting on the action (keeping_or_importing_the_root_grants_workload_access, every_changed_recipe_is_put_to_the_person, a_reviewed_hash_must_match_an_applied_recipe, only_a_yes_applies_and_a_bare_enter_refuses), the parsed-recipe digest that finds the text applied (the_setup_state_reads_the_image_and_its_stamp), the review hash over every shown field and symlink detour (every_changed_recipe_is_put_to_the_person, a_retargeted_share_is_another_review, a_changed_target_needs_explicit_trust_before_any_source_can_boot_it), and the env_file paths a writable mount is matched against (an_env_file_a_writable_mount_reaches_is_refused, a_dry_run_refuses_a_writable_env_file)"
   },
   "host:run-lock": {
-    "trusted": "stop and rm --force signal only the pids in supervisor.pid and host.pid, which the VM worker's sandbox grants read-only in the ungranted box directory (sandbox_grants_keep_metadata_readonly_and_exclude_workload_shares_during_setup); the run lock's line is never read as the VM process (the_run_lock_line_is_never_read_as_the_vm_process), only for the setup mark, which the worker can set or clear: that at most alters reported state, makes stop, start, or exec refuse, makes rm --force skip graceful stop, lets stop and rm --force end a running setup, or lets start, exec, or sync talk to the setup VM, all on this box (denial of service)"
+    "trusted": "stop and rm --force signal only the pids in supervisor.pid and host.pid, which the VM worker's sandbox grants read-only in the ungranted box directory (sandbox_grants_keep_metadata_readonly_and_exclude_workload_shares_during_setup); the run lock's line is never read as the VM process (the_run_lock_line_is_never_read_as_the_vm_process), only for the setup mark, which the worker can set or clear: that at most alters reported state, makes stop, start, or exec refuse, makes rm --force skip graceful stop, lets stop and rm --force end a running setup, or lets start, exec, put, or get talk to the setup VM, all on this box (denial of service)"
   },
   "host:runtime-logs": {
     "trusted": "terra logs and the boot replay open the logs without following links and print them to the terminal; rm deletes them without following links"
@@ -72,11 +78,18 @@
       "root_paths_match_exactly_name_for_name_in_any_ascii_casing"
     ]
   },
-  "host:sync-from-host": {
-    "trusted": "sync scans the source before the guest is first asked anything, inspects host entries with symlink_metadata, descends only into directories, checks source ancestors with checked_host_path, opens uploaded and checksummed files without following links before naming them to the guest, and sends a link as its target text, so a link the guest planted is never followed (the_source_is_scanned_before_the_guest_is_asked_anything, host_links_are_scanned_as_links_and_never_followed, a_host_source_that_is_a_link_is_sent_as_the_link, a_symlink_is_never_read_as_a_file, an_upload_refuses_a_link_in_place_of_the_planned_file, an_upload_keeps_the_opened_file_if_swapped_for_a_link_before_write_file_ready, checksum_refuses_a_link_or_symlink_ancestor); docs/security.md: a change to the source or destination during a sync is out of scope"
-  },
   "host:terminal": {
     "trusted": "docs/security.md: guest output on the terminal is not protected"
+  },
+  "message:files/FileReply": {
+    "proofs": [
+      "a_declared_length_is_accepted_only_within_the_message_limit",
+      "only_a_sending_within_the_limit_announces_a_file",
+      "each_step_takes_only_its_own_reply",
+      "a_read_asks_for_at_most_what_is_owed",
+      "a_read_counts_only_within_what_is_owed",
+      "a_copy_writes_exactly_its_announced_size"
+    ]
   },
   "message:network/Open": {
     "unproved": "missing proofs: terra-protocol network.rs, terra-policy address.rs and runtime.rs, and terra-network server/peer.rs and server/udp.rs"
@@ -107,9 +120,6 @@
       "walk_stops_at_the_first_refused_directory",
       "the_link_walk_never_enters_a_read_only_grant"
     ]
-  },
-  "message:sync/SyncReply": {
-    "unproved": "missing proofs: cmd/sync/scan.rs and cmd/sync/security.rs"
   },
   "terra:agent@0.1.0/host-service#[method]client.connect": {
     "unproved": "missing proofs: agent/host.rs"

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AgentService {
     Session,
-    Sync,
+    Files,
     Exec,
     SessionControl,
 }
@@ -136,7 +136,7 @@ mod tests {
     fn service_selection_retains_its_wire_format() {
         for (service, wire) in [
             (AgentService::Session, 0),
-            (AgentService::Sync, 1),
+            (AgentService::Files, 1),
             (AgentService::Exec, 2),
             (AgentService::SessionControl, 3),
         ] {

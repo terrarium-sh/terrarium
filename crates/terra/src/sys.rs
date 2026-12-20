@@ -20,7 +20,7 @@ pub use imp::{
     host_addresses, install_stop_signal_handlers, make_sparse, pass_lock, read_process_start_time,
     restrict_new_files, set_open_file_mode, terminate_process, try_lock_run, wait_for_input,
 };
-pub(crate) use imp::{file_link_count, open_regular_file_for_read_no_follow};
+pub(crate) use imp::{is_executable, open_regular_file_for_read_no_follow, person_umask};
 pub use terra_platform::filesystem::{open_regular_file, set_owner_only};
 #[cfg(unix)]
 pub use terra_platform::process::supervise_vm_child;
@@ -133,43 +133,6 @@ pub(crate) use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_fi
 pub(crate) use std::os::windows::fs::symlink_dir;
 #[cfg(all(test, windows))]
 pub(crate) use std::os::windows::fs::symlink_file;
-
-/// Opens a file or directory itself for a metadata change, never a link in its place.
-pub(crate) fn open_entry_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let open = |options: &mut std::fs::OpenOptions| {
-            options
-                .custom_flags(
-                    (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW)
-                        .bits()
-                        .cast_signed(),
-                )
-                .open(path)
-        };
-        // fchmod and futimens need any open descriptor, so a file its owner cannot read opens
-        // for writing instead.
-        match open(std::fs::OpenOptions::new().read(true)) {
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                open(std::fs::OpenOptions::new().write(true)).map_err(|_| error)
-            }
-            opened => opened,
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-            FILE_WRITE_ATTRIBUTES,
-        };
-        std::fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-    }
-}
 
 #[cfg(test)]
 mod test_paths;

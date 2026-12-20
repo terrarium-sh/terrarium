@@ -3,6 +3,7 @@
 pub mod completions;
 pub mod detach;
 pub mod exec;
+pub mod files;
 pub mod logs;
 pub mod ls;
 pub mod prune;
@@ -13,7 +14,6 @@ pub mod show;
 pub mod start;
 pub mod stop;
 pub mod storage;
-pub mod sync;
 
 #[cfg(test)]
 struct InterruptedOnce(bool);

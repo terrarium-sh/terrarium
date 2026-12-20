@@ -145,7 +145,7 @@ impl StagedFile {
 
     pub(crate) fn commit(self) -> Result<()> {
         let Self { file, staging } = self;
-        let result = file.sync_all().context("syncing staged image");
+        let result = file.sync_all().context("syncing the staged file");
         drop(file);
         result?;
         std::fs::rename(&staging.temporary, &staging.destination)
@@ -154,7 +154,7 @@ impl StagedFile {
         staging
             .parent
             .sync_all()
-            .context("syncing image directory")?;
+            .context("syncing the parent directory")?;
         Ok(())
     }
 }

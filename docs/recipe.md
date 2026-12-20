@@ -122,7 +122,7 @@ writable workload mounts still persist.
 
 Without an [overlay volume](#overlay-volume), every later write to the root
 fails with `EROFS`: from the workload, daemons, `on_start`, `pre_stop`, `workload.sudo`,
-`exec --root` and `terra sync`, so a runtime `apk add` fails too. The
+`exec --root` and `terra put`, so a runtime `apk add` fails too. The
 workload's home, `/home/terri`, is read-only as well. To get a writable home,
 add a `lifetime: boot` volume at `/home/terri`; it starts empty on every boot.
 `/tmp`, `/var/tmp` and `/run` are tmpfs in guest RAM.

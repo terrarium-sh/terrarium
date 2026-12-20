@@ -31,8 +31,8 @@ volumes survive restarts, so its tools and state stay put.
 1. Install the agent and its tools in [`setup.run`](recipe.md#processes), and
    allow their package registries in `setup.network`.
 2. Make the agent the recipe's [workload](recipe.md#processes), in `workload.run`.
-3. Share only the directories it should touch, or none, and hand files over
-   with `terra <box> sync`.
+3. Share only the directories it should touch, or none, and hand single files
+   over with `terra <box> put` and `get`.
 4. [Allow](recipe.md#network) in `workload.network` only the destinations the
    agent needs while it runs. Setup's registries are not reachable then.
 5. Point the agent at `/terra/README.md`. Every workload boot rewrites it with what
@@ -179,13 +179,15 @@ wider bind.
 ```sh
 terra dev exec -- make test
 terra dev exec --root -- apk add strace
-terra dev sync ./src/ :/app/
-terra dev sync :/app/output/ ./output/
+terra dev put ./build.sh /tmp/
+terra dev get /app/report.pdf .
 terra dev logs -f
 ```
 
 - `exec` runs a command beside the workload; `--root` applies to that command
   only.
+- `put` and `get` copy one file into or out of the box; see
+  [Copy files](#copy-files).
 - `logs` shows Terra's host diagnostics, and `--diagnostics` the guest's. Both
   are replayed after a failed boot. Workload output goes to the session.
 - `show` prints the applied recipe and its review hash. For a new box or a
@@ -198,40 +200,30 @@ terra dev logs -f
   Setup warnings go to stderr only. `show` can succeed and print a hash even
   if setup would refuse the recipe. Use `setup --dry-run` to check it.
 
-### Sync files
+### Copy files
 
-`sync` copies one way between the host and a running box. `box:/path` and
-`:/path` both mean a path in the selected box.
+`put HOST_FILE GUEST_PATH` copies one file into a running box, and
+`get GUEST_PATH HOST_PATH` copies one out. Guest paths are absolute.
 
-- A source folder ending in `/` copies its contents; without `/`, it lands as a
-  subfolder of the destination.
-- Files with the same size and modification time are skipped. `--checksum`
-  compares SHA-256 contents instead.
-- `--delete` removes destination files the source lacks, inside the destination
-  folder only.
-- `--dry-run` shows what would change without changing it.
-
-Sync keeps modification times and permission bits. Windows hosts keep only the
-read-only attribute, so their files arrive as `0755`, or `0555` when read-only.
-Symlinks are copied as links, never followed, and downloaded links must point
-inside the synced tree. A source that is itself a symlink is copied as a link;
-give its target path to sync the folder. Special files and non-UTF-8 names are refused.
-
-Sync is not a transaction: a failed file keeps its old copy, but files already
-synced stay changed. Keep the source and the host destination still while a
-sync runs, including through a writable share. Sync refuses:
-
-- names that would collide on the destination, such as two spellings that a
-  case-insensitive filesystem treats as one.
-- a folder replacing a file or the reverse, even with `--delete`. Remove the
-  destination entry first.
-- metadata-only updates to a file with several hard links. Replace it with an
-  independent copy first.
-- on Windows, device names, invalid characters, trailing dots or spaces, and
-  names or link targets containing `~`.
-
-Downloads need a writable destination folder, even for `--dry-run`, because
-Terra briefly creates and removes test names there to detect collisions.
+- When the destination is an existing directory, the file lands inside it under
+  the source's name. A destination ending in `/` must be one. Otherwise the copy
+  replaces the file at the destination. A name the destination's filesystem
+  cannot store fails the copy, and so does a name holding `:` or `\` for `get`
+  into a directory, on every host; give the full destination path instead.
+- Only the contents and the executable bit travel: the copy is `0755` or
+  `0644`, less the umask of the side that writes it (yours on the host). Windows
+  hosts keep no executable bit, so what they send arrives as `0644`.
+- In the box, the copy is made as the workload's user and needs that user's
+  access. `--root` copies as root instead.
+- Both ends refuse a link, directory or special file as the source, and as the
+  destination file itself. A destination that is a link to an existing directory
+  is entered as that directory, and links above the file written still resolve,
+  as macOS `/tmp` does. Missing directories are never created.
+- The copy is written beside its destination and renamed into place once it is
+  complete, so a failed copy leaves the destination as it was. A source that
+  changes while it is copied fails the copy.
+- A file can be at most 16 GiB. Folders and live work go through
+  [mounts](recipe.md#mounts).
 
 ## Network access
 
@@ -276,7 +268,7 @@ terra ls --all --state running --json
 Each boot uses the guest kernel and agent bundled with the `terra` that starts
 the box. After upgrading Terra, stop and start each running box to move it to
 the new release. If the agent protocol changed, attaching with `terra <box>`,
-`exec` and `sync` fail against the older running agent until you stop and start
+`exec`, `put` and `get` fail against the older running agent until you stop and start
 the box. `terra <box> logs --diagnostics` reads the saved guest diagnostics and
 remains available. Attaching to a running box does not upgrade it.
 

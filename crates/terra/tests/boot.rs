@@ -1780,9 +1780,9 @@ fn run_boot_suite() {
     let namespace_probe = s.compile_probe("namespace");
     s.run_terra_command(&[
         "server",
-        "sync",
+        "put",
         namespace_probe.to_str().unwrap(),
-        ":/tmp/terra-namespace-probe",
+        "/tmp/terra-namespace-probe",
         "--project",
         server.to_str().unwrap(),
     ]);

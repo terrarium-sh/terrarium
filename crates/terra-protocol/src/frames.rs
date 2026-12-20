@@ -17,15 +17,16 @@ pub(crate) const BYTE_VARIANT_OVERHEAD_BYTES: usize = 4;
 
 fn payload_len_within_limit<T: Message>(len: usize) -> io::Result<usize> {
     if len > T::MAX_PAYLOAD_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "framed message of {len} bytes exceeds the {}-byte limit",
-                T::MAX_PAYLOAD_BYTES
-            ),
-        ));
+        return Err(oversized_frame(len, T::MAX_PAYLOAD_BYTES));
     }
     Ok(len)
+}
+
+fn oversized_frame(len: usize, limit: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("framed message of {len} bytes exceeds the {limit}-byte limit"),
+    )
 }
 
 /// The payload length a frame's `u32` LE prefix declares, refused past `T`'s limit.
@@ -103,6 +104,9 @@ pub fn decode_frame_payload<T: Message>(payload: &[u8]) -> io::Result<T> {
     }
     Ok(value)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 /// Frames any serializable value, for tests that craft malformed or foreign payloads.
 #[cfg(test)]

@@ -9,7 +9,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt 
 /// The always-open control and diagnostic streams carry little, so a small buffer keeps an idle
 /// box lean.
 const RESERVED_STREAM_BUFFER_BYTES: usize = 8 << 10;
-/// Client streams carry exec, sync and session bytes; 64 KiB halves the hops exec output takes.
+/// Client streams carry exec, file copy and session bytes; 64 KiB halves the hops exec output takes.
 const CLIENT_STREAM_BUFFER_BYTES: usize = 64 << 10;
 /// yamux reads and writes each frame's header and body separately; the buffers fold a frame into one
 /// carrier syscall, and yamux flushes after every frame it sends.

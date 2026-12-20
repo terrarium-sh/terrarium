@@ -213,7 +213,7 @@ mod tests {
             &[
                 "message:session/AgentOutput",
                 "message:session/SessionControlReply",
-                "message:sync/SyncReply",
+                "message:files/FileReply",
             ],
         ),
         ("control listener: the CLI only writes the stop byte", &[]),
@@ -242,10 +242,15 @@ mod tests {
                 "message:session/AgentOutput",
                 "host:terminal",
             ],
-            "sync" => &[
+            "put" => &[
                 "host:run-lock",
-                "message:sync/SyncReply",
-                "host:sync-from-host",
+                "host:put-source",
+                "message:files/FileReply",
+            ],
+            "get" => &[
+                "host:run-lock",
+                "host:get-destination",
+                "message:files/FileReply",
             ],
             "logs" => &["host:runtime-logs", "host:run-lock", "host:terminal"],
             "sessions" | "detach" => &[
@@ -334,7 +339,13 @@ mod tests {
                     continue;
                 }
                 gates.extend(if grant.directory.is_some() {
-                    ["host:share-roots", "host:recipe", "host:sync-from-host"].as_slice()
+                    [
+                        "host:share-roots",
+                        "host:recipe",
+                        "host:put-source",
+                        "host:get-destination",
+                    ]
+                    .as_slice()
                 } else if grant.path == bx.get_dir().join(state::RUNTIME_LOG_DIR) {
                     &["host:runtime-logs"]
                 } else if images.contains(&grant.path) {

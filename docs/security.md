@@ -34,7 +34,7 @@ It decides what the box can reach:
 | `enabled: false` | No external network and no broker. Terra can still control the box. |
 | `env`, `env_file` | Values passed to both phases and the workload. A guest can copy or keep any secret it receives. |
 | `setup.run`, `workload` lifecycle commands, `workload.sudo`, `terra exec --root` | Root inside that box only. |
-| `terra sync` | A file copy you start, between a host path you choose and the guest. |
+| `terra put`, `terra get` | One file copied between a host path you choose and the guest, as the workload's user unless `--root`. |
 
 Both mount lists enforce `:ro` on the host, and refuse mounts that share a host
 directory, so a writable mount cannot move a read-only one aside. A writable
@@ -138,13 +138,19 @@ A mount is opened on the host as a directory handle. Guest paths and symlinks
 cannot reach outside it. Grant only the tree the workload needs, never device
 directories or your whole home directory.
 
-`env_file` reads the host path you give it. `terra sync` checks guest paths,
-link targets, source entries and destination folders for symlinks before touching
-them. These checks assume nothing else changes the source or the destination at
-the same time, including the guest through a writable share. Metadata-only copies
-skip files with several hard links, so they cannot change another path's
-permissions or timestamps. `--delete` removes extra files only inside the
-destination tree.
+`env_file` reads the host path you give it. `terra put` and `get` copy one file.
+For `get`, the guest supplies only the bytes, their count and an executable bit;
+the name and the place come from the paths you type. Both ends refuse a link,
+directory or special file as the source or as the destination file itself. A
+destination that is a link to an existing directory is entered as that
+directory, and links above the file written still resolve, even one the guest
+planted in a writable share (or in guest `/tmp` for `put --root`), so name
+paths outside directories the guest can write, or check them first. `put` opens
+its source before the guest learns of the copy. `get` writes a new file beside
+the destination and renames it over the entry only after every announced byte
+and the guest's completion arrive; the rename replaces a link there instead of
+following it. These checks assume nothing else changes the source or the
+destination during the copy, including the guest through a writable share.
 
 With `hw.rootfs_readonly: true`, every boot after setup opens `rootfs.img`
 read-only on the host and flags the disk read-only, so guest root cannot change

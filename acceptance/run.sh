@@ -434,19 +434,23 @@ expect "$readonly_entries" seed
 guest_check shares-persisted.sh
 passed
 
-begin "sync copies files both ways and mirrors deletions"
-mkdir -p sync-source/nested
-head -c 65536 /dev/urandom > sync-source/nested/binary
-printf first > sync-source/value
-run probe sync ./sync-source/ :/tmp/synced/
-run probe sync :/tmp/synced/ ./sync-back/
-cmp sync-source/nested/binary sync-back/nested/binary >> "$log" 2>&1
-expect_file sync-back/value first
-run probe exec --no-tty -- sh -c 'printf extra > /tmp/synced/extra'
-run probe sync --delete --checksum ./sync-source/ :/tmp/synced/
-run probe exec --no-tty -- sh -c 'test ! -e /tmp/synced/extra'
-run probe sync ./sync-source/ :/tmp/owned/deep/
-run probe exec --no-tty -- sh -ec 'owner=$(stat -c %u /tmp/owned); user=$(id -u); test "$owner" = "$user"'
+begin "put and get copy one file each way"
+head -c 65536 /dev/urandom > put-source.bin
+run probe put ./put-source.bin /tmp/
+run probe exec --no-tty -- sh -ec 'test $(stat -c %a:%u /tmp/put-source.bin) = 644:$(id -u)'
+run probe put --root ./put-source.bin /tmp/root-copy.bin
+run probe exec --no-tty -- sh -ec 'test $(stat -c %u /tmp/root-copy.bin) = 0'
+expect "$(exit_status probe put ./put-source.bin /tmp/root-copy.bin)" 1
+run probe exec --root --no-tty -- sh -ec 'umask 077; printf secret > /tmp/root-secret'
+expect "$(exit_status probe get /tmp/root-secret ./got-secret)" 1
+run probe get --root /tmp/root-secret ./got-secret
+expect_file got-secret secret
+mkdir got
+run probe get /tmp/put-source.bin ./got/
+cmp put-source.bin got/put-source.bin >> "$log" 2>&1
+run probe exec --no-tty -- ln -s /tmp/put-source.bin /tmp/put-link
+expect "$(exit_status probe put ./put-source.bin /tmp/put-link)" 1
+run probe exec --no-tty -- test -L /tmp/put-link
 passed
 
 begin "network: published ports, allowlist, local DNS, denial"
