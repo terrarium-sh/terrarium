@@ -206,8 +206,13 @@ $(KERNEL_IMAGE): $(KERNEL_GZ) $(PACKED_IMAGE_INPUTS)
 $(MKE2FS): $(PIN_STAMP)
 	$(MAKE) check-zig
 	mkdir -p $(BUILD)
-	curl -fsSL $(E2FSPROGS_URL) -o $(BUILD)/e2fsprogs.tar.gz
-	echo "$(E2FSPROGS_SHA256)  $(BUILD)/e2fsprogs.tar.gz" | sha256sum -c -
+	@echo "$(E2FSPROGS_SHA256)  $(BUILD)/e2fsprogs.tar.gz" | sha256sum -c - >/dev/null 2>&1 || ( \
+		set -e; \
+		curl -fsSL --connect-timeout 20 --retry 3 "$(E2FSPROGS_URL)" -o $(BUILD)/e2fsprogs.tar.gz.tmp \
+			|| curl -fsSL --connect-timeout 20 --retry 3 "$(E2FSPROGS_FALLBACK_URL)" -o $(BUILD)/e2fsprogs.tar.gz.tmp; \
+		echo "$(E2FSPROGS_SHA256)  $(BUILD)/e2fsprogs.tar.gz.tmp" | sha256sum -c -; \
+		mv $(BUILD)/e2fsprogs.tar.gz.tmp $(BUILD)/e2fsprogs.tar.gz; \
+	)
 	rm -rf $(E2FSPROGS_SRC)
 	tar -xzf $(BUILD)/e2fsprogs.tar.gz -C $(BUILD)
 	cd $(E2FSPROGS_SRC) && CC=$(abspath $(MKE2FS_CC)) ./configure \
