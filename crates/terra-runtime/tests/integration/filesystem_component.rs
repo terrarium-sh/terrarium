@@ -227,6 +227,14 @@ impl Mounted {
         fuse::reply_u64(&opened, 16)
     }
 
+    /// Opens `node` as a directory, retrying `ENFILE` while an earlier release's blocking drop
+    /// finishes freeing its pool slot.
+    async fn open_directory_after_release(&mut self, node: u64) -> u64 {
+        let opened = self.retry_while(is_enfile, OPENDIR, node, &[0; 8]).await;
+        assert_eq!(fuse::reply_error(&opened), 0);
+        fuse::reply_u64(&opened, 16)
+    }
+
     async fn release_directory(&mut self, handle: u64) {
         self.request(RELEASEDIR, ROOT, &handle.to_le_bytes(), 0)
             .await;
@@ -1071,10 +1079,10 @@ async fn two_store_tiny_pool_case(same_root: bool, access_a: AccessMode, access_
         nodes_a.push(mounted_a.cache_directory(name).await);
     }
     let e0 = mounted_b.lookup(ROOT, "e0").await;
-    let e0_handle = mounted_b.open_directory(e0).await;
+    let e0_handle = mounted_b.open_directory_after_release(e0).await;
     let mut pinned_a = Vec::new();
     for &node in &nodes_a[1..] {
-        pinned_a.push(mounted_a.open_directory(node).await);
+        pinned_a.push(mounted_a.open_directory_after_release(node).await);
     }
 
     let overflow_b = mounted_b.lookup(ROOT, "overflow_b").await;
@@ -1094,7 +1102,7 @@ async fn two_store_tiny_pool_case(same_root: bool, access_a: AccessMode, access_
     }
 
     mounted_a.release_directory(pinned_a.remove(0)).await;
-    let overflow_b_handle = mounted_b.open_directory(overflow_b).await;
+    let overflow_b_handle = mounted_b.open_directory_after_release(overflow_b).await;
     mounted_b.release_directory(overflow_b_handle).await;
     mounted_b.release_directory(e0_handle).await;
     for handle in pinned_a {
