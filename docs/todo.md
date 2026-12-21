@@ -2,8 +2,8 @@
 
 The network transport uses [per-socket TCP and UDP vsock streams](../README.dev.md#network-transport).
 
-Terra runs on KVM, Hypervisor.framework and WHP with WASI components for
-boot, block, filesystem, a combined vsock device/network frontend, a separate
+Terra runs on KVM, Hypervisor.framework and WHP with Wasm components for
+boot, block, share, a combined vsock device/network frontend, a separate
 agent store, memory, and the VMM. The production
 transport is a bounded scalar bridge between independent Wasmtime stores; shared
 memory, GPU, DAX, PCI, snapshots, whole-box fuel metering, and host-pressure
@@ -19,11 +19,9 @@ VM behavior.
 - [ ] **Mount coherency contract:** define cache and writeback behavior for
   host and other-box changes through open files, directory listings, mappings,
   rename, truncation, and fsync. Test it through the filesystem worker
-  ([`components/fs`](../components/fs)) and real guests. Native event forwarding
-  now covers host-to-guest notifications through virtio-fs without polling or
-  recovery scans. Linux KVM acceptance passed on 2026-09-20 for direct and
-  directory watches, atomic saves, read-only shares, box-to-box edits, and Node
-  native watch-mode reload. Actual macOS and Windows acceptance remains open.
+  ([`components/share`](../components/share)) and real guests. Shares send no
+  host-to-guest change notifications, like an SMB share without them: host and
+  other-box edits show through the one-second name and attribute cache.
 
 - [ ] **Concurrent mount workloads:** extend the existing one-guest Git, atomic
   save, executable, and mmap coverage in
@@ -79,6 +77,14 @@ VM behavior.
   Define crash/restart recovery, bounded backoff, and host-owned audit events
   that exclude secrets and treat guest output as untrusted. Add a narrow broker
   only where destination grants cannot constrain an approved operation.
+
+- [ ] **Unproved boundary gates:** prove or justify every gate
+  [`boundary-gates.json`](../scripts/checks/boundary-gates.json) still marks
+  `unproved` (vCPU exits and their decoding, the agent, vsock,
+  network broker and VMM imports, the `network` and `session` messages),
+  then set `ALLOWS_UNPROVED = False`
+  in [`check-boundary-gates.py`](../scripts/checks/check-boundary-gates.py) so
+  `make kani` refuses a new unproved gate.
 
 - [ ] **Adversarial validation:** extend [`fuzz/fuzz_targets`](../fuzz/fuzz_targets)
   beyond network policy, native memory, device queues, FUSE, channel framing, and

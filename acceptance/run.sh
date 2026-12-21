@@ -7,7 +7,7 @@ set -eu
 
 usage="usage: run.sh [--terra PATH] [--suite DIR]"
 repo="terrarium-sh/terrarium"
-boxes="probe setup-mounts setup-workdir setup-bad-workdir nested-mounts isolated offline podman wireguard readonly overlay bad-bake rebuild"
+boxes="probe setup-mounts setup-workdir setup-bad-workdir nested-mounts overlapping-mounts isolated offline podman wireguard readonly overlay bad-bake rebuild"
 
 terra=terra
 suite=
@@ -374,6 +374,16 @@ expect_contains "$failed" "mount at separate paths"
 expect_unlisted nested-mounts
 passed
 
+begin "overlapping mount host directories are refused before setup"
+if failed=$(output ./overlapping-mounts.yaml setup --trust-recipe); then
+  note "setup with overlapping mount host directories succeeded"
+  false
+fi
+expect_contains "$failed" "overlap on the host"
+expect_contains "$failed" "Mount separate host directories"
+expect_unlisted overlapping-mounts
+passed
+
 begin "a detached box runs on_start commands, daemons and its workload"
 run probe -d
 guest_check exercise-ready.sh
@@ -413,37 +423,34 @@ passed
 
 begin "shares: read-write, read-only, links"
 guest_check shares.sh
+printf LIVE_UPDATE > work/host-update
+guest_check host-update.sh
 host_run_output=$(output probe exec --no-tty -- /work/host-run)
 expect "$host_run_output" HOST_EXECUTABLE
 expect_file work/host linked
 expect_file work/after renamed
 readonly_entries=$(ls -A readonly 2>> "$log")
 expect "$readonly_entries" seed
-passed
-
-begin "shares: host edits reach the guest as file events"
-guest_check watcher-ready.sh --root
-printf LIVE_UPDATE > work/host-update
-printf CREATED > work/host-created
-guest_check file-events-created.sh --root
-rm work/host-created
-guest_check file-events-deleted.sh --root
 guest_check shares-persisted.sh
 passed
 
-begin "sync copies files both ways and mirrors deletions"
-mkdir -p sync-source/nested
-head -c 65536 /dev/urandom > sync-source/nested/binary
-printf first > sync-source/value
-run probe sync ./sync-source/ :/tmp/synced/
-run probe sync :/tmp/synced/ ./sync-back/
-cmp sync-source/nested/binary sync-back/nested/binary >> "$log" 2>&1
-expect_file sync-back/value first
-run probe exec --no-tty -- sh -c 'printf extra > /tmp/synced/extra'
-run probe sync --delete --checksum ./sync-source/ :/tmp/synced/
-run probe exec --no-tty -- sh -c 'test ! -e /tmp/synced/extra'
-run probe sync ./sync-source/ :/tmp/owned/deep/
-run probe exec --no-tty -- sh -ec 'owner=$(stat -c %u /tmp/owned); user=$(id -u); test "$owner" = "$user"'
+begin "put and get copy one file each way"
+head -c 65536 /dev/urandom > put-source.bin
+run probe put ./put-source.bin /tmp/
+run probe exec --no-tty -- sh -ec 'test $(stat -c %a:%u /tmp/put-source.bin) = 644:$(id -u)'
+run probe put --root ./put-source.bin /tmp/root-copy.bin
+run probe exec --no-tty -- sh -ec 'test $(stat -c %u /tmp/root-copy.bin) = 0'
+expect "$(exit_status probe put ./put-source.bin /tmp/root-copy.bin)" 1
+run probe exec --root --no-tty -- sh -ec 'umask 077; printf secret > /tmp/root-secret'
+expect "$(exit_status probe get /tmp/root-secret ./got-secret)" 1
+run probe get --root /tmp/root-secret ./got-secret
+expect_file got-secret secret
+mkdir got
+run probe get /tmp/put-source.bin ./got/
+cmp put-source.bin got/put-source.bin >> "$log" 2>&1
+run probe exec --no-tty -- ln -s /tmp/put-source.bin /tmp/put-link
+expect "$(exit_status probe put ./put-source.bin /tmp/put-link)" 1
+run probe exec --no-tty -- test -L /tmp/put-link
 passed
 
 begin "network: published ports, allowlist, local DNS, denial"

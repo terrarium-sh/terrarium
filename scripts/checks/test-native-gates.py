@@ -262,5 +262,113 @@ fi
                                 self.assertIn('cannot read/write' if has_kvm else 'require', result.stdout)
 
 
+class BoundaryGateCheckTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            'boundary_gates', ROOT / 'scripts/checks/check-boundary-gates.py')
+        cls.gates = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.gates)
+
+    def test_backends_are_every_arch_file_or_directory_of_a_hypervisor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backends = Path(directory)
+            for path in ('kvm/x86_64.rs', 'kvm/kick.rs', 'whp/aarch64/mod.rs', 'memory/unix.rs', 'hvf.rs'):
+                (backends / path).parent.mkdir(parents=True, exist_ok=True)
+                (backends / path).write_text('')
+            authority = {'component': {'p:i@1/x': ['f', '[resource-drop]r'], 'p:i@1/y': []}}
+            self.assertEqual(self.gates.derived_keys(authority, backends), {
+                'p:i@1/x#f', 'p:i@1/x#[resource-drop]r', 'exit-decode:kvm/x86_64', 'exit-decode:whp/aarch64',
+            })
+
+    def test_a_proved_record_over_a_clean_run_passes(self):
+        log = ('Checking harness m::proofs::first...\n ** 2 of 2 cover properties satisfied\n'
+               'VERIFICATION:- SUCCESSFUL\nChecking harness n::second...\n ** 1 of 1 cover properties satisfied\n'
+               'VERIFICATION:- SUCCESSFUL\n')
+        record = {
+            'p:i@1/x#f': {'proofs': ['first', 'n::second']},
+            'exit-decode:kvm/x86_64': {'trusted': 'a reason'},
+            'exit:Halt': {'unproved': 'a note'},
+        }
+        tally, errors = self.gates.check(record, {'p:i@1/x#f', 'exit-decode:kvm/x86_64'}, log)
+        self.assertEqual((tally, errors), ('gates: 1 proved, 1 trusted, 1 unproved of 3', []))
+
+    def test_every_gap_in_the_run_or_the_record_is_refused(self):
+        clean = 'Checking harness m::first...\n ** 1 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n'
+        derived = {'p:i@1/x#f'}
+        proved = {'p:i@1/x#f': {'proofs': ['first']}}
+        cases = [
+            (proved, clean + 'kani failed\n', 'a Kani run failed before it verified'),
+            (proved, clean + 'Checking harness m::broken...\nVERIFICATION:- FAILED\n', 'm::broken: did not verify'),
+            (proved, clean.replace('1 of 1', '0 of 1'), 'm::first: left a kani::cover! unsatisfied'),
+            (proved, clean.replace('1 of 1 cover properties satisfied', '0 of 1 cover properties satisfied (1 unreachable)'),
+             'm::first: left a kani::cover! unsatisfied'),
+            (proved, clean.replace(' ** 1 of 1 cover properties satisfied\n', ''), 'm::first: printed no cover summary'),
+            (proved,
+             'Checking harness m::first...\n ** 0 of 1 cover properties satisfied\n ** 1 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n',
+             'm::first: left a kani::cover! unsatisfied'),
+            (proved, clean + 'Checking harness m::crashed...\n', 'm::crashed: no verification result'),
+            (proved, 'Checking harness m::cut...\n' + clean, 'm::cut: no verification result'),
+            (proved, clean + clean, 'm::first: checked more than once'),
+            ({}, clean, 'p:i@1/x#f: no entry'),
+            ({**proved, 'exits:Halt': {'trusted': 'a reason'}}, clean, 'exits:Halt: no source derives this key'),
+            ({'p:i@1/x#f': {'proofs': []}}, clean,
+             'p:i@1/x#f: needs exactly one of a proofs list, a trusted reason or an unproved note'),
+            ({'p:i@1/x#f': {'proofs': 'first'}}, clean,
+             'p:i@1/x#f: needs exactly one of a proofs list, a trusted reason or an unproved note'),
+            ({'p:i@1/x#f': {'proofs': ['first'], 'trusted': 'both'}}, clean,
+             'p:i@1/x#f: needs exactly one of a proofs list, a trusted reason or an unproved note'),
+            ({'p:i@1/x#f': {'trusted': '   '}}, clean,
+             'p:i@1/x#f: needs exactly one of a proofs list, a trusted reason or an unproved note'),
+            ({'p:i@1/x#f': {'unproved': '\t\n'}}, clean,
+             'p:i@1/x#f: needs exactly one of a proofs list, a trusted reason or an unproved note'),
+            ({'p:i@1/x#f': {'proofs': ['   ']}}, clean,
+             'p:i@1/x#f: needs exactly one of a proofs list, a trusted reason or an unproved note'),
+            ({'p:i@1/x#f': {'proofs': ['first', 'first']}}, clean,
+             'p:i@1/x#f: needs exactly one of a proofs list, a trusted reason or an unproved note'),
+            ({'p:i@1/x#f': {'proofs': ['renamed']}}, clean, 'p:i@1/x#f: renamed matches 0 harnesses in the log'),
+            (proved, clean + clean.replace('m::first', 'n::first'), 'p:i@1/x#f: first matches 2 harnesses in the log'),
+        ]
+        for record, log, error in cases:
+            with self.subTest(error=error):
+                self.assertIn(error, self.gates.check(record, derived, log)[1])
+
+    def test_unproved_gates_fail_once_they_are_no_longer_allowed(self):
+        record = {'p:i@1/x#f': {'unproved': 'a note'}}
+        self.gates.ALLOWS_UNPROVED = False
+        try:
+            self.assertEqual(self.gates.check(record, {'p:i@1/x#f'}, '')[1], ['p:i@1/x#f: unproved'])
+        finally:
+            self.gates.ALLOWS_UNPROVED = True
+
+    def test_duplicate_record_keys_are_refused(self):
+        import json
+        text = '{"p:i@1/x#f": {"trusted": "a"}, "p:i@1/x#f": {"trusted": "b"}}'
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON key: p:i@1/x#f'):
+            json.loads(text, object_pairs_hook=self.gates.reject_duplicate_keys)
+
+    def test_boundary_gate_record_covers_derived_gates(self):
+        import json
+        record = json.loads(
+            self.gates.RECORD.read_text(),
+            object_pairs_hook=self.gates.reject_duplicate_keys,
+        )
+        derived = self.gates.derived_keys(
+            json.loads(self.gates.AUTHORITY.read_text()),
+            self.gates.BACKENDS,
+        )
+        self.assertEqual(self.gates.record_errors(record, derived), [])
+        self.assertEqual(self.gates.cited_test_errors(record, self.gates.rust_functions()), [])
+
+    def test_a_trusted_reason_cites_only_tests_that_exist(self):
+        record = {
+            'p:i@1/x#f': {'trusted': 'pinned by (a_test_that_exists, a_test_since_renamed)'},
+            'p:i@1/x#g': {'unproved': 'needs a_proof_nobody_wrote_yet'},
+        }
+        self.assertEqual(
+            self.gates.cited_test_errors(record, {'a_test_that_exists'}),
+            ['p:i@1/x#f: cites a_test_since_renamed, which no Rust function defines'],
+        )
+
 if __name__ == '__main__':
     unittest.main()

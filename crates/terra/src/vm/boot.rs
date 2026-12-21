@@ -33,8 +33,6 @@ pub struct BootSpec {
     pub mode: terra_protocol::PlanMode,
     pub foreground: bool,
     #[serde(default)]
-    pub host_publishes_pid: bool,
-    #[serde(default)]
     pub network_broker: Option<BrokerMetadata>,
 }
 
@@ -66,7 +64,6 @@ impl BootSpec {
             project_dir,
             mode: terra_protocol::PlanMode::Run,
             foreground: boot == BootMode::Foreground,
-            host_publishes_pid: false,
             network_broker: None,
         }
     }
@@ -115,7 +112,6 @@ pub async fn run_setup_vm(recipe: &Recipe, bx: &BoxRef, lock: &File) -> Result<(
         root: false,
         mode: terra_protocol::PlanMode::Setup,
         foreground: false,
-        host_publishes_pid: false,
         network_broker: None,
     };
     eprintln!("terra: preparing {bx} in an isolated VM");
@@ -189,11 +185,11 @@ pub async fn run_vm_process(dir: PathBuf, is_at_a_terminal: bool) -> Result<Exit
     // The box arrives already locked, on a descriptor the boot dup'd into
     // place: nothing is taken here, so there is no race to lose and no window
     // in which a second terra could boot over this box.
-    let lock = sys::claim_inherited_lock(&bx.get_dir().join(crate::state::PID_FILE)).context(
+    let _lock = sys::claim_inherited_lock(&bx.get_dir().join(crate::state::PID_FILE)).context(
         "no run lock was handed to this process - a VM process is spawned by a boot, \
          not started by hand",
     )?;
-    crate::vm::run(&spec, &bx, Some(&lock), write_agent_ready).await
+    crate::vm::run(&spec, &bx, write_agent_ready).await
 }
 
 async fn pump_box_console(bx: &BoxRef, agent_timeout: Option<u64>) -> Result<SessionOutcome> {

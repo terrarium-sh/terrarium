@@ -11,9 +11,10 @@ TEST_FLAGS := $(if $(filter 1,$(KEEP_GOING)),--no-fail-fast)
 CHECK_FAILURE = $(if $(filter 1,$(KEEP_GOING)),status=1,exit $$?)
 COMPONENT_TOOLCHAIN := $(shell sed -n 's/^channel = "\(.*\)"/\1/p' components/rust-toolchain.toml)
 WASM_TOOLS_VERSION := 1.264.0
+KANI_VERSION := 0.68.0
 CARGO_FUZZ_VERSION := 0.13.2
 CARGO_AUDIT_VERSION := 0.23.0
-WIT_BINDGEN_VERSION := 0.64.0
+WIT_BINDGEN_VERSION := 0.64.1
 ZIG_VERSION := 0.17.1
 # Host CPU, and therefore guest CPU: a box runs on the same hardware the host
 # does, so the kernel, rootfs, and agent are built for $(ARCH). Darwin's `uname
@@ -52,7 +53,7 @@ KERNEL_GZ := $(BUILD)/vmlinux.gz
 KERNEL_IMAGE := $(BUILD)/vmlinux.tlz4
 PACKED_IMAGE_INPUTS := crates/terra-protocol/src/packed_image.rs crates/terra-protocol/src/guest_image.rs \
 	crates/terra-protocol/src/kernel_abi.rs crates/terra-protocol/examples/pack-guest-image.rs
-PACK_GUEST_IMAGE := $(CARGO_LOCKED) run -p terra-protocol --features packer --example pack-guest-image --
+PACK_GUEST_IMAGE := $(CARGO_LOCKED) run -p terra-protocol --features packed-image --example pack-guest-image --
 E2FSPROGS_SRC := $(BUILD)/e2fsprogs-$(E2FSPROGS_VERSION)
 MKE2FS := $(BUILD)/mke2fs
 RESIZE2FS := $(BUILD)/resize2fs
@@ -96,13 +97,13 @@ GUEST_IMG_MKE2FS_FLAGS := -t ext4 -b 4096 -N $(GUEST_IMG_INODES_PER_GROUP) -O ^r
 # recipe added later, for one line.
 .DELETE_ON_ERROR:
 
-COMPONENTS := block agent vsock-frontend fs mem boot vmm interrupt-controller
+COMPONENTS := block agent vsock-frontend share mem boot vmm interrupt-controller
 COMPONENT_TARGETS := $(addprefix component-,$(COMPONENTS))
 COMPONENT_AOT_TARGETS := $(addsuffix -aot,$(COMPONENT_TARGETS))
 COMPONENT_MANIFEST := components/Cargo.toml
 COMPONENT_WASM_DIR := components/target/wasm-components/release
 
-.PHONY: $(COMPONENT_TARGETS) $(COMPONENT_AOT_TARGETS) policy policy-check verify-source verify-host-components guest-assets check-guest-assets host-build host-dist source-dist verify-wit verify-dependency-boundaries verify-platform build verify verify-components verify-workspace dist man skill kernel-abi clean test-component-boot test-platform-native-vm test-component-vmm test-install check-zig check-bubblewrap
+.PHONY: $(COMPONENT_TARGETS) $(COMPONENT_AOT_TARGETS) policy policy-check verify-source verify-host-components guest-assets check-guest-assets host-build host-dist source-dist verify-wit verify-dependency-boundaries verify-platform build verify verify-components verify-workspace dist man skill kernel-abi kani clean test-component-boot test-platform-native-vm test-component-vmm test-install check-zig check-bubblewrap
 
 # Pin changes invalidate every embedded guest payload.
 PINS := $(ARCH) $(KERNEL_VERSION) $(KERNEL_SHA256) $(E2FSPROGS_VERSION) $(E2FSPROGS_SHA256) \
@@ -205,8 +206,13 @@ $(KERNEL_IMAGE): $(KERNEL_GZ) $(PACKED_IMAGE_INPUTS)
 $(MKE2FS): $(PIN_STAMP)
 	$(MAKE) check-zig
 	mkdir -p $(BUILD)
-	curl -fsSL $(E2FSPROGS_URL) -o $(BUILD)/e2fsprogs.tar.gz
-	echo "$(E2FSPROGS_SHA256)  $(BUILD)/e2fsprogs.tar.gz" | sha256sum -c -
+	@echo "$(E2FSPROGS_SHA256)  $(BUILD)/e2fsprogs.tar.gz" | sha256sum -c - >/dev/null 2>&1 || ( \
+		set -e; \
+		curl -fsSL --connect-timeout 20 --retry 3 "$(E2FSPROGS_URL)" -o $(BUILD)/e2fsprogs.tar.gz.tmp \
+			|| curl -fsSL --connect-timeout 20 --retry 3 "$(E2FSPROGS_FALLBACK_URL)" -o $(BUILD)/e2fsprogs.tar.gz.tmp; \
+		echo "$(E2FSPROGS_SHA256)  $(BUILD)/e2fsprogs.tar.gz.tmp" | sha256sum -c -; \
+		mv $(BUILD)/e2fsprogs.tar.gz.tmp $(BUILD)/e2fsprogs.tar.gz; \
+	)
 	rm -rf $(E2FSPROGS_SRC)
 	tar -xzf $(BUILD)/e2fsprogs.tar.gz -C $(BUILD)
 	cd $(E2FSPROGS_SRC) && CC=$(abspath $(MKE2FS_CC)) ./configure \
@@ -387,6 +393,25 @@ BLOCK_COMPONENT_AOT := $(BUILD)/terra-block-component.cwasm
 verify-wit:
 	python3 scripts/checks/check-wit-links.py
 
+## Prove every crate's harnesses into one log, then check it: every run and harness verified with
+## each `kani::cover!` satisfied (Kani only reports an unsatisfied one), and the gate record holds.
+## `cargo kani` takes no `--locked`, and `cargo --locked kani` does not pass it on, so a locked
+## `cargo metadata` refuses a stale lockfile first. The terra crate embeds the guest assets and
+## component artifacts, so proving it needs them built.
+KANI_LOG := $(BUILD)/kani.log
+KANI_RUN = { $(CARGO) kani $(1) 2>&1 || echo "kani failed"; } | tee -a $(KANI_LOG)
+kani: check-guest-assets $(COMPONENT_AOT_TARGETS)
+	mkdir -p $(BUILD) && : > $(KANI_LOG)
+	$(CARGO_LOCKED) metadata --format-version 1 > /dev/null
+	$(CARGO_LOCKED) metadata --format-version 1 --manifest-path $(COMPONENT_MANIFEST) > /dev/null
+	$(call KANI_RUN,-p terra-platform -Z stubbing)
+	$(call KANI_RUN,-p terra-hypervisor -Z stubbing)
+	$(call KANI_RUN,-p terra-protocol --features packed-image -Z stubbing)
+	$(call KANI_RUN,-p terra-runtime --lib -Z stubbing)
+	$(call KANI_RUN,-p terra --lib)
+	$(call KANI_RUN,--manifest-path $(COMPONENT_MANIFEST) -p terra-share-component)
+	python3 -B scripts/checks/check-boundary-gates.py $(KANI_LOG)
+
 $(COMPONENT_TARGETS): verify-wit
 
 $(filter-out component-agent,$(COMPONENT_TARGETS)): component-%:
@@ -460,7 +485,7 @@ verify-workspace:
 	$(MAKE) verify-platform || $(CHECK_FAILURE); \
 	$(CARGO_LOCKED) clippy --workspace --all-targets --target $(MUSL) -- -D warnings || $(CHECK_FAILURE); \
 	$(CARGO_LOCKED) clippy -p terra-sandbox --features generator --all-targets --target $(MUSL) -- -D warnings || $(CHECK_FAILURE); \
-	$(CARGO_LOCKED) clippy -p terra-protocol --features packer,futures-io --all-targets --target $(MUSL) -- -D warnings || $(CHECK_FAILURE); \
+	$(CARGO_LOCKED) clippy -p terra-protocol --features packed-image,futures-io --all-targets --target $(MUSL) -- -D warnings || $(CHECK_FAILURE); \
 	$(CARGO_LOCKED) clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings || $(CHECK_FAILURE); \
 	$(CARGO_LOCKED) doc --workspace --no-deps --document-private-items --target $(MUSL) || $(CHECK_FAILURE); \
 	$(CARGO_LOCKED) test $(TEST_FLAGS) --workspace --target $(MUSL) || $(CHECK_FAILURE); \

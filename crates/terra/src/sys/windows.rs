@@ -137,6 +137,11 @@ pub fn host_addresses() -> Result<Vec<std::net::IpAddr>> {
 
 pub fn restrict_new_files() {}
 
+/// Windows keeps only the read-only bit, which no umask clears.
+pub(crate) const fn person_umask() -> u32 {
+    0
+}
+
 pub fn set_open_file_mode(file: &File, mode: u32) -> Result<()> {
     let mut permissions = file.metadata()?.permissions();
     permissions.set_readonly(mode & 0o200 == 0);
@@ -414,16 +419,28 @@ pub(crate) fn file_handle_matches_path(handle: *mut std::ffi::c_void, expected: 
     }
 }
 
-pub(crate) fn file_link_count(file: &File) -> Result<u64> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
+/// Opened as its own reparse point, a cloud placeholder or deduplicated file bypasses the filter
+/// that supplies its data and reads as its local stub, so a non-surrogate reparse point is
+/// reopened normally and matched by file identity.
+pub(crate) fn open_regular_file_for_read_no_follow(path: &Path) -> Result<File> {
+    use std::os::windows::fs::MetadataExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-    let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the file handle is live and information is writable for this call.
-    win_ok(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut information) })?;
-    Ok(u64::from(information.nNumberOfLinks))
+    let file = super::open_regular_file_no_follow(path, std::fs::OpenOptions::new().read(true))?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(file);
+    }
+    let expected = terra_platform::filesystem::share::file_identity(&file)?;
+    let reopened = terra_platform::filesystem::open_regular_file(path)?;
+    if terra_platform::filesystem::share::file_identity(&reopened)? != expected {
+        return Err(Error::other("file changed while opening"));
+    }
+    Ok(reopened)
+}
+
+/// Windows keeps no executable bit.
+pub(crate) const fn is_executable(_metadata: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Waits up to [`POLL`](super::POLL) for a read on `input` to return without blocking.

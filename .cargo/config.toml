@@ -40,7 +40,7 @@ TERRA_SOCKET_PROBE = { value = "build/socket-probe", relative = true }
 TERRA_BLOCK_AOT = { value = "build/terra-block-component.cwasm", relative = true }
 TERRA_AGENT_AOT = { value = "build/terra-agent-component.cwasm", relative = true }
 TERRA_VSOCK_FRONTEND_AOT = { value = "build/terra-vsock-frontend-component.cwasm", relative = true }
-TERRA_FS_AOT = { value = "build/terra-fs-component.cwasm", relative = true }
+TERRA_SHARE_AOT = { value = "build/terra-share-component.cwasm", relative = true }
 TERRA_MEM_AOT = { value = "build/terra-mem-component.cwasm", relative = true }
 TERRA_BOOT_AOT = { value = "build/terra-boot-component.cwasm", relative = true }
 TERRA_VMM_AOT = { value = "build/terra-vmm-component.cwasm", relative = true }

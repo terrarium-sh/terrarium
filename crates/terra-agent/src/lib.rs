@@ -6,6 +6,7 @@ mod bootstrap;
 mod daemon;
 mod diagnostics;
 mod exec;
+mod files;
 mod loopback;
 mod memory;
 mod mounts;
@@ -14,7 +15,6 @@ mod network;
 mod reap;
 mod services;
 mod session;
-mod sync;
 mod vsock;
 mod workload;
 

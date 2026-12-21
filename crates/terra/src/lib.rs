@@ -101,7 +101,8 @@ pub async fn run() -> Result<ExitCode> {
         Some(Cmd::Exec(a)) => {
             cmd::exec::run(a, name, &resolve_project_dir()?, is_at_a_terminal).await
         }
-        Some(Cmd::Sync(a)) => cmd::sync::run(a, name, &resolve_project_dir()?).await,
+        Some(Cmd::Put(a)) => cmd::files::run_put(a, name, &resolve_project_dir()?).await,
+        Some(Cmd::Get(a)) => cmd::files::run_get(a, name, &resolve_project_dir()?).await,
         Some(Cmd::Stop(a)) => cmd::stop::run(a, name, &resolve_project_dir()?),
         Some(Cmd::Storage(a)) => {
             cmd::storage::run(a, name, &resolve_project_dir()?, is_at_a_terminal)

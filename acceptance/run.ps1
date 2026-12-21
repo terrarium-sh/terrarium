@@ -12,7 +12,7 @@ $ErrorActionPreference = "Stop"
 $repo = "terrarium-sh/terrarium"
 $isWindowsHost = $env:OS -eq "Windows_NT"
 $curl = if ($isWindowsHost) { "curl.exe" } else { "curl" }
-$boxes = "probe", "setup-mounts", "setup-workdir", "setup-bad-workdir", "nested-mounts", "isolated", "offline", "podman", "wireguard", "readonly", "overlay", "bad-bake", "rebuild"
+$boxes = "probe", "setup-mounts", "setup-workdir", "setup-bad-workdir", "nested-mounts", "overlapping-mounts", "isolated", "offline", "podman", "wireguard", "readonly", "overlay", "bad-bake", "rebuild"
 
 if (Test-Path -LiteralPath $Terra -PathType Leaf) {
     $Terra = (Resolve-Path -LiteralPath $Terra).Path
@@ -347,6 +347,13 @@ try {
     Assert-Unlisted "nested-mounts"
     Complete-Step
 
+    Start-Step "overlapping mount host directories are refused before setup"
+    $failed = Get-TerraOutput @("./overlapping-mounts.yaml", "setup", "--trust-recipe") -Fails
+    Assert-Contains $failed "overlap on the host"
+    Assert-Contains $failed "Mount separate host directories"
+    Assert-Unlisted "overlapping-mounts"
+    Complete-Step
+
     Start-Step "a detached box runs on_start commands, daemons and its workload"
     Invoke-Terra @("probe", "-d")
     Invoke-GuestCheck "exercise-ready.sh"
@@ -383,37 +390,34 @@ try {
 
     Start-Step "shares: read-write, read-only, links"
     Invoke-GuestCheck "shares.sh"
+    Write-Text "work/host-update" "LIVE_UPDATE"
+    Invoke-GuestCheck "host-update.sh"
     Assert-Equal (Get-TerraOutput @("probe", "exec", "--no-tty", "--", "/work/host-run")) "HOST_EXECUTABLE"
     Assert-Equal (Read-Text "work/host") "linked"
     Assert-Equal (Read-Text "work/after") "renamed"
     Assert-Equal ((Get-ChildItem -Force -LiteralPath (Join-Path $project "readonly")).Name -join " ") "seed"
-    Complete-Step
-
-    Start-Step "shares: host edits reach the guest as file events"
-    Invoke-GuestCheck "watcher-ready.sh" @("--root")
-    Write-Text "work/host-update" "LIVE_UPDATE"
-    Write-Text "work/host-created" "CREATED"
-    Invoke-GuestCheck "file-events-created.sh" @("--root")
-    Remove-Item -LiteralPath (Join-Path $project "work/host-created")
-    Invoke-GuestCheck "file-events-deleted.sh" @("--root")
     Invoke-GuestCheck "shares-persisted.sh"
     Complete-Step
 
-    Start-Step "sync copies files both ways and mirrors deletions"
-    New-Item -ItemType Directory -Path (Join-Path $project "sync-source/nested") | Out-Null
+    Start-Step "put and get copy one file each way"
     $payload = New-Object byte[] 65536
     (New-Object Random).NextBytes($payload)
-    [IO.File]::WriteAllBytes((Join-Path $project "sync-source/nested/binary"), $payload)
-    Write-Text "sync-source/value" "first"
-    Invoke-Terra @("probe", "sync", "./sync-source/", ":/tmp/synced/")
-    Invoke-Terra @("probe", "sync", ":/tmp/synced/", "./sync-back/")
-    Assert-Equal (Get-FileSha256 "sync-back/nested/binary") (Get-FileSha256 "sync-source/nested/binary")
-    Assert-Equal (Read-Text "sync-back/value") "first"
-    Invoke-Terra @("probe", "exec", "--no-tty", "--", "sh", "-c", "printf extra > /tmp/synced/extra")
-    Invoke-Terra @("probe", "sync", "--delete", "--checksum", "./sync-source/", ":/tmp/synced/")
-    Invoke-Terra @("probe", "exec", "--no-tty", "--", "sh", "-c", "test ! -e /tmp/synced/extra")
-    Invoke-Terra @("probe", "sync", "./sync-source/", ":/tmp/owned/deep/")
-    Invoke-Terra @("probe", "exec", "--no-tty", "--", "sh", "-ec", 'owner=$(stat -c %u /tmp/owned); user=$(id -u); test $owner = $user')
+    [IO.File]::WriteAllBytes((Join-Path $project "put-source.bin"), $payload)
+    Invoke-Terra @("probe", "put", "./put-source.bin", "/tmp/")
+    Invoke-Terra @("probe", "exec", "--no-tty", "--", "sh", "-ec", 'test $(stat -c %a:%u /tmp/put-source.bin) = 644:$(id -u)')
+    Invoke-Terra @("probe", "put", "--root", "./put-source.bin", "/tmp/root-copy.bin")
+    Invoke-Terra @("probe", "exec", "--no-tty", "--", "sh", "-ec", 'test $(stat -c %u /tmp/root-copy.bin) = 0')
+    Invoke-Terra @("probe", "put", "./put-source.bin", "/tmp/root-copy.bin") -ExitCode 1
+    Invoke-Terra @("probe", "exec", "--root", "--no-tty", "--", "sh", "-ec", 'umask 077; printf secret > /tmp/root-secret')
+    Invoke-Terra @("probe", "get", "/tmp/root-secret", "./got-secret") -ExitCode 1
+    Invoke-Terra @("probe", "get", "--root", "/tmp/root-secret", "./got-secret")
+    Assert-Equal (Read-Text "got-secret") "secret"
+    New-Item -ItemType Directory -Path (Join-Path $project "got") | Out-Null
+    Invoke-Terra @("probe", "get", "/tmp/put-source.bin", "./got/")
+    Assert-Equal (Get-FileSha256 "got/put-source.bin") (Get-FileSha256 "put-source.bin")
+    Invoke-Terra @("probe", "exec", "--no-tty", "--", "ln", "-s", "/tmp/put-source.bin", "/tmp/put-link")
+    Invoke-Terra @("probe", "put", "./put-source.bin", "/tmp/put-link") -ExitCode 1
+    Invoke-Terra @("probe", "exec", "--no-tty", "--", "test", "-L", "/tmp/put-link")
     Complete-Step
 
     Start-Step "network: published ports, allowlist, local DNS, denial"

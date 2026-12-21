@@ -147,6 +147,13 @@ fn security_docs_quote_the_enforced_bounds() {
                 terra_policy::LEARNED_DNS_TTL_SECS
             ),
         ),
+        (
+            "usage.md",
+            format!(
+                "A file can be at most {} GiB",
+                terra_protocol::MAX_TRANSFER_FILE_BYTES >> 30
+            ),
+        ),
     ];
     for (doc, quote) in quotes {
         assert!(

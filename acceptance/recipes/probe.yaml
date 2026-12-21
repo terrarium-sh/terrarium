@@ -18,8 +18,6 @@ workload:
   daemons:
     - echo daemon >> /work/daemon; test $(wc -l < /work/daemon) -ge 2
     - >-
-      echo $$ > /tmp/workload-watcher-pid; exec busybox inotifyd - /work/host-update:c /work:nmdy > /tmp/workload-events
-    - >-
       while true; do printf 'HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nGUEST_NETWORK' | busybox nc -l -p 18080; done
     - >-
       while true; do printf 'HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nDENIED_ROUTE' | busybox nc -l -p 18081; done

@@ -21,15 +21,9 @@ pub(super) fn prepare_vm_launch(
             command.env(name, value);
         }
     }
-    #[cfg(windows)]
-    {
-        for (index, mount) in spec.active_mounts().iter().enumerate() {
-            let identity = granted_directory_identity(&grants, &mount.host)?;
-            command.env(
-                format!("TERRA_WINDOWS_MOUNT_ID_{index}"),
-                identity.to_string(),
-            );
-        }
+    for (index, mount) in spec.active_mounts().iter().enumerate() {
+        let identity = granted_directory_identity(&grants, &mount.host)?;
+        command.env(mount_id_env(index), identity.to_string());
     }
     terra_sandbox::prepare_launch(Launch {
         role: terra_sandbox::Role::Vm,
@@ -39,16 +33,20 @@ pub(super) fn prepare_vm_launch(
     })
 }
 
-#[cfg(windows)]
+/// The variable that hands the VM worker the identity of share `index`'s validated root.
+pub(crate) fn mount_id_env(index: usize) -> String {
+    format!("TERRA_MOUNT_ID_{index}")
+}
+
 fn granted_directory_identity(
     grants: &[Grant],
     path: &Path,
-) -> Result<terra_platform::filesystem::share::FileIdentity> {
+) -> Result<terra_platform::filesystem::share::FileId> {
     let directory = grants
         .iter()
         .find(|grant| grant.path == path)
         .and_then(|grant| grant.directory.as_ref())
-        .with_context(|| format!("missing validated Windows share root {}", path.display()))?;
+        .with_context(|| format!("missing validated share root {}", path.display()))?;
     Ok(terra_platform::filesystem::share::file_identity(directory)?)
 }
 
@@ -104,13 +102,17 @@ fn build_sandbox_grants(spec: &BootSpec, bx: &BoxRef) -> Result<Vec<Grant>> {
         state::PID_FILE,
     ] {
         let path = bx.get_dir().join(name);
-        if path.exists() {
-            ensure!(
-                std::fs::symlink_metadata(&path)?.file_type().is_file(),
-                "box metadata {} is not a regular file",
-                path.display()
-            );
-            grants.push(Grant::new(path, Access::ReadOnly));
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                ensure!(
+                    metadata.file_type().is_file(),
+                    "box metadata {} is not a regular file",
+                    path.display()
+                );
+                grants.push(Grant::new(path, Access::ReadOnly));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(grants)
@@ -130,8 +132,15 @@ mod tests {
         let share = base.join("share");
         std::fs::create_dir_all(&box_dir).unwrap();
         std::fs::create_dir_all(&share).unwrap();
-        let recipe = box_dir.join(state::RECIPE_FILE);
-        std::fs::write(&recipe, "{}").unwrap();
+        let metadata = [
+            state::RECIPE_FILE,
+            state::HOST_PID_FILE,
+            state::SUPERVISOR_PID_FILE,
+        ]
+        .map(|name| box_dir.join(name));
+        for file in &metadata {
+            std::fs::write(file, "{}").unwrap();
+        }
         let bx = BoxRef::from_state_dir(box_dir, &base);
         std::fs::write(bx.get_volume_image_path("stale"), "").unwrap();
         let mut spec = spec(&base, terra_protocol::PlanMode::Run);
@@ -151,9 +160,17 @@ mod tests {
         assert!(grants.iter().any(|grant| {
             grant.path == share && grant.access == Access::ReadOnly && grant.directory.is_some()
         }));
-        assert!(grants.iter().any(|grant| {
-            grant.path == recipe && grant.access == Access::ReadOnly && grant.directory.is_none()
-        }));
+        for file in &metadata {
+            assert!(
+                grants.iter().any(|grant| {
+                    &grant.path == file
+                        && grant.access == Access::ReadOnly
+                        && grant.directory.is_none()
+                }),
+                "{}",
+                file.display()
+            );
+        }
         assert!(grants.iter().any(|grant| {
             grant.path == bx.get_volume_image_path("scratch") && grant.access == Access::ReadWrite
         }));
@@ -175,6 +192,185 @@ mod tests {
         crate::sys::symlink_dir(&moved, &share).unwrap();
         spec.mode = terra_protocol::PlanMode::Run;
         assert!(build_sandbox_grants(&spec, &bx).is_err());
+    }
+
+    /// What a VM worker launch hands the worker besides its grants (`supervisor.rs` and, for a
+    /// foreground boot, `boot.rs`), with the gates of what a host process reads back from it.
+    const WORKER_CHANNELS: [(&str, &[&str]); 9] = [
+        ("stdin boot spec: only the worker reads it", &[]),
+        ("stdout ready byte", &["message:supervisor/ready"]),
+        (
+            "stderr launcher.log, replayed on a failed boot",
+            &["host:terminal"],
+        ),
+        ("descriptor 3 run lock, held writable", &["host:run-lock"]),
+        (
+            "network process",
+            &["message:network/Open", "message:network/UdpRequest"],
+        ),
+        (
+            "descriptor 10 agent listener, relays the guest agent's replies",
+            &[
+                "message:session/AgentOutput",
+                "message:session/SessionControlReply",
+                "message:files/FileReply",
+            ],
+        ),
+        ("control listener: the CLI only writes the stop byte", &[]),
+        (
+            "Windows symlink broker socket",
+            &["message:symlink-broker/SymlinkRequest"],
+        ),
+        ("macOS descriptor 9 only signals launch activation", &[]),
+    ];
+
+    /// The gates of what `terra <verb>` reads; panics for a verb nobody has classified.
+    fn verb_reads(verb: &str) -> &'static [&'static str] {
+        match verb {
+            "" | "setup" => &[
+                "host:share-roots",
+                "host:recipe",
+                "host:run-lock",
+                "host:images",
+                "host:runtime-logs",
+                "message:supervisor/ready",
+                "message:session/AgentOutput",
+                "host:terminal",
+            ],
+            "exec" => &[
+                "host:run-lock",
+                "message:session/AgentOutput",
+                "host:terminal",
+            ],
+            "put" => &[
+                "host:run-lock",
+                "host:put-source",
+                "message:files/FileReply",
+            ],
+            "get" => &[
+                "host:run-lock",
+                "host:get-destination",
+                "message:files/FileReply",
+            ],
+            "logs" => &["host:runtime-logs", "host:run-lock", "host:terminal"],
+            "sessions" | "detach" => &[
+                "host:run-lock",
+                "message:session/SessionControlReply",
+                "host:terminal",
+            ],
+            "show" => &["host:recipe", "host:terminal"],
+            "storage import" => &[
+                "host:recipe",
+                "host:run-lock",
+                "host:images",
+                "host:terminal",
+            ],
+            "ls" | "stop" => &["host:run-lock"],
+            "rm" | "prune" => &["host:run-lock", "host:runtime-logs", "host:images"],
+            "storage" | "storage show" | "storage export" | "storage prune" => {
+                &["host:images", "host:run-lock"]
+            }
+            "completions" => &[],
+            other => panic!("classify the gates `terra {other}` reads"),
+        }
+    }
+
+    fn collect_verbs(command: &clap::Command, prefix: &str, verbs: &mut Vec<String>) {
+        for verb in command.get_subcommands() {
+            let name = format!("{prefix}{}", verb.get_name());
+            collect_verbs(verb, &format!("{name} "), verbs);
+            verbs.push(name);
+        }
+    }
+
+    /// Every input a host process takes from where the guest or the VM worker can write is a gate
+    /// in `scripts/checks/boundary-gates.json`, and the record names no other `host:` or
+    /// supervisor gate. The inputs are what the host reads beneath each writable grant (built
+    /// here for a recipe that uses every kind, in both setup and run boots) and back from each
+    /// `WORKER_CHANNELS`. A new writable grant or CLI verb at any
+    /// depth fails here until it is classified, and every gate a verb or channel reads must be in
+    /// the record.
+    #[test]
+    fn every_guest_written_input_the_host_reads_is_a_recorded_boundary_gate() {
+        use clap::CommandFactory as _;
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let box_dir = base.join("box");
+        let share = base.join("share");
+        let setup_share = base.join("setup");
+        for directory in [&box_dir, &share, &setup_share] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        let bx = BoxRef::from_state_dir(box_dir, &base);
+        let mut spec = spec(&base, PlanMode::Run);
+        for (mounts, host, guest) in [
+            (&mut spec.recipe.workload.mounts, share, "/share"),
+            (&mut spec.recipe.setup.mounts, setup_share, "/setup"),
+        ] {
+            mounts.push(Mount {
+                host,
+                guest: guest.into(),
+                mode: MountMode::ReadWrite,
+            });
+        }
+        spec.recipe.volumes.push(Volume {
+            name: "data".into(),
+            guest: Some("/data".into()),
+            rootfs_overlay: false,
+            size_mib: 8,
+            lifetime: VolumeLifetime::Box,
+        });
+        let images = [
+            bx.get_dir().join(state::ROOTFS_FILE),
+            bx.get_volume_image_path("data"),
+        ];
+        let is_host_gate =
+            |gate: &&str| gate.starts_with("host:") || gate.starts_with("message:supervisor/");
+        let channel_gates: Vec<&str> = WORKER_CHANNELS
+            .into_iter()
+            .flat_map(|(_, gates)| gates.iter().copied())
+            .collect();
+        let mut gates: std::collections::BTreeSet<&str> =
+            channel_gates.iter().copied().filter(is_host_gate).collect();
+        for mode in [PlanMode::Setup, PlanMode::Run] {
+            spec.mode = mode;
+            for grant in build_sandbox_grants(&spec, &bx).unwrap() {
+                if grant.access == Access::ReadOnly {
+                    continue;
+                }
+                gates.extend(if grant.directory.is_some() {
+                    [
+                        "host:share-roots",
+                        "host:recipe",
+                        "host:put-source",
+                        "host:get-destination",
+                    ]
+                    .as_slice()
+                } else if grant.path == bx.get_dir().join(state::RUNTIME_LOG_DIR) {
+                    &["host:runtime-logs"]
+                } else if images.contains(&grant.path) {
+                    &["host:images"]
+                } else {
+                    panic!("classify what the host reads from {}", grant.path.display())
+                });
+            }
+        }
+        let record: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+            include_str!("../../../../scripts/checks/boundary-gates.json"),
+        )
+        .unwrap();
+        let recorded = record
+            .keys()
+            .map(String::as_str)
+            .filter(is_host_gate)
+            .collect();
+        assert_eq!(gates, recorded);
+        let mut verbs = vec![String::new()];
+        collect_verbs(&crate::cli::Cli::command(), "", &mut verbs);
+        let verb_gates = verbs.iter().flat_map(|verb| verb_reads(verb));
+        for gate in channel_gates.into_iter().chain(verb_gates.copied()) {
+            assert!(record.contains_key(gate), "a channel or verb reads {gate}");
+        }
     }
 
     /// Setup's host sandbox grants only its own mounts with configured access.
@@ -247,7 +443,6 @@ mod tests {
             root: false,
             mode,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         }
     }

@@ -45,9 +45,50 @@ contents are not treated as a host security boundary, and concurrent host
 local mutation is out of scope. Host-side code should therefore stay KISS and
 should not add elaborate defenses without a new threat-model requirement.
 
+## Proofs
+
+*   **Every way out of the VM is a gate:** host code that takes
+    guest-controlled data. Gates come from derived lists only: the device
+    imports (`scripts/checks/component-authority.json`), each backend's exit
+    decoding and the `VcpuExit` variants, the messages a host process decodes,
+    and what the host reads from where the guest or the VM worker can write.
+    `scripts/checks/boundary-gates.json` records each gate as proved, trusted
+    (with its reason) or unproved (with what is missing); `make kani` checks it
+    against the run and prints the tally, and a new import, backend, exit,
+    message, writable grant or CLI verb fails until it has an entry.
+*   **One contract:** for every value the guest controls, the host effect stays
+    inside this VM's grants and the gate does not panic. Denial of service is out
+    of scope; syscalls, kernel semantics and third-party runtimes stay trusted.
+*   **The glue rule:** a gate is thin glue (an `impl …::Host` body looks up a
+    resource and calls the check) around one small pure check, which a harness
+    drives with `kani::any()`. A proof drives the check the glue calls, never a
+    copy of the rule. Where glue reaches the host only through a boundary
+    type's public API (`ShareHandle`), the proofs drive that type, and the code
+    between them stays unproved for panics.
+*   **The platform pattern:** OS calls stay in the platform file and every
+    decision moves into a module built on every OS, so Kani on Linux proves it
+    (`share/windows_rules.rs`, `memory/allocations.rs`).
+*   **Keep it provable:** proofs live in their own `proofs.rs`
+    (`#[cfg(kani)] mod proofs;`).
+    *   Always set `#[kani::unwind(N)]`; prefer concrete lengths (const
+        generics) over symbolic-length buffers.
+    *   Stub syscalls and validators with recording models, and compose with
+        the validators' own proofs.
+    *   Keep checks out of code Kani cannot harness: Wasmtime's
+        `ResourceTable`, tokio, std `HashMap`, `Arc` drop glue.
+    *   Keep each harness under 5 minutes, with `TMPDIR` on disk and a memory
+        cap; "CBMC failed" with no failed property means out of memory.
+*   **Mutation-test each property** (break the check the gate's glue calls,
+    watch the proof fail) and give it a `kani::cover!` on its success path;
+    `make kani` fails on an unreached or missing cover.
+*   **Delete a test a proof fully covers;** keep tests for real-OS behaviour,
+    inputs past the proof's bound, and code Kani cannot build (Windows).
+
 ## Portability
 
 `crates/terra-agent/` and `crates/terra-protocol/` must be built with portability in mind for Linux, macOS, and Windows. Isolate platform-specific APIs behind explicit conditional compilation and keep shared code platform-neutral.
+
+Minimize `#[cfg(...)]` branching: share platform-neutral logic unconditionally, and when platform-specific code or tests are unavoidable, group them into one module or thin shim instead of scattering per-function or inline `#[cfg]` attributes.
 
 Other crates also carry `cfg(windows)` and `cfg(target_os = "macos")` paths, so
 a Linux build does not compile them. Clippy the workspace for

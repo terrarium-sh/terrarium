@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOCKET_PATCH = '0004-terra-socket-vsock.patch'
 PATCH_NAMES = {
     '0001-x86-discard-unavailable-legacy-clockevent.patch',
-    '0002-fuse-virtiofs-file-events.patch',
+    '0002-fuse-virtiofs-prune.patch',
     SOCKET_PATCH,
 }
 

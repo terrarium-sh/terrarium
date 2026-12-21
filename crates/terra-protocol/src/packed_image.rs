@@ -145,8 +145,13 @@ impl<'a> PackedImage<'a> {
         let mut copied = 0;
         let chunk_size = self.chunk_bytes as u64;
         while copied < buf.len() {
-            let index = usize::try_from(position / chunk_size).map_err(io::Error::other)?;
-            let within = usize::try_from(position % chunk_size).map_err(io::Error::other)?;
+            // Both casts are lossless: the index is below the chunk count, the offset below the
+            // chunk size, and both of those are usize.
+            #[allow(clippy::cast_possible_truncation)]
+            let (index, within) = (
+                (position / chunk_size) as usize,
+                (position % chunk_size) as usize,
+            );
             let chunk_len = self.chunk_len(index);
             let block = &payload[self.blocks[index].clone()];
             let wanted = buf.len() - copied;
@@ -225,6 +230,9 @@ pub fn compress_fast(chunk: &[u8]) -> io::Result<Vec<u8>> {
 pub fn pack_fast_leaked(image: &[u8], kind: GuestImage) -> io::Result<PackedImage<'static>> {
     PackedImage::parse(pack(image, kind, compress_fast)?.leak(), kind)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

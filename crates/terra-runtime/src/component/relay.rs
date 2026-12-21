@@ -41,7 +41,7 @@ pub fn channel<T: Send + 'static>(capacity: NonZeroUsize) -> (Sink<T>, Stream<T>
     )
 }
 
-fn receive_all<T: Send + 'static>(
+pub(crate) fn receive_all<T: Send + 'static>(
     receiver: mpsc::Receiver<T>,
 ) -> impl futures_util::Stream<Item = T> {
     stream::unfold(receiver, |mut receiver| async move {

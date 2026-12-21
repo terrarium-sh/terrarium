@@ -17,6 +17,9 @@ mod agent;
 mod boot;
 mod filesystem;
 pub use filesystem::FuzzShare;
+#[cfg(unix)]
+pub use filesystem::create_fifo;
+pub mod fuse;
 pub(crate) mod network;
 mod network_stream;
 pub mod virtio;

@@ -1,15 +1,23 @@
-//! Native file metadata, permissions, and capped appends.
+//! Host file access: grant modes, the disk and share boundaries, and native file helpers.
 
 use std::{
     fs::File,
     io::{self, Write as _},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error {
-    Access,
-    Unsupported,
-    Io,
+/// Whether a disk or share grant lets the guest write.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+impl AccessMode {
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,106 +40,6 @@ pub fn open_file_limit() -> Option<u64> {
     #[cfg(not(unix))]
     {
         None
-    }
-}
-
-pub fn mode(file: &File, is_directory: bool) -> Result<Option<u32>, Error> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let _ = is_directory;
-        file.metadata()
-            .map(|metadata| Some(metadata.mode()))
-            .map_err(|_| Error::Io)
-    }
-    #[cfg(windows)]
-    {
-        if is_directory {
-            Ok(Some(0o040_755))
-        } else {
-            file.metadata()
-                .map(|metadata| {
-                    Some(if metadata.permissions().readonly() {
-                        0o100_555
-                    } else {
-                        0o100_755
-                    })
-                })
-                .map_err(|_| Error::Io)
-        }
-    }
-}
-
-pub fn set_mode(file: &File, is_directory: bool, mode: u32) -> Result<(), Error> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = is_directory;
-        let permissions = std::fs::Permissions::from_mode(mode & 0o777);
-        let result = file.set_permissions(permissions.clone());
-        #[cfg(target_os = "linux")]
-        if result
-            .as_ref()
-            .is_err_and(|error| error.raw_os_error() == Some(libc::EBADF))
-        {
-            use std::os::fd::AsRawFd as _;
-            match rustix::fs::chmodat(
-                file,
-                "",
-                rustix::fs::Mode::from_raw_mode(mode & 0o777),
-                rustix::fs::AtFlags::EMPTY_PATH,
-            ) {
-                Ok(()) => return Ok(()),
-                Err(
-                    rustix::io::Errno::NOSYS
-                    | rustix::io::Errno::INVAL
-                    | rustix::io::Errno::OPNOTSUPP,
-                ) => {}
-                Err(_) => return Err(Error::Io),
-            }
-            return std::fs::set_permissions(
-                format!("/proc/self/fd/{}", file.as_raw_fd()),
-                permissions,
-            )
-            .map_err(|_| Error::Io);
-        }
-        result.map_err(|_| Error::Io)
-    }
-    #[cfg(windows)]
-    {
-        if is_directory {
-            (mode & 0o777 == 0o755).ok_or(Error::Unsupported)
-        } else {
-            windows::set_readonly(file, mode & 0o222 == 0)
-        }
-    }
-}
-
-pub fn stat(file: &File) -> Result<FilesystemStat, Error> {
-    #[cfg(unix)]
-    {
-        let stat = rustix::fs::fstatvfs(file).map_err(|_| Error::Io)?;
-        let block_size = if stat.f_frsize == 0 {
-            stat.f_bsize
-        } else {
-            stat.f_frsize
-        };
-        if block_size == 0 {
-            return Err(Error::Io);
-        }
-        Ok(FilesystemStat {
-            blocks: stat.f_blocks,
-            blocks_free: stat.f_bfree,
-            blocks_available: stat.f_bavail,
-            files: stat.f_files,
-            files_free: stat.f_ffree,
-            block_size: u32::try_from(block_size).map_err(|_| Error::Io)?,
-            name_max: u32::try_from(stat.f_namemax).map_err(|_| Error::Io)?,
-        })
-    }
-    #[cfg(windows)]
-    {
-        windows::stat(file)
     }
 }
 
@@ -167,6 +75,7 @@ mod windows;
 
 pub mod disk;
 pub mod share;
+pub mod share_pool;
 
 /// Drops bytes beyond the cap; concurrent writers must use independently opened append handles.
 pub fn append_capped(file: &mut File, bytes: &[u8], max_bytes: u64) -> io::Result<()> {

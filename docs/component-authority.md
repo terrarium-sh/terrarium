@@ -24,7 +24,7 @@ so upstream Yamux can use the standard monotonic clock.
 | VMM | VM and vCPU resources, lifecycle events | Resources are scoped to the prepared machine. |
 | Boot | None | Gets the machine configuration and kernel through exports. Native code validates every segment and write before copying into guest RAM. |
 | Block | Guest RAM, interrupt, disk read/write/discard/sync | One fixed-size disk and its interrupt line; every disk range is checked. |
-| Filesystem | Guest RAM, interrupt, selected filesystem methods, `wait-for` | One recipe-selected directory. Clock types carry timestamps but grant no clock call. |
+| Share | Guest RAM, interrupt, Terra share host interface (`descriptor` and `opened` resources), monotonic clock `now` and `wait-for` | One recipe-selected directory grant; its host descriptors come from one VM-wide pool. The clock times the cache, prune and retry timers. No WASI filesystem interface is linked. |
 | Memory | Guest RAM, interrupt, discard | Reclaims checked ranges of its own VM's RAM only. |
 | Vsock frontend | Guest RAM, interrupt, the agent pipe, broker TCP/UDP/DNS methods, configured listeners, `wait-for` | Runs the one vsock device and its network streams. The broker still authorizes every connection. No agent, filesystem or VM imports. |
 | Agent | The agent endpoint, authorized service streams, clocks, WASI CLI | No guest RAM, interrupt, broker or filesystem imports. Its environment is empty, stdin is closed and output goes to sinks. |
@@ -41,9 +41,13 @@ resource handles.
   `memory.read-ranges` copies scattered buffers in one call: the host checks
   every range, limits each range to 16 KiB, each call to 32 ranges and 64 KiB
   total, and grants no address range beyond `memory.read`.
-- **Filesystem.** Descriptor methods are registered one by one.
-  `release-descriptor` closes a descriptor the store already holds and waits
-  for the host handle to close, so Windows can retry removing the directory.
+- **Share.** The share host interface registers explicit `descriptor` and
+  `opened` resources one operation at a time. A store can pass only resources
+  its own table holds, and every one of them descends from its grant's root by
+  checked, no-follow name steps; each call checks the object's kind and the
+  open's rights. Dropping an opened resource queues the host close off the
+  worker. No guest supplies a raw file descriptor, share selector, path flag or
+  follow option.
 - **Network.** The frontend owns device interrupts, guest-memory copies and
   packet parsing, and calls the broker directly. TCP opens carry typed options
   (`inline-urgent`, keepalive); there is no generic socket-option call. See
@@ -58,7 +62,7 @@ resource handles.
   the CLI and broker.
 
 The native linkers and their negative tests sit with the capability they grant:
-`component/fs/resource_linker.rs`, `component/network/broker_linker.rs`, and
+`component/share.rs`, `component/network/broker_linker.rs`, and
 `tests/integration/component_imports.rs` and `component_grants.rs`.
 
 ## What this does not stop

@@ -72,7 +72,7 @@ impl Agent {
 
     pub(crate) async fn setup(&self, plan: &Plan, clients: mpsc::Receiver<File>) -> Result<i32> {
         self.prepare_guest(plan).await?;
-        // A setup boot never starts the workload, so sync and exec are refused from the start.
+        // A setup boot never starts the workload, so file copies and exec are refused from the start.
         let console = self
             .start_console(plan, clients, StartupState::Refused)
             .await?;
@@ -293,7 +293,7 @@ impl Console {
         outcome
     }
 
-    /// Serves sync and exec once startup succeeded; otherwise refuses them.
+    /// Serves file copies and exec once startup succeeded; otherwise refuses them.
     async fn finish_startup(&self, started: Result<()>) -> Result<()> {
         match started {
             Ok(()) => {
@@ -319,7 +319,7 @@ fn restrict_ptrace() {
 
 fn enter_setup_workdir(plan: &Plan) -> Result<()> {
     let workdir = plan.workdir.as_deref().unwrap_or("/");
-    crate::sync::ensure_directory(Path::new(workdir), GuestUser::Root)
+    crate::workload::ensure_directory(Path::new(workdir), GuestUser::Root)
         .with_context(|| format!("creating setup workdir {workdir}"))?;
     std::env::set_current_dir(workdir).with_context(|| format!("entering setup workdir {workdir}"))
 }
@@ -329,7 +329,7 @@ fn enter_workdir(plan: &Plan) -> Result<()> {
         .workdir
         .as_deref()
         .unwrap_or(terra_protocol::WORKLOAD_HOME);
-    crate::sync::ensure_directory(Path::new(workdir), GuestUser::from_plan(plan))
+    crate::workload::ensure_directory(Path::new(workdir), GuestUser::from_plan(plan))
         .with_context(|| format!("creating workdir {workdir}"))?;
     std::env::set_current_dir(workdir).with_context(|| format!("entering workdir {workdir}"))
 }

@@ -3,15 +3,20 @@ use std::fs::File;
 use std::io::Result;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use terra_platform::process::{VmChildGuard, pass_descriptor};
 
 #[cfg(target_os = "macos")]
 mod macos;
 
-pub(crate) fn file_link_count(file: &File) -> Result<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(file.metadata()?.nlink())
+pub(crate) fn open_regular_file_for_read_no_follow(path: &Path) -> Result<File> {
+    super::open_regular_file_no_follow(path, std::fs::OpenOptions::new().read(true))
+}
+
+pub(crate) fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    terra_protocol::is_executable(metadata.permissions().mode())
 }
 
 pub fn try_lock_run(path: &Path) -> std::result::Result<File, std::fs::TryLockError> {
@@ -86,8 +91,18 @@ pub const MAX_SOCK_PATH: usize = 103;
 #[cfg(not(target_vendor = "apple"))]
 pub const MAX_SOCK_PATH: usize = 107;
 
+static PERSON_UMASK: OnceLock<u32> = OnceLock::new();
+
 pub fn restrict_new_files() {
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    let person = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    // RawMode is u16 on macOS and u32 on Linux.
+    #[allow(clippy::useless_conversion)]
+    let _ = PERSON_UMASK.set(u32::from(person.as_raw_mode()));
+}
+
+/// The umask terra started with, before [`restrict_new_files`] tightened its own.
+pub(crate) fn person_umask() -> u32 {
+    PERSON_UMASK.get().copied().unwrap_or(0o022)
 }
 
 /// Huge pages only where memory asks for them (guest RAM does), for this process and every box
@@ -338,9 +353,7 @@ pub fn terminate_process(
 ) -> Result<super::SignalResult> {
     let Ok(target) = i32::try_from(pid) else {
         return Err(std::io::Error::other(format!(
-            "{pid} is not a process id, so nothing was signalled \
-             (the box's {} holds something that is not a pid)",
-            crate::state::PID_FILE
+            "{pid} is not a process id, so nothing was signalled"
         )));
     };
     let Some(target) = rustix::process::Pid::from_raw(target) else {

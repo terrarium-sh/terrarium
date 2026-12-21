@@ -3,8 +3,8 @@ use std::assert_matches;
 
 use terra_runtime::component::agent::{AgentHost, agent_component_linker};
 use terra_runtime::component::block::{BlockHost, block_component_linker};
-use terra_runtime::component::fs::fs_component_linker;
 use terra_runtime::component::mem::mem_component_linker;
+use terra_runtime::component::share::{ShareHost, share_component_linker};
 use terra_runtime::component::vsock::vsock_component_linker;
 use terra_runtime::engine::device_engine;
 use wasmtime::component::{Component, Linker};
@@ -95,11 +95,10 @@ fn assert_system_clock_now_denied<T: 'static>(linker: &Linker<T>, engine: &wasmt
 #[test]
 fn clock_linkers_exclude_unused_methods() {
     let engine = device_engine().expect("device engine");
-    let fs = fs_component_linker::<terra_runtime::component::fs::FsHost>(&engine)
-        .expect("filesystem linker");
+    let share = share_component_linker::<ShareHost>(&engine).expect("share linker");
     let frontend = vsock_component_linker(&engine).expect("vsock linker");
     let agent = agent_component_linker::<AgentHost>(&engine).expect("agent linker");
-    assert_unused_clock_functions(&fs, &engine);
+    assert_unused_clock_functions(&share, &engine);
     assert_unused_clock_functions(&frontend, &engine);
     assert_unused_clock_functions(&agent, &engine);
     assert_function_denied(
@@ -109,14 +108,7 @@ fn clock_linkers_exclude_unused_methods() {
         "now",
         "(result u64)",
     );
-    assert_function_denied(
-        &fs,
-        &engine,
-        "wasi:clocks/monotonic-clock@0.3.1",
-        "now",
-        "(result u64)",
-    );
-    assert_system_clock_now_denied(&fs, &engine);
+    assert_system_clock_now_denied(&share, &engine);
     assert_system_clock_now_denied(&frontend, &engine);
 }
 
@@ -167,12 +159,11 @@ fn wasi_filesystem_and_socket_resources_are_device_specific() {
             false,
         );
         assert_resource(
-            &fs_component_linker::<terra_runtime::component::fs::FsHost>(&engine)
-                .expect("component linker"),
+            &share_component_linker::<ShareHost>(&engine).expect("component linker"),
             &engine,
             interface,
             resource,
-            resource == "descriptor",
+            false,
         );
         assert_resource(
             &vsock_component_linker(&engine).expect("component linker"),
@@ -204,8 +195,7 @@ fn broker_resources_are_exclusive_to_vsock_frontend() {
             false,
         );
         assert_resource(
-            &fs_component_linker::<terra_runtime::component::fs::FsHost>(&engine)
-                .expect("filesystem linker"),
+            &share_component_linker::<ShareHost>(&engine).expect("share linker"),
             &engine,
             interface,
             resource,
@@ -243,28 +233,70 @@ fn broker_resources_are_exclusive_to_vsock_frontend() {
     }
 }
 
-fn assert_method_unregistered<T: 'static>(linker: &Linker<T>, interface_name: &str, method: &str) {
-    let mut linker = linker.clone();
-    let mut interface = linker.instance(interface_name).expect("interface exists");
-    assert!(
-        interface
-            .func_wrap(method, |_, (): ()| -> wasmtime::Result<()> { Ok(()) })
-            .is_ok(),
-        "linker exposed {method}"
-    );
-}
-
 #[test]
-fn filesystem_linker_excludes_unused_resource_methods() {
+fn terra_share_resources_are_exclusive_to_share() {
     let engine = device_engine().expect("device engine");
-    let filesystem = fs_component_linker::<terra_runtime::component::fs::FsHost>(&engine)
-        .expect("filesystem linker");
-    for method in [
-        "[method]descriptor.append-via-stream",
-        "[method]descriptor.advise",
-        "[method]descriptor.is-same-object",
+    let interface = "terra:share/host@0.1.0";
+    let share = share_component_linker::<ShareHost>(&engine).expect("share linker");
+    for resource in ["descriptor", "opened"] {
+        assert_resource(&share, &engine, interface, resource, true);
+        assert_resource(
+            &block_component_linker::<BlockHost>(&engine).expect("block linker"),
+            &engine,
+            interface,
+            resource,
+            false,
+        );
+        assert_resource(
+            &agent_component_linker::<AgentHost>(&engine).expect("agent linker"),
+            &engine,
+            interface,
+            resource,
+            false,
+        );
+        assert_resource(
+            &mem_component_linker::<terra_runtime::component::context::DeviceContext>(&engine)
+                .expect("memory linker"),
+            &engine,
+            interface,
+            resource,
+            false,
+        );
+        assert_resource(
+            &vsock_component_linker(&engine).expect("vsock linker"),
+            &engine,
+            interface,
+            resource,
+            false,
+        );
+        assert_resource(
+            &terra_runtime::component::vmm::vmm_component_linker(&engine).expect("VMM linker"),
+            &engine,
+            interface,
+            resource,
+            false,
+        );
+        assert_resource(
+            &Linker::<()>::new(&engine),
+            &engine,
+            interface,
+            resource,
+            false,
+        );
+    }
+    // Old WASI filesystem imports are denied everywhere, including share.
+    for interface in [
+        "wasi:filesystem/types@0.3.1",
+        "wasi:filesystem/preopens@0.3.1",
     ] {
-        assert_method_unregistered(&filesystem, "wasi:filesystem/types@0.3.0", method);
+        assert_resource(&share, &engine, interface, "descriptor", false);
+        assert_function_denied(
+            &share,
+            &engine,
+            interface,
+            "get-directories",
+            "(result (list u32))",
+        );
     }
 }
 
@@ -287,8 +319,7 @@ fn host_service_clients_are_exclusive_to_agent() {
         false,
     );
     assert_resource(
-        &fs_component_linker::<terra_runtime::component::fs::FsHost>(&engine)
-            .expect("filesystem linker"),
+        &share_component_linker::<ShareHost>(&engine).expect("share linker"),
         &engine,
         interface,
         "client",
@@ -314,7 +345,7 @@ fn host_service_clients_are_exclusive_to_agent() {
 fn assert_components<T: 'static>(linker: &Linker<T>, engine: &wasmtime::Engine, device: &str) {
     for (name, bytes) in [
         ("block", support::artifacts::wasm::BLOCK),
-        ("fs", support::artifacts::wasm::FS),
+        ("share", support::artifacts::wasm::SHARE),
         ("mem", support::artifacts::wasm::MEM),
         ("agent", support::artifacts::wasm::AGENT),
         ("vsock", support::artifacts::wasm::VSOCK),
@@ -339,10 +370,9 @@ fn component_linkers_exclude_ungranted_interfaces() {
         "block",
     );
     assert_components(
-        &fs_component_linker::<terra_runtime::component::fs::FsHost>(&engine)
-            .expect("component linker"),
+        &share_component_linker::<ShareHost>(&engine).expect("component linker"),
         &engine,
-        "fs",
+        "share",
     );
     assert_components(
         &mem_component_linker::<terra_runtime::component::context::DeviceContext>(&engine)
@@ -389,6 +419,8 @@ fn service_components_receive_no_host_resources() {
         ("wasi:sockets/types@0.3.1", "udp-socket"),
         ("terra:vmm/virtualization@0.1.0", "vm"),
         ("terra:vmm/platform@0.1.0", "vcpu"),
+        ("terra:share/host@0.1.0", "descriptor"),
+        ("terra:share/host@0.1.0", "opened"),
     ] {
         assert_resource(&linker, &engine, interface, resource, false);
     }
@@ -419,8 +451,7 @@ fn only_vmm_receives_virtual_machine_and_vcpu_resources() {
             false,
         );
         assert_resource(
-            &fs_component_linker::<terra_runtime::component::fs::FsHost>(&engine)
-                .expect("filesystem linker"),
+            &share_component_linker::<ShareHost>(&engine).expect("share linker"),
             &engine,
             interface,
             resource,
@@ -475,8 +506,7 @@ fn no_component_receives_random_authority() {
         &engine,
     );
     assert_random_imports_denied(
-        &fs_component_linker::<terra_runtime::component::fs::FsHost>(&engine)
-            .expect("filesystem linker"),
+        &share_component_linker::<ShareHost>(&engine).expect("share linker"),
         &engine,
     );
     assert_random_imports_denied(

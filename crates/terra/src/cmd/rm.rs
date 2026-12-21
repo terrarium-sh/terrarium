@@ -278,7 +278,11 @@ mod tests {
         let inheritance = crate::sys::pass_lock(&mut command, &lock).unwrap();
         let mut child = command.spawn().unwrap();
         drop(inheritance);
-        BoxRef::rewrite_lock_line(&lock, &format!("{} 1", child.id())).unwrap();
+        std::fs::write(
+            bx.get_dir().join(state::HOST_PID_FILE),
+            format!("{} 1", child.id()),
+        )
+        .unwrap();
         drop(lock);
 
         let error = run(

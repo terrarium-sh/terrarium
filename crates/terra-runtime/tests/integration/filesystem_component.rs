@@ -4,381 +4,310 @@ use crate::support;
 use std::os::unix::fs::symlink as symlink_file;
 #[cfg(windows)]
 use std::os::windows::fs::symlink_file;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use terra_runtime::box_runtime::{BoxHost, BoxRuntime, BoxRuntimeHandle};
 use terra_runtime::component::AccessMode;
-use terra_runtime::component::context::DeviceContext;
-use terra_runtime::component::fs::{FsHost, ShareGrant};
+use terra_runtime::component::share::{ShareGrant, SharePool, root_handles};
 use terra_runtime::engine::device_engine;
-use terra_runtime::memory::{BoundedMemory, GuestRam};
+use terra_runtime::memory::BoundedMemory;
+use terra_runtime::test_support::fuse::{
+    self, CREATE, EINVAL, EMFILE, ENAMETOOLONG, ENFILE, ENOENT, ENOSYS, EOPNOTSUPP, EPERM, ESTALE,
+    FORGET, FSYNC, GETATTR, LINK, LOOKUP, MKDIR, MountedShare, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    OPEN, OPENDIR, PendingRequest, READ, READDIR, READLINK, RECEIVE_PRUNE, RELEASE, RELEASEDIR,
+    RENAME, RMDIR, ROOT, SETATTR, STATFS, SYMLINK, ShareLayout, ShareLimits, UNLINK, USED, WRITE,
+};
 use terra_runtime::test_support::virtio;
 use wasmtime::component::Component;
 
-const REQUEST_QUEUE: u32 = 1;
-const DESC: u64 = 0x1000;
-const AVAIL: u64 = 0x2000;
-const USED: u64 = 0x3000;
-const INPUT: u64 = 0x4000;
-const OUTPUT: u64 = 0x6000;
-const LARGE_INPUT: u64 = 0x8000;
-const SECOND_INPUT: u64 = 0x5000;
-const SECOND_OUTPUT: u64 = 0x7000;
+const REPLY_WAIT: Duration = Duration::from_secs(5);
 
-fn write(memory: &BoundedMemory<'_>, offset: u64, bytes: &[u8]) {
-    let chunk_size =
-        usize::try_from(terra_limits::MAX_SINGLE_GUEST_COPY_BYTES).expect("copy limit");
-    for (index, chunk) in bytes.chunks(chunk_size).enumerate() {
-        memory
-            .write(
-                offset + u64::try_from(index * chunk_size).expect("guest offset"),
-                chunk,
-            )
-            .expect("guest memory write");
-    }
+/// Limits a mount lowers below the production defaults.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Host descriptors the pool shares between its shares.
+    pool_descriptors: Option<usize>,
+    /// Host resources the share's store can hold.
+    resources: Option<usize>,
+    /// Nodes the component's node table can hold.
+    nodes: Option<u32>,
 }
 
-fn request(opcode: u32, unique: u64, node: u64, body: &[u8]) -> Vec<u8> {
-    let mut request = vec![0; 40];
-    request[..4].copy_from_slice(
-        &u32::try_from(40 + body.len())
-            .expect("request length")
-            .to_le_bytes(),
-    );
-    request[4..8].copy_from_slice(&opcode.to_le_bytes());
-    request[8..16].copy_from_slice(&unique.to_le_bytes());
-    request[16..24].copy_from_slice(&node.to_le_bytes());
-    request.extend_from_slice(body);
-    request
-}
+const UNLIMITED: Limits = Limits {
+    pool_descriptors: None,
+    resources: None,
+    nodes: None,
+};
 
-fn reply_error(reply: &[u8]) -> i32 {
-    i32::from_le_bytes(reply[4..8].try_into().expect("reply error"))
-}
-
+/// One share device and the guest side of its request queue.
 struct Mounted {
-    channel: terra_runtime::component::MmioDevice,
-    ram: GuestRam,
-    _runtime: BoxRuntimeHandle,
+    share: MountedShare,
+    pending: [Option<PendingRequest>; 4],
 }
 
-async fn mount(path: &std::path::Path, access: AccessMode) -> Mounted {
-    mount_with_resource_capacity(path, access, None).await
-}
-
-async fn mount_with_resource_capacity(
-    path: &std::path::Path,
-    access: AccessMode,
-    resource_capacity: Option<usize>,
-) -> Mounted {
-    let ram = GuestRam::new(128 * 1024).expect("ram");
-    let engine = device_engine().expect("engine");
-    let component = Component::new(&engine, support::artifacts::wasm::FS).expect("component");
-    let grant = ShareGrant::new(
+fn share_grant(path: &Path, access: AccessMode) -> ShareGrant {
+    ShareGrant::new(
         &std::fs::canonicalize(path).expect("canonical mount"),
         access,
     )
-    .expect("grant");
-    let device = DeviceContext::with_ram(ram.clone());
-    let host = match resource_capacity {
-        Some(resource_capacity) => FsHost::with_resource_capacity(device, grant, resource_capacity),
-        None => FsHost::new(device, grant),
+    .expect("grant")
+}
+
+async fn mount(path: &Path, access: AccessMode, limits: Limits) -> Mounted {
+    let grants = vec![share_grant(path, access)];
+    let pool = match limits.pool_descriptors {
+        Some(capacity) => SharePool::with_capacity(root_handles(&grants), capacity),
+        None => SharePool::new(root_handles(&grants)),
     };
-    let mut runtime = BoxRuntime::new(&engine, BoxHost::new()).expect("runtime");
-    runtime.initialize_mmio().expect("MMIO service");
-    let channel = terra_runtime::component::fs::register_device(
-        &mut runtime,
-        host,
+    mount_share(&pool.expect("pool"), 0, limits).await
+}
+
+async fn mount_share(pool: &Arc<SharePool>, share_index: usize, limits: Limits) -> Mounted {
+    let engine = device_engine().expect("engine");
+    let component = Component::new(&engine, support::artifacts::wasm::SHARE).expect("component");
+    let share = MountedShare::mount(
         &component,
+        &engine,
+        Arc::clone(pool),
+        share_index,
         "test",
-        u32::try_from(resource_capacity.unwrap_or(8192).saturating_sub(16) / 2)
-            .expect("node capacity"),
-        Arc::new(|_| Ok(())),
-    )
-    .expect("channel");
-    let runtime = runtime.prepare().await.expect("runtime prepared").start();
-    virtio::start_single_queue(
-        &channel,
-        0,
-        REQUEST_QUEUE,
-        virtio::QueueLayout {
-            size: 8,
-            descriptors: DESC,
-            available: AVAIL,
-            used: USED,
+        ShareLayout::STANDARD,
+        ShareLimits {
+            resources: limits.resources,
+            nodes: limits.nodes,
         },
     )
-    .expect("MMIO setup");
+    .await
+    .expect("mounted share");
     Mounted {
-        channel,
-        ram,
-        _runtime: runtime,
+        share,
+        pending: [None; 4],
     }
 }
 
-async fn initialize(channel: &terra_runtime::component::MmioDevice, memory: &BoundedMemory<'_>) {
-    let mut init = vec![0; 16];
-    init[..4].copy_from_slice(&7_u32.to_le_bytes());
-    init[4..8].copy_from_slice(&40_u32.to_le_bytes());
-    assert_eq!(
-        reply_error(&submit(channel, memory, 0, &request(26, 1, 1, &init)).await),
-        0
-    );
-}
+impl Mounted {
+    fn close(&self) {
+        self.share.close().expect("close");
+    }
 
-async fn submit(
-    channel: &terra_runtime::component::MmioDevice,
-    memory: &BoundedMemory<'_>,
-    index: u16,
-    request: &[u8],
-) -> Vec<u8> {
-    let input = if u64::try_from(request.len()).expect("request length") > OUTPUT - INPUT {
-        LARGE_INPUT
-    } else {
-        INPUT
-    };
-    write(memory, input, request);
-    let mut descriptor = [0; 32];
-    descriptor[..8].copy_from_slice(&input.to_le_bytes());
-    descriptor[8..12].copy_from_slice(
-        &u32::try_from(request.len())
-            .expect("request length")
-            .to_le_bytes(),
-    );
-    descriptor[12..14].copy_from_slice(&1_u16.to_le_bytes());
-    descriptor[14..16].copy_from_slice(&1_u16.to_le_bytes());
-    descriptor[16..24].copy_from_slice(&OUTPUT.to_le_bytes());
-    descriptor[24..28].copy_from_slice(&4096_u32.to_le_bytes());
-    descriptor[28..30].copy_from_slice(&2_u16.to_le_bytes());
-    write(memory, DESC, &descriptor);
-    write(memory, AVAIL + 2, &index.wrapping_add(1).to_le_bytes());
-    write(
-        memory,
-        AVAIL + 4 + u64::from(index % 8) * 2,
-        &0_u16.to_le_bytes(),
-    );
-    channel
-        .write(virtio::QUEUE_NOTIFY, &REQUEST_QUEUE.to_le_bytes())
-        .expect("queue bell");
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            if memory.read(USED + 2, 2).expect("used index") == index.wrapping_add(1).to_le_bytes()
-            {
-                let header = memory.read(OUTPUT, 16).expect("reply header");
-                let len = u32::from_le_bytes(header[..4].try_into().expect("reply length"));
-                return memory.read(OUTPUT, u64::from(len)).expect("reply");
+    async fn initialize(&mut self) {
+        self.share.initialize().await.expect("initialize");
+    }
+
+    async fn initialize_prune(&mut self) {
+        self.share
+            .initialize_prune()
+            .await
+            .expect("initialize prune");
+    }
+
+    /// Makes the request ready in `slot` without publishing it.
+    fn stage(&mut self, slot: u16, opcode: u32, unique: u64, node: u64, body: &[u8]) {
+        let pending = self
+            .share
+            .stage(slot, opcode, unique, node, body)
+            .expect("stage request");
+        self.pending[usize::from(slot)] = Some(pending);
+    }
+
+    /// Makes the staged chains available together behind one doorbell.
+    fn publish(&mut self, slots: &[u16]) {
+        self.share.publish(slots).expect("publish requests");
+    }
+
+    fn next_unique(&self) -> u64 {
+        self.share.next_unique()
+    }
+
+    /// Posts a request in `slot` without waiting for its reply.
+    fn post(&mut self, slot: u16, opcode: u32, node: u64, body: &[u8]) {
+        self.stage(slot, opcode, self.next_unique(), node, body);
+        self.publish(&[slot]);
+    }
+
+    /// The reply to the request posted in `slot`, which is empty for a FORGET.
+    async fn reply(&mut self, slot: u16) -> Vec<u8> {
+        let pending = self.pending[usize::from(slot)]
+            .take()
+            .expect("pending request");
+        self.share
+            .try_receive(pending, REPLY_WAIT)
+            .await
+            .expect("filesystem request completion")
+    }
+
+    /// Sends a request and waits for its reply, whatever its error.
+    async fn send(&mut self, opcode: u32, node: u64, body: &[u8]) -> Vec<u8> {
+        self.share
+            .try_send(opcode, node, body)
+            .await
+            .expect("filesystem request completion")
+    }
+
+    /// Sends a request that must answer `errno`.
+    async fn request(&mut self, opcode: u32, node: u64, body: &[u8], errno: i32) -> Vec<u8> {
+        self.share
+            .try_request(opcode, node, body, errno)
+            .await
+            .expect("filesystem request")
+    }
+
+    /// Sends two requests to the root under one doorbell.
+    async fn send_pair(&mut self, first: u32, second: u32) -> (Vec<u8>, Vec<u8>) {
+        let unique = self.next_unique();
+        self.stage(0, first, unique, ROOT, &[]);
+        self.stage(1, second, unique + 1, ROOT, &[]);
+        self.publish(&[0, 1]);
+        (self.reply(0).await, self.reply(1).await)
+    }
+
+    /// Repeats a request while `is_refused` holds for its errno, until the host has freed what
+    /// an earlier release gave back.
+    async fn retry_while(
+        &mut self,
+        is_refused: fn(i32) -> bool,
+        opcode: u32,
+        node: u64,
+        body: &[u8],
+    ) -> Vec<u8> {
+        tokio::time::timeout(REPLY_WAIT, async {
+            loop {
+                let reply = self.send(opcode, node, body).await;
+                if !is_refused(fuse::reply_error(&reply)) {
+                    return reply;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("filesystem request completion")
-}
-
-async fn submit_pair(
-    channel: &terra_runtime::component::MmioDevice,
-    memory: &BoundedMemory<'_>,
-    first: &[u8],
-    second: &[u8],
-) -> (Vec<u8>, Vec<u8>) {
-    write(memory, INPUT, first);
-    write(memory, SECOND_INPUT, second);
-    let mut descriptors = [0; 64];
-    for (offset, input, output, next) in [
-        (0, INPUT, OUTPUT, 1_u16),
-        (32, SECOND_INPUT, SECOND_OUTPUT, 3_u16),
-    ] {
-        descriptors[offset..offset + 8].copy_from_slice(&input.to_le_bytes());
-        descriptors[offset + 8..offset + 12].copy_from_slice(
-            &u32::try_from(if offset == 0 {
-                first.len()
-            } else {
-                second.len()
-            })
-            .expect("request length")
-            .to_le_bytes(),
-        );
-        descriptors[offset + 12..offset + 14].copy_from_slice(&1_u16.to_le_bytes());
-        descriptors[offset + 14..offset + 16].copy_from_slice(&next.to_le_bytes());
-        descriptors[offset + 16..offset + 24].copy_from_slice(&output.to_le_bytes());
-        descriptors[offset + 24..offset + 28].copy_from_slice(&4096_u32.to_le_bytes());
-        descriptors[offset + 28..offset + 30].copy_from_slice(&2_u16.to_le_bytes());
+        })
+        .await
+        .expect("the released descriptor frees its slot")
     }
-    write(memory, DESC, &descriptors);
-    write(memory, AVAIL + 2, &3_u16.to_le_bytes());
-    write(memory, AVAIL + 4 + 2, &0_u16.to_le_bytes());
-    write(memory, AVAIL + 4 + 4, &2_u16.to_le_bytes());
-    channel
-        .write(virtio::QUEUE_NOTIFY, &REQUEST_QUEUE.to_le_bytes())
-        .expect("queue bell");
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            if memory.read(USED + 2, 2).expect("used index") == 3_u16.to_le_bytes() {
-                let first = read_reply(memory, OUTPUT);
-                let second = read_reply(memory, SECOND_OUTPUT);
-                return (first, second);
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("both filesystem requests complete")
-}
 
-fn read_reply(memory: &BoundedMemory<'_>, output: u64) -> Vec<u8> {
-    let header = memory.read(output, 16).expect("reply header");
-    let len = u32::from_le_bytes(header[..4].try_into().expect("reply length"));
-    memory.read(output, u64::from(len)).expect("reply")
-}
-
-fn dirents(reply: &[u8]) -> Vec<(u64, String)> {
-    let mut entries = Vec::new();
-    let mut offset = 16;
-    while offset < reply.len() {
-        let next = u64::from_le_bytes(reply[offset + 8..offset + 16].try_into().expect("cookie"));
-        let name_len = usize::try_from(u32::from_le_bytes(
-            reply[offset + 16..offset + 20]
-                .try_into()
-                .expect("name length"),
-        ))
-        .expect("name length fits");
-        let name = std::str::from_utf8(&reply[offset + 24..offset + 24 + name_len])
-            .expect("UTF-8 fixture")
-            .to_owned();
-        offset += (24 + name_len).next_multiple_of(8);
-        entries.push((next, name));
+    async fn lookup(&mut self, parent: u64, name: &str) -> u64 {
+        let entry = self
+            .request(LOOKUP, parent, &fuse::name_body(name), 0)
+            .await;
+        fuse::reply_u64(&entry, 16)
     }
-    entries
+
+    async fn open(&mut self, node: u64, flags: u32) -> u64 {
+        let opened = self.request(OPEN, node, &fuse::open_body(flags), 0).await;
+        fuse::reply_u64(&opened, 16)
+    }
+
+    async fn read(&mut self, node: u64, handle: u64, size: u32) -> Vec<u8> {
+        let read = self
+            .request(READ, node, &fuse::io_body(handle, 0, size), 0)
+            .await;
+        read[16..].to_vec()
+    }
+
+    async fn release(&mut self, node: u64, handle: u64) {
+        self.request(RELEASE, node, &fuse::release_body(handle), 0)
+            .await;
+    }
+
+    async fn forget(&mut self, node: u64) {
+        let reply = self.send(FORGET, node, &1_u64.to_le_bytes()).await;
+        assert_eq!(reply.len(), 0);
+    }
+
+    /// Looks `name` up in the root, then opens and releases it as a directory so the host
+    /// keeps it cached.
+    async fn cache_directory(&mut self, name: &str) -> u64 {
+        let node = self.lookup(ROOT, name).await;
+        let handle = self.open_directory(node).await;
+        self.release_directory(handle).await;
+        node
+    }
+
+    async fn open_directory(&mut self, node: u64) -> u64 {
+        let opened = self.request(OPENDIR, node, &[0; 8], 0).await;
+        fuse::reply_u64(&opened, 16)
+    }
+
+    /// Opens `node` as a directory, retrying `ENFILE` while an earlier release's blocking drop
+    /// finishes freeing its pool slot.
+    async fn open_directory_after_release(&mut self, node: u64) -> u64 {
+        let opened = self.retry_while(is_enfile, OPENDIR, node, &[0; 8]).await;
+        assert_eq!(fuse::reply_error(&opened), 0);
+        fuse::reply_u64(&opened, 16)
+    }
+
+    async fn release_directory(&mut self, handle: u64) {
+        self.request(RELEASEDIR, ROOT, &handle.to_le_bytes(), 0)
+            .await;
+    }
 }
 
+fn is_any_error(error: i32) -> bool {
+    error != 0
+}
+
+fn is_enfile(error: i32) -> bool {
+    error == ENFILE
+}
+
+/// A full-size write fits the host call. A larger one, which only a hostile guest kernel sends,
+/// is refused with EINVAL and leaves the device serving.
 #[tokio::test(flavor = "multi_thread")]
-async fn negotiated_big_write_crosses_guest_pages_and_survives_fsync() {
+async fn big_write_crosses_guest_pages_and_survives_fsync() {
     let root = tempfile::tempdir().expect("tempdir");
     let path = root.path().join("large");
     std::fs::write(&path, []).expect("fixture");
-    let mounted = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&mounted.ram);
-    let channel = &mounted.channel;
-
-    let mut init = vec![0; 16];
-    init[..4].copy_from_slice(&7_u32.to_le_bytes());
-    init[4..8].copy_from_slice(&40_u32.to_le_bytes());
-    init[12..16].copy_from_slice(&(1_u32 << 5).to_le_bytes());
-    let initialized = submit(channel, &memory, 0, &request(26, 1, 1, &init)).await;
-    assert_eq!(reply_error(&initialized), 0);
-    assert_eq!(
-        u32::from_le_bytes(initialized[28..32].try_into().expect("negotiated flags")),
-        1 << 5
-    );
-    assert_eq!(
-        u32::from_le_bytes(initialized[36..40].try_into().expect("max write")),
-        64 * 1024
-    );
-
-    let lookup = submit(channel, &memory, 1, &request(1, 2, 1, b"large\0")).await;
-    assert_eq!(reply_error(&lookup), 0);
-    let inode = u64::from_le_bytes(lookup[16..24].try_into().expect("inode"));
-    let opened = submit(
-        channel,
-        &memory,
-        2,
-        &request(14, 3, inode, &2_u32.to_le_bytes()),
-    )
-    .await;
-    assert_eq!(reply_error(&opened), 0);
-    let handle = u64::from_le_bytes(opened[16..24].try_into().expect("handle"));
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let inode = mounted.lookup(ROOT, "large").await;
+    let handle = mounted.open(inode, O_RDWR).await;
 
     let payload: Vec<u8> = (0..64 * 1024)
         .map(|index| u8::try_from((index * 37 + 13) % 251).expect("payload byte"))
         .collect();
-    let mut write_body = vec![0; 40];
-    write_body[..8].copy_from_slice(&handle.to_le_bytes());
-    write_body[8..16].copy_from_slice(&123_u64.to_le_bytes());
-    write_body[16..20].copy_from_slice(&(64 * 1024_u32).to_le_bytes());
-    write_body.extend_from_slice(&payload);
-    let written = submit(channel, &memory, 3, &request(16, 4, inode, &write_body)).await;
-    assert_eq!(reply_error(&written), 0);
-    assert_eq!(
-        u32::from_le_bytes(written[16..20].try_into().expect("written bytes")),
-        64 * 1024
-    );
+    let written = mounted
+        .request(WRITE, inode, &fuse::write_body(handle, 123, &payload), 0)
+        .await;
+    assert_eq!(fuse::reply_u32(&written, 16), 64 * 1024);
 
     let overwrite = b"across-page-boundary";
-    let mut overwrite_body = vec![0; 40];
-    overwrite_body[..8].copy_from_slice(&handle.to_le_bytes());
-    overwrite_body[8..16].copy_from_slice(&4093_u64.to_le_bytes());
-    overwrite_body[16..20].copy_from_slice(
-        &u32::try_from(overwrite.len())
-            .expect("overwrite length")
-            .to_le_bytes(),
-    );
-    overwrite_body.extend_from_slice(overwrite);
-    let overwritten = submit(channel, &memory, 4, &request(16, 5, inode, &overwrite_body)).await;
-    assert_eq!(reply_error(&overwritten), 0);
+    let overwritten = mounted
+        .request(WRITE, inode, &fuse::write_body(handle, 4093, overwrite), 0)
+        .await;
     assert_eq!(
-        u32::from_le_bytes(overwritten[16..20].try_into().expect("overwritten bytes")),
-        u32::try_from(overwrite.len()).expect("overwrite length")
+        usize::try_from(fuse::reply_u32(&overwritten, 16)).expect("overwritten bytes"),
+        overwrite.len()
     );
 
-    let mut fsync = vec![0; 16];
-    fsync[..8].copy_from_slice(&handle.to_le_bytes());
-    assert_eq!(
-        reply_error(&submit(channel, &memory, 5, &request(20, 6, inode, &fsync)).await),
-        0
-    );
+    let fsync = fuse::fsync_body(handle);
+    mounted.request(FSYNC, inode, &fsync, 0).await;
+    let oversized = fuse::write_body(handle, 123, &vec![0; 80 * 1024]);
+    mounted.request(WRITE, inode, &oversized, EINVAL).await;
+    mounted.request(FSYNC, inode, &fsync, 0).await;
     let mut expected = vec![0; 123];
     expected.extend_from_slice(&payload);
     expected[4093..4093 + overwrite.len()].copy_from_slice(overwrite);
-    let actual = std::fs::read(&path).expect("host readback");
-    assert_eq!(actual, expected);
-    channel.close().expect("close");
+    assert_eq!(std::fs::read(&path).expect("host readback"), expected);
+    mounted.close();
 }
 
 /// An open file remains readable after rename and unlink on every host platform.
 #[tokio::test(flavor = "multi_thread")]
-#[allow(clippy::too_many_lines)]
-async fn wasm_filesystem_component_serves_files_through_standard_wasi() {
+async fn wasm_filesystem_component_serves_files_through_terra_share() {
     let root = tempfile::tempdir().expect("tempdir");
     std::fs::write(root.path().join("visible"), b"data").expect("fixture");
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-    let lookup = submit(&channel, &memory, 1, &request(1, 2, 1, b"visible\0")).await;
-    assert_eq!(reply_error(&lookup), 0);
-    let visible = u64::from_le_bytes(lookup[16..24].try_into().expect("inode"));
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let visible = mounted.lookup(ROOT, "visible").await;
     assert_ne!(visible, 0);
-    let open = submit(
-        &channel,
-        &memory,
-        2,
-        &request(14, 3, visible, &0_u32.to_le_bytes()),
-    )
-    .await;
-    assert_eq!(reply_error(&open), 0);
-    let handle = u64::from_le_bytes(open[16..24].try_into().expect("handle"));
-    let mut read = vec![0; 24];
-    read[..8].copy_from_slice(&handle.to_le_bytes());
-    read[16..20].copy_from_slice(&4_u32.to_le_bytes());
-    let read = submit(&channel, &memory, 3, &request(15, 4, visible, &read)).await;
-    assert_eq!(reply_error(&read), 0);
-    assert_eq!(&read[16..], b"data");
+    let handle = mounted.open(visible, O_RDONLY).await;
+    assert_eq!(mounted.read(visible, handle, 4).await, b"data");
 
-    let mut create = vec![0; 16];
-    create[..4].copy_from_slice(&(0o100_u32 | 2).to_le_bytes());
-    create[4..8].copy_from_slice(&0o600_u32.to_le_bytes());
-    create.extend_from_slice(b"written\0");
-    let created = submit(&channel, &memory, 4, &request(35, 7, 1, &create)).await;
-    assert_eq!(reply_error(&created), 0);
-    let inode = u64::from_le_bytes(created[16..24].try_into().expect("created inode"));
+    let created = mounted
+        .request(CREATE, ROOT, &fuse::create_body("written"), 0)
+        .await;
+    let inode = fuse::reply_u64(&created, 16);
     let expected_mode = if cfg!(unix) { 0o100_600 } else { 0o100_755 };
-    assert_eq!(
-        u32::from_le_bytes(created[116..120].try_into().expect("created mode")),
-        expected_mode
-    );
+    assert_eq!(fuse::reply_u32(&created, 116), expected_mode);
     #[cfg(unix)]
     assert_eq!(
         std::os::unix::fs::MetadataExt::mode(
@@ -386,81 +315,63 @@ async fn wasm_filesystem_component_serves_files_through_standard_wasi() {
         ),
         expected_mode
     );
-    let handle = u64::from_le_bytes(created[144..152].try_into().expect("created handle"));
-    let mut write = vec![0; 40];
-    write[..8].copy_from_slice(&handle.to_le_bytes());
-    write[16..20].copy_from_slice(&3_u32.to_le_bytes());
-    write.extend_from_slice(b"new");
-    let written = submit(&channel, &memory, 5, &request(16, 8, inode, &write)).await;
-    assert_eq!(reply_error(&written), 0);
+    let handle = fuse::reply_u64(&created, 144);
+    let written = mounted
+        .request(WRITE, inode, &fuse::write_body(handle, 0, b"new"), 0)
+        .await;
+    assert_eq!(fuse::reply_u32(&written, 16), 3);
+    assert_eq!(mounted.read(inode, handle, 3).await, b"new");
+    let getattr = mounted.request(GETATTR, inode, &[], 0).await;
+    assert_eq!(fuse::reply_u32(&getattr, 92), expected_mode);
+    let setattr = mounted
+        .request(
+            SETATTR,
+            inode,
+            &fuse::setattr_body(Some(0o100_640), None),
+            0,
+        )
+        .await;
     assert_eq!(
-        u32::from_le_bytes(written[16..20].try_into().expect("written bytes")),
-        3
-    );
-    let mut read = vec![0; 24];
-    read[..8].copy_from_slice(&handle.to_le_bytes());
-    read[16..20].copy_from_slice(&3_u32.to_le_bytes());
-    let read = submit(&channel, &memory, 6, &request(15, 9, inode, &read)).await;
-    assert_eq!(reply_error(&read), 0);
-    assert_eq!(&read[16..], b"new");
-    let getattr = submit(&channel, &memory, 7, &request(3, 10, inode, &[])).await;
-    assert_eq!(reply_error(&getattr), 0);
-    assert_eq!(
-        u32::from_le_bytes(getattr[92..96].try_into().expect("getattr mode")),
-        expected_mode
-    );
-    let mut setattr = vec![0; 84];
-    setattr[..4].copy_from_slice(&1_u32.to_le_bytes());
-    setattr[68..72].copy_from_slice(&0o100_640_u32.to_le_bytes());
-    let setattr = submit(&channel, &memory, 8, &request(4, 11, inode, &setattr)).await;
-    assert_eq!(reply_error(&setattr), 0);
-    assert_eq!(
-        u32::from_le_bytes(setattr[92..96].try_into().expect("setattr mode")),
+        fuse::reply_u32(&setattr, 92),
         if cfg!(unix) { 0o100_640 } else { 0o100_755 }
     );
-    let mut rename = 1_u64.to_le_bytes().to_vec();
-    rename.extend_from_slice(b"written\0renamed\0");
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 9, &request(12, 12, 1, &rename)).await),
-        0
-    );
+    mounted
+        .request(RENAME, ROOT, &fuse::rename_body("written", "renamed"), 0)
+        .await;
     assert_eq!(
         std::fs::read(root.path().join("renamed")).expect("renamed file"),
         b"new"
     );
     assert!(!root.path().join("written").exists());
-    let unlink = "renamed\0";
-    assert_eq!(
-        reply_error(
-            &submit(
-                &channel,
-                &memory,
-                10,
-                &request(10, 13, 1, unlink.as_bytes())
-            )
-            .await
-        ),
-        0
-    );
-    let mut read = vec![0; 24];
-    read[..8].copy_from_slice(&handle.to_le_bytes());
-    read[16..20].copy_from_slice(&3_u32.to_le_bytes());
-    let reply = submit(&channel, &memory, 11, &request(15, 14, inode, &read)).await;
-    assert_eq!(reply_error(&reply), 0);
-    assert_eq!(&reply[16..], b"new");
-    let statfs = submit(&channel, &memory, 12, &request(17, 17, 1, &[])).await;
-    assert_eq!(reply_error(&statfs), 0);
-    assert_ne!(
-        u64::from_le_bytes(statfs[16..24].try_into().expect("blocks")),
-        0
-    );
-    assert_ne!(
-        u32::from_le_bytes(statfs[56..60].try_into().expect("block size")),
-        0
-    );
-    channel.close().expect("close");
+    mounted
+        .request(UNLINK, ROOT, &fuse::name_body("renamed"), 0)
+        .await;
+    assert_eq!(mounted.read(inode, handle, 3).await, b"new");
+    let statfs = mounted.request(STATFS, ROOT, &[], 0).await;
+    assert_ne!(fuse::reply_u64(&statfs, 16), 0);
+    assert_ne!(fuse::reply_u32(&statfs, 56), 0);
+    mounted.close();
     assert!(!root.path().join("renamed").exists());
     assert!(!root.path().join("written").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_filesystem_component_links_then_unlinks_the_original_path() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("old"), b"data").expect("fixture");
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let node = mounted.lookup(ROOT, "old").await;
+    mounted
+        .request(LINK, ROOT, &fuse::link_body(node, "new"), 0)
+        .await;
+    mounted
+        .request(UNLINK, ROOT, &fuse::name_body("old"), 0)
+        .await;
+    mounted.request(GETATTR, node, &[], 0).await;
+    let handle = mounted.open(node, O_RDONLY).await;
+    assert_eq!(mounted.read(node, handle, 4).await, b"data");
+    mounted.close();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -468,30 +379,17 @@ async fn wasm_filesystem_component_retains_symlink_targets_after_rename() {
     let root = tempfile::tempdir().expect("tempdir");
     std::fs::write(root.path().join("visible"), b"data").expect("fixture");
     symlink_file("visible", root.path().join("link")).expect("symlink fixture");
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-    let link = submit(&channel, &memory, 1, &request(1, 5, 1, b"link\0")).await;
-    assert_eq!(reply_error(&link), 0);
-    let link = u64::from_le_bytes(link[16..24].try_into().expect("link inode"));
-    let target = submit(&channel, &memory, 2, &request(5, 6, link, &[])).await;
-    assert_eq!(reply_error(&target), 0);
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let link = mounted.lookup(ROOT, "link").await;
+    let target = mounted.request(READLINK, link, &[], 0).await;
     assert_eq!(&target[16..], b"visible");
-
-    let mut rename_link = 1_u64.to_le_bytes().to_vec();
-    rename_link.extend_from_slice(b"link\0renamed-link\0");
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 3, &request(12, 15, 1, &rename_link)).await),
-        0
-    );
-    let target = submit(&channel, &memory, 4, &request(5, 16, link, &[])).await;
-    assert_eq!(reply_error(&target), 0);
+    mounted
+        .request(RENAME, ROOT, &fuse::rename_body("link", "renamed-link"), 0)
+        .await;
+    let target = mounted.request(READLINK, link, &[], 0).await;
     assert_eq!(&target[16..], b"visible");
-    channel.close().expect("close");
+    mounted.close();
 }
 
 /// A guest-created symlink reports its target length as its size and reads back its target,
@@ -501,36 +399,32 @@ async fn wasm_filesystem_component_retains_symlink_targets_after_rename() {
 async fn wasm_filesystem_component_creates_guest_symlinks() {
     let root = tempfile::tempdir().expect("tempdir");
     std::fs::write(root.path().join("visible"), b"data").expect("fixture");
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-    let created = submit(
-        &channel,
-        &memory,
-        1,
-        &request(6, 2, 1, b"guest-link\0visible\0"),
-    )
-    .await;
-    assert_eq!(reply_error(&created), 0);
-    let link = u64::from_le_bytes(created[16..24].try_into().expect("link inode"));
-    let size = u64::from_le_bytes(created[64..72].try_into().expect("link size"));
-    assert_eq!(size, u64::try_from(b"visible".len()).expect("size"));
-    let target = submit(&channel, &memory, 2, &request(5, 3, link, &[])).await;
-    assert_eq!(reply_error(&target), 0);
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let created = mounted
+        .request(
+            SYMLINK,
+            ROOT,
+            &fuse::symlink_body("guest-link", "visible"),
+            0,
+        )
+        .await;
+    let link = fuse::reply_u64(&created, 16);
+    assert_eq!(
+        fuse::reply_u64(&created, 64),
+        u64::try_from(b"visible".len()).expect("size")
+    );
+    let target = mounted.request(READLINK, link, &[], 0).await;
     assert_eq!(&target[16..], b"visible");
-    let absolute = submit(
-        &channel,
-        &memory,
-        3,
-        &request(6, 4, 1, b"absolute\0/etc/passwd\0"),
-    )
-    .await;
-    assert_eq!(reply_error(&absolute), -1);
-    channel.close().expect("close");
+    mounted
+        .request(
+            SYMLINK,
+            ROOT,
+            &fuse::symlink_body("absolute", "/etc/passwd"),
+            EPERM,
+        )
+        .await;
+    mounted.close();
     let host_link = root.path().join("guest-link");
     assert!(
         std::fs::symlink_metadata(&host_link)
@@ -540,7 +434,7 @@ async fn wasm_filesystem_component_creates_guest_symlinks() {
     );
     #[cfg(windows)]
     assert!(std::fs::read(&host_link).is_err());
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     assert_eq!(std::fs::read(&host_link).expect("followed link"), b"data");
     assert!(!root.path().join("absolute").exists());
 }
@@ -551,132 +445,22 @@ async fn wasm_filesystem_component_retains_linked_nodes_after_forget() {
     for name in ["linked", "spare", "replacement"] {
         std::fs::write(root.path().join(name), []).expect("fixture");
     }
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount_with_resource_capacity(root.path(), AccessMode::ReadWrite, Some(22)).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-    let linked = submit(&channel, &memory, 1, &request(1, 2, 1, b"linked\0")).await;
-    let linked_node = u64::from_le_bytes(linked[16..24].try_into().expect("linked node"));
-    let mut link = linked_node.to_le_bytes().to_vec();
-    link.extend_from_slice(b"second-link\0");
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 2, &request(13, 3, 1, &link)).await),
-        0
-    );
-    submit(
-        &channel,
-        &memory,
-        3,
-        &request(2, 4, linked_node, &1_u64.to_le_bytes()),
-    )
-    .await;
-    let spare = submit(&channel, &memory, 4, &request(1, 5, 1, b"spare\0")).await;
-    let spare_node = u64::from_le_bytes(spare[16..24].try_into().expect("spare node"));
-    submit(
-        &channel,
-        &memory,
-        5,
-        &request(2, 6, spare_node, &1_u64.to_le_bytes()),
-    )
-    .await;
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 6, &request(1, 7, 1, b"replacement\0")).await),
-        0
-    );
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 7, &request(3, 8, linked_node, &[])).await),
-        0
-    );
-    channel.close().expect("close");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[cfg(unix)]
-#[allow(unsafe_code)]
-async fn wasm_filesystem_component_create_rejects_existing_fifo() {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let root = tempfile::tempdir().expect("tempdir");
-    let fifo = root.path().join("fifo");
-    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("fifo path");
-    // SAFETY: `fifo_c` stays alive for the call and the tempdir owns the path.
-    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-    let mut create = vec![0; 16];
-    create[..4].copy_from_slice(&(0o100_u32 | 2).to_le_bytes());
-    create[4..8].copy_from_slice(&0o600_u32.to_le_bytes());
-    create.extend_from_slice(b"fifo\0");
-    let reply = submit(&channel, &memory, 1, &request(35, 2, 1, &create)).await;
-    assert_eq!(reply_error(&reply), -95);
-    channel.close().expect("close");
-}
-
-/// Windows routes mkdir, unlink, rmdir, rename, link and symlink through overrides with their own
-/// read-only check, apart from CREATE; each must be refused on a read-only grant.
-#[tokio::test(flavor = "multi_thread")]
-async fn wasm_filesystem_component_enforces_readonly_grant() {
-    let root = tempfile::tempdir().expect("tempdir");
-    std::fs::write(root.path().join("file"), b"kept").expect("file fixture");
-    std::fs::create_dir(root.path().join("directory")).expect("directory fixture");
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount(root.path(), AccessMode::ReadOnly).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-    let mut create = vec![0; 16];
-    create[..4].copy_from_slice(&(0o100_u32 | 2).to_le_bytes());
-    create[4..8].copy_from_slice(&0o644_u32.to_le_bytes());
-    create.extend_from_slice(b"denied\0");
-    let file = submit(&channel, &memory, 1, &request(1, 2, 1, b"file\0")).await;
-    assert_eq!(reply_error(&file), 0);
-    let file = u64::from_le_bytes(file[16..24].try_into().expect("file node"));
-    let mut mkdir = vec![0; 8];
-    mkdir[..4].copy_from_slice(&0o755_u32.to_le_bytes());
-    mkdir.extend_from_slice(b"denied\0");
-    let mut rename = 1_u64.to_le_bytes().to_vec();
-    rename.extend_from_slice(b"file\0denied\0");
-    let mut link = file.to_le_bytes().to_vec();
-    link.extend_from_slice(b"denied\0");
-    for (unique, (name, opcode, payload)) in [
-        ("create", 35, create),
-        ("mkdir", 9, mkdir),
-        ("unlink", 10, b"file\0".to_vec()),
-        ("rmdir", 11, b"directory\0".to_vec()),
-        ("rename", 12, rename),
-        ("link", 13, link),
-        ("symlink", 6, b"denied\0file\0".to_vec()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let index = u16::try_from(unique).expect("index") + 2;
-        let reply = submit(
-            &channel,
-            &memory,
-            index,
-            &request(opcode, u64::from(index) + 1, 1, &payload),
-        )
+    let limits = Limits {
+        resources: Some(22),
+        ..UNLIMITED
+    };
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, limits).await;
+    mounted.initialize().await;
+    let linked = mounted.lookup(ROOT, "linked").await;
+    mounted
+        .request(LINK, ROOT, &fuse::link_body(linked, "second-link"), 0)
         .await;
-        assert_eq!(reply_error(&reply), -1, "{name}");
-    }
-    channel.close().expect("close");
-    assert!(!root.path().join("denied").exists());
-    assert_eq!(
-        std::fs::read(root.path().join("file")).expect("file"),
-        b"kept"
-    );
-    assert!(root.path().join("directory").is_dir());
+    mounted.forget(linked).await;
+    let spare = mounted.lookup(ROOT, "spare").await;
+    mounted.forget(spare).await;
+    mounted.lookup(ROOT, "replacement").await;
+    mounted.request(GETATTR, linked, &[], 0).await;
+    mounted.close();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -685,214 +469,407 @@ async fn wasm_filesystem_component_refreshes_a_relooked_up_node_path() {
     symlink_file("first", root.path().join("old")).expect("symlink fixture");
     std::fs::hard_link(root.path().join("old"), root.path().join("new"))
         .expect("hard link fixture");
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-    let old = submit(&channel, &memory, 1, &request(1, 2, 1, b"old\0")).await;
-    let node = u64::from_le_bytes(old[16..24].try_into().expect("old node"));
-    let new = submit(&channel, &memory, 2, &request(1, 3, 1, b"new\0")).await;
-    assert_eq!(reply_error(&new), 0);
-    assert_eq!(
-        u64::from_le_bytes(new[16..24].try_into().expect("new node")),
-        node
-    );
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 3, &request(10, 4, 1, b"old\0")).await),
-        0
-    );
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 4, &request(1, 5, 1, b"new\0")).await),
-        0
-    );
-    let target = submit(&channel, &memory, 5, &request(5, 6, node, &[])).await;
-    assert_eq!(reply_error(&target), 0);
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let node = mounted.lookup(ROOT, "old").await;
+    assert_eq!(mounted.lookup(ROOT, "new").await, node);
+    mounted
+        .request(UNLINK, ROOT, &fuse::name_body("old"), 0)
+        .await;
+    mounted.lookup(ROOT, "new").await;
+    let target = mounted.request(READLINK, node, &[], 0).await;
     assert_eq!(&target[16..], b"first");
-    channel.close().expect("close");
+    mounted.close();
+}
+
+/// A name the guest looks up and does not find answers ENOENT, so the guest caches a negative
+/// entry. A node whose recorded name now holds something else answers ESTALE: the guest kernel
+/// then walks the path again with revalidation, and those LOOKUPs record the current names. That
+/// holds even when the name holds a symlink the device would refuse to open, or a file where a
+/// directory was.
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_filesystem_component_tells_missing_names_from_stale_nodes() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("file"), b"data").expect("fixture");
+    std::fs::create_dir(root.path().join("directory")).expect("directory fixture");
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    mounted
+        .request(LOOKUP, ROOT, &fuse::name_body("missing"), ENOENT)
+        .await;
+    let node = mounted.lookup(ROOT, "file").await;
+    let directory = mounted.lookup(ROOT, "directory").await;
+    std::fs::rename(root.path().join("file"), root.path().join("kept")).expect("rename");
+    symlink_file("elsewhere", root.path().join("file")).expect("symlink");
+    std::fs::rename(
+        root.path().join("directory"),
+        root.path().join("kept-directory"),
+    )
+    .expect("rename directory");
+    std::fs::write(root.path().join("directory"), b"file").expect("file over directory");
+    mounted
+        .request(OPEN, node, &fuse::open_body(O_RDONLY), ESTALE)
+        .await;
+    mounted
+        .request(LOOKUP, directory, &fuse::name_body("child"), ESTALE)
+        .await;
+    mounted.close();
+}
+
+/// A stale node's truncating open and size update answer ESTALE without touching the impostor
+/// that replaced its recorded name or the original file that was moved aside.
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_filesystem_component_refuses_to_truncate_a_stale_nodes_replacement() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("value"), b"original").expect("fixture");
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let node = mounted.lookup(ROOT, "value").await;
+    std::fs::rename(root.path().join("value"), root.path().join("moved")).expect("host rename");
+    std::fs::write(root.path().join("value"), b"replacement").expect("impostor");
+    mounted
+        .request(OPEN, node, &fuse::open_body(O_WRONLY | O_TRUNC), ESTALE)
+        .await;
+    mounted
+        .request(SETATTR, node, &fuse::setattr_body(None, Some(0)), ESTALE)
+        .await;
+    mounted.close();
+    assert_eq!(
+        std::fs::read(root.path().join("value")).expect("impostor"),
+        b"replacement"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("moved")).expect("original"),
+        b"original"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wasm_filesystem_component_rejects_an_unlinked_node_path() {
     let root = tempfile::tempdir().expect("tempdir");
     symlink_file("first", root.path().join("link")).expect("symlink fixture");
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-    let lookup = submit(&channel, &memory, 1, &request(1, 2, 1, b"link\0")).await;
-    let node = u64::from_le_bytes(lookup[16..24].try_into().expect("link node"));
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 2, &request(10, 3, 1, b"link\0")).await),
-        0
-    );
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 3, &request(5, 4, node, &[])).await),
-        -2
-    );
-    channel.close().expect("close");
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let node = mounted.lookup(ROOT, "link").await;
+    mounted
+        .request(UNLINK, ROOT, &fuse::name_body("link"), 0)
+        .await;
+    mounted.request(READLINK, node, &[], ESTALE).await;
+    mounted.close();
 }
 
+/// A file the guest holds open keeps answering GETATTR and SETATTR after its name is unlinked,
+/// as `fstat` and `ftruncate` on an open temporary file expect; the guest kernel also asks for
+/// attributes on a read past the cached size.
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_filesystem_component_serves_an_unlinked_open_file() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("temporary"), b"data").expect("fixture");
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let node = mounted.lookup(ROOT, "temporary").await;
+    mounted.open(node, O_RDWR).await;
+    mounted
+        .request(UNLINK, ROOT, &fuse::name_body("temporary"), 0)
+        .await;
+    let attributes = mounted.request(GETATTR, node, &[], 0).await;
+    assert_eq!(fuse::reply_u64(&attributes, 40), 4);
+    let truncated = mounted
+        .request(SETATTR, node, &fuse::setattr_body(None, Some(1)), 0)
+        .await;
+    assert_eq!(fuse::reply_u64(&truncated, 40), 1);
+    mounted.close();
+}
+
+/// A share whose store resource table is full answers EMFILE, a local limit rather than the
+/// host pool's ENFILE. Releasing one held file frees its resource so the same node opens again.
 #[tokio::test(flavor = "multi_thread")]
 async fn wasm_filesystem_component_recovers_after_resource_table_exhaustion() {
     let root = tempfile::tempdir().expect("tempdir");
     for index in 0..128 {
         std::fs::write(root.path().join(format!("file-{index}")), []).expect("fixture");
     }
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount_with_resource_capacity(root.path(), AccessMode::ReadWrite, Some(64)).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
+    let limits = Limits {
+        resources: Some(64),
+        ..UNLIMITED
+    };
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, limits).await;
+    mounted.initialize().await;
 
-    let mut nodes = Vec::new();
+    let mut held = Vec::new();
     let mut exhausted = None;
-    for index in 0..128_u16 {
-        let name = format!("file-{index}\0");
-        let reply = submit(
-            &channel,
-            &memory,
-            index.wrapping_add(1),
-            &request(1, u64::from(index) + 2, 1, name.as_bytes()),
-        )
-        .await;
-        if reply_error(&reply) == 0 {
-            nodes.push(u64::from_le_bytes(reply[16..24].try_into().expect("node")));
+    for index in 0..128 {
+        let node = mounted.lookup(ROOT, &format!("file-{index}")).await;
+        let opened = mounted.send(OPEN, node, &fuse::open_body(O_RDONLY)).await;
+        if fuse::reply_error(&opened) == 0 {
+            held.push((node, fuse::reply_u64(&opened, 16)));
         } else {
-            exhausted = Some((index, reply_error(&reply)));
+            exhausted = Some((node, fuse::reply_error(&opened)));
             break;
         }
     }
-    let (index, error) = exhausted.expect("resource table fills");
-    assert_eq!(error, -24);
-    let node = nodes.pop().expect("a node before exhaustion");
-    submit(
-        &channel,
-        &memory,
-        index.wrapping_add(2),
-        &request(2, u64::from(index) + 130, node, &1_u64.to_le_bytes()),
-    )
-    .await;
-    tokio::task::yield_now().await;
-    let name = format!("file-{index}\0");
-    let reply = submit(
-        &channel,
-        &memory,
-        index.wrapping_add(3),
-        &request(1, u64::from(index) + 131, 1, name.as_bytes()),
-    )
-    .await;
-    assert_eq!(reply_error(&reply), 0);
-    channel.close().expect("close");
+    let (node, error) = exhausted.expect("descriptor table fills");
+    assert_eq!(error, EMFILE);
+    let (released_node, handle) = held.pop().expect("a held file");
+    mounted.release(released_node, handle).await;
+    let reopened = mounted
+        .retry_while(is_any_error, OPEN, node, &fuse::open_body(O_RDONLY))
+        .await;
+    assert_eq!(fuse::reply_error(&reopened), 0);
+    mounted.close();
 }
 
+/// A full component node table refuses namespace mutations before the host sees them. A lookup
+/// still learns that a name is missing, and refuses only a new node.
 #[tokio::test(flavor = "multi_thread")]
-async fn wasm_filesystem_component_handles_directory_operations_and_deleted_entries() {
+async fn wasm_filesystem_component_rejects_namespace_mutations_when_nodes_are_full() {
     let root = tempfile::tempdir().expect("tempdir");
-    for name in ["a", "b", "c"] {
-        std::fs::write(root.path().join(name), b"data").expect("fixture");
+    std::fs::write(root.path().join("present"), b"").expect("fixture");
+    let limits = Limits {
+        nodes: Some(1),
+        ..UNLIMITED
+    };
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, limits).await;
+    mounted.initialize().await;
+    for (opcode, body) in [
+        (CREATE, fuse::create_body("created")),
+        (MKDIR, fuse::mkdir_body("directory")),
+        (SYMLINK, fuse::symlink_body("link", "target")),
+    ] {
+        mounted.request(opcode, ROOT, &body, EMFILE).await;
     }
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-
-    let source = submit(&channel, &memory, 1, &request(1, 2, 1, b"a\0")).await;
-    let source = u64::from_le_bytes(source[16..24].try_into().expect("source inode"));
-
-    let mut mkdir = vec![0; 8];
-    mkdir[..4].copy_from_slice(&0o755_u32.to_le_bytes());
-    mkdir.extend_from_slice(b"directory\0");
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 2, &request(9, 3, 1, &mkdir)).await),
-        0
-    );
-
-    let mut link = source.to_le_bytes().to_vec();
-    link.extend_from_slice(b"linked\0");
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 3, &request(13, 4, 1, &link)).await),
-        0
-    );
-
-    let mut truncate = vec![0; 84];
-    truncate[..4].copy_from_slice(&8_u32.to_le_bytes());
-    truncate[16..24].copy_from_slice(&2_u64.to_le_bytes());
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 4, &request(4, 5, source, &truncate)).await),
-        0
-    );
-    assert_eq!(
-        std::fs::read(root.path().join("linked")).expect("hard link"),
-        b"da"
-    );
-
-    let directory = submit(&channel, &memory, 5, &request(27, 6, 1, &[])).await;
-    let directory = u64::from_le_bytes(directory[16..24].try_into().expect("directory handle"));
-    let mut readdir = vec![0; 24];
-    readdir[..8].copy_from_slice(&directory.to_le_bytes());
-    readdir[16..20].copy_from_slice(&4096_u32.to_le_bytes());
-    let entries = dirents(&submit(&channel, &memory, 6, &request(28, 7, 1, &readdir)).await);
-    assert!(entries.iter().any(|(_, name)| name == "directory"));
-    let (deleted_index, (_, deleted_name)) = entries
-        .iter()
-        .enumerate()
-        .find(|(index, (_, name))| *index > 0 && matches!(name.as_str(), "a" | "b" | "c"))
-        .expect("a removable entry after the first");
-    let deleted_name = deleted_name.clone();
-    std::fs::remove_file(root.path().join(&deleted_name)).expect("remove cached entry");
-    readdir[8..16].copy_from_slice(&entries[deleted_index - 1].0.to_le_bytes());
-    let entries = dirents(&submit(&channel, &memory, 7, &request(28, 8, 1, &readdir)).await);
-    assert!(!entries.iter().any(|(_, name)| name == &deleted_name));
-    channel.close().expect("close");
+    mounted
+        .request(LOOKUP, ROOT, &fuse::name_body("missing"), ENOENT)
+        .await;
+    mounted
+        .request(LOOKUP, ROOT, &fuse::name_body("present"), EMFILE)
+        .await;
+    assert!(!root.path().join("created").exists());
+    assert!(!root.path().join("directory").exists());
+    assert!(!root.path().join("link").exists());
+    mounted.close();
 }
 
-/// Cached directories remain removable; Unix retains the inode and Windows rejects stale paths.
+/// A full host resource table refuses a truncating open before the host truncates the file, and
+/// a lookup of a second name.
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_filesystem_component_refuses_truncate_when_host_resources_are_full() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("value"), b"original").expect("fixture");
+    std::fs::write(root.path().join("other"), b"").expect("fixture");
+    let limits = Limits {
+        resources: Some(2),
+        ..UNLIMITED
+    };
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, limits).await;
+    mounted.initialize().await;
+    let node = mounted.lookup(ROOT, "value").await;
+    mounted
+        .request(OPEN, node, &fuse::open_body(O_WRONLY | O_TRUNC), EMFILE)
+        .await;
+    mounted
+        .request(LOOKUP, ROOT, &fuse::name_body("other"), EMFILE)
+        .await;
+    assert_eq!(
+        std::fs::read(root.path().join("value")).expect("original file"),
+        b"original"
+    );
+    mounted.close();
+}
+
+/// With a 32-slot pool, the pinned root and two cached directories leave room for only 29 held
+/// files unless pressure evicts both unshared directories.
+#[tokio::test(flavor = "multi_thread")]
+async fn descriptor_exhaustion_evicts_unshared_cached_directories() {
+    let root = tempfile::tempdir().expect("tempdir");
+    for name in ["a", "b"] {
+        std::fs::create_dir(root.path().join(name)).expect("directory");
+    }
+    for index in 0..40 {
+        std::fs::write(root.path().join(format!("file-{index}")), []).expect("fixture");
+    }
+    let limits = Limits {
+        pool_descriptors: Some(32),
+        ..UNLIMITED
+    };
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, limits).await;
+    mounted.initialize().await;
+    for name in ["a", "b"] {
+        mounted.cache_directory(name).await;
+    }
+    let mut opened_handles = 0;
+    for file in 0..40 {
+        let node = mounted.lookup(ROOT, &format!("file-{file}")).await;
+        let opened = mounted.send(OPEN, node, &fuse::open_body(O_RDONLY)).await;
+        if fuse::reply_error(&opened) != 0 {
+            assert_eq!(fuse::reply_error(&opened), ENFILE);
+            break;
+        }
+        opened_handles += 1;
+    }
+    assert!(
+        opened_handles >= 30,
+        "only {opened_handles} handles fit after cached directories could be evicted"
+    );
+    mounted.close();
+}
+
+/// A walk that spends the share's last free descriptor on an ancestor and then runs out answers
+/// ENFILE. Retrying the whole walk would evict that same ancestor, reopen it with the freed slot
+/// and run out again, forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_walk_that_exhausts_the_descriptor_budget_answers_enfile() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(root.path().join("a/b/c")).expect("directories");
+    std::fs::write(root.path().join("a/b/c/file"), b"data").expect("file");
+    let limits = Limits {
+        pool_descriptors: Some(9),
+        ..UNLIMITED
+    };
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, limits).await;
+    mounted.initialize().await;
+    let mut nodes = vec![ROOT];
+    for name in ["a", "b", "c", "file"] {
+        let parent = nodes[nodes.len() - 1];
+        nodes.push(mounted.lookup(parent, name).await);
+    }
+    let (a, file) = (nodes[1], nodes[4]);
+    let mut held = Vec::new();
+    for index in 0..32 {
+        let created = mounted
+            .send(CREATE, ROOT, &fuse::create_body(&format!("held-{index}")))
+            .await;
+        if fuse::reply_error(&created) == ENFILE {
+            break;
+        }
+        assert_eq!(fuse::reply_error(&created), 0);
+        held.push((
+            fuse::reply_u64(&created, 16),
+            fuse::reply_u64(&created, 144),
+        ));
+    }
+    let (held_node, handle) = held.pop().expect("a held file");
+    mounted.release(held_node, handle).await;
+    // The host frees a released slot on a blocking thread; a lookup in `a` waits for it and parks
+    // it on `a`, which becomes the only cached descriptor.
+    let lookup = mounted
+        .retry_while(is_enfile, LOOKUP, a, &fuse::name_body("b"))
+        .await;
+    assert_eq!(fuse::reply_error(&lookup), 0);
+    mounted
+        .request(OPEN, file, &fuse::open_body(O_RDONLY), ENFILE)
+        .await;
+    mounted.close();
+}
+
+/// Opening a file whose cached ancestors were evicted under pool pressure walks four directories
+/// down from the share root again.
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_filesystem_component_resolves_a_chain_deeper_than_the_descriptor_cache() {
+    let root = tempfile::tempdir().expect("tempdir");
+    for name in ["x", "y"] {
+        std::fs::create_dir(root.path().join(name)).expect("sibling directory");
+    }
+    let mut path = root.path().to_path_buf();
+    for name in ["d0", "d1", "d2", "d3"] {
+        path.push(name);
+        std::fs::create_dir(&path).expect("directory");
+    }
+    std::fs::write(path.join("value"), b"hello").expect("file");
+    for index in 0..8 {
+        std::fs::write(root.path().join(format!("held-{index}")), []).expect("filler");
+    }
+    let limits = Limits {
+        pool_descriptors: Some(9),
+        ..UNLIMITED
+    };
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, limits).await;
+    mounted.initialize().await;
+    let mut value = ROOT;
+    for name in ["d0", "d1", "d2", "d3", "value"] {
+        value = mounted.lookup(value, name).await;
+    }
+    for name in ["x", "y"] {
+        mounted.cache_directory(name).await;
+    }
+    let mut held = Vec::new();
+    for filler in 0..8 {
+        let node = mounted.lookup(ROOT, &format!("held-{filler}")).await;
+        held.push((node, mounted.open(node, O_RDONLY).await));
+    }
+    for (node, handle) in held {
+        mounted.release(node, handle).await;
+    }
+    let opened = mounted
+        .retry_while(is_enfile, OPEN, value, &fuse::open_body(O_RDONLY))
+        .await;
+    assert_eq!(fuse::reply_error(&opened), 0);
+    let handle = fuse::reply_u64(&opened, 16);
+    assert_eq!(mounted.read(value, handle, 5).await, b"hello");
+    mounted.close();
+}
+
+/// A host rename leaves an evicted directory's children answering ESTALE until the guest looks
+/// the directory up again. A new directory under the old name fails the identity check and is
+/// never cached for the old node: the child resolves through the real directory after the
+/// re-lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_filesystem_component_reopens_a_renamed_directory_only_after_relookup() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(root.path().join("a")).expect("directory");
+    std::fs::write(root.path().join("a/child"), b"contents").expect("child");
+    std::fs::create_dir(root.path().join("b")).expect("directory");
+    std::fs::write(root.path().join("b/other"), b"other").expect("other");
+    for index in 0..11 {
+        std::fs::write(root.path().join(format!("held-{index}")), []).expect("filler");
+    }
+    let limits = Limits {
+        pool_descriptors: Some(12),
+        ..UNLIMITED
+    };
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, limits).await;
+    mounted.initialize().await;
+    let a = mounted.lookup(ROOT, "a").await;
+    let child = mounted.lookup(a, "child").await;
+    let b = mounted.lookup(ROOT, "b").await;
+    mounted.lookup(b, "other").await;
+    let mut held = Vec::new();
+    for filler in 0..11 {
+        let node = mounted.lookup(ROOT, &format!("held-{filler}")).await;
+        held.push((node, mounted.open(node, O_RDONLY).await));
+    }
+    std::fs::rename(root.path().join("a"), root.path().join("moved")).expect("host rename");
+    std::fs::create_dir(root.path().join("a")).expect("impostor directory");
+    std::fs::write(root.path().join("a/child"), b"impostor").expect("impostor child");
+    for (node, handle) in held {
+        mounted.release(node, handle).await;
+    }
+    let missing = mounted.retry_while(is_enfile, GETATTR, child, &[]).await;
+    assert_eq!(fuse::reply_error(&missing), ESTALE);
+    assert_eq!(mounted.lookup(ROOT, "moved").await, a);
+    mounted.request(GETATTR, child, &[], 0).await;
+    mounted.close();
+}
+
+/// Cached directories remain removable, and on every host the removed directory's node is then
+/// stale: the pool evicts its handle, so a later request walks to a name that is gone. A
+/// directory made again under that name is not asserted, since it can reuse the inode number.
 #[tokio::test(flavor = "multi_thread")]
 async fn wasm_filesystem_component_removes_a_cached_directory() {
     let root = tempfile::tempdir().expect("tempdir");
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-    let mut mkdir = vec![0; 8];
-    mkdir[..4].copy_from_slice(&0o755_u32.to_le_bytes());
-    mkdir.extend_from_slice(b"directory\0");
-    let created = submit(&channel, &memory, 1, &request(9, 2, 1, &mkdir)).await;
-    assert_eq!(reply_error(&created), 0);
-    let inode = u64::from_le_bytes(created[16..24].try_into().expect("directory inode"));
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 2, &request(1, 3, 1, b"directory\0")).await),
-        0
-    );
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 3, &request(11, 4, 1, b"directory\0")).await),
-        0
-    );
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let created = mounted
+        .request(MKDIR, ROOT, &fuse::mkdir_body("directory"), 0)
+        .await;
+    let inode = fuse::reply_u64(&created, 16);
+    mounted.lookup(ROOT, "directory").await;
+    mounted
+        .request(RMDIR, ROOT, &fuse::name_body("directory"), 0)
+        .await;
     assert!(!root.path().join("directory").exists());
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 4, &request(3, 5, inode, &[])).await),
-        if cfg!(windows) { -2 } else { 0 }
-    );
-    std::fs::create_dir(root.path().join("directory")).expect("replacement directory");
-    assert_eq!(
-        reply_error(&submit(&channel, &memory, 5, &request(3, 6, inode, &[])).await),
-        if cfg!(windows) { -2 } else { 0 }
-    );
-    channel.close().expect("close");
+    mounted.request(GETATTR, inode, &[], ESTALE).await;
+    mounted.close();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -901,400 +878,450 @@ async fn readdir_skips_a_full_batch_of_deleted_entries() {
     for index in 0..130 {
         std::fs::write(root.path().join(format!("file-{index}")), []).expect("fixture");
     }
-    let mounted = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&mounted.ram);
-    initialize(&mounted.channel, &memory).await;
-    let opened = submit(&mounted.channel, &memory, 1, &request(27, 2, 1, &[])).await;
-    let mut body = vec![0; 24];
-    body[..8].copy_from_slice(&opened[16..24]);
-    body[16..20].copy_from_slice(&4096_u32.to_le_bytes());
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let opened = mounted.request(OPENDIR, ROOT, &[], 0).await;
+    let handle = fuse::reply_u64(&opened, 16);
     let mut entries = Vec::new();
-    for head in 2..=4 {
-        let page = dirents(
-            &submit(
-                &mounted.channel,
-                &memory,
-                head,
-                &request(28, u64::from(head) + 1, 1, &body),
-            )
-            .await,
-        );
-        body[8..16].copy_from_slice(&page.last().expect("page").0.to_le_bytes());
+    let mut cookie = 0;
+    for _ in 0..3 {
+        let page = mounted
+            .request(READDIR, ROOT, &fuse::io_body(handle, cookie, 4096), 0)
+            .await;
+        let page = fuse::dirents(&page).expect("directory page");
+        cookie = page.last().expect("page").0;
         entries.extend(page);
     }
     assert_eq!(entries.len(), 130);
     for (_, name) in &entries[1..65] {
         std::fs::remove_file(root.path().join(name)).expect("delete cached entry");
     }
-    body[8..16].copy_from_slice(&entries[0].0.to_le_bytes());
-    let page = dirents(&submit(&mounted.channel, &memory, 5, &request(28, 6, 1, &body)).await);
-    assert_eq!(page, entries[65..129]);
-    mounted.channel.close().expect("close");
+    let page = mounted
+        .request(READDIR, ROOT, &fuse::io_body(handle, entries[0].0, 4096), 0)
+        .await;
+    assert_eq!(fuse::dirents(&page).expect("page"), entries[65..129]);
+    mounted.close();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wasm_worker_drains_a_single_doorbell_without_native_queue_scheduling() {
     let root = tempfile::tempdir().expect("tempdir");
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-    let first = request(3, 2, 1, &[]);
-    let second = request(3, 3, 1, &[]);
-    let (first, second) = submit_pair(&channel, &memory, &first, &second).await;
-    assert_eq!(reply_error(&first), 0);
-    assert_eq!(reply_error(&second), 0);
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let (first, second) = mounted.send_pair(GETATTR, GETATTR).await;
+    assert_eq!(fuse::reply_error(&first), 0);
+    assert_eq!(fuse::reply_error(&second), 0);
     // Concurrent requests may complete in either order; virtio only requires each head once.
+    let memory = BoundedMemory::new(mounted.share.ram());
     let mut used_heads = [USED + 12, USED + 20].map(|offset| {
         let bytes = memory.read(offset, 4).expect("used head");
         u32::from_le_bytes(bytes.try_into().expect("u32 head"))
     });
     used_heads.sort_unstable();
     assert_eq!(used_heads, [0, 2]);
-    channel.reset().expect("reset stays live");
+    mounted.share.channel().reset().expect("reset stays live");
     assert_eq!(
-        channel.read(0, 4).expect("MMIO remains live"),
-        0x7472_6976_u32.to_le_bytes()
+        mounted
+            .share
+            .channel()
+            .read(virtio::MAGIC_VALUE, 4)
+            .expect("MMIO remains live"),
+        virtio::MAGIC.to_le_bytes()
     );
-    channel.close().expect("close");
+    mounted.close();
 }
 
 /// ENOSYS lets Linux cache unsupported xattr opcodes and report EOPNOTSUPP to callers.
 #[tokio::test(flavor = "multi_thread")]
 async fn wasm_filesystem_component_rejects_unsupported_opcodes_without_parsing() {
     let root = tempfile::tempdir().expect("tempdir");
-    let Mounted {
-        channel,
-        ram,
-        _runtime,
-    } = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&ram);
-    initialize(&channel, &memory).await;
-    for (index, opcode) in (1_u16..).zip([21, 22, 23, 24, 31, 32, 33, 43, 46, 50]) {
-        let reply = submit(
-            &channel,
-            &memory,
-            index,
-            &request(opcode, u64::from(index) + 1, u64::MAX, &[]),
-        )
-        .await;
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    for opcode in [21, 22, 23, 24, 31, 32, 33, 43, 46, 50] {
         let error = if (21..=24).contains(&opcode) {
-            -38
+            ENOSYS
         } else {
-            -95
+            EOPNOTSUPP
         };
-        assert_eq!(reply_error(&reply), error, "opcode {opcode}");
+        mounted.request(opcode, u64::MAX, &[], error).await;
     }
-    channel.close().expect("close");
+    mounted.close();
 }
 
-async fn initialize_events(mounted: &Mounted) {
-    let mut init = vec![0; 20];
-    init[..4].copy_from_slice(&7_u32.to_le_bytes());
-    init[4..8].copy_from_slice(&40_u32.to_le_bytes());
-    init[12..16].copy_from_slice(&(1_u32 << 30).to_le_bytes());
-    init[16..20].copy_from_slice(&(1_u32 << 31).to_le_bytes());
-    let reply = submit(
-        &mounted.channel,
-        &BoundedMemory::new(&mounted.ram),
-        0,
-        &request(26, 1, 1, &init),
-    )
-    .await;
-    assert_eq!(reply_error(&reply), 0);
-    assert_eq!(&reply[48..52], &(1_u32 << 31).to_le_bytes());
-}
-
+/// With the node table full of cached nodes, a LOOKUP of a new name makes the component send the
+/// parked prune request the cached nodes' IDs; once the guest forgets them, the LOOKUP succeeds.
+/// The prune request arrives either before the pressure or after it.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_events_complete_filesystem_receive_requests_on_readonly_mounts() {
-    let directory = tempfile::tempdir().expect("share");
-    let mounted = mount(directory.path(), AccessMode::ReadOnly).await;
-    initialize_events(&mounted).await;
-    std::fs::write(directory.path().join("changed"), "contents").expect("host write");
-    let reply = submit(
-        &mounted.channel,
-        &BoundedMemory::new(&mounted.ram),
-        1,
-        &request(4096, 2, 1, &[]),
-    )
-    .await;
-    assert_eq!(reply_error(&reply), 0);
-    assert_eq!(reply.len(), 296);
-    assert_eq!(&reply[16..24], &1_u64.to_le_bytes());
-    assert_eq!(&reply[36..40], &7_u32.to_le_bytes());
-    assert_eq!(&reply[40..47], b"changed");
-    assert_eq!(
-        std::fs::read_to_string(directory.path().join("changed")).expect("contents"),
-        "contents"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn cancelling_an_idle_receive_does_not_block_the_filesystem_worker() {
-    let directory = tempfile::tempdir().expect("share");
-    let mounted = mount(directory.path(), AccessMode::ReadWrite).await;
-    initialize_events(&mounted).await;
-    let (receive, cancel) = submit_pair(
-        &mounted.channel,
-        &BoundedMemory::new(&mounted.ram),
-        &request(4096, 2, 1, &[]),
-        &request(4097, 3, 1, &[]),
-    )
-    .await;
-    assert_eq!(reply_error(&receive), -19);
-    assert_eq!(reply_error(&cancel), 0);
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn native_events_keep_inode_identity_across_atomic_replacement() {
-    let directory = tempfile::tempdir().expect("share");
-    std::fs::write(directory.path().join("value"), "old").expect("original");
-    let mounted = mount(directory.path(), AccessMode::ReadOnly).await;
-    initialize_events(&mounted).await;
-    let memory = BoundedMemory::new(&mounted.ram);
-    let lookup = submit(&mounted.channel, &memory, 1, &request(1, 2, 1, b"value\0")).await;
-    let inode = &lookup[16..24];
-    std::fs::write(directory.path().join("temporary"), "new").expect("replacement");
-    std::fs::rename(
-        directory.path().join("temporary"),
-        directory.path().join("value"),
-    )
-    .expect("atomic save");
-    let mut saw_replacement = false;
-    for index in 2..16 {
-        let reply = submit(
-            &mounted.channel,
-            &memory,
-            index,
-            &request(4096, u64::from(index) + 1, 1, &[]),
-        )
-        .await;
-        if reply.get(40..45) == Some(b"value") {
-            assert_eq!(&reply[24..32], inode);
-            let kind = u32::from_le_bytes(reply[32..36].try_into().expect("event kind"));
-            assert_eq!(kind & 0x200, 0);
-            saw_replacement = true;
-            break;
+async fn node_table_pressure_is_answered_by_the_parked_prune_request() {
+    for receive_first in [true, false] {
+        let root = tempfile::tempdir().expect("tempdir");
+        for name in ["a", "b", "c", "d"] {
+            std::fs::write(root.path().join(name), b"").expect("fixture");
         }
-    }
-    assert!(saw_replacement, "atomic replacement was not forwarded");
-}
-
-/// Native backends can deliver delayed creation events that invalidate the cache.
-/// Refresh the lookup until a content event resolves against the cached inode.
-#[tokio::test(flavor = "multi_thread")]
-async fn content_events_reuse_confirmed_cached_inode_identity() {
-    let directory = tempfile::tempdir().expect("share");
-    std::fs::write(directory.path().join("value"), "initial").expect("original");
-    let mounted = mount(directory.path(), AccessMode::ReadOnly).await;
-    initialize_events(&mounted).await;
-    let memory = BoundedMemory::new(&mounted.ram);
-    let mut saw_content = false;
-    for index in (0..64).step_by(2) {
-        let lookup = submit(
-            &mounted.channel,
-            &memory,
-            index,
-            &request(1, u64::from(index) + 1, 1, b"value\0"),
-        )
-        .await;
-        assert_eq!(reply_error(&lookup), 0);
-        std::fs::write(directory.path().join("value"), format!("update {index}"))
-            .expect("host write");
-        let reply = submit(
-            &mounted.channel,
-            &memory,
-            index + 1,
-            &request(4096, u64::from(index) + 2, 1, &[]),
-        )
-        .await;
-        let kind = u32::from_le_bytes(reply[32..36].try_into().expect("event kind"));
-        if !matches!(kind & 0xff, 3 | 4) || reply[24..32] != lookup[16..24] {
-            continue;
+        let limits = Limits {
+            nodes: Some(4),
+            ..UNLIMITED
+        };
+        let mut mounted = mount(root.path(), AccessMode::ReadWrite, limits).await;
+        mounted.initialize_prune().await;
+        if receive_first {
+            mounted.post(0, RECEIVE_PRUNE, ROOT, &[]);
         }
-        assert_eq!(kind & 0x200, 0x200);
-        saw_content = true;
-        break;
-    }
-    assert!(saw_content, "content change was not forwarded");
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn metadata_lookup_and_chmod_do_not_require_file_read_access() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    for access in [AccessMode::ReadOnly, AccessMode::ReadWrite] {
-        let is_read_only = access.is_read_only();
-        let root = tempfile::tempdir().expect("root");
-        let path = root.path().join("locked");
-        std::fs::write(&path, b"original").expect("write");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let mounted = mount(root.path(), access).await;
-        let memory = BoundedMemory::new(&mounted.ram);
-        let channel = &mounted.channel;
-        let lookup = submit(channel, &memory, 0, &request(1, 1, 1, b"locked\0")).await;
-        assert_eq!(reply_error(&lookup), 0);
-        let inode = u64::from_le_bytes(lookup[16..24].try_into().expect("inode"));
+        let mut cached = Vec::new();
+        for name in ["a", "b", "c"] {
+            mounted.post(1, LOOKUP, ROOT, &fuse::name_body(name));
+            let lookup = mounted.reply(1).await;
+            assert_eq!(fuse::reply_error(&lookup), 0);
+            cached.push(fuse::reply_u64(&lookup, 16));
+        }
+        mounted.post(1, LOOKUP, ROOT, &fuse::name_body("d"));
+        if !receive_first {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            mounted.post(0, RECEIVE_PRUNE, ROOT, &[]);
+        }
+        let prune = mounted.reply(0).await;
+        assert_eq!(fuse::reply_error(&prune), 0);
+        assert_eq!(prune.len(), 16 + 264);
+        let count = usize::try_from(fuse::reply_u32(&prune, 16)).expect("count");
+        let mut pruned = (0..count)
+            .map(|slot| fuse::reply_u64(&prune, 24 + 8 * slot))
+            .collect::<Vec<_>>();
+        pruned.sort_unstable();
+        cached.sort_unstable();
+        assert_eq!(pruned, cached, "receive_first: {receive_first}");
+        for node in &pruned {
+            mounted.post(2, FORGET, *node, &1_u64.to_le_bytes());
+            assert_eq!(mounted.reply(2).await.len(), 0);
+        }
+        let lookup = mounted.reply(1).await;
         assert_eq!(
-            u32::from_le_bytes(lookup[116..120].try_into().expect("mode")),
-            0o100_000
+            fuse::reply_error(&lookup),
+            0,
+            "receive_first: {receive_first}"
         );
-        let getattr = submit(channel, &memory, 1, &request(3, 2, inode, &[])).await;
-        assert_eq!(reply_error(&getattr), 0);
-        let mut chmod = vec![0; 84];
-        chmod[..4].copy_from_slice(&1_u32.to_le_bytes());
-        chmod[68..72].copy_from_slice(&0o600_u32.to_le_bytes());
-        let changed = submit(channel, &memory, 2, &request(4, 3, inode, &chmod)).await;
-        assert_eq!(reply_error(&changed), if is_read_only { -13 } else { 0 });
-        if is_read_only {
+        mounted.close();
+    }
+}
+
+/// Names the guest links, renames and unlinks do not change which file an open node is.
+#[tokio::test(flavor = "multi_thread")]
+async fn cached_inode_paths_preserve_open_file_identity() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("slow"), "slow").expect("fixture");
+    std::fs::write(root.path().join("fast"), "fast").expect("fixture");
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let node = mounted.lookup(ROOT, "slow").await;
+    let handle = mounted.open(node, O_RDONLY).await;
+    mounted
+        .request(LINK, ROOT, &fuse::link_body(node, "alias"), 0)
+        .await;
+    mounted.lookup(ROOT, "alias").await;
+    mounted
+        .request(UNLINK, ROOT, &fuse::name_body("slow"), 0)
+        .await;
+    assert!(!root.path().join("slow").exists());
+    mounted
+        .request(LINK, ROOT, &fuse::link_body(node, "survivor"), 0)
+        .await;
+    assert_eq!(
+        std::fs::read(root.path().join("survivor")).expect("survivor"),
+        b"slow"
+    );
+    mounted
+        .request(RENAME, ROOT, &fuse::rename_body("fast", "alias"), 0)
+        .await;
+    mounted
+        .request(LINK, ROOT, &fuse::link_body(node, "replacement-link"), 0)
+        .await;
+    assert_eq!(
+        std::fs::read(root.path().join("replacement-link")).expect("replacement link"),
+        b"slow"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("alias")).expect("alias"),
+        b"fast"
+    );
+    assert_eq!(mounted.read(node, handle, 1).await, b"s");
+    mounted.close();
+}
+
+const TWO_SHARE_POOL_DESCRIPTORS: usize =
+    2 + terra_platform::filesystem::share_pool::MIN_OPERATION_DESCRIPTORS;
+
+/// Two mounts share a pool: one mount's directory open evicts the other's idle directory, pinned
+/// ones are not evicted, and releasing a pin recovers.
+async fn two_store_tiny_pool_case(same_root: bool, access_a: AccessMode, access_b: AccessMode) {
+    let first_root = tempfile::tempdir().expect("tempdir");
+    let second_root = (!same_root).then(|| tempfile::tempdir().expect("tempdir"));
+    let base_a = first_root.path();
+    let base_b = second_root.as_ref().map_or(base_a, |root| root.path());
+    let prepare = |base: &Path| {
+        for name in ["d0", "d1", "d2", "e0", "overflow_b"] {
+            std::fs::create_dir(base.join(name)).expect("directory");
+        }
+        std::fs::write(base.join("file"), b"file").expect("fixture");
+    };
+    prepare(base_a);
+    if !same_root {
+        prepare(base_b);
+    }
+    let grants = vec![share_grant(base_a, access_a), share_grant(base_b, access_b)];
+    let pool =
+        SharePool::with_capacity(root_handles(&grants), TWO_SHARE_POOL_DESCRIPTORS).expect("pool");
+    let mut mounted_a = mount_share(&pool, 0, UNLIMITED).await;
+    let mut mounted_b = mount_share(&pool, 1, UNLIMITED).await;
+    mounted_a.initialize().await;
+    mounted_b.initialize().await;
+
+    let mut nodes_a = Vec::new();
+    for name in ["d0", "d1", "d2"] {
+        nodes_a.push(mounted_a.cache_directory(name).await);
+    }
+    let e0 = mounted_b.lookup(ROOT, "e0").await;
+    let e0_handle = mounted_b.open_directory_after_release(e0).await;
+    let mut pinned_a = Vec::new();
+    for &node in &nodes_a[1..] {
+        pinned_a.push(mounted_a.open_directory_after_release(node).await);
+    }
+
+    let overflow_b = mounted_b.lookup(ROOT, "overflow_b").await;
+    mounted_b
+        .request(OPENDIR, overflow_b, &[0; 8], ENFILE)
+        .await;
+    let file_a = mounted_a.lookup(ROOT, "file").await;
+    mounted_a
+        .request(OPEN, file_a, &fuse::open_body(O_RDONLY), ENFILE)
+        .await;
+    for (mounted, access) in [(&mut mounted_a, access_a), (&mut mounted_b, access_b)] {
+        if access.is_read_only() {
+            mounted
+                .request(MKDIR, ROOT, &fuse::mkdir_body("denied"), ENFILE)
+                .await;
+        }
+    }
+
+    mounted_a.release_directory(pinned_a.remove(0)).await;
+    let overflow_b_handle = mounted_b.open_directory_after_release(overflow_b).await;
+    mounted_b.release_directory(overflow_b_handle).await;
+    mounted_b.release_directory(e0_handle).await;
+    for handle in pinned_a {
+        mounted_a.release_directory(handle).await;
+    }
+    mounted_a.close();
+    mounted_b.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_stores_in_one_vm_share_tiny_pool_eviction_pinning_and_recovery() {
+    two_store_tiny_pool_case(false, AccessMode::ReadWrite, AccessMode::ReadWrite).await;
+    two_store_tiny_pool_case(true, AccessMode::ReadWrite, AccessMode::ReadOnly).await;
+    two_store_tiny_pool_case(true, AccessMode::ReadOnly, AccessMode::ReadWrite).await;
+}
+
+/// Names and link targets longer than the guest kernel ever sends are refused before any host
+/// call: a 70 KiB string would push the call past the store's hostcall budget and trap the
+/// device. The device keeps serving afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_filesystem_component_refuses_names_past_the_kernel_limits() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let long = "a".repeat(70 * 1024);
+    mounted
+        .request(LOOKUP, ROOT, &fuse::name_body(&long), ENAMETOOLONG)
+        .await;
+    mounted
+        .request(
+            SYMLINK,
+            ROOT,
+            &fuse::symlink_body("link", &long),
+            ENAMETOOLONG,
+        )
+        .await;
+    mounted
+        .request(LOOKUP, ROOT, &fuse::name_body("missing"), ENOENT)
+        .await;
+    mounted.close();
+}
+
+#[cfg(unix)]
+mod unix_hosts {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wasm_filesystem_component_create_rejects_existing_fifo() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let fifo = root.path().join("fifo");
+        terra_runtime::test_support::create_fifo(&fifo).expect("create fifo");
+        let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+        mounted.initialize().await;
+        mounted
+            .request(CREATE, ROOT, &fuse::create_body("fifo"), EOPNOTSUPP)
+            .await;
+        mounted.close();
+    }
+
+    /// No host lets the guest use a name holding `:` or `\`: a host file named so is still listed,
+    /// but its lookup reports EINVAL, as creating, making or renaming to such a name does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn names_holding_a_colon_or_backslash_are_listed_but_refused() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for name in ["10:00.log", "a\\b", "plain"] {
+            std::fs::write(root.path().join(name), b"x").expect("fixture");
+        }
+        let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+        mounted.initialize().await;
+        let opened = mounted.request(OPENDIR, ROOT, &[], 0).await;
+        let handle = fuse::reply_u64(&opened, 16);
+        let page = mounted
+            .request(READDIR, ROOT, &fuse::io_body(handle, 0, 4096), 0)
+            .await;
+        let mut names: Vec<_> = fuse::dirents(&page)
+            .expect("directory page")
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["10:00.log", "a\\b", "plain"]);
+        for name in ["10:00.log", "a\\b"] {
+            mounted
+                .request(LOOKUP, ROOT, &fuse::name_body(name), EINVAL)
+                .await;
+        }
+        mounted
+            .request(CREATE, ROOT, &fuse::create_body("c:d"), EINVAL)
+            .await;
+        mounted
+            .request(MKDIR, ROOT, &fuse::mkdir_body("e\\f"), EINVAL)
+            .await;
+        mounted
+            .request(RENAME, ROOT, &fuse::rename_body("plain", "g:h"), EINVAL)
+            .await;
+        assert!(root.path().join("plain").is_file());
+        mounted.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn metadata_lookup_and_chmod_do_not_require_file_read_access() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for access in [AccessMode::ReadOnly, AccessMode::ReadWrite] {
+            let is_read_only = access.is_read_only();
+            let root = tempfile::tempdir().expect("root");
+            let path = root.path().join("locked");
+            std::fs::write(&path, b"original").expect("write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+            let mut mounted = mount(root.path(), access, UNLIMITED).await;
+            let lookup = mounted
+                .request(LOOKUP, ROOT, &fuse::name_body("locked"), 0)
+                .await;
+            let inode = fuse::reply_u64(&lookup, 16);
+            assert_eq!(fuse::reply_u32(&lookup, 116), 0o100_000);
+            mounted.request(GETATTR, inode, &[], 0).await;
+            let chmod = fuse::setattr_body(Some(0o600), None);
+            let changed_error = if is_read_only { fuse::EROFS } else { 0 };
+            mounted.request(SETATTR, inode, &chmod, changed_error).await;
+            if is_read_only {
+                assert_eq!(
+                    std::fs::metadata(&path).expect("metadata").mode() & 0o777,
+                    0
+                );
+                mounted.close();
+                continue;
+            }
             assert_eq!(
                 std::fs::metadata(&path).expect("metadata").mode() & 0o777,
-                0
+                0o600
             );
-            channel.close().expect("close");
-            continue;
+            let handle = mounted.open(inode, O_WRONLY).await;
+            mounted
+                .request(WRITE, inode, &fuse::write_body(handle, 0, b"new"), 0)
+                .await;
+            assert_eq!(std::fs::read(&path).expect("read"), b"newginal");
+            mounted.close();
         }
-        assert_eq!(
-            std::fs::metadata(&path).expect("metadata").mode() & 0o777,
-            0o600
-        );
-        let opened = submit(
-            channel,
-            &memory,
-            3,
-            &request(14, 4, inode, &1_u32.to_le_bytes()),
-        )
-        .await;
-        assert_eq!(reply_error(&opened), 0);
-        let handle = u64::from_le_bytes(opened[16..24].try_into().expect("handle"));
-        let mut write_body = vec![0; 40];
-        write_body[..8].copy_from_slice(&handle.to_le_bytes());
-        write_body[16..20].copy_from_slice(&3_u32.to_le_bytes());
-        write_body.extend_from_slice(b"new");
-        assert_eq!(
-            reply_error(&submit(channel, &memory, 4, &request(16, 5, inode, &write_body)).await),
-            0
-        );
-        assert_eq!(std::fs::read(&path).expect("read"), b"newginal");
-        channel.close().expect("close");
     }
-}
 
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn write_only_files_open_for_write_without_read_access() {
-    use std::assert_matches;
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().expect("root");
-    let path = root.path().join("writeonly");
-    std::fs::write(&path, b"original").expect("write");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).expect("chmod");
-    let mounted = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&mounted.ram);
-    let channel = &mounted.channel;
-    let lookup = submit(channel, &memory, 0, &request(1, 1, 1, b"writeonly\0")).await;
-    assert_eq!(reply_error(&lookup), 0);
-    let inode = u64::from_le_bytes(lookup[16..24].try_into().expect("inode"));
-    let opened = submit(
-        channel,
-        &memory,
-        1,
-        &request(14, 2, inode, &(1_u32 | 0o1000).to_le_bytes()),
-    )
-    .await;
-    assert_eq!(reply_error(&opened), 0);
-    assert_eq!(std::fs::metadata(&path).expect("metadata").len(), 0);
-    std::fs::rename(&path, root.path().join("moved")).expect("rename");
-    std::fs::write(&path, b"replacement").expect("replace");
-    let reopened = submit(
-        channel,
-        &memory,
-        2,
-        &request(14, 3, inode, &(1_u32 | 0o1000).to_le_bytes()),
-    )
-    .await;
-    assert_matches!(reply_error(&reopened), 0 | -2);
-    assert_eq!(
-        std::fs::read(&path).expect("replacement contents"),
-        b"replacement"
-    );
-    channel.close().expect("close");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("restore mode");
-}
+    #[tokio::test(flavor = "multi_thread")]
+    async fn write_only_files_open_for_write_without_read_access() {
+        use std::assert_matches;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("root");
+        let path = root.path().join("writeonly");
+        std::fs::write(&path, b"original").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).expect("chmod");
+        let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+        let inode = mounted.lookup(ROOT, "writeonly").await;
+        mounted.open(inode, O_WRONLY | O_TRUNC).await;
+        assert_eq!(std::fs::metadata(&path).expect("metadata").len(), 0);
+        std::fs::rename(&path, root.path().join("moved")).expect("rename");
+        std::fs::write(&path, b"replacement").expect("replace");
+        let reopened = mounted
+            .send(OPEN, inode, &fuse::open_body(O_WRONLY | O_TRUNC))
+            .await;
+        assert_matches!(fuse::reply_error(&reopened), 0 | ESTALE);
+        assert_eq!(
+            std::fs::read(&path).expect("replacement contents"),
+            b"replacement"
+        );
+        mounted.close();
+    }
 
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn inaccessible_directories_allow_metadata_and_permission_repair() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().expect("root");
-    let path = root.path().join("locked");
-    std::fs::create_dir(&path).expect("directory");
-    std::fs::write(path.join("child"), b"contents").expect("child");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-    let mounted = mount(root.path(), AccessMode::ReadWrite).await;
-    let memory = BoundedMemory::new(&mounted.ram);
-    let channel = &mounted.channel;
-    let lookup = submit(channel, &memory, 0, &request(1, 1, 1, b"locked\0")).await;
-    assert_eq!(reply_error(&lookup), 0);
-    let inode = u64::from_le_bytes(lookup[16..24].try_into().expect("inode"));
-    assert_eq!(
-        u32::from_le_bytes(lookup[116..120].try_into().expect("mode")),
-        0o040_000
-    );
-    let mut chmod = vec![0; 84];
-    chmod[..4].copy_from_slice(&1_u32.to_le_bytes());
-    chmod[68..72].copy_from_slice(&0o700_u32.to_le_bytes());
-    assert_eq!(
-        reply_error(&submit(channel, &memory, 1, &request(4, 2, inode, &chmod)).await),
-        0
-    );
-    let child = submit(channel, &memory, 2, &request(1, 3, inode, b"child\0")).await;
-    assert_eq!(reply_error(&child), 0);
-    channel.close().expect("close");
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn inaccessible_metadata_nodes_never_chmod_replacements() {
-    use std::assert_matches;
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    for replace_with_symlink in [false, true] {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inaccessible_directories_allow_metadata_and_permission_repair() {
+        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().expect("root");
         let path = root.path().join("locked");
-        std::fs::write(&path, b"original").expect("write");
+        std::fs::create_dir(&path).expect("directory");
+        std::fs::write(path.join("child"), b"contents").expect("child");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let mounted = mount(root.path(), AccessMode::ReadWrite).await;
-        let memory = BoundedMemory::new(&mounted.ram);
-        let lookup = submit(&mounted.channel, &memory, 0, &request(1, 1, 1, b"locked\0")).await;
-        assert_eq!(reply_error(&lookup), 0);
-        let inode = u64::from_le_bytes(lookup[16..24].try_into().expect("inode"));
-        std::fs::rename(&path, root.path().join("moved")).expect("rename");
-        let replacement = root.path().join("replacement");
-        std::fs::write(&replacement, b"replacement").expect("replacement");
-        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o640))
-            .expect("chmod");
-        if replace_with_symlink {
-            symlink(&replacement, &path).expect("symlink");
-        } else {
-            std::fs::hard_link(&replacement, &path).expect("link");
+        let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+        let lookup = mounted
+            .request(LOOKUP, ROOT, &fuse::name_body("locked"), 0)
+            .await;
+        let inode = fuse::reply_u64(&lookup, 16);
+        assert_eq!(fuse::reply_u32(&lookup, 116), 0o040_000);
+        mounted
+            .request(SETATTR, inode, &fuse::setattr_body(Some(0o700), None), 0)
+            .await;
+        mounted.lookup(inode, "child").await;
+        mounted.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inaccessible_metadata_nodes_never_chmod_replacements() {
+        use std::assert_matches;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for replace_with_symlink in [false, true] {
+            let root = tempfile::tempdir().expect("root");
+            let path = root.path().join("locked");
+            std::fs::write(&path, b"original").expect("write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+            let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+            let inode = mounted.lookup(ROOT, "locked").await;
+            std::fs::rename(&path, root.path().join("moved")).expect("rename");
+            let replacement = root.path().join("replacement");
+            std::fs::write(&replacement, b"replacement").expect("replacement");
+            std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o640))
+                .expect("chmod");
+            if replace_with_symlink {
+                symlink(&replacement, &path).expect("symlink");
+            } else {
+                std::fs::hard_link(&replacement, &path).expect("link");
+            }
+            let reply = mounted
+                .send(SETATTR, inode, &fuse::setattr_body(Some(0o777), None))
+                .await;
+            assert_matches!(fuse::reply_error(&reply), 0 | ESTALE);
+            assert_eq!(
+                std::fs::metadata(&replacement)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640
+            );
+            mounted.close();
         }
-        let mut chmod = vec![0; 84];
-        chmod[..4].copy_from_slice(&1_u32.to_le_bytes());
-        chmod[68..72].copy_from_slice(&0o777_u32.to_le_bytes());
-        let reply = submit(&mounted.channel, &memory, 1, &request(4, 2, inode, &chmod)).await;
-        assert_matches!(reply_error(&reply), 0 | -2);
-        assert_eq!(
-            std::fs::metadata(&replacement)
-                .expect("metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o640
-        );
-        mounted.channel.close().expect("close");
     }
 }

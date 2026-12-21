@@ -95,7 +95,7 @@ async fn kernel_boots_directory_share() {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&executable, permissions).unwrap();
     }
-    let tag = crate::component::fs::share_tag(0);
+    let tag = crate::component::share::share_tag(0);
     let encoded = boot_plan(
         PlanMode::Run,
         Vec::new(),
@@ -118,7 +118,9 @@ async fn kernel_boots_directory_share() {
         rootfs_disk: rootfs_disk.to_path_buf(),
         rootfs_access: AccessMode::ReadWrite,
         volume_disks: Vec::new(),
-        shares: vec![crate::component::fs::ShareGrant::new(&mount, AccessMode::ReadWrite).unwrap()],
+        shares: vec![
+            crate::component::share::ShareGrant::new(&mount, AccessMode::ReadWrite).unwrap(),
+        ],
         plan: encode_frame(&plan).unwrap(),
         artifacts: crate::test_fixtures::trusted_artifacts(),
         network_backend: Some(create_boot_network_backend()),
@@ -727,23 +729,17 @@ fn begin_stalled_download(
     path: &std::path::Path,
 ) -> std::io::Result<terra_platform::local_socket::LocalStream> {
     use std::io::Write as _;
-    use terra_protocol::{AgentService, SyncReply, SyncRequest, encode_frame, read_frame};
+    use terra_protocol::{AgentService, FileReply, FileRequest, encode_frame, read_frame};
 
     let mut stream = connect_agent(path)?;
-    stream.write_all(&encode_frame(&AgentService::Sync)?)?;
-    stream.write_all(&encode_frame(&SyncRequest::BeginSession {
-        guest_root: "/work".into(),
+    stream.write_all(&encode_frame(&AgentService::Files)?)?;
+    stream.write_all(&encode_frame(&FileRequest::Get {
+        path: "/work/pressure-file".into(),
+        as_root: false,
     })?)?;
     assert_matches!(
-        read_frame::<SyncReply>(&mut stream)?,
-        Some(SyncReply::SessionReady { .. })
-    );
-    stream.write_all(&encode_frame(&SyncRequest::ReadFile {
-        relative_path: "pressure-file".into(),
-    })?)?;
-    assert_matches!(
-        read_frame::<SyncReply>(&mut stream)?,
-        Some(SyncReply::ReadFileReady {
+        read_frame::<FileReply>(&mut stream)?,
+        Some(FileReply::Sending {
             size: STALLED_FILE_BYTES,
             ..
         })
@@ -913,7 +909,7 @@ async fn kernel_boots_control_and_stop_progress_with_stalled_network_and_file() 
     let mut plan: Plan = read_frame(&mut encoded.as_slice()).unwrap().unwrap();
     plan.published_ports.push(STALLED_GUEST_PORT);
     plan.shares.push(Share {
-        tag: crate::component::fs::share_tag(0),
+        tag: crate::component::share::share_tag(0),
         guest: "/work".into(),
         readonly: false,
     });
@@ -932,7 +928,8 @@ async fn kernel_boots_control_and_stop_progress_with_stalled_network_and_file() 
         rootfs_access: AccessMode::ReadWrite,
         volume_disks: Vec::new(),
         shares: vec![
-            crate::component::fs::ShareGrant::new(directory.path(), AccessMode::ReadWrite).unwrap(),
+            crate::component::share::ShareGrant::new(directory.path(), AccessMode::ReadWrite)
+                .unwrap(),
         ],
         plan: encode_frame(&plan).unwrap(),
         artifacts: crate::test_fixtures::trusted_artifacts(),
@@ -1203,7 +1200,7 @@ async fn assert_vsock_reset_effect(shared_reset: bool) {
     );
     let mut plan: Plan = read_frame(&mut encoded.as_slice()).unwrap().unwrap();
     plan.shares.push(Share {
-        tag: crate::component::fs::share_tag(0),
+        tag: crate::component::share::share_tag(0),
         guest: "/work".into(),
         readonly: false,
     });
@@ -1233,7 +1230,8 @@ async fn assert_vsock_reset_effect(shared_reset: bool) {
         rootfs_access: AccessMode::ReadWrite,
         volume_disks: Vec::new(),
         shares: vec![
-            crate::component::fs::ShareGrant::new(directory.path(), AccessMode::ReadWrite).unwrap(),
+            crate::component::share::ShareGrant::new(directory.path(), AccessMode::ReadWrite)
+                .unwrap(),
         ],
         plan: encode_frame(&plan).unwrap(),
         artifacts: crate::test_fixtures::trusted_artifacts(),
@@ -1327,7 +1325,7 @@ async fn kernel_boots_libc_dns_tcp_fallback() {
     );
     let mut plan: terra_protocol::Plan = read_frame(&mut encoded.as_slice()).unwrap().unwrap();
     plan.shares.push(Share {
-        tag: crate::component::fs::share_tag(0),
+        tag: crate::component::share::share_tag(0),
         guest: "/work".into(),
         readonly: true,
     });
@@ -1345,7 +1343,8 @@ async fn kernel_boots_libc_dns_tcp_fallback() {
         rootfs_access: AccessMode::ReadWrite,
         volume_disks: Vec::new(),
         shares: vec![
-            crate::component::fs::ShareGrant::new(directory.path(), AccessMode::ReadOnly).unwrap(),
+            crate::component::share::ShareGrant::new(directory.path(), AccessMode::ReadOnly)
+                .unwrap(),
         ],
         plan: encode_frame(&plan).unwrap(),
         artifacts: crate::test_fixtures::trusted_artifacts(),
@@ -1845,7 +1844,7 @@ async fn kernel_network_idle_sockets_preserve_tcp_progress() {
         let mut plan: Plan = read_frame(&mut encoded.as_slice()).unwrap().unwrap();
         plan.net = net;
         plan.shares.push(Share {
-            tag: crate::component::fs::share_tag(0),
+            tag: crate::component::share::share_tag(0),
             guest: "/work".into(),
             readonly: true,
         });
@@ -1861,7 +1860,7 @@ async fn kernel_network_idle_sockets_preserve_tcp_progress() {
             rootfs_access: AccessMode::ReadWrite,
             volume_disks: Vec::new(),
             shares: vec![
-                crate::component::fs::ShareGrant::new(directory.path(), AccessMode::ReadOnly)
+                crate::component::share::ShareGrant::new(directory.path(), AccessMode::ReadOnly)
                     .unwrap(),
             ],
             plan: encode_frame(&plan).unwrap(),

@@ -122,7 +122,7 @@ writable workload mounts still persist.
 
 Without an [overlay volume](#overlay-volume), every later write to the root
 fails with `EROFS`: from the workload, daemons, `on_start`, `pre_stop`, `workload.sudo`,
-`exec --root` and `terra sync`, so a runtime `apk add` fails too. The
+`exec --root` and `terra put`, so a runtime `apk add` fails too. The
 workload's home, `/home/terri`, is read-only as well. To get a writable home,
 add a `lifetime: boot` volume at `/home/terri`; it starts empty on every boot.
 `/tmp`, `/var/tmp` and `/run` are tmpfs in guest RAM.
@@ -183,11 +183,15 @@ separate phases.
 Within each phase, mount and volume guest paths must be separate: neither
 duplicate nor nested targets are allowed. Mount at separate paths and use a
 symlink in a guest-owned directory where a tool needs a different layout.
+Mount host directories must be separate the same way, whatever their modes:
+through an outer mount the guest could move an inner one aside, so that the
+next boot mounts a directory the guest made.
 
 A mount gives the guest that directory and nothing outside it: guest paths and
 symlinks cannot escape it. Read-only mounts reject writes and metadata changes.
-File names containing `\` or `:` are refused on every host, because Windows would
-store them as subfolders and alternate data streams.
+File names containing `\` or `:` are refused on every host with `Invalid
+argument`, because Windows would store them as subfolders and alternate data
+streams. A host file named so still shows in listings but cannot be opened.
 
 What works through a mount:
 
@@ -206,12 +210,13 @@ does not lose them. Terra also gives each mount one second to sync open files
 to disk; if that fails or times out, Terra logs an I/O error and the host OS
 writes the data out as usual.
 
-**File events.** Host file changes reach guest `inotify` on Linux, macOS and
-Windows, including read-only mounts and edits from other boxes. Delivery is
-best effort: events can merge, repeat, reorder or drop, and rename cookies are
-not kept. Each box watches at most 1,024 directories with 4,096 pending events;
-past that, Terra logs a warning. Terra never polls or replays missed changes.
-Volumes and `terra sync` copies get no events.
+**File events.** Host edits reach the guest through the cache below, not as
+`inotify` events. Guest `inotify` reports changes made inside the box, so a
+watcher that must see host edits needs its polling mode.
+
+**Caching.** The guest trusts a looked-up name and its attributes for up to
+one second. Host changes show within that second to lookups and new opens; a file the
+guest already holds open or has mapped can keep its cached contents.
 
 ## Environment
 
@@ -250,7 +255,7 @@ vars:
   mode: dev
   base_allow: [cdn.alpinelinux.org:443]
   base_env: {LANG: C.UTF-8, TZ: UTC}
-  shared_mounts: [".:/work:rw"]
+  shared_mounts: ["./src:/work:rw"]
 hw:
   cpus: ${{ cpus }}
 env:

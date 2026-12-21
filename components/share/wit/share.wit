@@ -1,0 +1,125 @@
+package terra:share@0.1.0;
+
+interface transport {
+    use terra:mmio/types@0.1.0.{device-error};
+    configure: async func(tag: string, max-nodes: u32) -> result<_, device-error>;
+    run: async func() -> result<_, device-error>;
+}
+
+interface host {
+    enum error {
+        access,
+        not-permitted,
+        read-only,
+        missing,
+        stale,
+        not-directory,
+        is-directory,
+        exists,
+        not-empty,
+        loop,
+        invalid,
+        name-too-long,
+        unsupported,
+        cross-device,
+        busy,
+        no-space,
+        too-many-links,
+        bad-descriptor,
+        overflow,
+        message-size,
+        descriptor-budget,
+        logical-capacity,
+        out-of-memory,
+        file-too-large,
+        text-file-busy,
+        io,
+    }
+
+    enum access { read, write, read-write }
+    enum disposition { create, exclusive }
+    enum file-kind { directory, regular-file, symbolic-link, block-device, character-device, fifo, socket, other }
+
+    record instant {
+        seconds: s64,
+        nanoseconds: u32,
+    }
+
+    record identity {
+        volume: u64,
+        high: u64,
+        low: u64,
+    }
+
+    record file-stat {
+        identity: identity,
+        kind: file-kind,
+        mode: option<u32>,
+        link-count: u64,
+        size: u64,
+        accessed: option<instant>,
+        modified: option<instant>,
+        changed: option<instant>,
+    }
+
+    record attribute-changes {
+        mode: option<u32>,
+        size: option<u64>,
+        accessed: option<instant>,
+        modified: option<instant>,
+    }
+
+    record filesystem-stat {
+        blocks: u64,
+        blocks-free: u64,
+        blocks-available: u64,
+        files: u64,
+        files-free: u64,
+        block-size: u32,
+        name-max: u32,
+    }
+
+    record directory-entry {
+        name: string,
+        kind: file-kind,
+    }
+
+    resource descriptor {}
+    resource opened {}
+
+    record entry {
+        descriptor: descriptor,
+        stat: file-stat,
+    }
+
+    root: async func() -> result<entry, error>;
+    lookup: async func(parent: borrow<descriptor>, name: string) -> result<entry, error>;
+    stat: async func(descriptor: borrow<descriptor>) -> result<file-stat, error>;
+    identity-at: async func(parent: borrow<descriptor>, name: string) -> result<identity, error>;
+    open: async func(descriptor: borrow<descriptor>, access: access, truncate: bool) -> result<opened, error>;
+    open-directory: async func(descriptor: borrow<descriptor>) -> result<opened, error>;
+    create: async func(parent: borrow<descriptor>, name: string, access: access, disposition: disposition, truncate: bool, mode: u32) -> result<tuple<entry, opened>, error>;
+    mkdir: async func(parent: borrow<descriptor>, name: string, mode: u32) -> result<entry, error>;
+    set-attributes: async func(descriptor: borrow<descriptor>, changes: attribute-changes) -> result<file-stat, error>;
+    readlink: async func(descriptor: borrow<descriptor>) -> result<string, error>;
+    symlink: async func(parent: borrow<descriptor>, name: string, target: string) -> result<entry, error>;
+    link: async func(source: borrow<descriptor>, parent: borrow<descriptor>, name: string) -> result<file-stat, error>;
+    rename: async func(old-parent: borrow<descriptor>, old-name: string, new-parent: borrow<descriptor>, new-name: string) -> result<_, error>;
+    unlink: async func(parent: borrow<descriptor>, name: string) -> result<_, error>;
+    rmdir: async func(parent: borrow<descriptor>, name: string) -> result<_, error>;
+    read: async func(opened: borrow<opened>, offset: u64, length: u64) -> result<list<u8>, error>;
+    write: async func(opened: borrow<opened>, offset: u64, data: list<u8>) -> result<_, error>;
+    read-directory: func(opened: borrow<opened>) -> result<tuple<stream<directory-entry>, future<result<_, error>>>, error>;
+    sync-data: async func(opened: borrow<opened>) -> result<_, error>;
+    sync-directory: async func(opened: borrow<opened>) -> result<_, error>;
+    statfs: async func(descriptor: borrow<descriptor>) -> result<filesystem-stat, error>;
+}
+
+world device {
+    import wasi:clocks/monotonic-clock@0.3.1;
+    import terra:host/memory@0.1.0;
+    import terra:host/interrupt@0.1.0;
+    import host;
+    export transport;
+    export terra:mmio/device@0.1.0;
+}

@@ -1,28 +1,32 @@
 use crate::support;
 
-use terra_runtime::component::fs::fs_component_linker;
+use terra_runtime::component::share::{ShareHost, share_component_linker};
 use terra_runtime::engine::device_engine;
 use wasmtime::component::Component;
 
-const FILESYSTEM_TYPES_031: &[u8] = b"wasi:filesystem/types@0.3.1";
+const WASI_FILESYSTEM: &[u8] = b"wasi:filesystem";
+const TERRA_HOST: &[u8] = b"terra:share/host@0.1.0";
 
 #[test]
-fn filesystem_descriptor_methods_link_at_wasi_031() {
+fn share_component_links_without_wasi_filesystem_authority() {
     let engine = device_engine().expect("device engine");
-    let linker = fs_component_linker::<terra_runtime::component::fs::FsHost>(&engine)
-        .expect("filesystem linker");
-    let component = support::artifacts::wasm::FS;
-
+    let linker = share_component_linker::<ShareHost>(&engine).expect("share linker");
+    let component = support::artifacts::wasm::SHARE;
+    assert!(
+        !component
+            .windows(WASI_FILESYSTEM.len())
+            .any(|bytes| bytes == WASI_FILESYSTEM),
+        "share component must not import WASI filesystem authority"
+    );
     assert!(
         component
-            .windows(FILESYSTEM_TYPES_031.len())
-            .any(|bytes| bytes == FILESYSTEM_TYPES_031),
-        "filesystem component imports wasi:filesystem/types@0.3.1"
+            .windows(TERRA_HOST.len())
+            .any(|bytes| bytes == TERRA_HOST),
+        "share component imports terra:share/host@0.1.0"
     );
-
-    let component = Component::new(&engine, component).expect("filesystem component compiles");
+    let component = Component::new(&engine, component).expect("share component compiles");
     assert!(
         linker.instantiate_pre(&component).is_ok(),
-        "Wasmtime 48 links the standard 0.3.1 filesystem descriptor methods"
+        "share host linker instantiates the share component"
     );
 }

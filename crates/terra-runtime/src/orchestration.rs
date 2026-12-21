@@ -21,7 +21,7 @@ pub struct VmInput {
     pub rootfs_disk: PathBuf,
     pub rootfs_access: crate::component::AccessMode,
     pub volume_disks: Vec<PathBuf>,
-    pub shares: Vec<crate::component::fs::ShareGrant>,
+    pub shares: Vec<crate::component::share::ShareGrant>,
     pub plan: Vec<u8>,
     pub artifacts: crate::TrustedArtifacts,
     pub network_backend: Option<NetworkBackend>,

@@ -203,6 +203,36 @@ impl VmHandle {
 mod tests {
     use super::*;
 
+    /// Every [`VcpuExit`] variant declared in this file is a gate of its own in
+    /// `scripts/checks/boundary-gates.json`, and the record names no other exit gate: a new
+    /// variant fails here until the record holds it.
+    #[test]
+    fn every_vcpu_exit_is_a_recorded_boundary_gate() {
+        let declared: std::collections::BTreeSet<_> = include_str!("vm.rs")
+            .lines()
+            .skip_while(|line| *line != "pub enum VcpuExit {")
+            .skip(1)
+            .take_while(|line| *line != "}")
+            .filter_map(|line| line.strip_prefix("    "))
+            .filter(|line| line.starts_with(char::is_uppercase))
+            .map(|variant| {
+                format!(
+                    "exit:{}",
+                    variant.split(['(', ' ', ',', '{']).next().unwrap()
+                )
+            })
+            .collect();
+        let record: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(include_str!("../../../scripts/checks/boundary-gates.json"))
+                .unwrap();
+        let recorded = record
+            .keys()
+            .filter(|key| key.starts_with("exit:"))
+            .cloned()
+            .collect();
+        assert_eq!(declared, recorded);
+    }
+
     #[test]
     fn worker_errors_notify_once_and_successes_remain_successful() {
         #[derive(Default)]

@@ -1,0 +1,7 @@
+setup:
+  network: {enabled: false}
+  mounts:
+    - ./suite:/suite:ro
+    - ./suite/guest:/guest:rw
+workload:
+  network: {enabled: false}

@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::ffi::OsStr;
-use std::fs::{self, File, FileTimes};
+use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -332,7 +332,7 @@ fn run_exercises(suite: &mut Suite) -> Result<()> {
 
     exercise_exec(suite)?;
     exercise_shares(suite, &writable, &readonly)?;
-    exercise_sync(suite)?;
+    exercise_files(suite)?;
     exercise_network(suite, &allowed, &denied, &recipe["hw"])?;
     exercise_local_only_network(suite, &recipe["hw"])?;
     exercise_storage(suite, &writable, &recipe["hw"])?;
@@ -440,8 +440,10 @@ fn exercise_exec(suite: &Suite) -> Result<()> {
 }
 
 fn exercise_shares(suite: &Suite, writable: &Path, readonly: &Path) -> Result<()> {
-    println!("guest suite: writable/read-only shares, file events and synchronization");
+    println!("guest suite: writable/read-only shares and synchronization");
     suite.execute(guest_script!("shares.sh"), &[])?;
+    fs::write(writable.join("host-update"), "LIVE_UPDATE")?;
+    suite.execute(guest_script!("host-update.sh"), &[])?;
     suite.execute(
         "host_result=$(/work/host-run); test \"$host_result\" = HOST_EXECUTABLE",
         &[],
@@ -456,97 +458,73 @@ fn exercise_shares(suite: &Suite, writable: &Path, readonly: &Path) -> Result<()
         readonly_names == [OsStr::new("seed")],
         "read-only share was modified: {readonly_names:?}"
     );
-    exercise_file_events(suite, writable)?;
     suite.execute(guest_script!("shares-persisted.sh"), &[])?;
     Ok(())
 }
 
-fn exercise_file_events(suite: &Suite, writable: &Path) -> Result<()> {
-    suite.execute(guest_script!("watcher-ready.sh"), &["--root"])?;
-    fs::write(writable.join("host-update"), "LIVE_UPDATE")?;
-    fs::write(writable.join("host-created"), "CREATED")?;
-    suite.execute(guest_script!("file-events-created.sh"), &["--root"])?;
-    fs::remove_file(writable.join("host-created"))?;
-    suite.execute(guest_script!("file-events-deleted.sh"), &["--root"])?;
-    Ok(())
-}
-
-fn exercise_sync(suite: &Suite) -> Result<()> {
-    let source = suite.directory.join("sync-source");
-    fs::create_dir_all(source.join("nested"))?;
+fn exercise_files(suite: &Suite) -> Result<()> {
+    println!("guest suite: put and get");
     let payload: Vec<u8> = (0..=255).cycle().take(256 * 257).collect();
-    fs::write(source.join("nested/binary"), &payload)?;
-    fs::write(source.join("value"), "first")?;
-    let source_directory = format!("{}/", source.display());
-    suite.run(&["exercise", "sync", &source_directory, ":/tmp/synced/"])?;
-    let downloaded = suite.directory.join("sync-download");
-    let downloaded_directory = format!("{}/", downloaded.display());
-    suite.run(&["exercise", "sync", ":/tmp/synced/", &downloaded_directory])?;
-    require_file(&downloaded.join("nested/binary"), &payload)?;
-    require_file(&downloaded.join("value"), b"first")?;
-    let value = source.join("value");
-    let original_times = fs::metadata(&value)?;
-    fs::write(&value, "other")?;
-    File::options().write(true).open(&value)?.set_times(
-        FileTimes::new()
-            .set_accessed(original_times.accessed()?)
-            .set_modified(original_times.modified()?),
-    )?;
-    suite.execute("printf extra > /tmp/synced/extra", &[])?;
-    suite.run(&[
-        "exercise",
-        "sync",
-        "--delete",
-        "--checksum",
-        "--dry-run",
-        &source_directory,
-        ":/tmp/synced/",
-    ])?;
+    let binary = suite.directory.join("binary");
+    fs::write(&binary, &payload)?;
+    let binary = binary.to_str().context("suite paths are UTF-8")?;
+    suite.run(&["exercise", "put", binary, "/tmp/"])?;
     suite.execute(
-        "test \"$(cat /tmp/synced/value)\" = first; test -f /tmp/synced/extra",
+        "test \"$(stat -c %a:%u /tmp/binary)\" = \"644:$(id -u)\"",
         &[],
     )?;
-    suite.run(&[
-        "exercise",
-        "sync",
-        "--delete",
-        "--checksum",
-        &source_directory,
-        ":/tmp/synced/",
-    ])?;
+    let tool = suite.directory.join("tool");
+    fs::write(&tool, "#!/bin/sh\necho TOOL_RAN\n")?;
+    #[cfg(unix)]
+    fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let tool = tool.to_str().context("suite paths are UTF-8")?;
+    suite.run(&["exercise", "put", "--root", tool, "/tmp/root-tool"])?;
     suite.execute(
-        "test \"$(cat /tmp/synced/value)\" = other; test ! -e /tmp/synced/extra",
+        "test \"$(stat -c %a:%u /tmp/root-tool)\" = 755:0; test \"$(/tmp/root-tool)\" = TOOL_RAN",
         &[],
     )?;
-    fs::write(downloaded.join("extra"), "remove")?;
-    suite.run(&[
-        "exercise",
-        "sync",
-        "--delete",
-        "--checksum",
-        ":/tmp/synced/",
-        &downloaded_directory,
-    ])?;
+    suite.run_expected(
+        &["exercise", "put", tool, "/tmp/root-tool"],
+        Some(1),
+        COMMAND_TIMEOUT,
+    )?;
+    suite.execute("umask 077; printf secret > /tmp/root-secret", &["--root"])?;
+    let downloads = suite.directory.join("downloads");
+    fs::create_dir_all(&downloads)?;
+    let secret = downloads.join("root-secret");
+    let secret_path = secret.to_str().context("suite paths are UTF-8")?;
+    suite.run_expected(
+        &["exercise", "get", "/tmp/root-secret", secret_path],
+        Some(1),
+        COMMAND_TIMEOUT,
+    )?;
+    suite.run_expected(
+        &["exercise", "get", "/proc/1/environ", secret_path],
+        Some(1),
+        COMMAND_TIMEOUT,
+    )?;
+    suite.run(&["exercise", "get", "--root", "/tmp/root-secret", secret_path])?;
+    require_file(&secret, b"secret")?;
+    let into = downloads.to_str().context("suite paths are UTF-8")?;
+    suite.run(&["exercise", "get", "/tmp/binary", into])?;
+    require_file(&downloads.join("binary"), &payload)?;
+    let renamed = downloads.join("renamed-tool");
+    let renamed_path = renamed.to_str().context("suite paths are UTF-8")?;
+    suite.run(&["exercise", "get", "/tmp/root-tool", renamed_path])?;
+    require_file(&renamed, b"#!/bin/sh\necho TOOL_RAN\n")?;
+    #[cfg(unix)]
     ensure!(
-        !downloaded.join("extra").try_exists()?,
-        "sync retained deleted file"
+        std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&renamed)?.permissions()) & 0o777
+            == 0o755,
+        "get dropped the executable bit"
     );
-    require_file(&downloaded.join("value"), b"other")?;
-    let single = suite.directory.join("single");
-    Suite::capture(
-        suite
-            .command(["exercise", "sync"])
-            .arg(value)
-            .arg(":/tmp/single"),
-        Some(0),
+    suite.execute("ln -s /tmp/binary /tmp/link", &[])?;
+    suite.run_expected(
+        &["exercise", "put", binary, "/tmp/link"],
+        Some(1),
         COMMAND_TIMEOUT,
     )?;
-    Suite::capture(
-        suite.command(["sync", ":/tmp/single"]).arg(&single),
-        Some(0),
-        COMMAND_TIMEOUT,
-    )?;
-    require_file(&single, b"other")?;
+    suite.execute("test -L /tmp/link", &[])?;
     Ok(())
 }
 
@@ -687,7 +665,7 @@ next: value",
         exercise["workload"]["network"]["ports"],
         serde_json::json!(["54321:18080", "54321:18082/udp"])
     );
-    assert!(parsed.workload.daemons[2].contains("200 OK\\r\\nContent-Length: 13"));
+    assert!(parsed.workload.daemons[1].contains("200 OK\\r\\nContent-Length: 13"));
     let hardware = serde_json::to_string(&exercise["hw"])?;
     for template in [
         include_str!("recipes/isolated.yaml"),

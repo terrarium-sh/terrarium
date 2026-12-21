@@ -6,13 +6,12 @@ use crate::policy::network::rules;
 use crate::state::BoxRef;
 use crate::{logs, sys};
 use anyhow::{Context, Result};
-use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
 use terra_platform::code_memory::PageAligned;
 use terra_platform::local_socket::{LocalListener, LocalStream, create_local_pair};
 use terra_protocol::PlanMode;
-use terra_runtime::component::fs::ShareGrant;
+use terra_runtime::component::share::ShareGrant;
 use terra_runtime::orchestration::VmInput;
 use terra_runtime::{TrustedArtifact, TrustedArtifacts};
 
@@ -33,7 +32,7 @@ const ARTIFACTS: TrustedArtifacts = {
             block: embedded_artifact!("TERRA_BLOCK_AOT"),
             agent: embedded_artifact!("TERRA_AGENT_AOT"),
             vsock_frontend: embedded_artifact!("TERRA_VSOCK_FRONTEND_AOT"),
-            fs: embedded_artifact!("TERRA_FS_AOT"),
+            share: embedded_artifact!("TERRA_SHARE_AOT"),
             mem: embedded_artifact!("TERRA_MEM_AOT"),
             boot: embedded_artifact!("TERRA_BOOT_AOT"),
             vmm: embedded_artifact!("TERRA_VMM_AOT"),
@@ -62,29 +61,31 @@ fn prepare_vm_process(bx: &BoxRef, mode: PlanMode) -> Result<()> {
     Ok(())
 }
 
-fn open_shares(spec: &BootSpec) -> Result<Vec<ShareGrant>> {
-    let mounts = spec.active_mounts();
-    let mut grants = Vec::with_capacity(mounts.len());
-    for (index, mount) in mounts.iter().enumerate() {
-        #[cfg(not(windows))]
-        let _ = index;
-        #[cfg(windows)]
-        let grant = if terra_platform::process::sandbox_env::is_vm_worker() {
-            let identity = std::env::var(format!("TERRA_WINDOWS_MOUNT_ID_{index}"))?.parse()?;
-            ShareGrant::new_host_granted(&mount.host, mount.mode.into(), identity)
-        } else {
-            ShareGrant::new(&mount.host, mount.mode.into())
-        };
-        #[cfg(not(windows))]
-        let grant = ShareGrant::new(&mount.host, mount.mode.into());
-        grants.push(grant.with_context(|| {
-            format!(
-                "opening share {}",
-                crate::render::escape_printable_path(&mount.host)
-            )
-        })?);
+fn open_share(index: usize, mount: &crate::recipe::Mount) -> Result<ShareGrant> {
+    if terra_platform::process::sandbox_env::is_vm_worker() {
+        let identity = std::env::var(super::launcher::mount_id_env(index))?.parse()?;
+        return Ok(ShareGrant::new_host_granted(
+            &mount.host,
+            mount.mode.into(),
+            identity,
+        )?);
     }
-    Ok(grants)
+    Ok(ShareGrant::new(&mount.host, mount.mode.into())?)
+}
+
+fn open_shares(spec: &BootSpec) -> Result<Vec<ShareGrant>> {
+    spec.active_mounts()
+        .iter()
+        .enumerate()
+        .map(|(index, mount)| {
+            open_share(index, mount).with_context(|| {
+                format!(
+                    "opening share {}",
+                    crate::render::escape_printable_path(&mount.host)
+                )
+            })
+        })
+        .collect()
 }
 
 fn claim_box_listener(bx: &BoxRef, descriptor: i32, name: &str) -> Result<LocalListener> {
@@ -105,12 +106,7 @@ fn relay_stop(listener: LocalListener, mut control: LocalStream) {
 }
 
 #[allow(clippy::too_many_lines)]
-pub async fn run(
-    spec: &BootSpec,
-    bx: &BoxRef,
-    lock: Option<&File>,
-    on_ready: impl FnOnce() + Send,
-) -> Result<ExitCode> {
+pub async fn run(spec: &BootSpec, bx: &BoxRef, on_ready: impl FnOnce() + Send) -> Result<ExitCode> {
     prepare_vm_process(bx, spec.mode)?;
     let component_memory_limits = spec.recipe.components.memory_limits()?;
 
@@ -154,14 +150,6 @@ pub async fn run(
         PlanMode::Setup => None,
     };
 
-    if !spec.host_publishes_pid {
-        BoxRef::publish_pid(
-            lock.context("missing VM run lock")?,
-            std::process::id(),
-            spec.mode,
-        )
-        .context("publishing the VM process identity")?;
-    }
     let prepared = terra_runtime::orchestration::prepare(VmInput {
         component_memory_limits,
         kernel,
@@ -256,7 +244,6 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         assert_eq!(
@@ -275,7 +262,7 @@ mod tests {
             block,
             agent,
             vsock_frontend,
-            fs,
+            share,
             mem,
             boot,
             vmm,
@@ -285,7 +272,7 @@ mod tests {
             block,
             agent,
             vsock_frontend,
-            fs,
+            share,
             mem,
             boot,
             vmm,
@@ -361,7 +348,6 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let error = prepare_network_backend(&spec).err().unwrap();
@@ -420,13 +406,12 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let grants = open_shares(&spec).unwrap();
         let plan = super::super::build_plan(&spec, "dev").unwrap().shares;
 
-        assert_eq!(grants[0].access, AccessMode::ReadOnly);
+        assert_eq!(grants[0].access(), AccessMode::ReadOnly);
         assert_eq!(plan[0].tag, "terra-share-0");
         assert_eq!(plan[0].guest, "/work");
         assert!(plan[0].readonly);
@@ -458,7 +443,6 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         assert!(open_shares(&spec).is_ok());
@@ -514,13 +498,12 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let grants = open_shares(&spec).unwrap();
         assert_eq!(grants.len(), 2);
-        assert_eq!(grants[0].access, AccessMode::ReadWrite);
-        assert_eq!(grants[1].access, AccessMode::ReadOnly);
+        assert_eq!(grants[0].access(), AccessMode::ReadWrite);
+        assert_eq!(grants[1].access(), AccessMode::ReadOnly);
         let plan = super::super::build_plan(&spec, "dev").unwrap();
         assert_eq!(plan.shares.len(), 2);
         assert_eq!(plan.shares[0].tag, "terra-share-0");
@@ -559,12 +542,11 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            host_publishes_pid: false,
             network_broker: None,
         };
         let grants = open_shares(&spec).unwrap();
         assert_eq!(grants.len(), 1);
-        assert_eq!(grants[0].access, AccessMode::ReadWrite);
+        assert_eq!(grants[0].access(), AccessMode::ReadWrite);
         let plan = super::super::build_plan(&spec, "dev").unwrap();
         assert_eq!(plan.shares.len(), 1);
         assert_eq!(plan.shares[0].guest, "/work");

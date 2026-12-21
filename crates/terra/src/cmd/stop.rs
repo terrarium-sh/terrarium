@@ -187,6 +187,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::tests::publish_host_pid;
     use std::assert_matches;
     #[cfg(unix)]
     use std::io::Read as _;
@@ -217,7 +218,7 @@ mod tests {
         let inheritance = sys::pass_lock(&mut cmd, &lock).unwrap();
         let mut child = cmd.spawn().unwrap();
         drop(inheritance);
-        BoxRef::publish_pid(&lock, child.id(), PlanMode::Run).unwrap();
+        publish_host_pid(bx, child.id(), PlanMode::Run);
         // From here the child alone holds the box, as it does after a boot.
         drop(lock);
         let mut up = [0u8; 1];
@@ -300,7 +301,7 @@ mod tests {
         let lock = bx.lock_run().unwrap();
         let marked = BoxRef::mark_setting_up(&lock).unwrap();
         let mut child = sys::build_test_child_command().spawn().unwrap();
-        BoxRef::publish_pid(&lock, child.id(), PlanMode::Setup).unwrap();
+        publish_host_pid(&bx, child.id(), PlanMode::Setup);
         assert_matches!(bx.get_holder().unwrap(), Holder::SettingUp);
         let error = stop_and_wait(&bx, Duration::ZERO, SetupAction::Refuse)
             .expect_err("stop must leave setup running");
@@ -328,7 +329,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (bx, _home) = create_box_in(dir.path());
             let lock = bx.lock_run().unwrap();
-            BoxRef::rewrite_lock_line(&lock, &pid_line).unwrap();
+            std::fs::write(bx.get_dir().join(crate::state::HOST_PID_FILE), &pid_line).unwrap();
             let path = bx.get_dir().join(crate::state::CONTROL_SOCKET);
             let server = std::thread::spawn(move || {
                 std::thread::sleep(delay);
@@ -356,7 +357,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (bx, _home) = create_box_in(dir.path());
         let lock = bx.lock_run().unwrap();
-        BoxRef::rewrite_lock_line(&lock, "100 1").unwrap();
+        let host_pid = bx.get_dir().join(crate::state::HOST_PID_FILE);
+        std::fs::write(&host_pid, "100 1").unwrap();
         let listener =
             LocalListener::bind(bx.get_dir().join(crate::state::CONTROL_SOCKET)).unwrap();
         let server = std::thread::spawn(move || {
@@ -364,7 +366,7 @@ mod tests {
             let mut byte = [0];
             stream.read_exact(&mut byte).unwrap();
             assert_eq!(byte, [terra_protocol::STOP_SIGNAL]);
-            BoxRef::rewrite_lock_line(&lock, "200 1").unwrap();
+            std::fs::write(&host_pid, "200 1").unwrap();
             lock
         });
         let attempt = request_stop(

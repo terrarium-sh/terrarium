@@ -821,7 +821,7 @@ mod tests {
         let lock = bx.lock_run().unwrap();
 
         let setting_up = BoxRef::mark_setting_up(&lock).unwrap();
-        for verb in ["exec", "sync"] {
+        for verb in ["exec", "put", "get"] {
             let err = ensure_running(&bx, verb).unwrap_err().to_string();
             assert_eq!(err, bx.setup_holds_it().to_string(), "{verb}");
         }

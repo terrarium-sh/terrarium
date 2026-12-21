@@ -10,8 +10,8 @@
 # Requires $(ARCH) — include it after those are set.
 
 # --- Terra guest kernel: upstream Linux LTS ---------------------------------
-KERNEL_VERSION := 6.18.67
-KERNEL_SHA256 := 5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c
+KERNEL_VERSION := 6.18.69
+KERNEL_SHA256 := c69bc4aeda5eb41d8b150b2a019b9fdddffb6286c772ff6631a88c1f42c93a04
 KERNEL_URL := https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$(KERNEL_VERSION).tar.xz
 
 # --- e2fsprogs --------------------------------------------------------------
@@ -21,7 +21,8 @@ KERNEL_URL := https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$(KERNEL_VERSIO
 # git tree: the tarball ships a generated `configure`, so no autoconf is needed.
 E2FSPROGS_VERSION := 1.47.4
 E2FSPROGS_SHA256 := da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96
-E2FSPROGS_URL := https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v$(E2FSPROGS_VERSION)/e2fsprogs-$(E2FSPROGS_VERSION).tar.gz
+E2FSPROGS_URL := https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v$(E2FSPROGS_VERSION)/e2fsprogs-$(E2FSPROGS_VERSION).tar.gz
+E2FSPROGS_FALLBACK_URL := https://downloads.sourceforge.net/project/e2fsprogs/e2fsprogs/v$(E2FSPROGS_VERSION)/e2fsprogs-$(E2FSPROGS_VERSION).tar.gz
 
 # --- Linux VM launcher ------------------------------------------------------
 BUBBLEWRAP_VERSION := 0.13.1
@@ -31,7 +32,7 @@ LIBCAP_SHA256 := 0d621e562fd932ccf67b9660fb018e468a683d7b827541df27813228c996bb1
 LIBCAP_URL := https://www.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-$(LIBCAP_VERSION).tar.xz
 
 # --- Alpine root filesystem -------------------------------------------------
-ALPINE_VERSION := 3.25.0
+ALPINE_VERSION := 3.25.1
 # Derived, deliberately: the mirror path is the *branch* (v3.24) while the
 # tarball is the *point release* (3.24.x), and hardcoding both is how a bump to
 # 3.25.0 ends up fetching from the v3.24 branch. $(basename) drops the last
@@ -59,8 +60,8 @@ DOAS_SHIM_APK := doas-sudo-shim-0.2.0-r0.apk
 # the shim, which is a shell script but ships in a per-arch .apk. Suffixed
 # variables rather than a conditional, so adding an arch is three lines and
 # forgetting one is the error below rather than an empty (silently failing) hash.
-ALPINE_SHA256_x86_64 := 2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568
-ALPINE_SHA256_aarch64 := d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672
+ALPINE_SHA256_x86_64 := b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53
+ALPINE_SHA256_aarch64 := ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964
 DOAS_SHA256_x86_64 := 7020f80a930c5b84fe6cf453c431b351f6e1e350b26bbad12c64ea5e51dd9991
 DOAS_SHA256_aarch64 := 795c25d595ff2eb8b1deda42eea0a58660fe3e2c0f7bf8b56587060ae4e44805
 DOAS_SHIM_SHA256_x86_64 := cd8155217078d533daf1bc4b92235454a2300197e7a47160bbc94df55c1b8572

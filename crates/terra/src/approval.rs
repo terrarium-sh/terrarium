@@ -275,10 +275,13 @@ fn find_changed_recipe(bx: &BoxRef, source: resolve::Source) -> Option<ChangedRe
         resolve::Source::Manifest(file) => (file, RecipeCarrier::Manifest),
         resolve::Source::Artifact(file) => (file, RecipeCarrier::StorageArtifact),
     };
-    // An import always asks, so running it without --trust-recipe always shows the recipe.
-    let is_changed =
-        matches!(carrier, RecipeCarrier::StorageArtifact) || !bx.is_recipe_applied(&file.text);
-    is_changed.then_some(ChangedRecipe { file, carrier })
+    is_recipe_changed(carrier, bx.is_recipe_applied(&file.text))
+        .then_some(ChangedRecipe { file, carrier })
+}
+
+/// An import always asks, so running it without --trust-recipe always shows the recipe.
+const fn is_recipe_changed(carrier: RecipeCarrier, is_text_applied: bool) -> bool {
+    matches!(carrier, RecipeCarrier::StorageArtifact) || !is_text_applied
 }
 
 #[derive(serde::Serialize)]
@@ -565,7 +568,6 @@ fn ensure_boot_plan_fits(bx: &BoxRef, recipe: &Recipe) -> Result<()> {
                 root: false,
                 mode,
                 foreground: false,
-                host_publishes_pid: false,
                 network_broker: None,
             },
             bx.get_name(),
@@ -573,6 +575,9 @@ fn ensure_boot_plan_fits(bx: &BoxRef, recipe: &Recipe) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1026,51 +1031,6 @@ pub(crate) mod tests {
                 .expect("--trust-recipe should apply with sensitive mount");
             assert!(approved.changed_recipe.is_some());
         }
-    }
-
-    /// A dry run must refuse the same unapproved changes as setup.
-    #[test]
-    fn review_actions_follow_trust_and_terminal_availability() {
-        let shown = "1".repeat(64);
-        let other = || RecipeTrust::Reviewed("2".repeat(64));
-        let apply = |trust| Approval::Apply { trust };
-        let dry_run = |trust| Approval::DryRun { trust };
-        for is_at_a_terminal in [false, true] {
-            for trust in [RecipeTrust::AnyRecipe, RecipeTrust::Reviewed(shown.clone())] {
-                assert_eq!(
-                    decide_review_action(&apply(trust.clone()), &shown, is_at_a_terminal),
-                    ApplyAction::WarnAndApply
-                );
-                assert_eq!(
-                    decide_review_action(&dry_run(trust), &shown, is_at_a_terminal),
-                    ApplyAction::ReportOnly
-                );
-            }
-            // A hash of another page is refused even where a person could be asked:
-            // what it vouches for is not what would be applied.
-            for approval in [apply(other()), dry_run(other())] {
-                assert_eq!(
-                    decide_review_action(&approval, &shown, is_at_a_terminal),
-                    ApplyAction::RefuseAnotherReview
-                );
-            }
-        }
-        assert_eq!(
-            decide_review_action(&apply(RecipeTrust::Absent), &shown, true),
-            ApplyAction::Ask
-        );
-        assert_eq!(
-            decide_review_action(&apply(RecipeTrust::Absent), &shown, false),
-            ApplyAction::RefuseUnasked
-        );
-        assert_eq!(
-            decide_review_action(&dry_run(RecipeTrust::Absent), &shown, true),
-            ApplyAction::ReportQuestion
-        );
-        assert_eq!(
-            decide_review_action(&dry_run(RecipeTrust::Absent), &shown, false),
-            ApplyAction::RefuseUnasked
-        );
     }
 
     /// What a typed answer means, on the one question that decides whether

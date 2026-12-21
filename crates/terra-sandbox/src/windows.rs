@@ -302,32 +302,6 @@ fn verify_worker_token(token: &OwnedHandle, role: Role) -> Result<()> {
     api::verify_capabilities(token, role)
 }
 
-/// Resolves this computer's DNS host name through the system resolver, the
-/// path the broker's name lookups take.
-#[cfg(test)]
-fn resolve_computer_name() -> Result<()> {
-    use std::net::ToSocketAddrs as _;
-    use windows_sys::Win32::System::SystemInformation::{
-        ComputerNameDnsHostname, GetComputerNameExW,
-    };
-    let mut name = [0_u16; 256];
-    let mut length = u32::try_from(name.len())?;
-    // SAFETY: name holds length UTF-16 units and length is writable.
-    api::win_ok(unsafe {
-        GetComputerNameExW(ComputerNameDnsHostname, name.as_mut_ptr(), &raw mut length)
-    })?;
-    let name = String::from_utf16(&name[..usize::try_from(length)?])?;
-    ensure!(
-        (name.as_str(), 0)
-            .to_socket_addrs()
-            .with_context(|| format!("resolving {name}"))?
-            .next()
-            .is_some(),
-        "resolving {name} returned no addresses"
-    );
-    Ok(())
-}
-
 pub fn run_launcher_worker(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let mut arguments = arguments.peekable();
     if arguments.peek().is_some_and(|arg| arg == "--version") {
@@ -477,7 +451,11 @@ fn apply_grants(
                     &grant.path,
                     identity.parse()?,
                 )?,
-                is_writable: grant.writable,
+                access: if grant.writable {
+                    terra_platform::filesystem::AccessMode::ReadWrite
+                } else {
+                    terra_platform::filesystem::AccessMode::ReadOnly
+                },
             });
         }
         grants.add(&grant.path, grant.writable)?;
@@ -536,6 +514,31 @@ fn wide(value: &OsStr) -> Result<Vec<u16>> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// Resolves this computer's DNS host name through the system resolver, the
+    /// path the broker's name lookups take.
+    fn resolve_computer_name() -> Result<()> {
+        use std::net::ToSocketAddrs as _;
+        use windows_sys::Win32::System::SystemInformation::{
+            ComputerNameDnsHostname, GetComputerNameExW,
+        };
+        let mut name = [0_u16; 256];
+        let mut length = u32::try_from(name.len())?;
+        // SAFETY: name holds length UTF-16 units and length is writable.
+        api::win_ok(unsafe {
+            GetComputerNameExW(ComputerNameDnsHostname, name.as_mut_ptr(), &raw mut length)
+        })?;
+        let name = String::from_utf16(&name[..usize::try_from(length)?])?;
+        ensure!(
+            (name.as_str(), 0)
+                .to_socket_addrs()
+                .with_context(|| format!("resolving {name}"))?
+                .next()
+                .is_some(),
+            "resolving {name} returned no addresses"
+        );
+        Ok(())
+    }
 
     #[test]
     fn launcher_inherits_and_claims_the_parent_watch_handle() -> Result<()> {
@@ -900,44 +903,33 @@ mod tests {
     }
 
     fn probe_granted_share_mutations(directory: &Path) -> Result<()> {
+        use terra_platform::filesystem::{AccessMode, share::ShareHandle};
+        fn share<T>(result: Result<T, terra_platform::filesystem::share::FileError>) -> Result<T> {
+            result.map_err(|error| anyhow::anyhow!("share operation failed: {error:?}"))
+        }
         let expected_directory = std::env::var("TERRA_WINDOWS_TEST_DIRECTORY_ID")?.parse()?;
         let directory_handle = terra_platform::filesystem::share::open_granted_share_root(
             directory,
             expected_directory,
         )?;
-        terra_platform::filesystem::share::windows::create_directory_at(
-            &directory_handle,
-            Path::new("platform-ops"),
-        )?;
+        let root = ShareHandle::share_root(directory_handle.try_clone()?, AccessMode::ReadWrite);
+        share(root.create_directory_at("platform-ops", 0o755))?;
         std::fs::write(directory.join("platform-ops/source"), b"approved")?;
-        terra_platform::filesystem::share::windows::rename_at(
-            &directory_handle,
-            Path::new("platform-ops/source"),
-            &directory_handle,
-            Path::new("platform-ops/renamed"),
-        )?;
-        terra_platform::filesystem::share::windows::hard_link_at(
-            &directory_handle,
-            Path::new("platform-ops/renamed"),
-            &directory_handle,
-            Path::new("platform-ops/linked"),
-        )?;
-        terra_platform::filesystem::share::windows::unlink_file_at(
-            &directory_handle,
-            Path::new("platform-ops/renamed"),
-        )?;
+        let operations = share(root.open_directory_at("platform-ops"))?;
+        share(operations.rename_at("source", &operations, "renamed"))?;
+        share(operations.link_at("renamed", &operations, "linked"))?;
+        share(operations.unlink_file_at("renamed"))?;
         ensure!(
             std::fs::read(directory.join("platform-ops/linked"))? == b"approved",
             "AppContainer VM hard link lost its source content"
         );
-        terra_platform::filesystem::share::windows::unlink_file_at(
-            &directory_handle,
-            Path::new("platform-ops/linked"),
-        )?;
-        terra_platform::filesystem::share::windows::remove_directory_at(
-            &directory_handle,
-            Path::new("platform-ops"),
-        )?;
+        share(operations.unlink_file_at("linked"))?;
+        drop(operations);
+        share(root.remove_directory_at("platform-ops"))?;
+        ensure!(
+            root.create_directory_at("../escape", 0o755).is_err(),
+            "AppContainer VM escaped its share through parent resolution"
+        );
         let broker = symlink_broker::SymlinkBroker::inherited()
             .context("AppContainer VM with a writable share lacks its symlink channel")?;
         broker.symlink_at(
@@ -951,17 +943,17 @@ mod tests {
                 == Some("target".into()),
             "AppContainer VM cannot read its brokered symlink"
         );
-        terra_platform::filesystem::share::windows::unlink_file_at(
-            &directory_handle,
-            Path::new("link"),
-        )?;
+        share(root.unlink_file_at("link"))?;
         ensure!(
-            terra_platform::filesystem::share::windows::create_directory_at(
-                &directory_handle,
-                Path::new("../escape"),
-            )
-            .is_err(),
-            "AppContainer VM escaped its share through parent resolution"
+            broker
+                .symlink_at(
+                    &directory_handle,
+                    &directory_handle,
+                    Path::new("../escape"),
+                    "target",
+                )
+                .is_err(),
+            "AppContainer VM escaped its share through the symlink broker"
         );
         Ok(())
     }

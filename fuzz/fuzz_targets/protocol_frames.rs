@@ -55,8 +55,8 @@ fuzz_target!(|bytes: &[u8]| {
     round_trip::<terra_protocol::AgentService>(bytes);
     round_trip::<terra_protocol::AgentCommand>(bytes);
     round_trip::<terra_protocol::Plan>(bytes);
-    round_trip::<terra_protocol::SyncRequest>(bytes);
-    round_trip::<terra_protocol::SyncReply>(bytes);
+    round_trip::<terra_protocol::FileRequest>(bytes);
+    round_trip::<terra_protocol::FileReply>(bytes);
     round_trip::<terra_protocol::ExecRequest>(bytes);
     round_trip::<terra_protocol::LifecycleEvent>(bytes);
     round_trip::<ClientInput>(bytes);

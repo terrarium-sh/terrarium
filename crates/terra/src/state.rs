@@ -351,9 +351,15 @@ fn resolve_box_ref(project_dir: &Path) -> BoxRef {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sys::TestHome;
+
+    /// Publishes `pid` where the supervisor publishes its VM's.
+    pub(crate) fn publish_host_pid(bx: &BoxRef, pid: u32, mode: terra_protocol::PlanMode) {
+        let host_pid = std::fs::File::create(bx.get_dir().join(HOST_PID_FILE)).unwrap();
+        BoxRef::publish_pid(&host_pid, pid, mode).unwrap();
+    }
 
     /// A control character in a box's name or project path comes out escaped, so the message
     /// naming the box cannot rewrite the terminal line it is printed on.

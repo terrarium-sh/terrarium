@@ -211,14 +211,8 @@ fn copy_explicit_environment(confined: &mut Command, requested: &Command) {
     }
 }
 
-#[cfg_attr(
-    target_os = "linux",
-    allow(
-        dead_code,
-        reason = "only the macOS and Windows launchers read a worker spec"
-    )
-)]
-pub(crate) const MAX_WORKER_SPEC_BYTES: u64 = 1 << 20;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use worker_spec::{read_worker_spec, write_worker_spec};
 
 #[cfg_attr(
     target_os = "linux",
@@ -227,46 +221,46 @@ pub(crate) const MAX_WORKER_SPEC_BYTES: u64 = 1 << 20;
         reason = "only the macOS and Windows launchers read a worker spec"
     )
 )]
-pub(crate) fn write_worker_spec(
-    directory: &Path,
-    spec: &impl serde::Serialize,
-) -> Result<tempfile::NamedTempFile> {
-    use std::io::Write as _;
-    let bytes = serde_json::to_vec(spec)?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_WORKER_SPEC_BYTES,
-        "worker launch specification exceeds its size limit"
-    );
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    terra_platform::filesystem::set_owner_only(file.path(), false)?;
-    file.write_all(&bytes)?;
-    file.flush()?;
-    Ok(file)
-}
+mod worker_spec {
+    use super::{File, Path, Result};
 
-#[cfg_attr(
-    target_os = "linux",
-    allow(
-        dead_code,
-        reason = "only the macOS and Windows launchers read a worker spec"
-    )
-)]
-pub(crate) fn read_worker_spec<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    use std::io::Read as _;
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_WORKER_SPEC_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_WORKER_SPEC_BYTES,
-        "worker launch specification exceeds its size limit"
-    );
-    Ok(serde_json::from_slice(&bytes)?)
+    pub(crate) const MAX_WORKER_SPEC_BYTES: u64 = 1 << 20;
+
+    pub(crate) fn write_worker_spec(
+        directory: &Path,
+        spec: &impl serde::Serialize,
+    ) -> Result<tempfile::NamedTempFile> {
+        use std::io::Write as _;
+        let bytes = serde_json::to_vec(spec)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_WORKER_SPEC_BYTES,
+            "worker launch specification exceeds its size limit"
+        );
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        terra_platform::filesystem::set_owner_only(file.path(), false)?;
+        file.write_all(&bytes)?;
+        file.flush()?;
+        Ok(file)
+    }
+
+    pub(crate) fn read_worker_spec<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_WORKER_SPEC_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_WORKER_SPEC_BYTES,
+            "worker launch specification exceeds its size limit"
+        );
+        Ok(serde_json::from_slice(&bytes)?)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use worker_spec::{MAX_WORKER_SPEC_BYTES, read_worker_spec, write_worker_spec};
 
     /// Windows ACLs and bind mounts both let the last grant win, so a read-only grant nested
     /// in, or duplicating, a writable one must come after it whatever order the caller used.

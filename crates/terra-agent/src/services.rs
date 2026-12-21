@@ -19,10 +19,10 @@ const STARTUP_WAIT: Duration = Duration::from_mins(5);
 const SERVICE_SELECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Whether sync and exec are served; the console session and its control always are.
+/// Whether file copies and exec are served; the console session and its control always are.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartupState {
-    /// Sync and exec wait until the state changes or `STARTUP_WAIT` runs out.
+    /// File copies and exec wait until the state changes or `STARTUP_WAIT` runs out.
     Pending,
     Ready,
     Refused,
@@ -118,7 +118,7 @@ impl Services {
         };
         let waits_for_startup = match service {
             AgentService::Session | AgentService::SessionControl => false,
-            AgentService::Sync | AgentService::Exec => true,
+            AgentService::Files | AgentService::Exec => true,
         };
         if waits_for_startup
             && cancellation
@@ -139,7 +139,7 @@ impl Services {
                     .run_until_cancelled(serve_session_control(&session, conn))
                     .await;
             }
-            AgentService::Sync => {
+            AgentService::Files => {
                 let Ok(file) = prepare_file_transfer(conn) else {
                     return;
                 };
@@ -153,17 +153,16 @@ impl Services {
 }
 
 async fn serve_file_transfer(
-    mut file: File,
+    file: File,
     workload_user: GuestUser,
     cancellation: CancellationToken,
 ) {
     let Ok(shutdown) = file.try_clone() else {
         return;
     };
-    let worker_cancellation = cancellation.clone();
-    let mut worker = tokio::task::spawn_blocking(move || {
-        let _ = crate::sync::serve_sync_session(&mut file, workload_user, &worker_cancellation);
-    });
+    let Ok(mut worker) = crate::files::spawn(file, workload_user, cancellation.clone()) else {
+        return;
+    };
     tokio::select! {
         _ = &mut worker => return,
         () = cancellation.cancelled() => {}
@@ -267,7 +266,7 @@ mod tests {
     use super::*;
     use std::assert_matches;
     use std::os::fd::OwnedFd;
-    use terra_protocol::{SyncReply, SyncRequest};
+    use terra_protocol::{FileReply, FileRequest};
 
     fn file_connection() -> (AsyncFile, File) {
         let (host, agent) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -423,35 +422,21 @@ mod tests {
 
         terra_protocol::write_frame_async(
             &mut host,
-            &SyncRequest::BeginSession {
-                guest_root: scratch.to_string_lossy().into_owned(),
-            },
-        )
-        .await
-        .unwrap();
-        assert_matches!(
-            terra_protocol::read_frame_async::<SyncReply>(&mut host)
-                .await
-                .unwrap(),
-            Some(SyncReply::SessionReady { .. })
-        );
-        terra_protocol::write_frame_async(
-            &mut host,
-            &SyncRequest::WriteFile {
-                relative_path: "file".into(),
+            &FileRequest::Put {
+                path: destination.to_string_lossy().into_owned(),
+                name: "file".into(),
                 size: 12,
-                mode: 0o644,
-                mtime_secs: 1,
-                mtime_nanos: 0,
+                executable: false,
+                as_root: true,
             },
         )
         .await
         .unwrap();
         assert_eq!(
-            terra_protocol::read_frame_async::<SyncReply>(&mut host)
+            terra_protocol::read_frame_async::<FileReply>(&mut host)
                 .await
                 .unwrap(),
-            Some(SyncReply::WriteFileReady)
+            Some(FileReply::Accepted)
         );
         host.write_all(b"new").await.unwrap();
         host.flush().await.unwrap();
@@ -479,28 +464,18 @@ mod tests {
 
         terra_protocol::write_frame_async(
             &mut host,
-            &SyncRequest::BeginSession {
-                guest_root: scratch.to_string_lossy().into_owned(),
-            },
-        )
-        .await
-        .unwrap();
-        let _ = terra_protocol::read_frame_async::<SyncReply>(&mut host)
-            .await
-            .unwrap();
-        terra_protocol::write_frame_async(
-            &mut host,
-            &SyncRequest::ReadFile {
-                relative_path: "file".into(),
+            &FileRequest::Get {
+                path: scratch.join("file").to_string_lossy().into_owned(),
+                as_root: true,
             },
         )
         .await
         .unwrap();
         assert_matches!(
-            terra_protocol::read_frame_async::<SyncReply>(&mut host)
+            terra_protocol::read_frame_async::<FileReply>(&mut host)
                 .await
                 .unwrap(),
-            Some(SyncReply::ReadFileReady { .. })
+            Some(FileReply::Sending { .. })
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
 

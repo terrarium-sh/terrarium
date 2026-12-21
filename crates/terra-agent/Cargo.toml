@@ -6,16 +6,12 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 anyhow = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["io", "std"] }
-sha2 = { version = "0.11", default-features = false }
-terra-protocol = { path = "../terra-protocol", features = ["tokio", "mux"] }
-yamux = "=0.14.1"
-
-[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 linux-raw-sys = { workspace = true, features = ["ioctl", "net", "vm_sockets"] }
+terra-protocol = { path = "../terra-protocol", features = ["tokio", "mux"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 tokio-util = { version = "0.7", features = ["rt", "compat"] }
 pty-process = "0.5"
@@ -23,11 +19,12 @@ rustix.workspace = true
 # Terminal screen model so a client attaching to a running TUI gets repainted
 # with the current screen instead of missing history.
 vt100 = "0.18"
+yamux = "=0.14.1"
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc.workspace = true
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 terra-protocol = { path = "../terra-protocol", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 

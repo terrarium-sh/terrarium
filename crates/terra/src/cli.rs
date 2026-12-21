@@ -169,16 +169,34 @@ pub enum Cmd {
     /// where a `workload.sudo` entry grants it to the workload for good. Exits
     /// with the command's status.
     Exec(ExecArgs),
-    /// Synchronize files and directories between the host and a running box.
+    /// Copy one file from the host into a running box.
     ///
-    /// Exactly one endpoint is the guest's, prefixed with `box:` or `:` (`:/app/`).
+    /// The copy replaces the file at `GUEST_PATH`, or lands inside
+    /// `GUEST_PATH` under the host file's name when that is a directory; a
+    /// `GUEST_PATH` ending in `/` must be one. Only the contents and the
+    /// executable bit travel: the copy is 0755 or 0644, less the guest's umask,
+    /// and belongs to the workload's user, or to root with `--root`. A link,
+    /// directory or special file is refused as the source or destination file
+    /// (a link to a directory counts as that directory), and no directory is
+    /// created.
     #[command(after_long_help = "EXAMPLES:\n    \
-                           terra dev sync ./src/ box:/app/           Sync host ./src/ into guest /app/\n    \
-                           terra dev sync box:/app/output/ ./output/ Sync guest output into host\n    \
-                           terra dev sync --delete ./src/ :/app/     Sync and delete destination extras\n    \
-                           terra dev sync --checksum ./src/ :/app/   Compare file contents using SHA-256\n    \
-                           terra dev sync --dry-run ./src/ :/app/    Preview planned transfers and deletions")]
-    Sync(SyncArgs),
+                           terra dev put ./build.sh /tmp/                Copy to /tmp/build.sh\n    \
+                           terra dev put --root ./app.conf /etc/app.conf Replace a file root owns")]
+    Put(PutArgs),
+    /// Copy one file out of a running box onto the host.
+    ///
+    /// The copy replaces the file at `HOST_PATH`, or lands inside `HOST_PATH`
+    /// under the guest file's name when that is a directory; a `HOST_PATH`
+    /// ending in a separator must be one. Only the contents and the executable
+    /// bit travel: the copy is 0755 or 0644 less your umask, and Windows keeps
+    /// no executable bit. The copy is renamed into place once it is complete.
+    /// A link, directory or special file is refused as the source or
+    /// destination file (a link to a directory counts as that directory), and
+    /// no directory is created.
+    #[command(after_long_help = "EXAMPLES:\n    \
+                           terra dev get /app/build.log .              Copy to ./build.log\n    \
+                           terra dev get /app/report.pdf ./latest.pdf  Copy to ./latest.pdf")]
+    Get(GetArgs),
     /// Show a box's host log, or its guest VM diagnostics with `--diagnostics`.
     ///
     /// The host log is trimmed to the newest as it grows; both are replayed
@@ -237,7 +255,8 @@ impl Cmd {
         match self {
             Self::Setup(_) => "setup",
             Self::Exec(_) => "exec",
-            Self::Sync(_) => "sync",
+            Self::Put(_) => "put",
+            Self::Get(_) => "get",
             Self::Logs(_) => "logs",
             Self::Sessions(_) => "sessions",
             Self::Detach(_) => "detach",
@@ -257,7 +276,8 @@ impl Cmd {
         match self {
             Cmd::Setup(_)
             | Cmd::Exec(_)
-            | Cmd::Sync(_)
+            | Cmd::Put(_)
+            | Cmd::Get(_)
             | Cmd::Logs(_)
             | Cmd::Sessions(_)
             | Cmd::Detach(_)
@@ -354,23 +374,34 @@ impl ExecArgs {
     }
 }
 
+/// The options `put` and `get` share.
 #[derive(Args, Debug)]
-pub struct SyncArgs {
-    /// Source path. Prefix with 'box:' or ':' for the guest endpoint.
-    pub src: String,
-    /// Destination path. Prefix with 'box:' or ':' for the guest endpoint.
-    pub dst: String,
-    /// Remove destination entries that do not exist on the source (directories only).
+pub struct CopyArgs {
+    /// Copy as root instead of the workload's own user.
     #[arg(long)]
-    pub delete: bool,
-    /// Compare file contents by SHA-256 digest instead of size and timestamp.
-    #[arg(long)]
-    pub checksum: bool,
-    /// Preview transfers and deletions; downloads create temporary name probes.
-    #[arg(long)]
-    pub dry_run: bool,
+    pub root: bool,
     #[command(flatten)]
     pub agent: AgentTimeoutArg,
+}
+
+#[derive(Args, Debug)]
+pub struct PutArgs {
+    #[command(flatten)]
+    pub copy: CopyArgs,
+    /// The host file to copy.
+    pub host_file: PathBuf,
+    /// Absolute guest path of the copy, or of a directory to copy into.
+    pub guest_path: String,
+}
+
+#[derive(Args, Debug)]
+pub struct GetArgs {
+    #[command(flatten)]
+    pub copy: CopyArgs,
+    /// Absolute guest path of the file to copy.
+    pub guest_path: String,
+    /// Host path of the copy, or of a directory to copy into.
+    pub host_path: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -598,8 +629,8 @@ mod tests {
             (vec!["terra", "dev", "detach", "3"], Some("dev")),
             (vec!["terra", "detach", "3"], None),
             (vec!["terra", "detach", "--all"], None),
-            (vec!["terra", "dev", "sync", ":/etc/x", "."], Some("dev")),
-            (vec!["terra", "sync", "./a", ":/tmp/a"], None),
+            (vec!["terra", "dev", "get", "/etc/x", "."], Some("dev")),
+            (vec!["terra", "put", "./a", "/tmp/a"], None),
             (vec!["terra", "dev", "exec", "--", "ls"], Some("dev")),
             (vec!["terra", "dev", "show"], Some("dev")),
             (vec!["terra", "dev", "rm", "--purge"], Some("dev")),
@@ -890,7 +921,8 @@ mod tests {
         let typed: &[&[&str]] = &[
             &["setup"],
             &["exec", "--", "ls"],
-            &["sync", "./a", ":/b"],
+            &["put", "./a", "/b"],
+            &["get", "/b", "./a"],
             &["stop"],
             &["storage", "show"],
             &["rm"],
@@ -1169,10 +1201,10 @@ mod tests {
             panic!("expected exec")
         };
         assert_eq!(args.agent.agent_timeout, None);
-        let Some(Cmd::Sync(args)) = Cli::parse_from(["terra", "sync", "./a", ":/b"]).cmd else {
-            panic!("expected sync")
+        let Some(Cmd::Put(args)) = Cli::parse_from(["terra", "put", "./a", "/b"]).cmd else {
+            panic!("expected put")
         };
-        assert_eq!(args.agent.agent_timeout, None);
+        assert_eq!(args.copy.agent.agent_timeout, None);
 
         let Some(Cmd::Exec(args)) =
             Cli::parse_from(["terra", "exec", "--agent-timeout", "5", "--", "true"]).cmd
@@ -1187,12 +1219,12 @@ mod tests {
                 .agent_timeout,
             Some(5)
         );
-        let Some(Cmd::Sync(args)) =
-            Cli::parse_from(["terra", "sync", "--agent-timeout", "5", ":/b", "./a"]).cmd
+        let Some(Cmd::Get(args)) =
+            Cli::parse_from(["terra", "get", "--agent-timeout", "5", "/b", "./a"]).cmd
         else {
-            panic!("expected sync")
+            panic!("expected get")
         };
-        assert_eq!(args.agent.agent_timeout, Some(5));
+        assert_eq!(args.copy.agent.agent_timeout, Some(5));
     }
 
     #[test]
@@ -1216,46 +1248,40 @@ mod tests {
         assert_eq!(args.tail, Some(100));
     }
 
-    /// Sync takes source, destination, optional flags, and the box is the ordinary one before the verb.
+    /// The verb carries the direction, so neither path needs a marker: the guest path is the
+    /// second word of `put` and the first of `get`, and a host path may hold `:` or `@`. `--root`
+    /// is the verb's own, and the box is the ordinary one before the verb.
     #[test]
-    fn sync_takes_two_paths_and_the_box_before_them() {
-        let cli = Cli::parse_from(["terra", "dev", "sync", "./a.txt", "box:/tmp/a"]);
+    fn put_and_get_take_their_paths_in_copy_order() {
+        let cli = Cli::parse_from(["terra", "dev", "put", "C:/a.txt", "/tmp/a"]);
         assert_eq!(cli.name.as_deref(), Some("dev"));
-        let Some(Cmd::Sync(args)) = cli.cmd else {
-            panic!("expected sync")
+        let Some(Cmd::Put(args)) = cli.cmd else {
+            panic!("expected put")
         };
         assert_eq!(
-            (args.src.as_str(), args.dst.as_str()),
-            ("./a.txt", "box:/tmp/a")
+            (args.host_file.as_path(), args.guest_path.as_str()),
+            (Path::new("C:/a.txt"), "/tmp/a")
         );
-        assert!(!args.delete);
-        assert!(!args.checksum);
-        assert!(!args.dry_run);
+        assert!(!args.copy.root);
 
-        let Some(Cmd::Sync(args)) = Cli::parse_from([
-            "terra",
-            "sync",
-            "--delete",
-            "--checksum",
-            "--dry-run",
-            ":/etc/x",
-            ".",
-        ])
-        .cmd
+        let Some(Cmd::Get(args)) =
+            Cli::parse_from(["terra", "get", "--root", "/etc/x", "box@host:x"]).cmd
         else {
-            panic!("expected sync")
+            panic!("expected get")
         };
-        assert_eq!((args.src.as_str(), args.dst.as_str()), (":/etc/x", "."));
-        assert!(args.delete);
-        assert!(args.checksum);
-        assert!(args.dry_run);
+        assert_eq!(
+            (args.guest_path.as_str(), args.host_path.as_path()),
+            ("/etc/x", Path::new("box@host:x"))
+        );
+        assert!(args.copy.root);
 
         // Two paths exactly - a box smuggled in as a third is an error.
-        assert!(Cli::try_parse_from(["terra", "sync", "dev", "a", "/b"]).is_err());
-        assert!(Cli::try_parse_from(["terra", "sync", "a"]).is_err());
-        // ...and removed verbs are gone
-        assert!(Cli::try_parse_from(["terra", "put", "a", "/b"]).is_err());
-        assert!(Cli::try_parse_from(["terra", "get", "/b", "a"]).is_err());
+        for verb in ["put", "get"] {
+            assert!(Cli::try_parse_from(["terra", verb, "dev", "a", "/b"]).is_err());
+            assert!(Cli::try_parse_from(["terra", verb, "a"]).is_err());
+        }
+        // ...and the removed verbs are gone
+        assert!(Cli::try_parse_from(["terra", "sync", "a", ":/b"]).is_err());
         assert!(Cli::try_parse_from(["terra", "cp", "a", "/b"]).is_err());
     }
 

@@ -77,7 +77,7 @@ systemctl enable --now terra@example
 journalctl -u terra@example -f
 ```
 
-Use recipe mounts for shared directories, and `terra sync`
+Use recipe mounts for shared directories, and `terra <box> put`
 or volumes for guest files.
 Linux binaries carry their seccomp allowlists compiled in; see the
 [host sandbox policy](../docs/sandbox-policy.md).
