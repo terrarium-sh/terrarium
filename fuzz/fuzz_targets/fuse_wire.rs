@@ -12,7 +12,7 @@ fn u32_at(bytes: &[u8], start: usize) -> Option<u32> {
 }
 
 fuzz_target!(|bytes: &[u8]| {
-    match wire::request(bytes) {
+    match wire::request(bytes, bytes.len()) {
         Ok(request) => {
             assert!(bytes.len() >= HEADER);
             assert!(u32_at(bytes, 0).is_some_and(|length| {
@@ -29,7 +29,7 @@ fuzz_target!(|bytes: &[u8]| {
         assert_eq!(reply.len(), wire::INIT_OUT);
         assert_eq!(u32_at(&reply, 0), Some(7));
     }
-    let reply = wire::reply(17, EINVAL, bytes);
+    let reply = wire::reply(17, EINVAL, bytes, 0);
     assert_eq!(
         u32_at(&reply, 0).and_then(|length| usize::try_from(length).ok()),
         Some(OUT_HEADER + bytes.len())

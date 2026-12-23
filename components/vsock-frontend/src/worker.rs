@@ -1,7 +1,7 @@
 use crate::bindings::wasi::clocks::monotonic_clock;
-use crate::{WORK, agent, network, switch, terra, transport, wait_for_work};
+use crate::{WORK, agent, network, relay, switch, transport, wait_for_work};
 use futures_util::future::{Either, select};
-use terra::mmio::types::DeviceError;
+use terra_device_transport::DeviceError;
 
 const MAX_DEVICE_STEPS: usize = 32;
 static RUN: futures_util::lock::Mutex<()> = futures_util::lock::Mutex::new(());
@@ -11,7 +11,10 @@ fn retire_connections() -> bool {
         let device = switch();
         device
             .retirements()
-            .filter(|connection| !device.has_pending_replies_for(*connection))
+            .filter(|connection| {
+                !device.has_pending_replies_for(*connection)
+                    && relay::endpoint(*connection).is_none()
+            })
             .collect()
     };
     let mut progressed = false;

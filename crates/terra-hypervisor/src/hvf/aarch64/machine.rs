@@ -118,17 +118,12 @@ impl Machine {
         self.ram.clone()
     }
 
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    pub fn clear_interrupts(&self) -> Result<(), String> {
-        Ok(())
-    }
-
     #[allow(clippy::unused_self)]
     pub fn request_x86_interrupt(&self, _: u8, _: u8) -> Result<(), String> {
         Err("x86 interrupt injection is unavailable on ARM".to_owned())
     }
 
-    pub fn inject_interrupt(&self, irq: u32, level: bool) -> Result<(), String> {
+    pub fn set_interrupt_line(&self, irq: u32, level: bool) -> Result<(), String> {
         let intid = GIC_SPI_OFFSET
             .checked_add(irq)
             .ok_or_else(|| HvError::GicLayout.to_string())?;

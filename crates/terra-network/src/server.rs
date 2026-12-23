@@ -5,12 +5,11 @@ mod tcp;
 mod tests;
 mod udp;
 
-pub use self::peer::embeds_ipv4;
-use self::peer::validate_peer;
+use self::peer::{to_host_peer, validate_peer};
 use self::tcp::bind_tcp_listener_socket;
 use self::udp::adopt_udp;
 pub(crate) use self::udp::bind_udp_socket;
-use crate::config::{Config, PublishedListener, Ready};
+use crate::config::{Config, PublishedListener};
 use crate::{Error, SocketSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
@@ -233,13 +232,6 @@ impl Broker {
         })
     }
 
-    #[must_use]
-    pub fn ready(&self) -> Ready {
-        Ready {
-            host_service_ports: self.policy.host_service_ports().to_vec(),
-        }
-    }
-
     /// Serves one yamux connection until the client closes it; each stream is one operation.
     pub async fn serve(
         self,
@@ -309,7 +301,7 @@ async fn handle_stream(shared: Arc<Shared>, mut stream: Compat<yamux::Stream>) {
             drop(permit);
         }
         Ok(Prepared::Udp { udp, permit, grant }) => {
-            udp::serve(stream, udp, shared.policy.clone()).await;
+            udp::serve(stream, &udp, &shared.policy).await;
             drop((permit, grant));
         }
         Err(_) => {}
@@ -339,6 +331,7 @@ impl Shared {
     async fn prepare(&self, open: Open) -> Result<Prepared, Error> {
         match open {
             Open::Tcp { peer, options } => {
+                let peer = to_host_peer(peer);
                 validate_peer(peer)?;
                 if !self.policy.authorizes(peer) {
                     return Err(Error::AccessDenied);

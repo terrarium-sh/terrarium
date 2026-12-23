@@ -2,16 +2,24 @@
 
 #[allow(unsafe_code, clippy::same_length_and_capacity)]
 mod bindings {
-    wit_bindgen::generate!({ world: "device", path: "wit", generate_all, additional_derives: [PartialEq, Eq] });
+    wit_bindgen::generate!({
+        world: "device",
+        path: "wit",
+        generate_all,
+        with: {
+            "terra:host/memory@0.1.0": terra_device_transport::memory,
+            "terra:host/interrupt@0.1.0": terra_device_transport::interrupt,
+            "terra:mmio/types@0.1.0": terra_device_transport::types,
+        },
+        additional_derives: [PartialEq, Eq],
+    });
 }
 use bindings::{exports, terra, wit_stream};
 
 mod mmio {
     use super::transport;
-    use crate::terra::mmio::types::DeviceError;
 
     terra_device_transport::mmio_device!(
-        DeviceError,
         transport::mmio_read,
         transport::mmio_write,
         transport::reset,
@@ -25,14 +33,17 @@ mod mmio {
 mod transport;
 
 use exports::terra::host::device_api::Guest;
-use terra::mmio::types::DeviceError;
+use terra_device_transport::{
+    DeviceError,
+    types::{Reply, Request},
+};
 
 struct Mem;
 
 impl exports::terra::mmio::device::Guest for Mem {
     async fn serve(
-        requests: wit_bindgen::rt::async_support::StreamReader<terra::mmio::types::Request>,
-    ) -> wit_bindgen::rt::async_support::StreamReader<terra::mmio::types::Reply> {
+        requests: wit_bindgen::rt::async_support::StreamReader<Request>,
+    ) -> wit_bindgen::rt::async_support::StreamReader<Reply> {
         mmio::serve(requests).await
     }
 }

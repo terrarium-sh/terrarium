@@ -1,21 +1,17 @@
 //! Guest-memory policy and bounded access.
 
-use crate::component::bindings::memory::{ReadRange, WriteRange};
+use std::sync::atomic::{AtomicU8, Ordering, fence};
+
 use terra_hypervisor::memory::{
-    DiscardError, GuestMemory, MemoryError as PlatformMemoryError, MemoryRange,
+    DiscardError, GuestMemory, MemoryRange, append_from_guest, copy_to_guest,
 };
+use terra_limits::{
+    MAX_GUEST_COPY_BYTES, MAX_GUEST_TRANSFER_BYTES, MAX_GUEST_TRANSFER_RANGES,
+    MAX_RECLAIM_REPORT_BYTES, MAX_RECLAIM_REPORT_RANGES, RAM_PAGE_SIZE,
+};
+use terra_platform::guest_runs::{runs_after, total_len};
 
-use std::sync::atomic::{Ordering, fence};
-use terra_limits::MAX_SINGLE_GUEST_COPY_BYTES;
-use terra_limits::{MAX_BATCH_GUEST_COPY_BYTES, MAX_BATCH_GUEST_COPY_RANGES};
-use terra_limits::{MAX_RECLAIM_REPORT_BYTES, MAX_RECLAIM_REPORT_RANGES, RAM_PAGE_SIZE};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryError {
-    OutOfRange,
-    TooLarge,
-    Unmapped,
-}
+use crate::component::bindings::memory::GuestRange;
 
 /// Guest RAM shared by the VM worker and each device store.
 #[derive(Clone)]
@@ -48,111 +44,75 @@ impl GuestRam {
     }
 }
 
-/// Bounded guest-memory access. Every range is checked for arithmetic
-/// overflow, mapping, and aggregate limits before anything is copied, so a
-/// compromised device cannot reach host memory through a crafted offset.
-pub struct BoundedMemory<'a> {
-    ram: &'a GuestRam,
-}
-
-impl<'a> BoundedMemory<'a> {
-    #[must_use]
-    pub const fn new(ram: &'a GuestRam) -> Self {
-        Self { ram }
+/// Bounded guest-memory access. Every range is checked before a byte moves, so a compromised device
+/// cannot reach host memory through a crafted offset; `None` refuses the whole call.
+impl GuestRam {
+    /// The guest bytes of each range, for a transfer that bypasses the component.
+    pub(crate) fn resolve_runs(&self, ranges: &[GuestRange]) -> Option<Vec<&[AtomicU8]>> {
+        self.resolve_within(MAX_GUEST_TRANSFER_BYTES, ranges)
     }
 
-    fn copy_len(len: u64) -> Result<usize, MemoryError> {
-        if len > MAX_SINGLE_GUEST_COPY_BYTES {
-            return Err(MemoryError::TooLarge);
+    fn resolve_within(&self, max_bytes: u64, ranges: &[GuestRange]) -> Option<Vec<&[AtomicU8]>> {
+        if ranges.len() > MAX_GUEST_TRANSFER_RANGES {
+            return None;
         }
-        usize::try_from(len).map_err(|_| MemoryError::TooLarge)
+        let total = ranges
+            .iter()
+            .try_fold(0_u64, |total, range| total.checked_add(range.len))?;
+        if total > max_bytes {
+            return None;
+        }
+        ranges
+            .iter()
+            .map(|range| self.0.resolve(range.offset, range.len))
+            .collect()
     }
 
-    pub fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>, MemoryError> {
-        let len = Self::copy_len(len)?;
+    #[must_use]
+    pub fn read(&self, sources: &[GuestRange]) -> Option<Vec<u8>> {
+        let runs = self.resolve_within(MAX_GUEST_COPY_BYTES, sources)?;
+        let mut bytes = Vec::new();
+        append_runs(&runs, &mut bytes);
+        Some(bytes)
+    }
+
+    /// Reads a ring index or flags, ordered after this device's earlier publications and before
+    /// its later reads. The guest must align it, as virtio requires.
+    #[must_use]
+    pub fn read_u16(&self, offset: u64) -> Option<u16> {
+        let index = self.0.resolve_u16(offset)?;
         // Queue notification suppression must observe interrupt reenabling after used publication.
         fence(Ordering::SeqCst);
-        self.ram
-            .memory()
-            .read(offset, len)
-            .map_err(map_memory_error)
+        // A descriptor or payload must not be read before the index that publishes it.
+        Some(u16::from_le(index.load(Ordering::Acquire)))
     }
 
-    fn check_batch_count(count: usize) -> Result<(), MemoryError> {
-        if count > MAX_BATCH_GUEST_COPY_RANGES {
-            return Err(MemoryError::TooLarge);
+    /// Fills the front of `targets`; refused when they cannot take all of `bytes`.
+    #[must_use]
+    pub fn write(&self, targets: &[GuestRange], bytes: &[u8]) -> Option<()> {
+        let runs = self.resolve_within(MAX_GUEST_COPY_BYTES, targets)?;
+        if bytes.len() > total_len(&runs) {
+            return None;
         }
-        Ok(())
-    }
-
-    pub(crate) fn read_ranges(&self, ranges: &[ReadRange]) -> Result<Vec<u8>, MemoryError> {
-        Self::check_batch_count(ranges.len())?;
-        let mut total = 0_u64;
-        let mut resolved = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            Self::copy_len(range.len)?;
-            total += range.len;
-            if total > MAX_BATCH_GUEST_COPY_BYTES {
-                return Err(MemoryError::TooLarge);
-            }
-            resolved.push(
-                self.ram
-                    .memory()
-                    .resolve_range(range.offset, range.len)
-                    .map_err(map_memory_error)?,
-            );
-        }
-        // The loop admits at most `MAX_BATCH_GUEST_COPY_BYTES`, so the cast is lossless.
-        #[allow(clippy::cast_possible_truncation)]
-        let mut bytes = Vec::with_capacity(total as usize);
-        fence(Ordering::SeqCst);
-        for range in resolved {
-            self.ram
-                .memory()
-                .read_resolved_append(range, &mut bytes)
-                .map_err(map_memory_error)?;
-        }
-        Ok(bytes)
-    }
-
-    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), MemoryError> {
-        Self::copy_len(data.len() as u64)?;
         // Used-ring publication must follow the completed payload and ring entries.
         fence(Ordering::Release);
-        self.ram
-            .memory()
-            .write(offset, data)
-            .map_err(map_memory_error)
+        write_runs(&runs, 0, bytes);
+        Some(())
     }
+}
 
-    pub(crate) fn write_ranges(&self, ranges: &[WriteRange]) -> Result<(), MemoryError> {
-        Self::check_batch_count(ranges.len())?;
-        let mut total = 0_u64;
-        let mut resolved = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            let len = range.data.len() as u64;
-            Self::copy_len(len)?;
-            total += len;
-            if total > MAX_BATCH_GUEST_COPY_BYTES {
-                return Err(MemoryError::TooLarge);
-            }
-            resolved.push(
-                self.ram
-                    .memory()
-                    .resolve_range(range.offset, len)
-                    .map_err(map_memory_error)?,
-            );
-        }
-        for (resolved, range) in resolved.into_iter().zip(ranges) {
-            // Each range publishes after the ones before it, as `write` does: a used-ring index
-            // must not become visible before its entries.
-            fence(Ordering::Release);
-            self.ram
-                .memory()
-                .write_resolved(resolved, &range.data)
-                .map_err(map_memory_error)?;
-        }
-        Ok(())
+/// Copies `bytes` over the guest runs from their byte `start` on, and returns how many fit.
+pub(crate) fn write_runs(runs: &[&[AtomicU8]], start: usize, bytes: &[u8]) -> usize {
+    let mut written = 0;
+    for run in runs_after(runs, start) {
+        written += copy_to_guest(run, &bytes[written..]);
+    }
+    written
+}
+
+pub(crate) fn append_runs(runs: &[&[AtomicU8]], target: &mut Vec<u8>) {
+    for run in runs {
+        append_from_guest(run, target);
     }
 }
 
@@ -197,13 +157,6 @@ fn validate_ranges(ram: &GuestRam, ranges: &[MemoryRange]) -> Result<(), Reclaim
     Ok(())
 }
 
-const fn map_memory_error(error: PlatformMemoryError) -> MemoryError {
-    match error {
-        PlatformMemoryError::OutOfRange => MemoryError::OutOfRange,
-        PlatformMemoryError::Unmapped => MemoryError::Unmapped,
-    }
-}
-
 const fn map_discard_error(error: DiscardError) -> ReclaimError {
     match error {
         DiscardError::Invalid => ReclaimError::Invalid,
@@ -216,39 +169,17 @@ const fn map_discard_error(error: DiscardError) -> ReclaimError {
 pub(crate) mod proofs;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// The proofs stop at five ranges; a batch of exactly the range limit is accepted in both
-    /// directions, and a full single-copy range fills a quarter of the batch limit.
-    #[test]
-    fn batches_at_the_range_limit_are_accepted() {
-        let ram = GuestRam::new(128 * 1024).expect("RAM");
-        let memory = BoundedMemory::new(&ram);
-        let reads = vec![ReadRange { offset: 0, len: 1 }; MAX_BATCH_GUEST_COPY_RANGES];
-        assert_eq!(
-            memory.read_ranges(&reads).unwrap().len(),
-            MAX_BATCH_GUEST_COPY_RANGES
-        );
-        let writes = vec![
-            WriteRange {
-                offset: 0,
-                data: b"x".to_vec(),
-            };
-            MAX_BATCH_GUEST_COPY_RANGES
-        ];
-        memory.write_ranges(&writes).unwrap();
-        let full = vec![
-            ReadRange {
-                offset: 0,
-                len: MAX_SINGLE_GUEST_COPY_BYTES,
-            };
-            4
-        ];
-        assert_eq!(
-            memory.read_ranges(&full).unwrap().len(),
-            usize::try_from(MAX_BATCH_GUEST_COPY_BYTES).unwrap()
-        );
+    pub(crate) fn guest_bytes(bytes: &[u8]) -> Vec<AtomicU8> {
+        bytes.iter().copied().map(AtomicU8::new).collect()
+    }
+
+    pub(crate) fn host_bytes(guest: &[AtomicU8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        append_from_guest(guest, &mut bytes);
+        bytes
     }
 
     /// The proofs stub the native discard, so this test runs a batch of exactly the byte limit

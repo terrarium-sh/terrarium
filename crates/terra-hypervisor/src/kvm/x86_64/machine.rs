@@ -116,15 +116,10 @@ impl Machine {
         &self.vm
     }
 
-    pub fn inject_interrupt(&self, irq: u32, level: bool) -> Result<(), String> {
+    pub fn set_interrupt_line(&self, irq: u32, level: bool) -> Result<(), String> {
         self.vm_fd()
             .set_irq_line(irq, level)
             .map_err(|error| format!("KVM interrupt: {error}"))
-    }
-
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    pub fn clear_interrupts(&self) -> Result<(), String> {
-        Ok(())
     }
 
     #[allow(clippy::unused_self)]

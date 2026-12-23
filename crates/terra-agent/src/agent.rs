@@ -84,6 +84,7 @@ impl Agent {
                 .await;
             return console.exit(Err(error)).await;
         }
+        stop_expediting_rcu();
         self.report_ready().await?;
         let outcome = self.run_setup(plan, &console).await.map(|()| 0);
         console.exit(outcome).await
@@ -95,6 +96,7 @@ impl Agent {
         let console = self
             .start_console(plan, clients, StartupState::Pending)
             .await?;
+        stop_expediting_rcu();
         self.report_ready().await?;
         let outcome = async {
             self.run_on_start(plan, &console).await?;
@@ -314,6 +316,14 @@ fn restrict_ptrace() {
     const PATH: &str = "/proc/sys/kernel/yama/ptrace_scope";
     if let Err(error) = std::fs::write(PATH, "1\n") {
         eprintln!("terra-agent: warning: could not restrict ptrace ({PATH}): {error}");
+    }
+}
+
+/// Expedited grace periods interrupt every busy CPU, which only pays off while the box boots.
+fn stop_expediting_rcu() {
+    const PATH: &str = "/sys/kernel/rcu_expedited";
+    if let Err(error) = std::fs::write(PATH, "0\n") {
+        eprintln!("terra-agent: warning: could not stop expediting RCU ({PATH}): {error}");
     }
 }
 

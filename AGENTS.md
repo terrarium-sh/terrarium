@@ -195,9 +195,12 @@ or it is already pinned elsewhere, the comment goes.
     restating its value. Tests that pin an external contract keep the literal.
 *   **Component streams go through `component::relay`:** host code hands the
     guest an async stream, channel, or `TryWrite` buffer and stays plain async;
-    `StreamProducer`/`StreamConsumer` impls live only in `relay`. A writer doing
-    its own I/O drains a `byte_channel` on a tokio task; a writer into host
-    memory uses `DirectSink`.
+    `StreamProducer`/`StreamConsumer` impls live only in `relay`. A writer into
+    host memory uses `DirectSink`.
+*   **Bulk bytes never enter a device component:** a component names guest
+    ranges, and the host moves the bytes between guest RAM and the file, socket
+    or pipe through `GuestRam::resolve_runs`. Only headers, descriptors and
+    control messages are read into Wasm.
 *   **Derive facts from types and tests; hardcode only decisions.** A UI
     decision ("does `terra <verb> dev` get a hint") is written down, not
     computed at runtime.

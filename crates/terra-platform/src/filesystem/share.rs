@@ -1,11 +1,10 @@
 //! Share-root opening and handle-relative operations for the file-sharing device.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::{fs::File, io, path::Path};
 
-use terra_limits::MAX_COMPONENT_HOSTCALL_BYTES;
-
-use super::{AccessMode, FilesystemStat};
+use super::{AccessMode, FilesystemStat, positional};
+use crate::guest_runs::total_len;
 
 pub fn open_share_root(root: &Path) -> io::Result<File> {
     native::open_share_root(root)
@@ -340,25 +339,16 @@ impl ShareHandle {
         native::remove_directory_at(&self.file, name)
     }
 
-    /// Reads up to `length` bytes at `offset`; fewer only at the end of the file.
-    pub fn read_at(&self, offset: u64, length: u64) -> Result<Vec<u8>, FileError> {
-        let mut buffer = vec![0; transfer_length(offset, length)?];
-        let mut filled = 0;
-        while filled < buffer.len() {
-            let read = native::read_at(&self.file, offset + filled as u64, &mut buffer[filled..])?;
-            if read == 0 {
-                break;
-            }
-            filled += read;
-        }
-        buffer.truncate(filled);
-        Ok(buffer)
+    /// Fills the guest runs in order from `offset`, stopping short only at the end of the file.
+    pub fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<usize, FileError> {
+        check_end(offset, total_len(guest))?;
+        positional::read_at(&self.file, offset, guest).map_err(native::map_io)
     }
 
-    pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), FileError> {
+    pub fn write_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), FileError> {
         self.ensure_writable()?;
-        transfer_length(offset, bytes.len() as u64)?;
-        crate::filesystem::disk::write_all_at(&self.file, offset, bytes).map_err(native::map_io)
+        check_end(offset, total_len(guest))?;
+        positional::write_all_at(&self.file, offset, guest).map_err(native::map_io)
     }
 
     pub fn set_size(&self, size: u64) -> Result<(), FileError> {
@@ -398,14 +388,9 @@ fn ensure_regular_file(kind: Kind) -> Result<(), FileError> {
     }
 }
 
-fn transfer_length(offset: u64, length: u64) -> Result<usize, FileError> {
-    if offset.checked_add(length).is_none() {
-        return Err(FileError::Overflow);
-    }
-    usize::try_from(length)
-        .ok()
-        .filter(|&length| length <= MAX_COMPONENT_HOSTCALL_BYTES)
-        .ok_or(FileError::MessageSize)
+fn check_end(offset: u64, length: usize) -> Result<(), FileError> {
+    let end = offset.checked_add(length as u64);
+    end.map(drop).ok_or(FileError::Overflow)
 }
 
 #[cfg(all(kani, unix))]

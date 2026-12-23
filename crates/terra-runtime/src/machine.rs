@@ -80,16 +80,6 @@ impl MachineConfig {
     }
 
     #[must_use]
-    pub fn irq_routes(&self) -> Vec<u32> {
-        self.devices.iter().map(|device| device.irq).collect()
-    }
-
-    pub(crate) fn device_slot(&self, kind: DeviceKind, ordinal: usize) -> wasmtime::Result<u8> {
-        let (slot, _) = find_device(&self.devices, kind, ordinal)?;
-        Ok(u8::try_from(slot)?)
-    }
-
-    #[must_use]
     pub(crate) fn to_native_config(&self) -> terra_hypervisor::vm::VmConfig {
         use terra_hypervisor::vm::{GicConfig, InterruptControllerConfig, VmConfig};
 
@@ -109,23 +99,22 @@ impl MachineConfig {
                     redistributor_size: terra_limits::ARM_GIC_REDIST_SIZE,
                 }),
             },
-            irq_routes: self.irq_routes(),
+            irq_routes: self.devices.iter().map(|device| device.irq).collect(),
         }
     }
 }
 
-/// The `ordinal`-th device of `kind` and its slot in `devices`.
+/// The `ordinal`-th device of `kind`.
 pub(crate) fn find_device(
     devices: &[Device],
     kind: DeviceKind,
     ordinal: usize,
-) -> wasmtime::Result<(usize, &Device)> {
+) -> wasmtime::Result<&Device> {
     devices
         .iter()
-        .enumerate()
-        .filter(|(_, device)| device.kind == kind)
+        .filter(|device| device.kind == kind)
         .nth(ordinal)
-        .ok_or_else(|| wasmtime::Error::msg("interrupt device outside VM grant"))
+        .ok_or_else(|| wasmtime::Error::msg("device outside VM grant"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,25 +304,6 @@ fn arm_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn device_slots_preserve_interrupt_routes() {
-        for architecture in [Architecture::X86, Architecture::Arm] {
-            let layout = build_machine_layout_for(architecture, 8 << 20, 2, 1).unwrap();
-            let config = layout.to_machine_config(2).unwrap();
-            for (index, device) in config.devices().iter().enumerate() {
-                let ordinal = config.devices()[..index]
-                    .iter()
-                    .filter(|earlier| earlier.kind == device.kind)
-                    .count();
-                let slot = config.device_slot(device.kind, ordinal).unwrap();
-                assert_eq!(
-                    config.to_native_config().irq_routes[usize::from(slot)],
-                    device.irq
-                );
-            }
-        }
-    }
 
     #[test]
     fn native_configuration_preserves_the_machine_layout() {

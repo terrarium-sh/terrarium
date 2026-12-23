@@ -1,7 +1,10 @@
 //! Host disk capabilities for the Wasm block device.
 
 use crate::component::AccessMode;
+use crate::memory::write_runs;
+use std::sync::atomic::AtomicU8;
 use terra_platform::filesystem::disk::{DiskError, DiskHandle, check_range};
+use terra_platform::guest_runs::total_len;
 use terra_protocol::packed_image::PackedImage;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -9,8 +12,9 @@ pub use bounded_disk::BoundedDisk;
 
 #[cfg(any(test, feature = "test-support"))]
 mod bounded_disk {
-    use super::{BackingError, BlockBacking, check_range};
+    use super::{AtomicU8, BackingError, BlockBacking, check_range, total_len, write_runs};
     use crate::component::AccessMode;
+    use crate::memory::append_runs;
 
     /// In-memory disk for tests: fixed capacity with the real read-only mode
     /// enforced on every mutation path.
@@ -46,17 +50,19 @@ mod bounded_disk {
             self.access
         }
 
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BackingError> {
-            buf.copy_from_slice(&self.data[self.range(offset, buf.len())?]);
+        fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), BackingError> {
+            write_runs(guest, 0, &self.data[self.range(offset, total_len(guest))?]);
             Ok(())
         }
 
-        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), BackingError> {
+        fn write_at(&mut self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), BackingError> {
             if self.access.is_read_only() {
                 return Err(BackingError::ReadOnly);
             }
-            let range = self.range(offset, buf.len())?;
-            self.data[range].copy_from_slice(buf);
+            let mut bytes = Vec::new();
+            append_runs(guest, &mut bytes);
+            let range = self.range(offset, bytes.len())?;
+            self.data[range].copy_from_slice(&bytes);
             Ok(())
         }
 
@@ -76,12 +82,13 @@ mod bounded_disk {
     }
 }
 
-/// Host storage operations exposed to the block component.
+/// Host storage operations exposed to the block component, moving bytes straight to and from
+/// guest RAM.
 pub trait BlockBacking {
     fn capacity(&self) -> u64;
     fn access(&self) -> AccessMode;
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BackingError>;
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), BackingError>;
+    fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), BackingError>;
+    fn write_at(&mut self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), BackingError>;
     fn discard(&mut self, offset: u64, len: u64) -> Result<(), BackingError>;
     fn sync(&self) -> Result<(), BackingError>;
 }
@@ -125,12 +132,12 @@ impl BlockBacking for DiskGrant {
         self.as_backing().access()
     }
 
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BackingError> {
-        self.as_backing().read_at(offset, buf)
+    fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), BackingError> {
+        self.as_backing().read_at(offset, guest)
     }
 
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), BackingError> {
-        self.as_backing_mut().write_at(offset, buf)
+    fn write_at(&mut self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), BackingError> {
+        self.as_backing_mut().write_at(offset, guest)
     }
 
     fn discard(&mut self, offset: u64, len: u64) -> Result<(), BackingError> {
@@ -185,16 +192,19 @@ impl BlockBacking for PackedDisk {
         AccessMode::ReadOnly
     }
 
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BackingError> {
-        check_range(self.capacity, offset, buf.len() as u64)?;
+    fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), BackingError> {
+        let mut bytes = vec![0; total_len(guest)];
+        check_range(self.capacity, offset, bytes.len() as u64)?;
         self.image
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .read_at(offset, buf)
-            .map_err(|_| BackingError::Io)
+            .read_at(offset, &mut bytes)
+            .map_err(|_| BackingError::Io)?;
+        write_runs(guest, 0, &bytes);
+        Ok(())
     }
 
-    fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> Result<(), BackingError> {
+    fn write_at(&mut self, _offset: u64, _guest: &[&[AtomicU8]]) -> Result<(), BackingError> {
         Err(BackingError::ReadOnly)
     }
 
@@ -225,12 +235,12 @@ impl BlockBacking for FileDisk {
         self.0.access()
     }
 
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BackingError> {
-        self.0.read_at(offset, buf).map_err(Into::into)
+    fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), BackingError> {
+        self.0.read_at(offset, guest).map_err(Into::into)
     }
 
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), BackingError> {
-        self.0.write_at(offset, buf).map_err(Into::into)
+    fn write_at(&mut self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), BackingError> {
+        self.0.write_at(offset, guest).map_err(Into::into)
     }
 
     fn discard(&mut self, offset: u64, len: u64) -> Result<(), BackingError> {
@@ -249,6 +259,7 @@ pub(crate) mod proofs;
 mod file_tests {
     use super::{BackingError, BlockBacking, FileDisk};
     use crate::component::AccessMode;
+    use crate::memory::tests::{guest_bytes, host_bytes};
 
     fn backing_file() -> tempfile::NamedTempFile {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -261,32 +272,41 @@ mod file_tests {
         let file = backing_file();
         {
             let mut disk = FileDisk::open(file.path(), AccessMode::ReadWrite).unwrap();
-            disk.write_at(1536, &[0xAB; 512]).unwrap();
+            disk.write_at(1536, &[&guest_bytes(&[0xAB; 512])]).unwrap();
             disk.sync().unwrap();
         }
         let disk = FileDisk::open(file.path(), AccessMode::ReadOnly).unwrap();
-        let mut bytes = [0; 512];
-        disk.read_at(1536, &mut bytes).unwrap();
-        assert_eq!(bytes, [0xAB; 512]);
+        let guest = guest_bytes(&[0; 512]);
+        disk.read_at(1536, &[&guest]).unwrap();
+        assert_eq!(host_bytes(&guest), [0xAB; 512]);
     }
 
     #[test]
     fn file_bounds_reject_past_end_and_overflow_without_extending_the_image() {
         let file = backing_file();
         let mut disk = FileDisk::open(file.path(), AccessMode::ReadWrite).unwrap();
+        let byte = guest_bytes(&[1]);
         assert_eq!(disk.capacity(), 4096);
         for offset in [4096, u64::MAX] {
             assert_eq!(
-                disk.read_at(offset, &mut [0]),
+                disk.read_at(offset, &[&byte]),
                 Err(BackingError::OutOfRange)
             );
-            assert_eq!(disk.write_at(offset, &[1]), Err(BackingError::OutOfRange));
+            assert_eq!(
+                disk.write_at(offset, &[&byte]),
+                Err(BackingError::OutOfRange)
+            );
             assert_eq!(disk.discard(offset, 1), Err(BackingError::OutOfRange));
         }
+        disk.write_at(4095, &[&byte]).unwrap();
+        disk.discard(4095, 1).unwrap();
+        let mut readonly = FileDisk::open(file.path(), AccessMode::ReadOnly).unwrap();
+        assert_eq!(readonly.write_at(0, &[&byte]), Err(BackingError::ReadOnly));
+        assert_eq!(readonly.discard(0, 1), Err(BackingError::ReadOnly));
         assert_eq!(file.as_file().metadata().unwrap().len(), 4096);
         file.as_file().set_len(8192).unwrap();
         assert_eq!(disk.capacity(), 4096);
-        assert_eq!(disk.write_at(4096, &[1]), Err(BackingError::OutOfRange));
+        assert_eq!(disk.write_at(4096, &[&byte]), Err(BackingError::OutOfRange));
     }
 }
 
@@ -294,6 +314,7 @@ mod file_tests {
 mod packed_tests {
     use super::{BackingError, BlockBacking, PackedDisk};
     use crate::component::AccessMode;
+    use crate::memory::tests::{guest_bytes, host_bytes};
     use terra_protocol::guest_image::GuestImage;
     use terra_protocol::packed_image::{
         PackedImage, chunk_bytes, compress_fast, pack, pack_fast_leaked,
@@ -343,9 +364,13 @@ mod packed_tests {
             (image.len() - 7, 7),
             (image.len(), 0),
         ] {
-            let mut bytes = vec![0; len];
-            disk.read_at(offset as u64, &mut bytes).unwrap();
-            assert_eq!(bytes, image[offset..offset + len], "{offset}+{len}");
+            let guest = guest_bytes(&vec![0; len]);
+            disk.read_at(offset as u64, &[&guest]).unwrap();
+            assert_eq!(
+                host_bytes(&guest),
+                image[offset..offset + len],
+                "{offset}+{len}"
+            );
         }
     }
 
@@ -356,10 +381,10 @@ mod packed_tests {
     fn a_corrupt_chunk_is_an_io_error_and_leaves_no_stale_cache() {
         let image = contents();
         let disk = disk_with_corrupt_chunks(|index| index == 0);
-        let mut bytes = [0; 16];
-        disk.read_at(CHUNK as u64, &mut bytes).unwrap();
-        assert_eq!(disk.read_at(0, &mut bytes), Err(BackingError::Io));
-        disk.read_at(CHUNK as u64, &mut bytes).unwrap();
-        assert_eq!(bytes, image[CHUNK..CHUNK + 16]);
+        let guest = guest_bytes(&[0; 16]);
+        disk.read_at(CHUNK as u64, &[&guest]).unwrap();
+        assert_eq!(disk.read_at(0, &[&guest]), Err(BackingError::Io));
+        disk.read_at(CHUNK as u64, &[&guest]).unwrap();
+        assert_eq!(host_bytes(&guest), image[CHUNK..CHUNK + 16]);
     }
 }

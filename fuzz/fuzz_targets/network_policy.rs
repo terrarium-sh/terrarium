@@ -71,10 +71,15 @@ fn check_host(policy: &BoxPolicy) {
         IpAddr::V4(layout.gateway_ip),
         IpAddr::V6(layout.gateway_ip6),
         IpAddr::V6(layout.gateway_ip.to_ipv6_mapped()),
+        Ipv4Addr::LOCALHOST.into(),
+        Ipv6Addr::LOCALHOST.into(),
     ] {
         for port in [None, Some(0), Some(22), Some(443), Some(u16::MAX)] {
             assert!(!policy.allows(address, port));
-            if let Some(port) = port {
+            // A `HOST_LOOPBACK` rule authorizes loopback.
+            if let Some(port) = port
+                && !address.is_loopback()
+            {
                 assert!(!policy.authorizes(SocketAddr::new(address, port)));
             }
         }

@@ -74,19 +74,18 @@ pub const ESTALE: i32 = 116;
 const INIT_EXT: u32 = 1 << 30;
 const BIG_WRITES: u32 = 1 << 5;
 const MAX_PAGES: u32 = 1 << 22;
-const GUEST_PAGE_BYTES: usize = 4096;
-const MAX_READ_PAGES: u16 = 16;
-/// The most bytes one read reply carries. `init` caps the kernel's reads here, because
+/// The most pages one READ or WRITE moves. `init` caps the kernel's reads here, because
 /// the kernel zero-fills a short buffered reply and truncates its cached file size
 /// (`fuse_short_read`; this server negotiates no writeback cache).
-pub const MAX_READ: usize = MAX_READ_PAGES as usize * GUEST_PAGE_BYTES;
-/// The most bytes one WRITE carries, as `init` advertises.
-pub const MAX_WRITE: u32 = 64 * 1024;
+#[allow(clippy::cast_possible_truncation)]
+pub const MAX_TRANSFER_PAGES: u16 = terra_limits::MAX_GUEST_TRANSFER_RANGES as u16;
+/// The most bytes one READ or WRITE moves, as `init` advertises.
+#[allow(clippy::cast_possible_truncation)]
+pub const MAX_TRANSFER: u32 = terra_limits::MAX_GUEST_TRANSFER_BYTES as u32;
 /// The kernel's `FUSE_NAME_MAX`: no request it sends holds a longer name.
 pub const MAX_NAME_BYTES: usize = 1024;
 /// `PATH_MAX` less its NUL: no symlink request the kernel sends holds a longer target.
 pub const MAX_LINK_TARGET_BYTES: usize = 4095;
-const MAX_READAHEAD: u32 = 64 * 1024;
 /// `struct fuse_write_in`, which precedes a WRITE's payload.
 pub const WRITE_IN: usize = 40;
 
@@ -95,6 +94,8 @@ pub struct Request<'a> {
     pub unique: u64,
     pub node: u64,
     pub body: &'a [u8],
+    /// Bytes after `body` that stayed in guest RAM.
+    pub payload_len: usize,
 }
 
 pub(crate) fn u32_at(bytes: &[u8], start: usize) -> Result<u32, i32> {
@@ -115,25 +116,34 @@ pub(crate) fn u64_at(bytes: &[u8], start: usize) -> Result<u64, i32> {
         .ok_or(EINVAL)
 }
 
-pub fn request(bytes: &[u8]) -> Result<Request<'_>, i32> {
+pub fn opcode(bytes: &[u8]) -> Result<u32, i32> {
+    u32_at(bytes, 4)
+}
+
+/// Parses the request that starts with `bytes` and holds up to `sent_len` bytes in guest RAM.
+pub fn request(bytes: &[u8], sent_len: usize) -> Result<Request<'_>, i32> {
     let len = u32_at(bytes, 0)?;
     let len = usize::try_from(len).map_err(|_| EINVAL)?;
-    if len < HEADER || len > bytes.len() {
+    if len < HEADER || len > sent_len {
         return Err(EINVAL);
     }
+    let body = bytes.get(HEADER..len.min(bytes.len())).ok_or(EINVAL)?;
     Ok(Request {
-        opcode: u32_at(bytes, 4)?,
+        opcode: opcode(bytes)?,
         unique: u64_at(bytes, 8)?,
         node: u64_at(bytes, 16)?,
-        body: &bytes[HEADER..len],
+        body,
+        payload_len: len - HEADER - body.len(),
     })
 }
 
+/// Encodes a reply, whose header also counts `in_guest` bytes that follow `body` in guest RAM.
 #[must_use]
-pub fn reply(unique: u64, error: i32, body: &[u8]) -> Vec<u8> {
-    let len = OUT_HEADER.saturating_add(body.len());
+pub fn reply(unique: u64, error: i32, body: &[u8], in_guest: usize) -> Vec<u8> {
+    let len = OUT_HEADER + body.len();
     let mut out = Vec::with_capacity(len);
-    out.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes());
+    let len = u32::try_from(len.saturating_add(in_guest)).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&error.wrapping_neg().to_le_bytes());
     out.extend_from_slice(&unique.to_le_bytes());
     out.extend_from_slice(body);
@@ -151,13 +161,13 @@ pub fn init(body: &[u8]) -> Result<Vec<u8>, i32> {
     let mut out = vec![0; INIT_OUT];
     out[0..4].copy_from_slice(&7_u32.to_le_bytes());
     out[4..8].copy_from_slice(&minor.min(40).to_le_bytes());
-    out[8..12].copy_from_slice(&MAX_READAHEAD.to_le_bytes());
+    out[8..12].copy_from_slice(&MAX_TRANSFER.to_le_bytes());
     out[12..16].copy_from_slice(&(flags & (INIT_EXT | BIG_WRITES | MAX_PAGES)).to_le_bytes());
     out[16..18].copy_from_slice(&64_u16.to_le_bytes());
     out[18..20].copy_from_slice(&48_u16.to_le_bytes());
-    out[20..24].copy_from_slice(&MAX_WRITE.to_le_bytes());
+    out[20..24].copy_from_slice(&MAX_TRANSFER.to_le_bytes());
     out[24..28].copy_from_slice(&1_u32.to_le_bytes());
-    out[28..30].copy_from_slice(&MAX_READ_PAGES.to_le_bytes());
+    out[28..30].copy_from_slice(&MAX_TRANSFER_PAGES.to_le_bytes());
     if extended {
         out[32..36].copy_from_slice(&(u32_at(body, 16).unwrap_or(0) & INIT_PRUNE).to_le_bytes());
     }
@@ -173,7 +183,7 @@ mod tests {
 
     #[test]
     fn error_reply_keeps_request_identity() {
-        let reply = reply(17, ENOSYS, &[]);
+        let reply = reply(17, ENOSYS, &[], 0);
         assert_eq!(u32_at(&reply, 0), Ok(u32::try_from(OUT_HEADER).unwrap()));
         assert_eq!(i32::from_le_bytes(reply[4..8].try_into().unwrap()), -ENOSYS);
         assert_eq!(u64_at(&reply, 8), Ok(17));

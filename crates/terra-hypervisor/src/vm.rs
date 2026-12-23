@@ -30,9 +30,9 @@ pub struct VmConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterruptMode {
-    X86IrqLines,
+    NativeLines,
+    /// The host emulates the x86 IOAPIC and requests each interrupt by vector.
     SoftwareIoapic,
-    ArmIrqLines,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +90,6 @@ pub enum VcpuExit {
     PioRead(PioRead),
     PioWrite(PioWrite),
     IoApicAccess(IoApicAccess),
-    IoApicEoi(u8),
     Stopped,
 }
 
@@ -186,12 +185,11 @@ impl VmHandle {
         self.0.memory()
     }
 
-    pub fn inject_interrupt(&self, irq: u32, level: bool) -> Result<(), String> {
-        self.0.inject_interrupt(irq, level)
-    }
-
-    pub fn clear_interrupts(&self) -> Result<(), String> {
-        self.0.clear_interrupts()
+    /// Delivers one edge on an interrupt line. The caller serializes pulses on the same line,
+    /// because two that overlap reach the guest as one.
+    pub fn pulse_interrupt(&self, irq: u32) -> Result<(), String> {
+        self.0.set_interrupt_line(irq, true)?;
+        self.0.set_interrupt_line(irq, false)
     }
 
     pub fn request_x86_interrupt(&self, vector: u8, destination: u8) -> Result<(), String> {

@@ -26,8 +26,7 @@ pub(crate) const ENDPOINT_IPV6: u8 = 6;
 pub(crate) const ENDPOINT_PORT_OFFSET: usize = 2;
 pub(crate) const ENDPOINT_ADDRESS_OFFSET: usize = 4;
 /// Bytes a UDP frame spends before its datagram run: header, peer endpoint, and segment field.
-pub(crate) const UDP_FRAME_OVERHEAD_BYTES: usize =
-    HEADER_BYTES + ENDPOINT_BYTES + UDP_SEGMENT_FIELD_BYTES;
+pub const UDP_FRAME_OVERHEAD_BYTES: usize = HEADER_BYTES + ENDPOINT_BYTES + UDP_SEGMENT_FIELD_BYTES;
 /// Segments one UDP frame may carry, within the kernel's UDP GSO and GRO limit.
 pub const MAX_DATAGRAM_SEGMENTS: usize = 64;
 /// Largest datagram the kernel frames carry.
@@ -36,6 +35,10 @@ pub const MAX_NETWORK_DATAGRAM_BYTES: usize = 4096;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// Largest datagram run one UDP frame can carry.
 pub(crate) const MAX_UDP_RUN_BYTES: usize = MAX_FRAME_BYTES - UDP_FRAME_OVERHEAD_BYTES;
+/// Largest datagram run in one frame to the guest. The guest reads only whole frames and returns
+/// credit once it has freed half its window in whole packets, so a frame near that half could wait
+/// forever for credit that the guest would return only after reading it.
+const MAX_GUEST_RUN_BYTES: usize = MAX_FRAME_BYTES / 4 - UDP_FRAME_OVERHEAD_BYTES;
 const _: () = assert!(MAX_FRAME_BYTES == crate::vsock::FLOW_UPSTREAM_BYTES as usize);
 const _: () = assert!(MAX_FRAME_BYTES <= crate::vsock::FLOW_REPLY_BYTES as usize);
 pub const OPEN_TIMEOUT_SECS: u64 = 30;
@@ -150,7 +153,8 @@ pub struct TcpOpenOptions {
 }
 
 /// Datagrams to or from `peer`: one when `segment` is 0, else equal `segment`-byte datagrams,
-/// the last possibly shorter. `B` is `&[u8]` when the bytes are borrowed from a frame buffer.
+/// the last possibly shorter. `B` is `&[u8]` when the bytes are borrowed from a frame buffer, or
+/// `usize` when they travel apart from their frame header and only their count is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UdpRun<B = Vec<u8>> {
     pub peer: SocketAddr,
@@ -209,7 +213,7 @@ impl<B: AsRef<[u8]>> GuestFrame<B> {
 
     /// Appends this frame to `out`, leaving `out` unchanged on error.
     pub fn append(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
-        append_frame(out, self.opcode(), |writer| {
+        append_frame(out, self.opcode(), 0, |writer| {
             match self {
                 Self::TcpOpen { peer, options } => writer.put_tcp_open(*peer, *options)?,
                 Self::UdpSend(run) => writer.put_udp_body(run)?,
@@ -265,7 +269,7 @@ impl<B: AsRef<[u8]>> HostFrame<B> {
 
     /// Appends this frame to `out`, leaving `out` unchanged on error.
     pub fn append(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
-        append_frame(out, self.opcode(), |writer| {
+        append_frame(out, self.opcode(), 0, |writer| {
             match self {
                 Self::Opened(outcome) => writer.put_status(outcome.err()),
                 Self::UdpDatagram(run) => writer.put_udp_body(run)?,
@@ -356,28 +360,38 @@ fn read_header(bytes: [u8; HEADER_BYTES]) -> Result<(Opcode, usize), FrameError>
     Ok((opcode, length))
 }
 
-/// Appends one `opcode` frame whose payload `write_payload` writes, leaving `out` unchanged on
-/// error.
+/// Appends one `opcode` frame whose payload `write_payload` writes, except for its last
+/// `detached_bytes`, leaving `out` unchanged on error.
 #[allow(clippy::cast_possible_truncation)] // the MAX_FRAME_BYTES check bounds the length
 fn append_frame(
     out: &mut Vec<u8>,
     opcode: Opcode,
+    detached_bytes: usize,
     write_payload: impl FnOnce(&mut BodyWriter<'_>) -> Result<(), FrameError>,
 ) -> Result<(), FrameError> {
     let start = out.len();
     out.resize(start + HEADER_BYTES, 0);
     let mut written = write_payload(&mut BodyWriter(out));
-    if written.is_ok() && out.len() - start > MAX_FRAME_BYTES {
+    if written.is_ok() && out.len() - start + detached_bytes > MAX_FRAME_BYTES {
         written = Err(FrameError);
     }
     if let Err(error) = written {
         out.truncate(start);
         return Err(error);
     }
-    let length = (out.len() - start - HEADER_BYTES) as u32;
+    let length = (out.len() - start - HEADER_BYTES + detached_bytes) as u32;
     out[start..start + 2].copy_from_slice(&(opcode as u16).to_le_bytes());
     out[start + 4..start + HEADER_BYTES].copy_from_slice(&length.to_le_bytes());
     Ok(())
+}
+
+/// Encodes a `UdpDatagram` frame without its datagram bytes, which must follow it.
+pub fn encode_udp_datagram_header(run: UdpRun<usize>) -> Result<Vec<u8>, FrameError> {
+    let mut frame_start = Vec::with_capacity(UDP_FRAME_OVERHEAD_BYTES);
+    append_frame(&mut frame_start, Opcode::UdpDatagram, run.bytes, |writer| {
+        writer.put_udp_fields(run)
+    })?;
+    Ok(frame_start)
 }
 
 fn read_udp_body<'a>(body: &mut Body<'a>) -> Result<UdpRun<&'a [u8]>, FrameError> {
@@ -385,7 +399,7 @@ fn read_udp_body<'a>(body: &mut Body<'a>) -> Result<UdpRun<&'a [u8]>, FrameError
     let segment = body.u16()?;
     body.reserved()?;
     let bytes = body.remaining();
-    check_udp_run(bytes, segment)?;
+    check_udp_run(bytes.len(), segment)?;
     Ok(UdpRun {
         peer,
         segment,
@@ -393,8 +407,8 @@ fn read_udp_body<'a>(body: &mut Body<'a>) -> Result<UdpRun<&'a [u8]>, FrameError
     })
 }
 
-fn check_udp_run(bytes: &[u8], segment: u16) -> Result<(), FrameError> {
-    is_valid_udp_run(bytes.len(), usize::from(segment))
+fn check_udp_run(length: usize, segment: u16) -> Result<(), FrameError> {
+    is_valid_udp_run(length, usize::from(segment))
         .then_some(())
         .ok_or(FrameError)
 }
@@ -435,14 +449,22 @@ impl StreamDecoder {
 
     /// The next whole frame, with a datagram run borrowed from the decoder's buffer.
     pub fn next_frame<'a, F: Frame<'a>>(&'a mut self) -> Result<Option<F>, FrameError> {
-        let Some((frame, length)) = F::decode(&self.bytes[self.start..self.end])? else {
+        Ok(self.next_encoded_frame()?.map(|(frame, _)| frame))
+    }
+
+    /// The next whole frame and the bytes that encode it.
+    pub fn next_encoded_frame<'a, F: Frame<'a>>(
+        &'a mut self,
+    ) -> Result<Option<(F, &'a [u8])>, FrameError> {
+        let waiting = &self.bytes[self.start..self.end];
+        let Some((frame, length)) = F::decode(waiting)? else {
             return Ok(None);
         };
         self.start += length;
         if self.start == self.end {
             (self.start, self.end) = (0, 0);
         }
-        Ok(Some(frame))
+        Ok(Some((frame, &waiting[..length])))
     }
 
     #[must_use]
@@ -451,9 +473,14 @@ impl StreamDecoder {
     }
 }
 
-/// Whether `length` bytes are one datagram when `segment` is 0, else a valid segmented run.
+/// The most bytes of `segment`-byte datagrams that one UDP frame carries to the guest.
 #[must_use]
-pub(crate) const fn is_valid_udp_run(length: usize, segment: usize) -> bool {
+pub fn max_guest_run_bytes(segment: usize) -> usize {
+    segment * (MAX_GUEST_RUN_BYTES / segment).min(MAX_DATAGRAM_SEGMENTS)
+}
+
+/// Whether `length` bytes are one datagram when `segment` is 0, else a valid segmented run.
+const fn is_valid_udp_run(length: usize, segment: usize) -> bool {
     if segment == 0 {
         length <= MAX_NETWORK_DATAGRAM_BYTES
     } else {
@@ -538,21 +565,29 @@ impl BodyWriter<'_> {
         self.put_u16(error.map_or(0, |error| error as u16));
         self.put_reserved();
     }
-    /// A `segment` that does not split `bytes` into more than one datagram is written as 0, so
+    /// A `segment` that does not split the run into more than one datagram is written as 0, so
     /// every datagram has one encoding.
-    fn put_udp_body(&mut self, run: &UdpRun<impl AsRef<[u8]>>) -> Result<(), FrameError> {
-        let bytes = run.bytes.as_ref();
-        let segment = if bytes.len() > usize::from(run.segment) {
+    fn put_udp_fields(&mut self, run: UdpRun<usize>) -> Result<(), FrameError> {
+        let segment = if run.bytes > usize::from(run.segment) {
             run.segment
         } else {
             0
         };
-        check_udp_run(bytes, segment)?;
-        self.0
-            .reserve(ENDPOINT_BYTES + UDP_SEGMENT_FIELD_BYTES + bytes.len());
+        check_udp_run(run.bytes, segment)?;
         self.put_peer(run.peer)?;
         self.put_u16(segment);
         self.put_reserved();
+        Ok(())
+    }
+    fn put_udp_body(&mut self, run: &UdpRun<impl AsRef<[u8]>>) -> Result<(), FrameError> {
+        let bytes = run.bytes.as_ref();
+        self.0
+            .reserve(ENDPOINT_BYTES + UDP_SEGMENT_FIELD_BYTES + bytes.len());
+        self.put_udp_fields(UdpRun {
+            peer: run.peer,
+            segment: run.segment,
+            bytes: bytes.len(),
+        })?;
         self.0.extend_from_slice(bytes);
         Ok(())
     }
@@ -953,6 +988,16 @@ mod tests {
             );
             let datagram = HostFrame::UdpDatagram(run.into_owned());
             assert_eq!(appended_datagram, datagram.encode().unwrap());
+
+            let length_only = UdpRun {
+                peer,
+                segment,
+                bytes: length,
+            };
+            assert_eq!(
+                encode_udp_datagram_header(length_only).unwrap(),
+                appended_datagram[..UDP_FRAME_OVERHEAD_BYTES]
+            );
         }
         let mut failed = vec![5];
         for (segment, length) in [(100, 65_505), (0, 4097), (5000, 5001)] {
@@ -963,6 +1008,12 @@ mod tests {
                 bytes: bytes.as_slice(),
             };
             assert!(HostFrame::UdpDatagram(run).append(&mut failed).is_err());
+            let length_only = UdpRun {
+                peer,
+                segment,
+                bytes: length,
+            };
+            assert!(encode_udp_datagram_header(length_only).is_err());
         }
         assert_eq!(failed, [5]);
     }
@@ -1103,6 +1154,7 @@ mod tests {
             append_frame(
                 &mut out,
                 Opcode::Opened,
+                0,
                 fill(MAX_FRAME_BYTES - HEADER_BYTES + 1)
             ),
             Err(FrameError)
@@ -1111,6 +1163,7 @@ mod tests {
         append_frame(
             &mut out,
             Opcode::Opened,
+            0,
             fill(MAX_FRAME_BYTES - HEADER_BYTES),
         )
         .unwrap();

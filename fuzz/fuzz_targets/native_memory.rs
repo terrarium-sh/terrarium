@@ -2,7 +2,7 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use terra_runtime::component::context::{DeviceContext, MemoryHost};
+use terra_runtime::component::context::{DeviceContext, GuestRange, MemoryHost};
 use terra_runtime::component::vmm::{BootEntry, PreparedMachine, VirtualMachine};
 use terra_runtime::machine::{Architecture, MachineConfig};
 use terra_runtime::memory::GuestRam;
@@ -22,22 +22,25 @@ impl VirtualMachine for Machine {
     }
 }
 
+fn range(offset: u64, len: u64) -> GuestRange {
+    GuestRange { offset, len }
+}
+
 fuzz_target!(|input: Input| {
     let Some(mut host) = DeviceContext::new(4096) else {
         return;
     };
-    let Ok(before) = host.read(0, 4096) else {
+    let all = [range(0, 4096)];
+    let Ok(before) = host.read(all.to_vec()) else {
         return;
     };
-    if host.write(input.offset, input.bytes.clone()).is_err() {
-        assert_eq!(host.read(0, 4096), Ok(before));
+    let target = [range(input.offset, input.bytes.len() as u64)];
+    if host.write(target.to_vec(), input.bytes.clone()).is_err() {
+        assert_eq!(host.read(all.to_vec()), Ok(before));
     } else {
-        assert_eq!(
-            host.read(input.offset, input.bytes.len() as u64),
-            Ok(input.bytes)
-        );
+        assert_eq!(host.read(target.to_vec()), Ok(input.bytes));
     }
-    if let Ok(bytes) = host.read(input.offset, input.length) {
+    if let Ok(bytes) = host.read(vec![range(input.offset, input.length)]) {
         assert_eq!(bytes.len() as u64, input.length);
         assert!(
             input

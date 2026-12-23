@@ -1,7 +1,7 @@
 //! Virtual share descriptors, reopened by name within one VM-wide budget of host descriptors.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -831,15 +831,15 @@ impl Opened {
         }
     }
 
-    /// Reads up to `length` bytes at `offset`; fewer only at the end of the file.
-    pub fn read_at(&self, offset: u64, length: u64) -> Result<Vec<u8>, FileError> {
+    /// Fills `guest` from `offset`, stopping short only at the end of the file.
+    pub fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<usize, FileError> {
         self.ensure_rights(Access::reads)?;
-        self.file.read_at(offset, length)
+        self.file.read_at(offset, guest)
     }
 
-    pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), FileError> {
+    pub fn write_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), FileError> {
         self.ensure_rights(Access::writes)?;
-        self.file.write_at(offset, bytes)
+        self.file.write_at(offset, guest)
     }
 
     pub fn sync_data(&self) -> Result<(), FileError> {

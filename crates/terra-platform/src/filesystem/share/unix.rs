@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use rustix::fs::{
@@ -469,16 +468,6 @@ pub fn unlink_file_at(directory: &File, name: &str) -> Result<(), FileError> {
 pub fn remove_directory_at(directory: &File, name: &str) -> Result<(), FileError> {
     validate_leaf(name)?;
     rustix::fs::unlinkat(directory, name, AtFlags::REMOVEDIR).map_err(map_errno)
-}
-
-pub fn read_at(file: &File, offset: u64, buffer: &mut [u8]) -> Result<usize, FileError> {
-    loop {
-        match file.read_at(buffer, offset) {
-            Ok(count) => return Ok(count),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(map_io(error)),
-        }
-    }
 }
 
 pub fn sync_data(file: &File) -> Result<(), FileError> {

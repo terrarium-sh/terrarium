@@ -16,23 +16,20 @@ use bindings::BlockDevice;
 pub(crate) use bindings::disk::HostWithStore as DiskHostWithStore;
 pub use host::{BlockHost, block_component_linker};
 
-use crate::component::InterruptCallback;
-
 use crate::component::MmioDevice;
 
-use crate::component::device_loop::DeviceLoop;
+use crate::component::device_loop;
 
 #[cfg(test)]
 pub(crate) async fn instantiate(
     engine: &wasmtime::Engine,
     host: BlockHost,
     component: &Component,
-    interrupt: InterruptCallback,
 ) -> wasmtime::Result<crate::component::StandaloneDevice> {
     let mut runtime =
         crate::box_runtime::BoxRuntime::new(engine, crate::box_runtime::store::BoxHost::new())?;
     crate::component::mmio::initialize_test_mmio(&mut runtime)?;
-    let channel = register_device(&mut runtime, host, component, interrupt)?;
+    let channel = register_device(&mut runtime, host, component)?;
     Ok(crate::component::StandaloneDevice {
         _runtime: Arc::new(runtime.prepare().await?.start()),
         device: channel,
@@ -43,33 +40,29 @@ pub fn register_device(
     runtime: &mut crate::box_runtime::BoxRuntime,
     host: BlockHost,
     component: &Component,
-    interrupt: InterruptCallback,
 ) -> wasmtime::Result<MmioDevice> {
-    register_device_with_host_factory(runtime, move || Ok(host), component, interrupt)
+    register_device_with_host_factory(runtime, move || Ok(host), component)
 }
 
 pub fn register_device_with_host_factory(
     runtime: &mut crate::box_runtime::BoxRuntime,
     create_host: impl FnOnce() -> wasmtime::Result<BlockHost> + Send + 'static,
     component: &Component,
-    interrupt: InterruptCallback,
 ) -> wasmtime::Result<MmioDevice> {
     let child = runtime.child_factory();
     let component = component.clone();
     runtime.grant_device_worker(DeviceKind::Block, async move {
-        create_worker(child(create_host()?), &component, interrupt).await
+        create_worker(child(create_host()?), &component).await
     })
 }
 
 async fn create_worker(
     mut child: crate::box_runtime::DeviceWorker<BlockHost>,
     component: &Component,
-    interrupt: InterruptCallback,
 ) -> wasmtime::Result<(
     crate::box_runtime::DeviceWorker<BlockHost>,
     crate::component::mmio::Serve,
 )> {
-    let wake = child.store.data().context.interrupt_notification();
     let readonly = child.store.data().disk_access().is_read_only();
     let linker = block_component_linker(child.store.engine())?;
     let instance = BlockDevice::instantiate_async(&mut child.store, component, &linker)
@@ -82,12 +75,8 @@ async fn create_worker(
         .await
         .map_err(|error| error.context("block component configuration"))?;
     result.map_err(|error| wasmtime::Error::msg(format!("block configure: {error:?}")))?;
-    let device_loop = DeviceLoop {
-        run: api.func_run(),
-        interrupt,
-    };
     let serve = instance.terra_mmio_device().func_serve();
-    device_loop.register(&mut child, wake, DeviceKind::Block)?;
+    device_loop::register(&mut child, api.func_run(), DeviceKind::Block)?;
     Ok((child, serve))
 }
 
@@ -98,11 +87,8 @@ mod tests {
     use crate::component::block::backing::BoundedDisk;
     use crate::component::block::backing::DiskGrant;
     use crate::engine::device_engine;
-    use crate::memory::BoundedMemory;
     use crate::memory::GuestRam;
     use crate::test_support::virtio;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use wasmtime::component::Component;
 
     const QUEUE: virtio::QueueLayout = virtio::QueueLayout {
@@ -122,10 +108,9 @@ mod tests {
             DiskGrant::Mem(BoundedDisk::new(4096, AccessMode::ReadWrite)),
         );
 
-        let channel =
-            crate::component::block::instantiate(&engine, host, &component, Arc::new(|_| Ok(())))
-                .await
-                .expect("actor instantiates");
+        let channel = crate::component::block::instantiate(&engine, host, &component)
+            .await
+            .expect("actor instantiates");
 
         assert_eq!(
             channel.read(virtio::MAGIC_VALUE, 4).expect("magic read"),
@@ -158,7 +143,7 @@ mod tests {
         let mut runtime =
             crate::box_runtime::BoxRuntime::new(&engine, crate::box_runtime::store::BoxHost::new())
                 .expect("box runtime");
-        runtime.initialize_mmio().expect("MMIO service initializes");
+        crate::component::mmio::initialize_test_mmio(&mut runtime).expect("MMIO service");
         let writable = BlockHost::new(
             ram.clone(),
             DiskGrant::Mem(BoundedDisk::new(4096, AccessMode::ReadWrite)),
@@ -167,24 +152,14 @@ mod tests {
             ram,
             DiskGrant::Mem(BoundedDisk::new(8192, AccessMode::ReadOnly)),
         );
-        let first = crate::component::block::register_device(
-            &mut runtime,
-            writable,
-            &component,
-            Arc::new(|_| Ok(())),
-        )
-        .expect("first block instantiates");
-        let second = crate::component::block::register_device(
-            &mut runtime,
-            readonly,
-            &component,
-            Arc::new(|_| Ok(())),
-        )
-        .expect("second block instantiates");
+        let first = crate::component::block::register_device(&mut runtime, writable, &component)
+            .expect("first block instantiates");
+        let second = crate::component::block::register_device(&mut runtime, readonly, &component)
+            .expect("second block instantiates");
         let mut other_box =
             crate::box_runtime::BoxRuntime::new(&engine, crate::box_runtime::store::BoxHost::new())
                 .unwrap();
-        other_box.initialize_mmio().unwrap();
+        crate::component::mmio::initialize_test_mmio(&mut other_box).unwrap();
         let other_device = crate::component::block::register_device(
             &mut other_box,
             BlockHost::new(
@@ -194,7 +169,6 @@ mod tests {
                 ),
             ),
             &component,
-            Arc::new(|_| Ok(())),
         )
         .unwrap();
         assert_eq!(
@@ -251,19 +225,16 @@ mod tests {
     async fn component_resyncs_overfull_guest_queue_and_completes_new_work() {
         let engine = device_engine().unwrap();
         let component = Component::new(&engine, crate::test_fixtures::wasm::BLOCK).unwrap();
-        let mut host = crate::component::block::BlockHost::new(
+        let host = crate::component::block::BlockHost::new(
             crate::memory::GuestRam::new(64 * 1024).unwrap(),
             DiskGrant::Mem(BoundedDisk::new(4096, AccessMode::ReadWrite)),
         );
         let ram = host.context.guest_ram().clone();
 
-        host.context
-            .guest_write(0x2002, &257u16.to_le_bytes())
+        ram.memory().write(0x2002, &257u16.to_le_bytes()).unwrap();
+        let channel = crate::component::block::instantiate(&engine, host, &component)
+            .await
             .unwrap();
-        let channel =
-            crate::component::block::instantiate(&engine, host, &component, Arc::new(|_| Ok(())))
-                .await
-                .unwrap();
         virtio::start_single_queue(&channel, 0, 0, QUEUE).unwrap();
         channel
             .write(virtio::QUEUE_NOTIFY, &0u32.to_le_bytes())
@@ -274,24 +245,13 @@ mod tests {
             channel.read(virtio::MAGIC_VALUE, 4).unwrap(),
             virtio::MAGIC.to_le_bytes()
         );
-        assert_eq!(
-            crate::memory::BoundedMemory::new(&ram)
-                .read(0x3002, 2)
-                .unwrap(),
-            [0, 0]
-        );
-        crate::memory::BoundedMemory::new(&ram)
-            .write(0x2002, &258u16.to_le_bytes())
-            .unwrap();
+        assert_eq!(ram.read_u16(0x3002).unwrap(), 0);
+        ram.memory().write(0x2002, &258u16.to_le_bytes()).unwrap();
         channel
             .write(virtio::QUEUE_NOTIFY, &0u32.to_le_bytes())
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while crate::memory::BoundedMemory::new(&ram)
-                .read(0x3002, 2)
-                .unwrap()
-                != [1, 0]
-            {
+            while ram.read_u16(0x3002).unwrap() != 1 {
                 assert!(channel.failure().is_none());
                 tokio::task::yield_now().await;
             }
@@ -302,28 +262,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn worker_completes_queue_and_injects_interrupt() {
+    async fn worker_completes_the_queue_and_interrupts_until_reset() {
         let engine = device_engine().unwrap();
         let component = Component::new(&engine, crate::test_fixtures::wasm::BLOCK).unwrap();
         let ram = GuestRam::new(64 * 1024).unwrap();
-        let memory = BoundedMemory::new(&ram);
+        let memory = ram.memory();
         let host = crate::component::block::BlockHost::new(
             ram.clone(),
             DiskGrant::Mem(BoundedDisk::new(4096, AccessMode::ReadWrite)),
         );
-        let interrupted = Arc::new(AtomicBool::new(false));
-        let interrupt = Arc::clone(&interrupted);
-        let channel = crate::component::block::instantiate(
-            &engine,
-            host,
-            &component,
-            Arc::new(move |level| {
-                interrupt.store(level, Ordering::Release);
-                Ok(())
-            }),
-        )
-        .await
-        .unwrap();
+        let channel = crate::component::block::instantiate(&engine, host, &component)
+            .await
+            .unwrap();
         let descriptor = |addr: u64, len: u32, flags: u16, next: u16| {
             let mut bytes = [0; 16];
             bytes[..8].copy_from_slice(&addr.to_le_bytes());
@@ -342,23 +292,19 @@ mod tests {
         virtio::start_single_queue(&channel, 0, 0, QUEUE).unwrap();
         let _ = channel.write(virtio::QUEUE_NOTIFY, &0u32.to_le_bytes());
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while memory.read(0x3002, 2).unwrap() != 1u16.to_le_bytes()
-                || !interrupted.load(Ordering::Acquire)
-            {
+            while channel.read(virtio::INTERRUPT_STATUS, 4).unwrap() != 1_u32.to_le_bytes() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("worker completes and interrupts");
+        assert_eq!(ram.read_u16(0x3002).unwrap(), 1);
         assert_eq!(memory.read(0x4200, 1).unwrap(), vec![0]);
+        channel
+            .write(virtio::STATUS, &virtio::STATUS_RESET.to_le_bytes())
+            .unwrap();
+        assert_eq!(channel.read(virtio::INTERRUPT_STATUS, 4).unwrap(), [0; 4]);
         channel.close().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while interrupted.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("closing the device deasserts the published interrupt");
     }
 }
 

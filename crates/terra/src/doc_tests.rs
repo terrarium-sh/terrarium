@@ -120,10 +120,10 @@ fn security_docs_quote_the_enforced_bounds() {
         (
             "component-authority.md",
             format!(
-                "limits each range to {} KiB, each call to {} ranges and {} KiB total",
-                terra_limits::MAX_SINGLE_GUEST_COPY_BYTES >> 10,
-                terra_limits::MAX_BATCH_GUEST_COPY_RANGES,
-                terra_limits::MAX_BATCH_GUEST_COPY_BYTES >> 10,
+                "admits at most {} ranges per call, and {} KiB copied to or from a component or {} KiB moved past it",
+                terra_limits::MAX_GUEST_TRANSFER_RANGES,
+                terra_limits::MAX_GUEST_COPY_BYTES >> 10,
+                terra_limits::MAX_GUEST_TRANSFER_BYTES >> 10,
             ),
         ),
         (
@@ -169,8 +169,7 @@ fn security_docs_quote_the_enforced_bounds() {
 fn dev_guide_quotes_the_enforced_network_bounds() {
     use terra_protocol::vsock::{
         AGENT_REPLY_BYTES, AGENT_UPSTREAM_BYTES, CONTROL_REPLY_BYTES, CONTROL_UPSTREAM_BYTES,
-        FLOW_REPLY_BYTES, FLOW_UPSTREAM_BYTES, MAX_FLOW_REPLY_BYTES, MAX_FLOW_UPSTREAM_BYTES,
-        MAX_NETWORK_SOCKETS,
+        FLOW_REPLY_BYTES, FLOW_UPSTREAM_BYTES, MAX_FLOW_UPSTREAM_BYTES, MAX_NETWORK_SOCKETS,
     };
     let guide = read_repo_text("README.dev.md")
         .split_whitespace()
@@ -183,17 +182,13 @@ fn dev_guide_quotes_the_enforced_network_bounds() {
             terra_protocol::network::UDP_PEER_TTL_SECS,
         ),
         format!(
-            "ordered batches of up to {} datagrams per IPC frame",
-            terra_protocol::network::MAX_NETWORK_DATAGRAMS
-        ),
-        format!(
             "| Each TCP/UDP/publication stream | {} KiB | {} KiB |",
             FLOW_UPSTREAM_BYTES >> 10,
             FLOW_REPLY_BYTES >> 10
         ),
         format!(
-            "The {MAX_NETWORK_SOCKETS} flows' allowances total {} MiB inside the frontend's {}-MiB Wasm memory floor",
-            (MAX_FLOW_UPSTREAM_BYTES + MAX_FLOW_REPLY_BYTES) >> 20,
+            "The {MAX_NETWORK_SOCKETS} flows' upstream windows total {} MiB, the most flow payload they can queue inside the frontend's {}-MiB Wasm memory floor",
+            MAX_FLOW_UPSTREAM_BYTES >> 20,
             terra_runtime::box_runtime::NETWORK_FRONTEND_MEMORY_BYTES >> 20,
         ),
         format!(

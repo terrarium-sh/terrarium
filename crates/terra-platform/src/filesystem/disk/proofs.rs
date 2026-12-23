@@ -36,14 +36,27 @@ fn native_result() -> io::Result<()> {
     }
 }
 
-fn read_exact_at_model(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    assert_inside_capacity(file, offset, buf.len() as u64);
-    READS.fetch_add(1, Ordering::Relaxed);
-    native_result()
+/// The guest bytes of a transfer as two runs, split anywhere.
+fn any_runs(guest: &[AtomicU8]) -> [&[AtomicU8]; 2] {
+    let split = kani::any_where(|split: &usize| *split <= guest.len());
+    guest.split_at(split).into()
 }
 
-fn write_all_at_model(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
-    assert_inside_capacity(file, offset, buf.len() as u64);
+/// A read that fills the guest bytes, or ends short or fails, both of which count as a failure.
+fn read_at_model(file: &File, offset: u64, guest: &[&[AtomicU8]]) -> io::Result<usize> {
+    let len = guest[0].len() + guest[1].len();
+    assert_inside_capacity(file, offset, len as u64);
+    READS.fetch_add(1, Ordering::Relaxed);
+    if len > 0 && kani::any() {
+        NATIVE_FAILED.store(true, Ordering::Relaxed);
+        return Ok(kani::any_where(|read: &usize| *read < len));
+    }
+    native_result().map(|()| len)
+}
+
+fn write_all_at_model(file: &File, offset: u64, guest: &[&[AtomicU8]]) -> io::Result<()> {
+    let len = guest[0].len() + guest[1].len();
+    assert_inside_capacity(file, offset, len as u64);
     WRITES.fetch_add(1, Ordering::Relaxed);
     native_result()
 }
@@ -54,7 +67,7 @@ fn discard_model(file: &File, offset: u64, len: u64) -> io::Result<()> {
     native_result()
 }
 
-fn sync_all_model(_file: &File) -> io::Result<()> {
+fn sync_data_model(_file: &File) -> io::Result<()> {
     native_result()
 }
 
@@ -110,13 +123,13 @@ fn check_range_admits_exactly_the_ranges_inside_capacity() {
 #[kani::proof]
 #[kani::unwind(5)]
 #[kani::stub(std::os::fd::OwnedFd::drop, close_model)]
-#[kani::stub(read_exact_at, read_exact_at_model)]
+#[kani::stub(positional::read_at, read_at_model)]
 fn read_at_reaches_the_native_only_inside_capacity() {
     let disk = handle(any_access());
     let offset = kani::any();
-    let mut bytes = [0; LONGEST_BUFFER];
+    let guest = [const { AtomicU8::new(0) }; LONGEST_BUFFER];
     let len = kani::any_where(|len: &usize| *len <= LONGEST_BUFFER);
-    let result = disk.read_at(offset, &mut bytes[..len]);
+    let result = disk.read_at(offset, &any_runs(&guest[..len]));
     let inside = is_inside(disk.capacity, offset, len as u64);
     assert!(READS.load(Ordering::Relaxed) == usize::from(inside));
     assert!(inside || result == Err(DiskError::OutOfRange));
@@ -132,13 +145,13 @@ fn read_at_reaches_the_native_only_inside_capacity() {
 #[kani::proof]
 #[kani::unwind(5)]
 #[kani::stub(std::os::fd::OwnedFd::drop, close_model)]
-#[kani::stub(write_all_at, write_all_at_model)]
+#[kani::stub(positional::write_all_at, write_all_at_model)]
 fn write_at_reaches_the_native_only_for_writable_handles_inside_capacity() {
     let mut disk = handle(any_access());
     let offset = kani::any();
-    let bytes = [0; LONGEST_BUFFER];
+    let guest = [const { AtomicU8::new(0) }; LONGEST_BUFFER];
     let len = kani::any_where(|len: &usize| *len <= LONGEST_BUFFER);
-    let result = disk.write_at(offset, &bytes[..len]);
+    let result = disk.write_at(offset, &any_runs(&guest[..len]));
     let inside = is_inside(disk.capacity, offset, len as u64);
     let writable = !disk.access.is_read_only();
     assert!(WRITES.load(Ordering::Relaxed) == usize::from(writable && inside));
@@ -194,17 +207,17 @@ fn discard_reaches_the_native_only_for_writable_handles_inside_capacity() {
 #[kani::proof]
 #[kani::unwind(5)]
 #[kani::stub(std::os::fd::OwnedFd::drop, close_model)]
-#[kani::stub(write_all_at, write_all_at_model)]
+#[kani::stub(positional::write_all_at, write_all_at_model)]
 #[kani::stub(discard_file, discard_model)]
-#[kani::stub(std::fs::File::sync_all, sync_all_model)]
+#[kani::stub(std::fs::File::sync_data, sync_data_model)]
 fn read_only_handle_reaches_no_mutating_native() {
     let mut disk = handle(AccessMode::ReadOnly);
     assert!(disk.access() == AccessMode::ReadOnly);
     assert!(disk.capacity() == CAPACITY.load(Ordering::Relaxed));
     let (offset, len) = (kani::any(), kani::any());
-    let bytes = [0; LONGEST_BUFFER];
+    let guest = [const { AtomicU8::new(0) }; LONGEST_BUFFER];
     let write_len = kani::any_where(|len: &usize| *len <= LONGEST_BUFFER);
-    assert!(disk.write_at(offset, &bytes[..write_len]) == Err(DiskError::ReadOnly));
+    assert!(disk.write_at(offset, &any_runs(&guest[..write_len])) == Err(DiskError::ReadOnly));
     assert!(disk.discard(offset, len) == Err(DiskError::ReadOnly));
     assert!(WRITES.load(Ordering::Relaxed) == 0 && DISCARDS.load(Ordering::Relaxed) == 0);
     let synced = disk.sync();

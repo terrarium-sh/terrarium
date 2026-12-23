@@ -2,7 +2,16 @@
 
 #[allow(unsafe_code, clippy::same_length_and_capacity)]
 mod bindings {
-    wit_bindgen::generate!({ world: "device", path: "wit", generate_all });
+    wit_bindgen::generate!({
+        world: "device",
+        path: "wit",
+        generate_all,
+        with: {
+            "terra:host/memory@0.1.0": terra_device_transport::memory,
+            "terra:host/interrupt@0.1.0": terra_device_transport::interrupt,
+            "terra:mmio/types@0.1.0": terra_device_transport::types,
+        },
+    });
 }
 
 use bindings::{exports, terra, wit_stream};
@@ -10,15 +19,17 @@ use std::sync::{
     LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use terra_device_transport::{
+    DeviceError,
+    types::{Reply, Request},
+};
 use terra_vsock_device::VsockSwitch;
 
 mod agent;
 mod mmio {
     use super::transport;
-    use crate::terra::mmio::types::DeviceError;
 
     terra_device_transport::mmio_device!(
-        DeviceError,
         transport::mmio_read,
         transport::mmio_write,
         super::reset_device,
@@ -31,6 +42,7 @@ mod mmio {
     }
 }
 mod network;
+mod relay;
 mod transport;
 mod worker;
 
@@ -58,18 +70,16 @@ struct Frontend;
 
 impl exports::terra::mmio::device::Guest for Frontend {
     async fn serve(
-        requests: wit_bindgen::StreamReader<terra::mmio::types::Request>,
-    ) -> wit_bindgen::StreamReader<terra::mmio::types::Reply> {
+        requests: wit_bindgen::StreamReader<Request>,
+    ) -> wit_bindgen::StreamReader<Reply> {
         mmio::serve(requests).await
     }
 }
 
 impl exports::terra::vsock_frontend::api::Guest for Frontend {
-    fn configure_device(
-        network: Option<terra::network::types::Config>,
-    ) -> Result<(), terra::mmio::types::DeviceError> {
+    fn configure_device(network: Option<terra::network::types::Config>) -> Result<(), DeviceError> {
         if WORK.is_closed() || CONFIGURED.load(Ordering::Acquire) {
-            return Err(terra::mmio::types::DeviceError::NotReady);
+            return Err(DeviceError::NotReady);
         }
         let capacity = network
             .as_ref()
@@ -77,11 +87,9 @@ impl exports::terra::vsock_frontend::api::Guest for Frontend {
         let is_network_enabled = network.is_some();
         if let Some(config) = network {
             network::configure(config).map_err(|error| match error {
-                terra::network::types::Error::Malformed => terra::mmio::types::DeviceError::BadLen,
-                terra::network::types::Error::Backpressure => {
-                    terra::mmio::types::DeviceError::TooLarge
-                }
-                terra::network::types::Error::NotReady => terra::mmio::types::DeviceError::NotReady,
+                terra::network::types::Error::Malformed => DeviceError::BadLen,
+                terra::network::types::Error::Backpressure => DeviceError::TooLarge,
+                terra::network::types::Error::NotReady => DeviceError::NotReady,
             })?;
         }
         CONFIGURED.store(true, Ordering::Release);
@@ -89,7 +97,7 @@ impl exports::terra::vsock_frontend::api::Guest for Frontend {
         transport::configure()
     }
 
-    async fn run() -> Result<(), terra::mmio::types::DeviceError> {
+    async fn run() -> Result<(), DeviceError> {
         worker::run().await
     }
 }
@@ -103,9 +111,7 @@ async fn close_device() {
 }
 
 fn reset_device() {
-    network::reset();
-    transport::reset();
-    wake_worker();
+    let _ = transport::mmio_write(terra_device_transport::REG_STATUS, 4, 0);
 }
 
 #[cfg(target_arch = "wasm32")]

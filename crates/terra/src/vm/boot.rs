@@ -38,7 +38,6 @@ pub struct BootSpec {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct BrokerMetadata {
-    pub ready: terra_network::config::Ready,
     pub listeners: Vec<terra_network::config::PublishedListener>,
 }
 

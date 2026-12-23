@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use super::network_stream::GuestStream;
 use super::network_stream::Stream;
-use super::vsock::{GuestVsock, create_interrupt, read_stream, wait_connected};
+use super::vsock::{GuestVsock, count_interrupts, read_stream, wait_connected};
 use crate::TrustedArtifacts;
 use crate::box_runtime::{BoxHost, BoxRuntime};
 use crate::component::network::{NetworkBackend, PortMapping};
-use crate::component::vsock::streams::{FrontendStreams, StreamEndpoint};
+use crate::component::vsock::streams::StreamEndpoint;
 use crate::memory::GuestRam;
 use terra_protocol::application::{GuestFrame, HostFrame, TcpKeepalive, TcpOpenOptions, UdpRun};
 use terra_protocol::dns::DnsTransport;
@@ -23,7 +23,7 @@ use terra_protocol::vsock::{
 
 use super::STEP_WAIT;
 const STALLED_TCP_COUNT: usize = 8;
-const UDP_BURST_DATAGRAMS: usize = terra_protocol::network::MAX_NETWORK_DATAGRAMS + 1;
+const UDP_BURST_DATAGRAMS: usize = terra_protocol::application::MAX_DATAGRAM_SEGMENTS + 1;
 const UDP_SEGMENT_BYTES: u16 = 1200;
 const UDP_SEGMENT_LENGTHS: [usize; 3] = [1200, 1200, 600];
 
@@ -86,20 +86,12 @@ fn create_backend(
         },
         listeners: listeners.clone(),
     })?;
-    let ready = broker.ready();
     let (worker, endpoint) = create_local_pair()?;
     worker.set_nonblocking(true)?;
     endpoint.set_nonblocking(true)?;
     let client = terra_network::Client::new(AsyncLocalStream::from_std(worker)?);
     let broker = tokio::spawn(broker.serve(AsyncLocalStream::from_std(endpoint)?));
-    Ok((
-        NetworkBackend {
-            client,
-            ready,
-            listeners,
-        },
-        broker,
-    ))
+    Ok((NetworkBackend { client, listeners }, broker))
 }
 
 #[derive(Clone, Copy)]
@@ -269,9 +261,6 @@ pub(crate) fn create_dns_fallback_backend() -> (
     let (worker, endpoint) = tokio::io::duplex(terra_protocol::network::MAX_NETWORK_PAYLOAD_BYTES);
     let backend = NetworkBackend {
         client: terra_network::Client::new(worker),
-        ready: terra_network::config::Ready {
-            host_service_ports: Vec::new(),
-        },
         listeners: Vec::new(),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -826,17 +815,15 @@ async fn start_guest(
     let ram = GuestRam::new(2 * 1024 * 1024)
         .ok_or_else(|| wasmtime::Error::msg("network device suite RAM allocation"))?;
     let mut runtime = BoxRuntime::new(engine, BoxHost::new())?;
-    runtime.initialize_mmio()?;
-    let (streams, agent) = FrontendStreams::new();
-    let (interrupt, events) = create_interrupt();
+    let (agent_frontend, agent) = StreamEndpoint::pair();
+    let events = count_interrupts(&mut runtime)?;
     let device = crate::component::vsock::register_device(
         &mut runtime,
         ram.clone(),
         artifacts.vsock_frontend,
-        streams,
+        agent_frontend,
         Some(backend),
         mappings,
-        interrupt,
     )?;
     let running = runtime.prepare().await?.start();
     let mut transport = GuestVsock::new(device.clone(), ram, events);

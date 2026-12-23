@@ -3,10 +3,12 @@
 use super::backing::{BackingError, BlockBacking, DiskGrant};
 use super::bindings::disk;
 use crate::component::AccessMode;
+use crate::component::bindings::memory::GuestRange;
 use crate::component::context::{DeviceContext, DeviceHost, add_device_imports};
 use crate::memory::GuestRam;
+use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
-use terra_limits::MAX_BATCH_GUEST_COPY_BYTES;
+use terra_limits::MAX_GUEST_TRANSFER_BYTES;
 use terra_platform::filesystem::disk::check_range;
 use wasmtime::Engine;
 use wasmtime::component::HasSelf;
@@ -139,19 +141,25 @@ fn run_on_grant<T>(
 }
 
 impl<T: Send + 'static> disk::HostWithStore<T> for HasSelf<BlockHost> {
-    fn read_at(
+    fn read_into_guest(
         host: &wasmtime::component::Accessor<T, Self>,
         offset: u64,
-        len: u64,
-    ) -> impl core::future::Future<Output = Result<Vec<u8>, disk::DiskError>> + Send {
-        host.with(|mut access| disk_read_at(&access.get().disk, offset, len))
-    }
-    fn write_at(
-        host: &wasmtime::component::Accessor<T, Self>,
-        offset: u64,
-        data: Vec<u8>,
+        targets: Vec<GuestRange>,
     ) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send {
-        host.with(|mut access| disk_write_at(&access.get().disk, offset, data))
+        host.with(|mut access| {
+            let host = access.get();
+            disk_read_into_guest(&host.disk, host.context.guest_ram(), offset, targets)
+        })
+    }
+    fn write_from_guest(
+        host: &wasmtime::component::Accessor<T, Self>,
+        offset: u64,
+        sources: Vec<GuestRange>,
+    ) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send {
+        host.with(|mut access| {
+            let host = access.get();
+            disk_write_from_guest(&host.disk, host.context.guest_ram(), offset, sources)
+        })
     }
     fn discard(
         host: &wasmtime::component::Accessor<T, Self>,
@@ -167,38 +175,47 @@ impl<T: Send + 'static> disk::HostWithStore<T> for HasSelf<BlockHost> {
     }
 }
 
-fn disk_read_at(
+fn disk_read_into_guest(
     disk: &DiskGate,
+    ram: &GuestRam,
     offset: u64,
-    len: u64,
-) -> impl core::future::Future<Output = Result<Vec<u8>, disk::DiskError>> + Send + use<> {
-    run_disk_job(
-        disk,
-        offset,
-        len,
-        MAX_BATCH_GUEST_COPY_BYTES,
-        move |grant| {
-            // `check_request` admits at most `MAX_BATCH_GUEST_COPY_BYTES`, so the cast is lossless.
-            #[allow(clippy::cast_possible_truncation)]
-            let mut bytes = vec![0; len as usize];
-            grant.read_at(offset, &mut bytes)?;
-            Ok(bytes)
-        },
-    )
+    targets: Vec<GuestRange>,
+) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send + use<> {
+    run_transfer(disk, ram, offset, targets, move |grant, guest| {
+        grant.read_at(offset, guest)
+    })
 }
 
-fn disk_write_at(
+fn disk_write_from_guest(
     disk: &DiskGate,
+    ram: &GuestRam,
     offset: u64,
-    data: Vec<u8>,
+    sources: Vec<GuestRange>,
 ) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send + use<> {
-    run_disk_job(
-        disk,
-        offset,
-        u64::try_from(data.len()).unwrap_or(u64::MAX),
-        MAX_BATCH_GUEST_COPY_BYTES,
-        move |grant| grant.write_at(offset, &data),
-    )
+    run_transfer(disk, ram, offset, sources, move |grant, guest| {
+        grant.write_at(offset, guest)
+    })
+}
+
+/// Moves consecutive disk bytes from `offset` through the guest ranges in order.
+fn run_transfer<F>(
+    disk: &DiskGate,
+    ram: &GuestRam,
+    offset: u64,
+    ranges: Vec<GuestRange>,
+    transfer: F,
+) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send + use<F>
+where
+    F: Fn(&mut DiskGrant, &[&[AtomicU8]]) -> Result<(), BackingError> + Send + 'static,
+{
+    let ram = ram.clone();
+    let len = ranges
+        .iter()
+        .fold(0_u64, |total, range| total.saturating_add(range.len));
+    run_disk_job(disk, offset, len, MAX_GUEST_TRANSFER_BYTES, move |grant| {
+        let guest = ram.resolve_runs(&ranges).ok_or(BackingError::OutOfRange)?;
+        transfer(grant, &guest)
+    })
 }
 
 fn disk_discard(
@@ -218,7 +235,7 @@ fn disk_discard(
 fn disk_sync(
     disk: &DiskGate,
 ) -> impl core::future::Future<Output = Result<(), disk::DiskError>> + Send + use<> {
-    run_disk_job(disk, 0, 0, MAX_BATCH_GUEST_COPY_BYTES, |grant| grant.sync())
+    run_disk_job(disk, 0, 0, 0, |grant| grant.sync())
 }
 
 impl disk::Host for BlockHost {
@@ -246,7 +263,9 @@ mod tests {
     use std::assert_matches;
     #[tokio::test]
     async fn cancelled_waiter_keeps_its_disk_slot_until_blocking_work_returns() {
-        use super::{BlockHost, disk::DiskError, disk_read_at, disk_sync, run_disk_job};
+        use super::{
+            BlockHost, GuestRange, disk::DiskError, disk_read_into_guest, disk_sync, run_disk_job,
+        };
 
         let host = BlockHost::new(
             crate::memory::GuestRam::new(4096).unwrap(),
@@ -270,7 +289,13 @@ mod tests {
             Ok(())
         });
         assert_matches!(
-            disk_read_at(&host.disk, u64::MAX, 1).await,
+            disk_read_into_guest(
+                &host.disk,
+                host.context.guest_ram(),
+                u64::MAX,
+                vec![GuestRange { offset: 0, len: 1 }],
+            )
+            .await,
             Err(DiskError::OutOfRange)
         );
         let waiter = tokio::spawn(operation);
@@ -341,17 +366,18 @@ mod tests {
         }
     }
 
-    /// A reset while host I/O is suspended fences the old request's guest writes and
-    /// used-ring completion, and the worker then accepts a newly negotiated queue.
+    /// A reset waits for host I/O that is moving guest bytes, so nothing lands in the guest's
+    /// buffers afterwards. The old request never completes, and a newly negotiated queue works.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn component_reset_fences_inflight_host_io() {
-        use super::{BlockHost, DiskGrant};
+        use super::{BlockBacking, BlockHost, DiskGrant};
         use crate::component::block::component_tests::fixture_with_host;
         use crate::engine::device_engine;
+        use crate::memory::tests::guest_bytes;
         use terra_hypervisor::memory::MemoryRange;
 
         let mut backing = BoundedDisk::new(4096, AccessMode::ReadWrite);
-        super::BlockBacking::write_at(&mut backing, 0, &[0xA5; 512]).unwrap();
+        backing.write_at(0, &[&guest_bytes(&[0xA5; 512])]).unwrap();
         let host = BlockHost::new(
             crate::memory::GuestRam::new(256 * 1024).unwrap(),
             DiskGrant::Mem(backing),
@@ -373,7 +399,6 @@ mod tests {
                 .unwrap();
         });
         locked_rx.await.unwrap();
-        fixture.write(0x2000, &[0xCD; 512]).unwrap();
         fixture.stage_request(
             0,
             0,
@@ -397,14 +422,15 @@ mod tests {
         })
         .await
         .expect("host read is suspended");
-        fixture.device.reset().unwrap();
-        release.send(()).unwrap();
+        std::thread::scope(|scope| {
+            let reset = scope.spawn(|| fixture.device.reset());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!reset.is_finished(), "reset waits for the running read");
+            release.send(()).unwrap();
+            reset.join().unwrap().unwrap();
+        });
         blocker.join().unwrap();
-        let permit = tokio::time::timeout(std::time::Duration::from_secs(2), disk_slot.acquire())
-            .await
-            .unwrap()
-            .unwrap();
-        drop(permit);
+        fixture.write(0x2000, &[0xCD; 512]).unwrap();
         fixture.clear_queue();
         assert_eq!(
             fixture

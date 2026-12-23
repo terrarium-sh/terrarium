@@ -1,19 +1,19 @@
 //! End-to-end tests: a real client and broker over a Unix socket pair, with real local sockets.
 
 use super::dns::resolve_addresses;
-use super::udp::{UDP_PEER_TTL, UdpPeers, UdpResource, receive_datagrams, send_datagrams};
+use super::peer::to_guest_peer;
+use super::udp::{UDP_PEER_TTL, UdpPeers, UdpResource, receive_datagrams, send_run};
 use super::*;
-use crate::config::PublishedListener;
+use crate::config::{GATEWAY_ADDRESSES, PublishedListener};
 use crate::{Client, TcpDownload, TcpUpload};
 use futures_util::FutureExt;
 use socket2::SockRef;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 use terra_policy::config::{Network, StaticDnsRecord};
-use terra_protocol::application::{MAX_NETWORK_DATAGRAM_BYTES, TcpKeepalive, TcpOpenOptions};
-use terra_protocol::network::{
-    DatagramBatch, DatagramHeader, MAX_NETWORK_DATAGRAM_BATCH_BYTES, MAX_NETWORK_DATAGRAMS,
-    SendFailure,
+use terra_protocol::application::{
+    GuestFrame, HostFrame, MAX_DATAGRAM_SEGMENTS, MAX_FRAME_BYTES, MAX_NETWORK_DATAGRAM_BYTES,
+    StreamDecoder, TcpKeepalive, TcpOpenOptions, UDP_FRAME_OVERHEAD_BYTES, UdpRun,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -430,6 +430,43 @@ async fn policy_denials_and_invalid_peers_fail_before_any_connect() {
     .await;
 }
 
+/// The guest names host loopback by its gateway address, and only a granted port reaches it, even
+/// when the recipe allows every address.
+#[tokio::test]
+async fn tcp_gateway_peers_reach_only_granted_host_loopback_ports() {
+    bounded(async {
+        let loopbacks: [IpAddr; 2] = [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+        for (loopback, gateway) in loopbacks.into_iter().zip(GATEWAY_ADDRESSES) {
+            let granted = TcpListener::bind((loopback, 0)).await.unwrap();
+            let ungranted = TcpListener::bind((loopback, 0)).await.unwrap();
+            let port = granted.local_addr().unwrap().port();
+            let mut config = config();
+            config.policy.allow = vec![
+                format!("HOST_LOOPBACK:{port}"),
+                "0.0.0.0/0".into(),
+                "::/0".into(),
+            ];
+            let (client, session) = start(&config);
+            let (flow, accepted) = tokio::join!(
+                client.open_tcp((gateway, port).into(), TcpOpenOptions::default()),
+                granted.accept()
+            );
+            flow.unwrap();
+            accepted.unwrap();
+            let denied = (gateway, ungranted.local_addr().unwrap().port()).into();
+            assert_eq!(
+                client
+                    .open_tcp(denied, TcpOpenOptions::default())
+                    .await
+                    .err(),
+                Some(Error::AccessDenied)
+            );
+            finish_session(client, session).await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn open_flows_are_limited_and_released_when_dropped() {
     bounded(async {
@@ -610,64 +647,157 @@ async fn resolver_admission_is_released_after_a_timeout() {
     .await;
 }
 
-fn datagrams(items: impl IntoIterator<Item = (SocketAddr, Vec<u8>)>) -> DatagramBatch {
-    let mut batch = DatagramBatch::default();
-    for (peer, bytes) in items {
-        assert!(batch.push(peer, &bytes));
+/// The guest's end of a UDP stream.
+struct GuestSocket<S> {
+    stream: S,
+    frames: StreamDecoder,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> GuestSocket<S> {
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            frames: StreamDecoder::default(),
+        }
     }
-    batch
+
+    async fn send_run(&mut self, peer: SocketAddr, segment: u16, bytes: Vec<u8>) {
+        let run = UdpRun {
+            peer,
+            segment,
+            bytes,
+        };
+        let frame = GuestFrame::UdpSend(run).encode().unwrap();
+        self.stream.write_all(&frame).await.unwrap();
+    }
+
+    async fn send(&mut self, peer: SocketAddr, bytes: &[u8]) {
+        self.send_run(peer, 0, bytes.to_vec()).await;
+    }
+
+    async fn next_frame(&mut self) -> HostFrame {
+        loop {
+            if let Some(frame) = self.frames.next_frame::<HostFrame<&[u8]>>().unwrap() {
+                return frame.into_owned();
+            }
+            let count = self.stream.read(self.frames.read_buffer()).await.unwrap();
+            assert_ne!(count, 0, "the broker ended the flow");
+            self.frames.commit(count);
+        }
+    }
+
+    /// The datagrams of the next frame.
+    async fn receive(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
+        match self.next_frame().await {
+            HostFrame::UdpDatagram(run) if run.segment == 0 => vec![(run.peer, run.bytes)],
+            HostFrame::UdpDatagram(run) => {
+                let datagrams = run.bytes.chunks(run.segment.into());
+                let datagrams: Vec<_> = datagrams.map(|bytes| (run.peer, bytes.to_vec())).collect();
+                assert!(datagrams.len() <= MAX_DATAGRAM_SEGMENTS);
+                // Larger frames can deadlock on guest credit: see `MAX_GUEST_RUN_BYTES`.
+                assert!(run.bytes.len() + UDP_FRAME_OVERHEAD_BYTES <= MAX_FRAME_BYTES / 4);
+                datagrams
+            }
+            other => panic!("expected datagrams, got {other:?}"),
+        }
+    }
+
+    async fn receive_count(&mut self, count: usize) -> Vec<(SocketAddr, Vec<u8>)> {
+        let mut received = Vec::new();
+        while received.len() < count {
+            received.extend(self.receive().await);
+        }
+        received
+    }
 }
 
-fn datagram(peer: SocketAddr, bytes: Vec<u8>) -> DatagramBatch {
-    datagrams([(peer, bytes)])
-}
-
-fn owned(batch: &DatagramBatch) -> Vec<(SocketAddr, Vec<u8>)> {
-    batch
-        .datagrams()
-        .map(|(peer, bytes)| (peer, bytes.to_vec()))
-        .collect()
-}
-
-fn denied_at(index: u32) -> SendFailure {
-    SendFailure {
-        index,
+fn denied(peer: SocketAddr) -> HostFrame {
+    HostFrame::UdpError {
+        peer,
         error: Error::AccessDenied,
     }
 }
 
-/// Queued datagrams arrive in ordered batches, and a denied datagram fails alone by index.
+/// Datagrams keep their order both ways, and only the denied one is answered. The guest names host
+/// loopback by its gateway address and sees replies from there.
 #[tokio::test]
-async fn udp_batches_preserve_order_and_report_failures_by_index() {
+async fn udp_preserves_order_and_answers_only_failed_sends() {
+    bounded(async {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let socket = UdpSocket::bind(address).await.unwrap();
+            let guest_peer = to_guest_peer(socket.local_addr().unwrap());
+            assert!(crate::config::GATEWAY_ADDRESSES.contains(&guest_peer.ip()));
+            let (client, session) = start(&config());
+            let mut guest = GuestSocket::new(client.open_udp().await.unwrap());
+            let blocked = "192.0.2.1:9".parse().unwrap();
+            let mapped = "[::ffff:127.0.0.1]:9".parse().unwrap();
+            guest.send(guest_peer, &[0]).await;
+            guest.send(blocked, &[1]).await;
+            guest.send(mapped, &[1]).await;
+            guest.send(guest_peer, &[2]).await;
+            let mut bytes = [0; 8];
+            let (_, sender) = socket.recv_from(&mut bytes).await.unwrap();
+            assert_eq!(bytes[0], 0);
+            socket.recv_from(&mut bytes).await.unwrap();
+            assert_eq!(bytes[0], 2);
+            let expected: Vec<_> = (0..72).map(|index| (guest_peer, vec![index])).collect();
+            for (_, bytes) in &expected {
+                socket.send_to(bytes, sender).await.unwrap();
+            }
+            assert_eq!(guest.next_frame().await, denied(blocked));
+            let error = Error::InvalidArgument;
+            let invalid = HostFrame::UdpError {
+                peer: mapped,
+                error,
+            };
+            assert_eq!(guest.next_frame().await, invalid);
+            assert_eq!(guest.receive_count(expected.len()).await, expected);
+            drop(guest);
+            finish_session(client, session).await;
+        }
+    })
+    .await;
+}
+
+/// A guest that sends and closes at once loses nothing, and the broker then ends the flow.
+#[tokio::test]
+async fn udp_sends_everything_queued_before_the_guest_closed() {
     bounded(async {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         let (client, session) = start(&config());
-        let flow = client.open_udp().await.unwrap();
-        let batch = datagrams(
-            [address, "192.0.2.1:9".parse().unwrap(), address]
-                .into_iter()
-                .zip(0..)
-                .map(|(peer, index)| (peer, vec![index])),
-        );
-        assert_eq!(flow.send(batch).await, Ok(vec![denied_at(1)]));
-        let mut bytes = [0; 8];
-        let (_, peer) = socket.recv_from(&mut bytes).await.unwrap();
-        assert_eq!(bytes[0], 0);
-        socket.recv_from(&mut bytes).await.unwrap();
-        assert_eq!(bytes[0], 2);
-        let count = u8::try_from(MAX_NETWORK_DATAGRAMS + 8).unwrap();
-        for index in 0..count {
-            socket.send_to(&[index], peer).await.unwrap();
+        let mut guest = GuestSocket::new(client.open_udp().await.unwrap());
+        for index in 0..20 {
+            guest.send(address, &[index; 1000]).await;
         }
-        let mut received = Vec::new();
-        while received.len() < usize::from(count) {
-            let batch = flow.receive().await.unwrap();
-            assert!(batch.len() <= MAX_NETWORK_DATAGRAMS);
-            received.extend(batch.datagrams().map(|(_, bytes)| bytes[0]));
+        guest.stream.shutdown().await.unwrap();
+        assert_eq!(guest.stream.read(&mut [0; 1]).await.unwrap(), 0);
+        let mut bytes = [0; 1001];
+        for index in 0..20 {
+            let (length, _) = socket.recv_from(&mut bytes).await.unwrap();
+            assert_eq!(bytes[..length], [index; 1000]);
         }
-        assert_eq!(received, (0..count).collect::<Vec<_>>());
-        drop(flow);
+        drop(guest);
+        finish_session(client, session).await;
+    })
+    .await;
+}
+
+/// The guest writes these bytes, so anything but a datagram frame ends its own flow only.
+#[tokio::test]
+async fn udp_malformed_guest_frames_end_only_their_flow() {
+    bounded(async {
+        let (client, session) = start(&config());
+        let open = GuestFrame::<Vec<u8>>::TcpOpen {
+            peer: "127.0.0.1:9".parse().unwrap(),
+            options: TcpOpenOptions::default(),
+        };
+        for bytes in [vec![0xff; 40], open.encode().unwrap()] {
+            let mut flow = client.open_udp().await.unwrap();
+            flow.write_all(&bytes).await.unwrap();
+            assert_eq!(flow.read(&mut [0; 1]).await.unwrap(), 0);
+        }
+        assert!(client.is_available());
         finish_session(client, session).await;
     })
     .await;
@@ -677,16 +807,16 @@ async fn udp_batches_preserve_order_and_report_failures_by_index() {
 async fn udp_preserves_messages_and_drops_truncated_or_unsolicited_datagrams() {
     bounded(async {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = socket.local_addr().unwrap();
+        let guest_peer = to_guest_peer(socket.local_addr().unwrap());
         let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (client, session) = start(&config());
-        let flow = client.open_udp().await.unwrap();
-        assert_eq!(flow.send(datagram(address, vec![])).await, Ok(vec![]));
+        let mut guest = GuestSocket::new(client.open_udp().await.unwrap());
+        guest.send(guest_peer, &[]).await;
         let mut bytes = [0; 8];
         let (length, peer) = socket.recv_from(&mut bytes).await.unwrap();
         assert_eq!(length, 0);
         socket.send_to(&[], peer).await.unwrap();
-        assert_eq!(flow.receive().await, Ok(datagram(address, vec![])));
+        assert_eq!(guest.receive().await, [(guest_peer, vec![])]);
         stranger.send_to(b"unsolicited", peer).await.unwrap();
         for size in [
             MAX_NETWORK_DATAGRAM_BYTES + 1,
@@ -695,34 +825,8 @@ async fn udp_preserves_messages_and_drops_truncated_or_unsolicited_datagrams() {
             socket.send_to(&vec![0; size], peer).await.unwrap();
         }
         socket.send_to(b"ok", peer).await.unwrap();
-        assert_eq!(flow.receive().await, Ok(datagram(address, b"ok".to_vec())));
-        drop(flow);
-        finish_session(client, session).await;
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_cancelled_receive_leaves_its_request_for_the_next_call() {
-    bounded(async {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = socket.local_addr().unwrap();
-        let (client, session) = start(&config());
-        let flow = client.open_udp().await.unwrap();
-        flow.send(datagram(address, vec![1])).await.unwrap();
-        let (_, peer) = socket.recv_from(&mut [0; 8]).await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), flow.receive())
-                .await
-                .is_err()
-        );
-        socket.send_to(b"late", peer).await.unwrap();
-        assert_eq!(
-            flow.receive().await,
-            Ok(datagram(address, b"late".to_vec()))
-        );
-        assert!(client.is_available());
-        drop(flow);
+        assert_eq!(guest.receive().await, [(guest_peer, b"ok".to_vec())]);
+        drop(guest);
         finish_session(client, session).await;
     })
     .await;
@@ -764,7 +868,7 @@ async fn udp_publication_grants_one_owner_and_only_received_peers() {
                 );
             }
             assert_eq!(client.accept(1).await.err(), Some(Error::AccessDenied));
-            let flow = client.open_published_udp(1).await.unwrap();
+            let mut guest = GuestSocket::new(client.open_published_udp(1).await.unwrap());
             let waiting_owner = tokio::spawn({
                 let client = client.clone();
                 async move { client.open_published_udp(1).await }
@@ -781,37 +885,24 @@ async fn udp_publication_grants_one_owner_and_only_received_peers() {
                 .send_to(&vec![0; MAX_NETWORK_DATAGRAM_BYTES + 2], published_address)
                 .await
                 .unwrap();
-            assert_eq!(
-                flow.send(datagram(peer_address, b"unsolicited".to_vec()))
-                    .await,
-                Ok(vec![denied_at(0)])
-            );
+            guest.send(peer_address, b"unsolicited").await;
+            assert_eq!(guest.next_frame().await, denied(peer_address));
             for bytes in [Vec::new(), vec![0x37; MAX_NETWORK_DATAGRAM_BYTES]] {
                 peer.send_to(&bytes, published_address).await.unwrap();
-                assert_eq!(
-                    flow.receive().await,
-                    Ok(datagram(peer_address, bytes.clone()))
-                );
-                assert_eq!(
-                    flow.send(datagram(peer_address, bytes.clone())).await,
-                    Ok(vec![])
-                );
+                assert_eq!(guest.receive().await, [(peer_address, bytes.clone())]);
+                guest.send(peer_address, &bytes).await;
                 let mut response = vec![0; MAX_NETWORK_DATAGRAM_BYTES + 1];
                 let (length, sender) = peer.recv_from(&mut response).await.unwrap();
                 assert_eq!(sender, published_address);
                 assert_eq!(&response[..length], &bytes);
             }
-            assert_eq!(
-                flow.send(datagram(stranger.local_addr().unwrap(), vec![1]))
-                    .await,
-                Ok(vec![denied_at(0)])
-            );
-            drop(flow);
-            let replacement = waiting_owner.await.unwrap().unwrap();
-            assert_eq!(
-                replacement.send(datagram(peer_address, vec![1])).await,
-                Ok(vec![denied_at(0)])
-            );
+            let stranger_address = stranger.local_addr().unwrap();
+            guest.send(stranger_address, &[1]).await;
+            assert_eq!(guest.next_frame().await, denied(stranger_address));
+            drop(guest);
+            let mut replacement = GuestSocket::new(waiting_owner.await.unwrap().unwrap());
+            replacement.send(peer_address, &[1]).await;
+            assert_eq!(replacement.next_frame().await, denied(peer_address));
             drop(replacement);
             finish_session(client, session).await;
             assert!(std::net::UdpSocket::bind(published_address).is_ok());
@@ -828,14 +919,28 @@ fn bound_resource(publication_grant: Option<u32>) -> UdpResource {
                 .unwrap(),
         ),
         ipv6: None,
-        peers: UdpPeers::shared(if publication_grant.is_some() {
+        peers: UdpPeers::new(if publication_grant.is_some() {
             terra_protocol::network::MAX_UDP_PUBLICATION_PEERS
         } else {
             crate::MAX_UDP_OUTBOUND_PEERS
         }),
         publication_grant,
-        receiving: Arc::default(),
     }
+}
+
+fn datagram(peer: SocketAddr) -> UdpRun<&'static [u8]> {
+    UdpRun {
+        peer,
+        segment: 0,
+        bytes: &[1],
+    }
+}
+
+/// Serves `udp` to a guest over an in-memory pipe.
+fn serve_guest(udp: UdpResource) -> GuestSocket<tokio::io::DuplexStream> {
+    let (guest, host) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move { super::udp::serve(host, &udp, &test_policy()).await });
+    GuestSocket::new(guest)
 }
 
 fn test_policy() -> Arc<BoxPolicy> {
@@ -848,9 +953,8 @@ async fn udp_peer_filter_refreshes_recent_peers_and_expires_them() {
     let udp = UdpResource {
         ipv4: None,
         ipv6: None,
-        peers: UdpPeers::shared(terra_protocol::network::MAX_UDP_PUBLICATION_PEERS),
+        peers: UdpPeers::new(terra_protocol::network::MAX_UDP_PUBLICATION_PEERS),
         publication_grant: Some(1),
-        receiving: Arc::default(),
     };
     let policy = test_policy();
     let first = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
@@ -909,10 +1013,11 @@ async fn udp_send_rechecks_peer_expiry_after_waiting_for_socket_readiness() {
     let udp = bound_resource(Some(1));
     tokio::time::pause();
     udp.remember_peer(peer);
-    let mut send = Box::pin(send_datagrams(udp, test_policy(), datagram(peer, vec![1])));
+    let policy = test_policy();
+    let mut send = Box::pin(send_run(&udp, &policy, datagram(peer)));
     assert!(send.as_mut().now_or_never().is_none());
     tokio::time::advance(UDP_PEER_TTL).await;
-    assert_eq!(send.await, vec![denied_at(0)]);
+    assert_eq!(send.await, Err(Error::AccessDenied));
     assert_eq!(
         peer_socket.try_recv(&mut [0; 1]).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
@@ -928,13 +1033,12 @@ async fn udp_publication_replies_do_not_extend_peer_expiry() {
     udp.remember_peer(peer);
     tokio::time::advance(UDP_PEER_TTL.checked_sub(Duration::from_secs(1)).unwrap()).await;
     let policy = test_policy();
-    let reply = datagram(peer, vec![1]);
-    assert_eq!(
-        send_datagrams(udp.clone(), policy.clone(), reply.clone()).await,
-        vec![]
-    );
+    assert_eq!(send_run(&udp, &policy, datagram(peer)).await, Ok(()));
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert_eq!(send_datagrams(udp, policy, reply).await, vec![denied_at(0)]);
+    assert_eq!(
+        send_run(&udp, &policy, datagram(peer)).await,
+        Err(Error::AccessDenied)
+    );
 }
 
 #[tokio::test]
@@ -964,43 +1068,7 @@ async fn udp_policy_expiry_is_rechecked_by_peer_authorization() {
     );
 }
 
-/// A burst of `MAX_NETWORK_DATAGRAMS` tiny replies reaches the broker whole, and every batch that
-/// carries part of it fits the byte budget. macOS hands loopback datagrams over across calls, so
-/// the burst may span several batches.
-#[tokio::test]
-async fn udp_receive_retained_bytes_fit_batch_budget() {
-    let udp = bound_resource(None);
-    let socket = udp.ipv4.clone().unwrap();
-    let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    udp.remember_peer(sender.local_addr().unwrap());
-    let policy = test_policy();
-    for length in [0, 1] {
-        let payload = vec![0x37; length];
-        for _ in 0..MAX_NETWORK_DATAGRAMS {
-            sender
-                .send_to(&payload, socket.local_addr().unwrap())
-                .unwrap();
-        }
-        let mut received = 0;
-        while received < MAX_NETWORK_DATAGRAMS {
-            let batch = tokio::time::timeout(
-                Duration::from_secs(1),
-                receive_datagrams(udp.clone(), policy.clone()),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert!(batch.datagrams().all(|(_, bytes)| bytes == payload));
-            assert!(batch.batch_bytes() <= MAX_NETWORK_DATAGRAM_BATCH_BYTES);
-            received += batch.datagrams().count();
-        }
-        assert_eq!(received, MAX_NETWORK_DATAGRAMS);
-    }
-}
-
-/// Datagrams arrive whole and in order across peer and size changes, however many calls macOS
-/// spreads them over. Merge shapes are pinned by
-/// `pushed_datagrams_merge_into_runs_of_one_peer_and_segment_size`.
+/// Datagrams arrive whole and in order across peer and size changes.
 #[tokio::test]
 async fn udp_receive_delivers_peer_and_size_changes_in_order() {
     let udp = bound_resource(None);
@@ -1022,20 +1090,9 @@ async fn udp_receive_delivers_peer_and_size_changes_in_order() {
     ] {
         let payload = vec![7; size];
         sender.send_to(&payload, destination).unwrap();
-        sent.push((sender.local_addr().unwrap(), payload));
+        sent.push((to_guest_peer(sender.local_addr().unwrap()), payload));
     }
-    let policy = test_policy();
-    let mut received = Vec::new();
-    while received.len() < sent.len() {
-        let batch = tokio::time::timeout(
-            Duration::from_secs(1),
-            receive_datagrams(udp.clone(), policy.clone()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        received.extend(owned(&batch));
-    }
+    let received = bounded(serve_guest(udp).receive_count(sent.len())).await;
     assert_eq!(received, sent);
 }
 
@@ -1084,14 +1141,14 @@ async fn outbound_tcp_keepalive_follows_the_guest_request() {
     }
 }
 
-/// A segmented entry reaches the host as its separate datagrams, whatever offload the socket uses.
+/// A segmented run reaches the host as its separate datagrams, whatever offload the socket uses.
 #[tokio::test]
 async fn udp_segmented_send_arrives_as_separate_datagrams() {
     bounded(async {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         let (client, session) = start(&config());
-        let flow = client.open_udp().await.unwrap();
+        let mut guest = GuestSocket::new(client.open_udp().await.unwrap());
         for (segment, length) in [
             (1000_u16, 2500_u16),
             (1000, 64_000),
@@ -1101,13 +1158,7 @@ async fn udp_segmented_send_arrives_as_separate_datagrams() {
             let bytes: Vec<u8> = (0..usize::from(length))
                 .map(|offset| u8::try_from(offset / usize::from(segment) % 251).unwrap())
                 .collect();
-            let header = DatagramHeader {
-                peer: address,
-                length,
-                segment,
-            };
-            let batch = DatagramBatch::from_parts(vec![header], bytes.clone()).unwrap();
-            assert_eq!(flow.send(batch).await, Ok(vec![]));
+            guest.send_run(address, segment, bytes.clone()).await;
             let mut received = vec![0; MAX_NETWORK_DATAGRAM_BYTES + 1];
             for expected in bytes.chunks(usize::from(segment)) {
                 let (received_length, _) = socket.recv_from(&mut received).await.unwrap();
@@ -1115,58 +1166,46 @@ async fn udp_segmented_send_arrives_as_separate_datagrams() {
             }
             assert!(socket.try_recv_from(&mut received).is_err());
         }
-        let denied = DatagramBatch::from_parts(
-            vec![DatagramHeader {
-                peer: "192.0.2.1:9".parse().unwrap(),
-                length: 2000,
-                segment: 1000,
-            }],
-            vec![0; 2000],
-        )
-        .unwrap();
-        assert_eq!(flow.send(denied).await, Ok(vec![denied_at(0)]));
-        drop(flow);
+        let blocked = "192.0.2.1:9".parse().unwrap();
+        guest.send_run(blocked, 1000, vec![0; 2000]).await;
+        assert_eq!(guest.next_frame().await, denied(blocked));
+        drop(guest);
         finish_session(client, session).await;
     })
     .await;
 }
 
-/// A burst larger than one batch is split between calls without losing or reordering datagrams.
+/// Newer Linux kernels coalesce more datagrams into one read than a guest frame carries.
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn udp_receive_keeps_the_rest_of_a_run_that_does_not_fit_the_batch() {
+async fn udp_receive_splits_a_run_that_does_not_fit_one_frame() {
     let udp = bound_resource(None);
     let destination = udp.ipv4.as_ref().unwrap().local_addr().unwrap();
-    let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    udp.remember_peer(sender.local_addr().unwrap());
-    let count = 20_u8;
-    for index in 0..count {
-        sender
-            .send_to(&[index; MAX_NETWORK_DATAGRAM_BYTES], destination)
-            .unwrap();
+    let sender = socket2::Socket::from(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    let peer = sender.local_addr().unwrap().as_socket().unwrap();
+    udp.remember_peer(peer);
+    let mut guest = serve_guest(udp);
+    for (segment, count) in [
+        (1200, 40),
+        (100, MAX_DATAGRAM_SEGMENTS),
+        (100, 2 * MAX_DATAGRAM_SEGMENTS),
+    ] {
+        let option = i32::try_from(segment).unwrap();
+        super::udp::set_socket_option(&sender, libc::SOL_UDP, libc::UDP_SEGMENT, option).unwrap();
+        let bytes: Vec<u8> = (0..251).cycle().take(count * segment - 1).collect();
+        if sender.send_to(&bytes, &destination.into()).is_err() {
+            assert!(
+                count > MAX_DATAGRAM_SEGMENTS,
+                "kernels before 6.9 stop at 64"
+            );
+            continue;
+        }
+        let expected = bytes
+            .chunks(segment)
+            .map(|bytes| (to_guest_peer(peer), bytes.to_vec()));
+        let received = bounded(guest.receive_count(count)).await;
+        assert_eq!(received, expected.collect::<Vec<_>>());
     }
-    let policy = test_policy();
-    let mut received = Vec::new();
-    let mut calls = 0;
-    while received.len() < usize::from(count) {
-        let batch = tokio::time::timeout(
-            Duration::from_secs(1),
-            receive_datagrams(udp.clone(), policy.clone()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(batch.batch_bytes() <= MAX_NETWORK_DATAGRAM_BATCH_BYTES);
-        received.extend(batch.datagrams().map(|(_, bytes)| bytes.to_vec()));
-        calls += 1;
-    }
-    assert!(calls > 1);
-    for (index, bytes) in received.iter().enumerate() {
-        assert_eq!(
-            bytes,
-            &[u8::try_from(index).unwrap(); MAX_NETWORK_DATAGRAM_BYTES]
-        );
-    }
-    assert_eq!(received.len(), usize::from(count));
 }
 
 /// Few enough oversized datagrams to fit the socket receive buffer beside the accepted one.
@@ -1188,7 +1227,7 @@ async fn udp_receive_rejections_yield_before_and_after_first_datagram() {
         if has_prefix {
             sender.send_to(b"first", destination).unwrap();
             socket.peek_from(&mut [0; 5]).await.unwrap();
-            expected.push((peer, b"first".to_vec()));
+            expected.push((to_guest_peer(peer), b"first".to_vec()));
         }
         for _ in 0..QUEUED_REJECTIONS {
             if is_oversized {
@@ -1201,14 +1240,12 @@ async fn udp_receive_rejections_yield_before_and_after_first_datagram() {
         }
         socket.readable().await.unwrap();
         let policy = test_policy();
-        let mut receive = Box::pin(receive_datagrams(udp.clone(), policy.clone()));
-        let mut received = Vec::new();
-        if let Some(completed) = receive.as_mut().now_or_never() {
-            let batch = completed.unwrap();
-            assert_eq!(owned(&batch), expected);
-            received.extend(owned(&batch));
-            receive = Box::pin(receive_datagrams(udp.clone(), policy.clone()));
-        }
+        let (guest, host) = tokio::io::duplex(1 << 20);
+        let (_requests, replies) = tokio::io::split(host);
+        let replies = tokio::sync::Mutex::new(replies);
+        let mut guest = GuestSocket::new(guest);
+        let mut receive = Box::pin(receive_datagrams(&replies, &udp, &policy));
+        assert!(receive.as_mut().now_or_never().is_none());
         let mut rejected = [0; MAX_NETWORK_DATAGRAM_BYTES + 1];
         let (length, rejected_peer) =
             tokio::time::timeout(Duration::from_secs(1), socket.peek_from(&mut rejected))
@@ -1231,20 +1268,12 @@ async fn udp_receive_rejections_yield_before_and_after_first_datagram() {
                 b"rejected".len()
             }
         );
-        assert!(receive.as_mut().now_or_never().is_none());
         sender.send_to(b"last", destination).unwrap();
-        expected.push((peer, b"last".to_vec()));
-        while received.len() < expected.len() {
-            let batch = tokio::time::timeout(Duration::from_secs(1), &mut receive)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(!batch.is_empty() && batch.len() <= MAX_NETWORK_DATAGRAMS);
-            received.extend(owned(&batch));
-            if received.len() < expected.len() {
-                receive = Box::pin(receive_datagrams(udp.clone(), policy.clone()));
-            }
-        }
+        expected.push((to_guest_peer(peer), b"last".to_vec()));
+        let received = tokio::select! {
+            _ = receive => panic!("a dropped datagram ended the flow"),
+            received = bounded(guest.receive_count(expected.len())) => received,
+        };
         assert_eq!(received, expected);
     }
 }
@@ -1265,37 +1294,6 @@ async fn a_client_that_leaves_ends_the_session_and_frees_published_sockets() {
         assert!(!client.is_available());
         drop(client);
         assert!(session.await.unwrap().is_ok());
-    })
-    .await;
-}
-
-/// Closing a published UDP flow releases its grant at once even while another handle still holds
-/// the flow (the runtime's receive stream does), so the frontend's immediate reopen succeeds.
-#[tokio::test]
-async fn closing_a_shared_udp_publication_lets_it_reopen_at_once() {
-    bounded(async {
-        let reserved = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let published_address = reserved.local_addr().unwrap();
-        drop(reserved);
-        let mut setup = config();
-        setup.listeners = vec![PublishedListener {
-            grant: 1,
-            address: published_address,
-            transport: ResourceKind::Udp,
-        }];
-        let (client, session) = start(&setup);
-        let flow = client.open_published_udp(1).await.unwrap();
-        let still_held = flow.clone();
-        let receiving = tokio::spawn(async move { still_held.receive().await });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        flow.close();
-        let reopened = tokio::time::timeout(Duration::from_secs(2), client.open_published_udp(1))
-            .await
-            .expect("the closed flow released its grant")
-            .unwrap();
-        assert_eq!(receiving.await.unwrap(), Err(Error::Closed));
-        drop((flow, reopened));
-        finish_session(client, session).await;
     })
     .await;
 }

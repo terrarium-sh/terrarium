@@ -9,7 +9,7 @@ use crate::box_runtime::BoxRuntime;
 #[cfg(test)]
 use crate::box_runtime::store::BoxHost;
 use crate::machine::{Architecture, DeviceKind, MachineConfig};
-use crate::memory::{BoundedMemory, GuestRam};
+use crate::memory::GuestRam;
 use terra_limits::{
     MAX_BOOT_COMMAND_LINE_BYTES, MAX_BOOT_KERNEL_BYTES, MAX_BOOT_KERNEL_PREFIX_BYTES,
     MAX_BOOT_KERNEL_SEGMENTS, MAX_BOOT_WRITE_BYTES, MAX_BOOT_WRITES,
@@ -21,6 +21,7 @@ wasmtime::component::bindgen!({
 });
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(5);
+const KERNEL_COPY_BYTES: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BootEntry {
@@ -89,18 +90,22 @@ fn validate_plan(
             copied <= kernel_bytes,
             "boot kernel copies exceed image budget"
         );
-        ram.memory()
-            .validate_range(segment.guest_address, segment.memory_length)
-            .map_err(|error| wasmtime::Error::msg(format!("boot segment: {error:?}")))?;
+        wasmtime::ensure!(
+            ram.memory()
+                .contains_range(segment.guest_address, segment.memory_length),
+            "boot segment is outside guest RAM"
+        );
     }
     for write in &plan.writes {
         wasmtime::ensure!(
             write.bytes.len() <= MAX_BOOT_WRITE_BYTES,
             "boot data exceeds write budget"
         );
-        ram.memory()
-            .validate_range(write.address, u64::try_from(write.bytes.len())?)
-            .map_err(|error| wasmtime::Error::msg(format!("boot write: {error:?}")))?;
+        wasmtime::ensure!(
+            ram.memory()
+                .contains_range(write.address, u64::try_from(write.bytes.len())?),
+            "boot write is outside guest RAM"
+        );
     }
     wasmtime::ensure!(
         plan.kernel_segments.iter().any(|segment| {
@@ -112,24 +117,17 @@ fn validate_plan(
         }),
         "boot entry is outside kernel segments"
     );
-    ram.memory()
-        .validate_range(plan.boot_argument, 1)
-        .map_err(|error| wasmtime::Error::msg(format!("boot argument: {error:?}")))?;
+    wasmtime::ensure!(
+        ram.memory().contains_range(plan.boot_argument, 1),
+        "boot argument is outside guest RAM"
+    );
     Ok(())
 }
 
 fn write_boot_bytes(ram: &GuestRam, address: u64, bytes: &[u8]) -> wasmtime::Result<()> {
-    let memory = BoundedMemory::new(ram);
-    let chunk_bytes = usize::try_from(terra_limits::MAX_SINGLE_GUEST_COPY_BYTES)?;
-    for (offset, chunk) in bytes.chunks(chunk_bytes).enumerate() {
-        let address = address
-            .checked_add(u64::try_from(offset * chunk_bytes)?)
-            .ok_or_else(|| wasmtime::Error::msg("boot write address overflows"))?;
-        memory
-            .write(address, chunk)
-            .map_err(|error| wasmtime::Error::msg(format!("boot memory copy: {error:?}")))?;
-    }
-    Ok(())
+    ram.memory()
+        .write(address, bytes)
+        .ok_or_else(|| wasmtime::Error::msg("boot copy is outside guest RAM"))
 }
 
 fn describe_read_error(error: &std::io::Error) -> wasmtime::Error {
@@ -142,11 +140,11 @@ fn apply_plan(
     kernel: &mut PackedImage<'_>,
 ) -> wasmtime::Result<BootEntry> {
     validate_plan(plan, ram, kernel.image_bytes())?;
-    let mut buffer = vec![0; usize::try_from(terra_limits::MAX_SINGLE_GUEST_COPY_BYTES)?];
+    let mut buffer = vec![0; usize::try_from(KERNEL_COPY_BYTES)?];
     for segment in &plan.kernel_segments {
         let mut copied = 0;
         while copied < segment.file_length {
-            let len = (segment.file_length - copied).min(terra_limits::MAX_SINGLE_GUEST_COPY_BYTES);
+            let len = (segment.file_length - copied).min(KERNEL_COPY_BYTES);
             let piece = &mut buffer[..usize::try_from(len)?];
             kernel
                 .read_at(segment.source_offset + copied, piece)
@@ -351,8 +349,8 @@ mod tests {
         let ram = GuestRam::new(4096).expect("test RAM");
         let mut plan = plan();
         apply_bytes(&plan, &ram, &[7; 4]).unwrap();
-        assert_eq!(BoundedMemory::new(&ram).read(0, 4).unwrap(), [7, 7, 7, 0]);
-        assert_eq!(BoundedMemory::new(&ram).read(16, 2).unwrap(), [9, 9]);
+        assert_eq!(ram.memory().read(0, 4).unwrap(), [7, 7, 7, 0]);
+        assert_eq!(ram.memory().read(16, 2).unwrap(), [9, 9]);
         plan.kernel_segments
             .push(exports::terra::boot::boot::KernelSegment {
                 source_offset: 0,
@@ -412,7 +410,7 @@ mod tests {
         cases.push(invalid);
         for invalid in cases {
             assert!(apply_bytes(&invalid, &ram, &[7; 4]).is_err());
-            assert_eq!(BoundedMemory::new(&ram).read(0, 18).unwrap(), [0; 18]);
+            assert_eq!(ram.memory().read(0, 18).unwrap(), [0; 18]);
         }
     }
 
@@ -428,11 +426,11 @@ mod tests {
         plan.boot_argument = plan.writes[0].address;
         apply_bytes(&plan, &ram, &kernel).unwrap();
         assert_eq!(
-            BoundedMemory::new(&ram).read(48 << 10, 16 << 10).unwrap(),
+            ram.memory().read(48 << 10, 16 << 10).unwrap(),
             vec![7; 16 << 10]
         );
         assert_eq!(
-            BoundedMemory::new(&ram).read(80 << 10, 16 << 10).unwrap(),
+            ram.memory().read(80 << 10, 16 << 10).unwrap(),
             vec![9; 16 << 10]
         );
     }
@@ -473,10 +471,7 @@ mod tests {
         ];
         plan.entry = 100;
         assert!(apply_plan(&plan, &ram, &mut image).is_err());
-        assert_eq!(
-            BoundedMemory::new(&ram).read(100, 4).unwrap(),
-            [8, 9, 10, 11]
-        );
-        assert_eq!(BoundedMemory::new(&ram).read(200, 4).unwrap(), [0; 4]);
+        assert_eq!(ram.memory().read(100, 4).unwrap(), [8, 9, 10, 11]);
+        assert_eq!(ram.memory().read(200, 4).unwrap(), [0; 4]);
     }
 }

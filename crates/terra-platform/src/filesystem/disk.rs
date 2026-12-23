@@ -1,7 +1,10 @@
 //! A block backing file that the guest reaches only through range- and access-checked calls.
 
-use super::AccessMode;
+use core::sync::atomic::AtomicU8;
 use std::{fs::File, io, path::Path};
+
+use super::{AccessMode, positional};
+use crate::guest_runs::total_len;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskError {
@@ -48,15 +51,20 @@ impl DiskHandle {
         self.access
     }
 
-    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        check_range(self.capacity, offset, buf.len() as u64)?;
-        read_exact_at(&self.file, offset, buf).map_err(|_| DiskError::Io)
+    /// Fills `guest`; an image its host file no longer covers is `Io`.
+    pub fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), DiskError> {
+        let len = total_len(guest);
+        check_range(self.capacity, offset, len as u64)?;
+        match positional::read_at(&self.file, offset, guest) {
+            Ok(read) if read == len => Ok(()),
+            Ok(_) | Err(_) => Err(DiskError::Io),
+        }
     }
 
-    pub fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), DiskError> {
+    pub fn write_at(&mut self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), DiskError> {
         self.ensure_writable()?;
-        check_range(self.capacity, offset, buf.len() as u64)?;
-        write_all_at(&self.file, offset, buf).map_err(|_| DiskError::Io)
+        check_range(self.capacity, offset, total_len(guest) as u64)?;
+        positional::write_all_at(&self.file, offset, guest).map_err(|_| DiskError::Io)
     }
 
     pub fn discard(&mut self, offset: u64, len: u64) -> Result<(), DiskError> {
@@ -66,7 +74,7 @@ impl DiskHandle {
     }
 
     pub fn sync(&self) -> Result<(), DiskError> {
-        self.file.sync_all().map_err(|_| DiskError::Io)
+        self.file.sync_data().map_err(|_| DiskError::Io)
     }
 
     const fn ensure_writable(&self) -> Result<(), DiskError> {
@@ -74,64 +82,6 @@ impl DiskHandle {
             return Err(DiskError::ReadOnly);
         }
         Ok(())
-    }
-}
-
-#[cfg(windows)]
-fn positional_io(
-    offset: u64,
-    total: usize,
-    zero_error: impl Fn() -> io::Error,
-    mut step: impl FnMut(usize, u64) -> io::Result<usize>,
-) -> io::Result<()> {
-    let mut done = 0;
-    while done < total {
-        let at = offset
-            .checked_add(u64::try_from(done).map_err(io::Error::other)?)
-            .ok_or_else(|| io::Error::other("file offset overflow"))?;
-        match step(done, at) {
-            Ok(0) => return Err(zero_error()),
-            Ok(len) => done += len,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt as _;
-        file.read_exact_at(buf, offset)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt as _;
-        positional_io(
-            offset,
-            buf.len(),
-            || io::Error::from(io::ErrorKind::UnexpectedEof),
-            |done, at| file.seek_read(&mut buf[done..], at),
-        )
-    }
-}
-
-pub fn write_all_at(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt as _;
-        file.write_all_at(buf, offset)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt as _;
-        positional_io(
-            offset,
-            buf.len(),
-            || io::Error::new(io::ErrorKind::WriteZero, "zero-length positional write"),
-            |done, at| file.seek_write(&buf[done..], at),
-        )
     }
 }
 
@@ -266,10 +216,10 @@ fn zero_file_range(file: &File, mut offset: u64, mut len: u64) -> io::Result<()>
     if end > file.metadata()?.len() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    let zeroes = vec![0; usize::try_from(len.min(64 * 1024)).map_err(io::Error::other)?];
+    let zeroes: Vec<_> = (0..len.min(64 * 1024)).map(|_| AtomicU8::new(0)).collect();
     while len > 0 {
         let chunk = usize::try_from(len.min(zeroes.len() as u64)).map_err(io::Error::other)?;
-        write_all_at(file, offset, &zeroes[..chunk])?;
+        positional::write_all_at(file, offset, &[&zeroes[..chunk]])?;
         offset += chunk as u64;
         len -= chunk as u64;
     }
@@ -308,18 +258,46 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use crate::filesystem::positional::tests::{guest_bytes, host_bytes};
+
+    /// A host that truncates a box disk under a running box gives the guest I/O errors.
+    #[test]
+    fn a_read_of_an_image_shorter_than_its_capacity_is_io() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("disk");
+        std::fs::write(&path, [7; 16]).unwrap();
+        let disk = DiskHandle::open(&path, AccessMode::ReadOnly).unwrap();
+        std::fs::write(&path, [7; 8]).unwrap();
+        assert_eq!(
+            disk.read_at(0, &[&guest_bytes(&[0; 16])]),
+            Err(DiskError::Io)
+        );
+        let guest = guest_bytes(&[0; 8]);
+        disk.read_at(0, &[&guest]).unwrap();
+        assert_eq!(host_bytes(&guest), [7; 8]);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod windows_discard_tests {
     use super::*;
+    use crate::filesystem::positional::tests::{guest_bytes, host_bytes};
 
     #[test]
     fn zero_fill_fallback_preserves_neighbors_and_file_length() {
         let file = tempfile::tempfile().unwrap();
         file.set_len(200_000).unwrap();
-        write_all_at(&file, 0, &vec![0xa5; 200_000]).unwrap();
+        positional::write_all_at(&file, 0, &[&guest_bytes(&vec![0xa5; 200_000])]).unwrap();
         zero_file_range(&file, 500, 131_000).unwrap();
-        let mut contents = vec![0; 200_000];
-        read_exact_at(&file, 0, &mut contents).unwrap();
+        let contents = guest_bytes(&vec![0; 200_000]);
+        assert_eq!(
+            positional::read_at(&file, 0, &[&contents]).unwrap(),
+            200_000
+        );
+        let contents = host_bytes(&contents);
         assert!(contents[..500].iter().all(|byte| *byte == 0xa5));
         assert!(contents[500..131_500].iter().all(|byte| *byte == 0));
         assert!(contents[131_500..].iter().all(|byte| *byte == 0xa5));

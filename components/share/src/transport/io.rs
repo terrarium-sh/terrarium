@@ -3,8 +3,8 @@ use std::task::{Context, Poll};
 
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 
-use super::PendingReply;
 use super::nodes::IdentityKey;
+use super::{PendingReply, ReplyBody};
 use crate::wire;
 
 const MAX_ACTIVE_IO: usize = 32;
@@ -41,13 +41,13 @@ impl OrderingKeys {
 
 pub(super) struct PreparedIo {
     pub keys: OrderingKeys,
-    pub work: LocalBoxFuture<'static, Result<Vec<u8>, i32>>,
+    pub work: LocalBoxFuture<'static, Result<ReplyBody, i32>>,
 }
 
 pub(super) struct CompletedIo {
     keys: OrderingKeys,
     pub reply: PendingReply,
-    pub result: Result<Vec<u8>, i32>,
+    pub result: Result<ReplyBody, i32>,
 }
 
 #[derive(Default)]
@@ -148,7 +148,8 @@ mod tests {
         io.enqueue(
             PreparedIo {
                 keys: OrderingKeys::one((0, 0, 1)),
-                work: async move { stalled.await.map_err(|_| wire::EIO) }.boxed_local(),
+                work: async move { stalled.await.map(ReplyBody::Bytes).map_err(|_| wire::EIO) }
+                    .boxed_local(),
             },
             reply(1),
         )
@@ -162,7 +163,7 @@ mod tests {
         io.enqueue(
             PreparedIo {
                 keys: OrderingKeys::one((0, 0, 1)),
-                work: async { Ok(vec![2]) }.boxed_local(),
+                work: async { Ok(ReplyBody::Bytes(vec![2])) }.boxed_local(),
             },
             after_reset,
         )
@@ -170,7 +171,7 @@ mod tests {
         io.enqueue(
             PreparedIo {
                 keys: OrderingKeys::one((0, 0, 2)),
-                work: async { Ok(vec![3]) }.boxed_local(),
+                work: async { Ok(ReplyBody::Bytes(vec![3])) }.boxed_local(),
             },
             reply(3),
         )
@@ -190,7 +191,8 @@ mod tests {
         io.enqueue(
             PreparedIo {
                 keys: OrderingKeys::one((0, 0, 1)),
-                work: async move { stalled.await.map_err(|_| wire::EIO) }.boxed_local(),
+                work: async move { stalled.await.map(ReplyBody::Bytes).map_err(|_| wire::EIO) }
+                    .boxed_local(),
             },
             reply(1),
         )
@@ -199,7 +201,8 @@ mod tests {
         io.enqueue(
             PreparedIo {
                 keys: OrderingKeys::NONE,
-                work: async move { metadata.await.map_err(|_| wire::EIO) }.boxed_local(),
+                work: async move { metadata.await.map(ReplyBody::Bytes).map_err(|_| wire::EIO) }
+                    .boxed_local(),
             },
             reply(2),
         )
@@ -223,7 +226,13 @@ mod tests {
         io.enqueue(
             PreparedIo {
                 keys: OrderingKeys::one((0, 0, 2)),
-                work: async move { stalled_second.await.map_err(|_| wire::EIO) }.boxed_local(),
+                work: async move {
+                    stalled_second
+                        .await
+                        .map(ReplyBody::Bytes)
+                        .map_err(|_| wire::EIO)
+                }
+                .boxed_local(),
             },
             reply(1),
         )
@@ -231,7 +240,13 @@ mod tests {
         io.enqueue(
             PreparedIo {
                 keys: OrderingKeys::pair((0, 0, 1), (0, 0, 2)),
-                work: async move { stalled_pair.await.map_err(|_| wire::EIO) }.boxed_local(),
+                work: async move {
+                    stalled_pair
+                        .await
+                        .map(ReplyBody::Bytes)
+                        .map_err(|_| wire::EIO)
+                }
+                .boxed_local(),
             },
             reply(2),
         )
@@ -239,7 +254,7 @@ mod tests {
         io.enqueue(
             PreparedIo {
                 keys: OrderingKeys::one((0, 0, 1)),
-                work: async { Ok(vec![3]) }.boxed_local(),
+                work: async { Ok(ReplyBody::Bytes(vec![3])) }.boxed_local(),
             },
             reply(3),
         )
@@ -247,7 +262,7 @@ mod tests {
         io.enqueue(
             PreparedIo {
                 keys: OrderingKeys::one((0, 0, 3)),
-                work: async { Ok(vec![4]) }.boxed_local(),
+                work: async { Ok(ReplyBody::Bytes(vec![4])) }.boxed_local(),
             },
             reply(4),
         )
@@ -282,7 +297,8 @@ mod tests {
             io.enqueue(
                 PreparedIo {
                     keys: OrderingKeys::one((0, 0, node as u64)),
-                    work: async move { stalled.await.map_err(|_| wire::EIO) }.boxed_local(),
+                    work: async move { stalled.await.map(ReplyBody::Bytes).map_err(|_| wire::EIO) }
+                        .boxed_local(),
                 },
                 reply(node as u64),
             )
@@ -292,7 +308,7 @@ mod tests {
             io.enqueue(
                 PreparedIo {
                     keys: OrderingKeys::one((0, 0, u64::MAX)),
-                    work: async { Ok(Vec::new()) }.boxed_local(),
+                    work: async { Ok(ReplyBody::Bytes(Vec::new())) }.boxed_local(),
                 },
                 reply(u64::MAX)
             ),

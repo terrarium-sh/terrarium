@@ -1,25 +1,23 @@
 //! Native guest RAM allocation and access.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU16};
 
 mod allocations;
+#[cfg(target_os = "linux")]
+mod huge_pages;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
 use allocations::Backing;
+pub use allocations::{append_from_guest, copy_to_guest};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryRange {
     pub addr: u64,
     pub len: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MemoryError {
-    OutOfRange,
-    Unmapped,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,7 +41,19 @@ impl GuestMemory {
             .regions()
             .map(|region| Some((region.base, usize::try_from(region.size).ok()?)))
             .collect::<Option<Vec<_>>>()?;
-        Self::from_ranges(&ranges)
+        let memory = Self::from_ranges(&ranges)?;
+        #[cfg(target_os = "linux")]
+        memory
+            .backing
+            .choose_page_size(huge_pages::boot_bytes(memory.mapped_bytes()));
+        Some(memory)
+    }
+
+    /// Backs the RAM a booted guest grows into with huge pages if a Linux host has enough of them
+    /// free for all guest RAM, and with small pages otherwise.
+    pub fn choose_page_size_for_growth(&self) {
+        #[cfg(target_os = "linux")]
+        self.backing.choose_page_size(self.mapped_bytes());
     }
 
     /// Allocates the supplied guest-physical mappings.
@@ -68,11 +78,6 @@ impl GuestMemory {
         })
     }
 
-    #[must_use]
-    pub fn guest_base(&self) -> u64 {
-        self.backing.ranges().next().map_or(0, |range| range.addr)
-    }
-
     /// Returns the exclusive upper guest address bound.
     #[must_use]
     pub const fn limit(&self) -> u64 {
@@ -90,128 +95,34 @@ impl GuestMemory {
         self.backing.ranges().collect()
     }
 
-    /// Whether one region holds the range; an empty range only needs to start at or below the
-    /// limit, even in a hole.
+    /// The host bytes of a guest range, or `None` unless one region holds it whole.
+    #[must_use]
+    pub fn resolve(&self, addr: u64, len: u64) -> Option<&[AtomicU8]> {
+        self.backing.bytes(addr, len)
+    }
+
+    /// The aligned 2-byte field at `addr`.
+    #[must_use]
+    pub fn resolve_u16(&self, addr: u64) -> Option<&AtomicU16> {
+        self.backing.field_u16(addr)
+    }
+
     #[must_use]
     pub fn contains_range(&self, addr: u64, len: u64) -> bool {
-        if len == 0 {
-            addr <= self.limit
-        } else {
-            self.backing.resolve_region(addr, len).is_some()
-        }
+        self.resolve(addr, len).is_some()
     }
 
-    pub fn validate_range(&self, addr: u64, len: u64) -> Result<(), MemoryError> {
-        if self.contains_range(addr, len) {
-            Ok(())
-        } else {
-            Err(self.range_error(addr, len))
-        }
-    }
-}
-
-/// A guest range confirmed to lie in one allocation of the borrowed [`GuestMemory`], or an empty
-/// range at or below its limit.
-#[derive(Clone, Copy)]
-pub struct ResolvedRange<'a> {
-    location: ResolvedLocation,
-    len: usize,
-    _memory: core::marker::PhantomData<&'a Backing>,
-}
-
-#[derive(Clone, Copy)]
-enum ResolvedLocation {
-    Empty,
-    Region {
-        allocation_index: usize,
-        offset: usize,
-    },
-}
-
-impl GuestMemory {
-    pub fn resolve_range(&self, addr: u64, len: u64) -> Result<ResolvedRange<'_>, MemoryError> {
-        if len == 0 {
-            return if addr <= self.limit {
-                Ok(ResolvedRange {
-                    location: ResolvedLocation::Empty,
-                    len: 0,
-                    _memory: core::marker::PhantomData,
-                })
-            } else {
-                Err(self.range_error(addr, 0))
-            };
-        }
-        let (allocation_index, offset) = self
-            .backing
-            .resolve_region(addr, len)
-            .ok_or_else(|| self.range_error(addr, len))?;
-        // One region holds the range, and a region's size is a usize, so the cast is lossless.
-        #[allow(clippy::cast_possible_truncation)]
-        let len = len as usize;
-        Ok(ResolvedRange {
-            location: ResolvedLocation::Region {
-                allocation_index,
-                offset,
-            },
-            len,
-            _memory: core::marker::PhantomData,
-        })
-    }
-
-    pub fn read_resolved_append(
-        &self,
-        range: ResolvedRange<'_>,
-        bytes: &mut Vec<u8>,
-    ) -> Result<(), MemoryError> {
-        match range.location {
-            ResolvedLocation::Empty => Ok(()),
-            ResolvedLocation::Region {
-                allocation_index,
-                offset,
-            } => self
-                .backing
-                .read_resolved_append(allocation_index, offset, range.len, bytes),
-        }
-    }
-
-    pub fn write_resolved(
-        &self,
-        range: ResolvedRange<'_>,
-        bytes: &[u8],
-    ) -> Result<(), MemoryError> {
-        match range.location {
-            ResolvedLocation::Empty if bytes.is_empty() => Ok(()),
-            ResolvedLocation::Region {
-                allocation_index,
-                offset,
-            } if bytes.len() == range.len => {
-                self.backing.write_resolved(allocation_index, offset, bytes)
-            }
-            ResolvedLocation::Empty | ResolvedLocation::Region { .. } => {
-                Err(MemoryError::OutOfRange)
-            }
-        }
-    }
-
-    pub fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, MemoryError> {
+    #[must_use]
+    pub fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
-        self.read_append(addr, len, &mut bytes)?;
-        Ok(bytes)
+        append_from_guest(self.resolve(addr, len as u64)?, &mut bytes);
+        Some(bytes)
     }
 
-    pub fn read_append(
-        &self,
-        addr: u64,
-        len: usize,
-        bytes: &mut Vec<u8>,
-    ) -> Result<(), MemoryError> {
-        let range = self.resolve_range(addr, len as u64)?;
-        self.read_resolved_append(range, bytes)
-    }
-
-    pub fn write(&self, addr: u64, bytes: &[u8]) -> Result<(), MemoryError> {
-        let range = self.resolve_range(addr, bytes.len() as u64)?;
-        self.write_resolved(range, bytes)
+    #[must_use]
+    pub fn write(&self, addr: u64, bytes: &[u8]) -> Option<()> {
+        copy_to_guest(self.resolve(addr, bytes.len() as u64)?, bytes);
+        Some(())
     }
 
     /// Discards complete host pages after validating the full batch. The guest
@@ -236,14 +147,6 @@ impl GuestMemory {
 
     pub(crate) fn host_address(&self, addr: u64) -> Option<*mut u8> {
         self.backing.host_address_within_region(addr, 1)
-    }
-
-    fn range_error(&self, addr: u64, len: u64) -> MemoryError {
-        if addr < self.guest_base() || addr.checked_add(len).is_none_or(|end| end > self.limit) {
-            MemoryError::OutOfRange
-        } else {
-            MemoryError::Unmapped
-        }
     }
 
     /// The guest address, host address and length of the complete host pages in `range`.
@@ -325,8 +228,8 @@ mod tests {
     #[test]
     fn adjacent_regions_refuse_a_range_across_the_seam() {
         let memory = GuestMemory::from_ranges(&[(0, 0x1000), (0x1000, 0x1000)]).expect("RAM");
-        assert_eq!(memory.write(0xff0, &[0x42; 32]), Err(MemoryError::Unmapped));
-        assert_eq!(memory.read(0xff0, 32), Err(MemoryError::Unmapped));
+        assert_eq!(memory.write(0xff0, &[0x42; 32]), None);
+        assert_eq!(memory.read(0xff0, 32), None);
         memory.write(0xff0, &[0x42; 16]).expect("write");
         memory.write(0x1000, &[0x42; 16]).expect("write");
         assert!(!memory.contains_range(0x1ff0, 17));

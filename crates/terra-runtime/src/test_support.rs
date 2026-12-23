@@ -1,7 +1,6 @@
 //! Fixtures that exercise the production device runtime without starting a virtual machine.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::TrustedArtifacts;
@@ -9,7 +8,7 @@ use crate::box_runtime::{BoxHost, BoxRuntime};
 use crate::component::block::backing::{DiskGrant, FileDisk};
 use crate::component::context::{DeviceContext, DeviceHost};
 use crate::component::{AccessMode, MmioDevice};
-use crate::memory::{BoundedMemory, GuestRam};
+use crate::memory::GuestRam;
 use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{WasiCtxView, WasiView};
 
@@ -78,7 +77,7 @@ pub fn device_store_with_limits<H: DeviceHost>(
         .tables(8)
         .build();
     let mut store = crate::engine::device_store(engine, StandaloneHost { host, limits });
-    store.set_hostcall_fuel(crate::box_runtime::store::MAX_COMPONENT_HOSTCALL_ALLOCATION_BYTES);
+    store.set_hostcall_fuel(terra_limits::MAX_COMPONENT_HOSTCALL_BYTES);
     store.limiter(|host| &mut host.limits);
     store
 }
@@ -128,15 +127,15 @@ const RECLAIM_ADDRESS: u64 = 64 * 1024;
 const RECLAIM_BYTES: u32 = 64 * 1024;
 
 fn write_memory(ram: &GuestRam, address: u64, bytes: &[u8]) -> wasmtime::Result<()> {
-    BoundedMemory::new(ram)
+    ram.memory()
         .write(address, bytes)
-        .map_err(|error| wasmtime::Error::msg(format!("device suite memory write: {error:?}")))
+        .ok_or_else(|| wasmtime::Error::msg("device suite memory write"))
 }
 
-fn read_memory(ram: &GuestRam, address: u64, length: u64) -> wasmtime::Result<Vec<u8>> {
-    BoundedMemory::new(ram)
+fn read_memory(ram: &GuestRam, address: u64, length: usize) -> wasmtime::Result<Vec<u8>> {
+    ram.memory()
         .read(address, length)
-        .map_err(|error| wasmtime::Error::msg(format!("device suite memory read: {error:?}")))
+        .ok_or_else(|| wasmtime::Error::msg("device suite memory read"))
 }
 
 async fn submit_descriptors(
@@ -207,7 +206,7 @@ async fn submit_block(
         "block device suite request {index} (operation {operation}) failed with status {}",
         status[0]
     );
-    read_memory(ram, DATA, u64::try_from(data.len())?)
+    read_memory(ram, DATA, data.len())
 }
 
 async fn exercise_storage_and_memory(
@@ -223,6 +222,7 @@ async fn exercise_storage_and_memory(
         .ok_or_else(|| wasmtime::Error::msg("allocating memory device suite memory"))?;
     let mut runtime = BoxRuntime::new(engine, BoxHost::new())?;
     runtime.initialize_mmio()?;
+    runtime.connect_interrupts(|_| Ok(()))?;
     let block = crate::component::block::register_device(
         &mut runtime,
         crate::component::block::BlockHost::new(
@@ -230,13 +230,11 @@ async fn exercise_storage_and_memory(
             DiskGrant::File(FileDisk::open(&disk_path, AccessMode::ReadWrite)?),
         ),
         &artifacts.block.deserialize(engine)?,
-        Arc::new(|_| Ok(())),
     )?;
     let memory = crate::component::mem::register_device(
         &mut runtime,
         DeviceContext::with_ram(memory_ram.clone()),
         &artifacts.mem.deserialize(engine)?,
-        Arc::new(|_| Ok(())),
     )?;
     let runtime = runtime.prepare().await?.start();
     let result = async {

@@ -6,6 +6,11 @@ mod bindings {
         world: "block-device",
         path: "wit",
         generate_all,
+        with: {
+            "terra:host/memory@0.1.0": terra_device_transport::memory,
+            "terra:host/interrupt@0.1.0": terra_device_transport::interrupt,
+            "terra:mmio/types@0.1.0": terra_device_transport::types,
+        },
     });
 }
 
@@ -13,19 +18,19 @@ use bindings::exports::terra::host::device_api::Guest;
 use bindings::{exports, terra, wit_stream};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
-use terra::mmio::types::DeviceError;
 use terra_device_transport::{
-    Doorbell, INT_USED_BUFFER, MmioTransport, SPLIT_RING_DESC_F_NEXT, SPLIT_RING_DESC_F_WRITE,
-    SPLIT_RING_DESCRIPTOR_BYTES, SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome,
-    complete_split_ring_entry, publish_interrupt_asserted, read_split_ring_available,
-    split_ring_chain,
+    DeviceError, Doorbell, GUEST_COPIES, GuestBytes, MmioTransport, REG_STATUS,
+    SPLIT_RING_DESC_F_NEXT, SPLIT_RING_DESC_F_WRITE, SPLIT_RING_DESCRIPTOR_BYTES,
+    SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome, complete_split_ring_entry, memory, read,
+    read_split_ring_available, read_u16, split_ring_chain,
+    types::{Reply, Request},
+    write,
 };
 
 mod mmio {
-    use super::{Block, DeviceError};
+    use super::Block;
 
     terra_device_transport::mmio_device!(
-        DeviceError,
         Block::mmio_read,
         Block::mmio_write,
         Block::reset,
@@ -45,50 +50,51 @@ const VIRTIO_BLK_F_SIZE_MAX: u32 = 1;
 const VIRTIO_BLK_F_SEG_MAX: u32 = 2;
 const VIRTIO_BLK_F_RO: u32 = 5;
 const VIRTIO_BLK_F_FLUSH: u32 = 9;
+const VIRTIO_BLK_F_TOPOLOGY: u32 = 10;
 const VIRTIO_BLK_F_DISCARD: u32 = 13;
 const CONFIG_SIZE_MAX: usize = 8;
 const CONFIG_SEG_MAX: usize = 12;
+const CONFIG_OPT_IO_SIZE: usize = 28;
 const CONFIG_MAX_DISCARD_SECTORS: usize = 36;
 const CONFIG_MAX_DISCARD_SEG: usize = 40;
 const CONFIG_DISCARD_SECTOR_ALIGNMENT: usize = 44;
 const CONFIG_BYTES: usize = 48;
-const MAX_SINGLE: u64 = terra_limits::MAX_SINGLE_GUEST_COPY_BYTES;
-const MAX_TOTAL: u64 = terra_limits::MAX_BATCH_GUEST_COPY_BYTES;
+/// One page, so a request holds the full transfer limit however its pages are scattered.
+const MAX_SEGMENT_BYTES: u64 = terra_limits::RAM_PAGE_SIZE;
 const MAX_DISCARD: u64 = terra_limits::MAX_GUEST_DISCARD_BYTES;
-const MAX_RANGES: usize = 16;
+const MAX_RANGES: usize = terra_limits::MAX_GUEST_TRANSFER_RANGES;
+/// Linux reads ahead twice this. Without it, Linux reads 8 MiB ahead, as it takes a virtio disk for a
+/// spinning one, and fills the guest's memory with pages nobody asked for.
+const OPTIMAL_BYTES: u64 = terra_limits::MAX_GUEST_TRANSFER_BYTES;
 const DISCARD_BYTES: usize = 16;
 const DISCARD_SECTOR_ALIGNMENT: u32 = 1;
 
 fn build_block_configuration(capacity: u64, readonly: bool) -> Result<(u64, Vec<u8>), DeviceError> {
     let mut config = vec![0u8; CONFIG_BYTES];
     config[..8].copy_from_slice(&(capacity / SECTOR_BYTES).to_le_bytes());
-    config[CONFIG_SIZE_MAX..CONFIG_SIZE_MAX + 4].copy_from_slice(
-        &u32::try_from(MAX_SINGLE)
-            .map_err(|_| DeviceError::TooLarge)?
-            .to_le_bytes(),
-    );
-    config[CONFIG_SEG_MAX..CONFIG_SEG_MAX + 4].copy_from_slice(
-        &u32::try_from(MAX_TOTAL / MAX_SINGLE)
-            .map_err(|_| DeviceError::TooLarge)?
-            .to_le_bytes(),
-    );
+    let mut set = |offset: usize, value: u64| {
+        let value = u32::try_from(value).map_err(|_| DeviceError::TooLarge)?;
+        config[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        Ok::<_, DeviceError>(())
+    };
+    set(CONFIG_SIZE_MAX, MAX_SEGMENT_BYTES)?;
+    set(CONFIG_SEG_MAX, MAX_RANGES as u64)?;
+    set(CONFIG_OPT_IO_SIZE, OPTIMAL_BYTES / SECTOR_BYTES)?;
     let mut features = (1u64 << VIRTIO_BLK_F_SIZE_MAX)
         | (1u64 << VIRTIO_BLK_F_SEG_MAX)
         | (1u64 << VIRTIO_BLK_F_FLUSH)
+        | (1u64 << VIRTIO_BLK_F_TOPOLOGY)
         | VIRTIO_F_VERSION_1;
     if readonly {
         features |= 1u64 << VIRTIO_BLK_F_RO;
     } else {
         features |= 1u64 << VIRTIO_BLK_F_DISCARD;
-        config[CONFIG_MAX_DISCARD_SECTORS..CONFIG_MAX_DISCARD_SECTORS + 4].copy_from_slice(
-            &u32::try_from(MAX_DISCARD / SECTOR_BYTES)
-                .map_err(|_| DeviceError::TooLarge)?
-                .to_le_bytes(),
-        );
-        config[CONFIG_MAX_DISCARD_SEG..CONFIG_MAX_DISCARD_SEG + 4]
-            .copy_from_slice(&1u32.to_le_bytes());
-        config[CONFIG_DISCARD_SECTOR_ALIGNMENT..CONFIG_DISCARD_SECTOR_ALIGNMENT + 4]
-            .copy_from_slice(&DISCARD_SECTOR_ALIGNMENT.to_le_bytes());
+        set(CONFIG_MAX_DISCARD_SECTORS, MAX_DISCARD / SECTOR_BYTES)?;
+        set(CONFIG_MAX_DISCARD_SEG, 1)?;
+        set(
+            CONFIG_DISCARD_SECTOR_ALIGNMENT,
+            DISCARD_SECTOR_ALIGNMENT.into(),
+        )?;
     }
     Ok((features, config))
 }
@@ -115,15 +121,14 @@ fn parse_discard_range(bytes: &[u8], capacity: u64) -> Result<(u64, u64), u8> {
     .ok_or(STATUS_IOERR)
 }
 
-async fn execute_discard(data: &[Range], capacity: u64) -> Result<(), u8> {
+async fn execute_discard(data: &[SplitRingDescriptor], capacity: u64) -> Result<(), u8> {
     let [range] = data else {
         return Err(STATUS_IOERR);
     };
-    if range.len != DISCARD_BYTES as u64 {
+    if range.len as usize != DISCARD_BYTES {
         return Err(STATUS_IOERR);
     }
-    let bytes =
-        terra::host::memory::read(range.addr, DISCARD_BYTES as u64).map_err(|_| STATUS_IOERR)?;
+    let bytes = read(range.addr, DISCARD_BYTES as u64).map_err(|_| STATUS_IOERR)?;
     let (offset, len) = parse_discard_range(&bytes, capacity)?;
     terra::host::disk::discard(offset, len)
         .await
@@ -145,15 +150,8 @@ fn transport<T>(
 ) -> Result<T, DeviceError> {
     let mut state = TRANSPORT.lock().map_err(|_| DeviceError::Io)?;
     let state = state.as_mut().ok_or(DeviceError::NotReady)?;
-    let result = f(state);
-    if let Some(asserted) = state.transport.take_irq() {
-        publish_interrupt_asserted(asserted, terra::host::interrupt::set_asserted);
-    }
-    result
+    f(state)
 }
-
-terra_device_transport::device_error!(DeviceError);
-terra_device_transport::guest_memory!(DeviceError);
 
 fn sector_start(sector: u64, total: u64, capacity: u64) -> Option<u64> {
     let start = sector.checked_mul(SECTOR_BYTES)?;
@@ -164,45 +162,22 @@ fn sector_start(sector: u64, total: u64, capacity: u64) -> Option<u64> {
     Some(start)
 }
 
-fn read_guest_payload(data: &[Range]) -> Result<Vec<u8>, DeviceError> {
-    let ranges = data
-        .iter()
-        .filter(|range| range.len != 0)
-        .map(|range| (range.addr, range.len))
-        .collect::<Vec<_>>();
-    read_guest_memory(&ranges)
-}
-
 fn is_current(epoch: u64) -> bool {
     !QUEUES.is_closed() && epoch == EPOCH.load(Ordering::Acquire)
 }
 
 fn write_status(status_addr: u64, status: u8, epoch: u64) -> Option<u8> {
-    if !is_current(epoch) || terra::host::memory::write(status_addr, &[status]).is_err() {
+    if !is_current(epoch) || write(status_addr, &[status]).is_err() {
         return None;
     }
     Some(status)
-}
-
-fn write_guest_ranges(ranges: &[Range], mut bytes: &[u8], epoch: u64) -> Result<(), DeviceError> {
-    let mut writes = Vec::with_capacity(ranges.len());
-    for range in ranges.iter().filter(|range| range.len != 0) {
-        let len = usize::try_from(range.len).map_err(|_| DeviceError::TooLarge)?;
-        let (chunk, rest) = bytes.split_at_checked(len).ok_or(DeviceError::BadLen)?;
-        writes.push((range.addr, chunk));
-        bytes = rest;
-    }
-    if !is_current(epoch) {
-        return Err(DeviceError::NotReady);
-    }
-    write_guest_memory(&writes)
 }
 
 fn request_type(header: &SplitRingDescriptor) -> Result<(u32, u64), DeviceError> {
     if header.len < 16 || header.flags & SPLIT_RING_DESC_F_WRITE != 0 {
         return Err(DeviceError::BadLen);
     }
-    let bytes = terra::host::memory::read(header.addr, 16).map_err(|_| DeviceError::BadLen)?;
+    let bytes = read(header.addr, 16).map_err(|_| DeviceError::BadLen)?;
     Ok((
         u32::from_le_bytes(bytes[0..4].try_into().map_err(|_| DeviceError::BadLen)?),
         u64::from_le_bytes(bytes[8..16].try_into().map_err(|_| DeviceError::BadLen)?),
@@ -222,17 +197,12 @@ fn status_tail(chain: &[SplitRingDescriptor]) -> Option<u64> {
         .map(|status| status.addr)
 }
 
-struct Range {
-    addr: u64,
-    len: u64,
-}
-
 struct Block;
 
 impl exports::terra::mmio::device::Guest for Block {
     async fn serve(
-        requests: wit_bindgen::rt::async_support::StreamReader<terra::mmio::types::Request>,
-    ) -> wit_bindgen::rt::async_support::StreamReader<terra::mmio::types::Reply> {
+        requests: wit_bindgen::rt::async_support::StreamReader<Request>,
+    ) -> wit_bindgen::rt::async_support::StreamReader<Reply> {
         mmio::serve(requests).await
     }
 }
@@ -247,15 +217,8 @@ impl Guest for Block {
         QUEUES.clear();
         let capacity = terra::host::disk::capacity();
         let (features, config) = build_block_configuration(capacity, readonly)?;
-        publish_interrupt_asserted(false, terra::host::interrupt::set_asserted);
         *TRANSPORT.lock().map_err(|_| DeviceError::Io)? = Some(TransportState {
-            transport: MmioTransport::new(
-                terra::host::memory::address_limit(),
-                2,
-                features,
-                256,
-                config,
-            ),
+            transport: MmioTransport::new(memory::address_limit(), 2, features, 256, config),
             avail: 0,
         });
         Ok(())
@@ -279,8 +242,7 @@ impl Block {
     async fn execute(
         req_type: u32,
         sector: u64,
-        data: Vec<Range>,
-        total: u64,
+        data: &[SplitRingDescriptor],
         status_addr: u64,
         epoch: u64,
     ) -> u8 {
@@ -288,19 +250,16 @@ impl Block {
             return STATUS_IOERR;
         }
         let capacity = terra::host::disk::capacity();
+        let guest = GuestBytes::new(data);
+        let total = guest.len();
         let fail = || write_status(status_addr, STATUS_IOERR, epoch).unwrap_or(STATUS_IOERR);
         match req_type {
             T_IN => {
                 let Some(disk_offset) = sector_start(sector, total, capacity) else {
                     return fail();
                 };
-                let Ok(bytes) = terra::host::disk::read_at(disk_offset, total).await else {
-                    return fail();
-                };
-                if bytes.len() as u64 != total {
-                    return fail();
-                }
-                if write_guest_ranges(&data, &bytes, epoch).is_err() {
+                let copy = terra::host::disk::read_into_guest(disk_offset, guest.ranges());
+                if GUEST_COPIES.track(copy).await.is_err() {
                     return fail();
                 }
                 write_status(status_addr, STATUS_OK, epoch).unwrap_or(STATUS_IOERR)
@@ -309,16 +268,8 @@ impl Block {
                 let Some(disk_offset) = sector_start(sector, total, capacity) else {
                     return fail();
                 };
-                let Ok(bytes) = read_guest_payload(&data) else {
-                    return fail();
-                };
-                if !is_current(epoch) {
-                    return STATUS_IOERR;
-                }
-                if terra::host::disk::write_at(disk_offset, bytes)
-                    .await
-                    .is_err()
-                {
+                let copy = terra::host::disk::write_from_guest(disk_offset, guest.ranges());
+                if GUEST_COPIES.track(copy).await.is_err() {
                     return fail();
                 }
                 write_status(status_addr, STATUS_OK, epoch).unwrap_or(STATUS_IOERR)
@@ -334,7 +285,7 @@ impl Block {
                 write_status(status_addr, status, epoch).unwrap_or(STATUS_IOERR)
             }
             T_DISCARD => {
-                let status = execute_discard(&data, capacity)
+                let status = execute_discard(data, capacity)
                     .await
                     .err()
                     .unwrap_or(STATUS_OK);
@@ -360,7 +311,7 @@ impl Block {
         {
             return Err(DeviceError::BadQueue);
         }
-        let table = terra::host::memory::read(
+        let table = read(
             desc_table,
             u64::from(queue_size) * SPLIT_RING_DESCRIPTOR_BYTES as u64,
         )
@@ -376,29 +327,20 @@ impl Block {
         let Some(status_addr) = status_tail(&chain) else {
             return Err(DeviceError::BadLen);
         };
-        terra::host::memory::read(status_addr, 1).map_err(|_| DeviceError::BadLen)?;
+        read(status_addr, 1).map_err(|_| DeviceError::BadLen)?;
         let Ok((req_type, sector)) = request_type(&chain[0]) else {
             return ioerr_completion(status_addr, epoch);
         };
         let writable_data = !matches!(req_type, T_OUT | T_DISCARD);
-        let mut data = Vec::new();
-        let mut total = 0u64;
-        for desc in &chain[1..chain.len() - 1] {
-            if (desc.flags & SPLIT_RING_DESC_F_WRITE != 0) != writable_data
-                || u64::from(desc.len) > MAX_SINGLE
-            {
-                return ioerr_completion(status_addr, epoch);
-            }
-            total = match total.checked_add(u64::from(desc.len)) {
-                Some(total) if total <= MAX_TOTAL => total,
-                _ => return ioerr_completion(status_addr, epoch),
-            };
-            data.push(Range {
-                addr: desc.addr,
-                len: u64::from(desc.len),
-            });
+        let data = &chain[1..chain.len() - 1];
+        let total = GuestBytes::new(data).len();
+        if data.iter().any(|desc| {
+            (desc.flags & SPLIT_RING_DESC_F_WRITE != 0) != writable_data
+                || u64::from(desc.len) > MAX_SEGMENT_BYTES
+        }) {
+            return ioerr_completion(status_addr, epoch);
         }
-        let status = Self::execute(req_type, sector, data, total, status_addr, epoch).await;
+        let status = Self::execute(req_type, sector, data, status_addr, epoch).await;
         if !is_current(epoch) {
             return Err(DeviceError::NotReady);
         }
@@ -445,7 +387,7 @@ impl Block {
         let _ = transport(|state| {
             state
                 .transport
-                .write(0x070, 4, 0)
+                .write(REG_STATUS, 4, 0)
                 .map_err(DeviceError::from)?;
             state.avail = 0;
             Ok(())
@@ -476,11 +418,7 @@ async fn process_pending() -> Result<bool, DeviceError> {
         Err(error) => return Err(error),
     };
     // An unaddressable ring cannot be served; wait for reset or another doorbell, as mem does.
-    let Ok((available, head)) =
-        read_split_ring_available(avail, size, &mut next, |address, len| {
-            terra::host::memory::read(address, len).map_err(|_| DeviceError::BadLen)
-        })
-    else {
+    let Ok((available, head)) = read_split_ring_available(avail, size, &mut next, read_u16) else {
         return Ok(false);
     };
     let Some(head) = head else {
@@ -502,18 +440,7 @@ async fn process_pending() -> Result<bool, DeviceError> {
     if !is_current(epoch) {
         return Ok(false);
     }
-    if complete_split_ring_entry(
-        used,
-        size,
-        head,
-        used_len,
-        |address, len| terra::host::memory::read(address, len).map_err(|_| DeviceError::BadLen),
-        |address, bytes| {
-            terra::host::memory::write(address, bytes).map_err(|_| DeviceError::BadLen)
-        },
-    )
-    .is_err()
-    {
+    if complete_split_ring_entry(used, size, head, used_len, read_u16, write).is_err() {
         return Ok(false);
     }
     next = next.wrapping_add(1);
@@ -522,7 +449,7 @@ async fn process_pending() -> Result<bool, DeviceError> {
             return Err(DeviceError::NotReady);
         }
         state.avail = next;
-        state.transport.signal(INT_USED_BUFFER);
+        state.transport.signal_used();
         Ok(())
     }) {
         Ok(()) => Ok(next != available),

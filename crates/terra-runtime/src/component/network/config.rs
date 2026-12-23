@@ -39,12 +39,10 @@ impl HostServiceAddresses {
     }
 
     pub(crate) fn build_component_config(
-        host_service_ports: Vec<Option<u16>>,
         port_mappings: Vec<PortMapping>,
         memory_limit: usize,
     ) -> NetworkConfig {
         NetworkConfig {
-            host_service_ports,
             published_ports: port_mappings
                 .into_iter()
                 .map(|mapping| PublishedPort {
@@ -90,9 +88,8 @@ mod tests {
     }
 
     #[test]
-    fn component_config_preserves_grants_and_memory_capacity() {
+    fn component_config_preserves_publications_and_memory_capacity() {
         let config = HostServiceAddresses::build_component_config(
-            vec![Some(5432)],
             vec![
                 PortMapping::new(8080, 80),
                 PortMapping {
@@ -104,7 +101,6 @@ mod tests {
             crate::box_runtime::NETWORK_FRONTEND_MEMORY_BYTES,
         );
         assert_eq!(config.flow_capacity, 1024);
-        assert_eq!(config.host_service_ports, [Some(5432)]);
         assert_eq!(config.published_ports[0].host_port, 8080);
         assert_eq!(config.published_ports[0].guest_port, 80);
         assert_eq!(config.published_ports[0].transport, Transport::Tcp);

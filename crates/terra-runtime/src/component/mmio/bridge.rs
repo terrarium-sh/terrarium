@@ -320,9 +320,11 @@ mod tests {
         use super::super::{
             AtomicBool, AtomicU64, DeviceRegistration, DeviceRequestCounts, OnceLock,
         };
+        use crate::component::interrupts::InterruptLines;
         use crate::component::mmio::RELAY_CAPACITY;
         use crate::component::relay::channel;
 
+        let mut lines = InterruptLines::new(|_| Ok(()));
         let devices = Arc::new(OnceLock::new());
         assert!(
             devices
@@ -336,6 +338,7 @@ mod tests {
                             closing: AtomicBool::new(false),
                             closed: AtomicBool::new(false),
                             counts: DeviceRequestCounts::default(),
+                            interrupt: lines.connect(slot),
                         }))
                         .collect::<Vec<_>>()
                         .into_boxed_slice()
@@ -573,6 +576,38 @@ mod tests {
         );
         drop(client);
         assert!(bridge.await.unwrap().is_err());
+    }
+
+    #[test]
+    fn a_devices_interrupt_registers_are_answered_without_the_bridge_until_it_closes() {
+        use super::super::Client;
+
+        let (context, _channel, _requests, _replies) = native_device(2);
+        let client = Client {
+            sender: Queue::new().0,
+            admission: context.admission,
+            failure: Arc::new(Mutex::new(None)),
+            devices: Arc::clone(&context.devices),
+        };
+        let status = |address| client.access_interrupt(address, 4, 0, false).unwrap();
+        let acknowledge = |value| client.access_interrupt(0x1064, 4, value, true).unwrap();
+        let device = &context.devices.get().unwrap()[0];
+        device.interrupt.raise();
+        assert_eq!(status(0x1060), Some(1));
+        assert_eq!(status(0x2060), Some(0), "another device's status");
+        assert_eq!(status(0x1070), None, "the device's own register");
+        assert_eq!(status(0x3060), None, "no device");
+        assert_eq!(acknowledge(0), Some(0));
+        assert_eq!(status(0x1060), Some(1), "the guest saw nothing to answer");
+        assert_eq!(acknowledge(1), Some(0));
+        assert_eq!(status(0x1060), Some(0));
+
+        *client.failure.lock().unwrap() = Some("device failed".to_owned());
+        let error = client.access_interrupt(0x1060, 4, 0, false).unwrap_err();
+        assert_eq!(error.to_string(), "device failed");
+        *client.failure.lock().unwrap() = None;
+        device.closed.store(true, Ordering::Release);
+        assert_eq!(status(0x1060), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

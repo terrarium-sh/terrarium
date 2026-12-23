@@ -39,13 +39,6 @@ impl Allocation {
                 libc::munmap(start.wrapping_add(len).cast(), trailing);
             }
         }
-        // Opts guest RAM back into transparent huge pages where terra limits them to advised
-        // memory; failure only costs TLB reach, so it is ignored.
-        // SAFETY: MADV_HUGEPAGE changes only how the kernel backs the kept range, never its contents.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            libc::madvise(start.cast(), len, libc::MADV_HUGEPAGE);
-        }
         Some(Self {
             address: core::ptr::NonNull::new(start)?,
             size,

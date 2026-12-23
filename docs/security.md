@@ -27,7 +27,7 @@ It decides what the box can reach:
 | `setup.mounts` | Access to those host directories during setup's isolated VM. `:rw` lets the guest write them; `:ro` protects host inputs from changes. |
 | `workload.mounts` | Access to those host directories during normal runs. `:rw` lets the guest write them; `:ro` protects host inputs from changes. |
 | `setup.network`, `workload.network` | Network access for that phase only: `setup.network` while setup runs, `workload.network` on every other boot. Each holds the keys below. |
-| `allow` | Outbound access to that destination and port. `HOST_LOOPBACK` reaches services on the Terra host. |
+| `allow` | Outbound access to that destination and port. Services on the Terra host's loopback need `HOST_LOOPBACK`: no address range opens them, not even `0.0.0.0/0`. |
 | `hosts` | DNS records only. A connection still needs a matching `allow` rule. |
 | `mode: unrestricted-public` | Any public address, including public addresses on your LAN. Host interface IPs and private, link-local and cloud-metadata ranges still need explicit rules. |
 | `ports` | A guest listener published on host loopback only. |
@@ -168,7 +168,7 @@ paths.
 
 - **Hardware virtualization.** KVM, Hypervisor.framework or WHP runs the guest.
   Native code handles every vCPU exit: it validates MMIO routing and replies,
-  and accepts only granted interrupt lines.
+  and pulses only the interrupt lines of the VM's own devices.
 - **Wasm components.** Each device runs in its own Wasmtime store with its own
   memory and only the host functions it is given. Components see an empty
   environment, no arguments and closed standard streams. [Component

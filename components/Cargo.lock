@@ -273,15 +273,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "lru"
-version = "0.19.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
-dependencies = [
- "hashbrown 0.17.2",
-]
-
-[[package]]
 name = "macro-string"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -562,7 +553,7 @@ name = "terra-device-transport"
 version = "0.1.0"
 dependencies = [
  "futures",
- "terra-limits",
+ "wit-bindgen",
 ]
 
 [[package]]
@@ -584,14 +575,6 @@ dependencies = [
  "terra-device-transport",
  "terra-limits",
  "wit-bindgen",
-]
-
-[[package]]
-name = "terra-policy"
-version = "0.0.1"
-dependencies = [
- "lru",
- "serde",
 ]
 
 [[package]]
@@ -638,8 +621,6 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "terra-device-transport",
- "terra-limits",
- "terra-policy",
  "terra-protocol",
  "terra-vsock-device",
  "wit-bindgen",

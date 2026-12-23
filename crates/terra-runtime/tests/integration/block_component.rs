@@ -1,11 +1,10 @@
 use crate::support;
-use std::sync::Arc;
 use terra_runtime::box_runtime::{BoxHost, BoxRuntime};
 use terra_runtime::component::AccessMode;
 use terra_runtime::component::block::BlockHost;
 use terra_runtime::component::block::backing::{BoundedDisk, DiskGrant};
 use terra_runtime::engine::device_engine;
-use terra_runtime::memory::{BoundedMemory, GuestRam};
+use terra_runtime::memory::GuestRam;
 use terra_runtime::test_support::virtio;
 use wasmtime::component::Component;
 
@@ -32,10 +31,11 @@ fn descriptor(addr: u64, len: u32, flags: u16, next: u16) -> [u8; 16] {
 /// Publishes `chain` as available entry `index` and waits for the device to use it.
 async fn submit(
     channel: &terra_runtime::component::MmioDevice,
-    memory: &BoundedMemory<'_>,
+    ram: &GuestRam,
     index: u16,
     chain: &[[u8; 16]],
 ) {
+    let memory = ram.memory();
     memory.write(DESC, &chain.concat()).expect("descriptors");
     memory
         .write(AVAIL + 4 + u64::from(index % 8) * 2, &0_u16.to_le_bytes())
@@ -47,7 +47,7 @@ async fn submit(
         .write(virtio::QUEUE_NOTIFY, &0_u32.to_le_bytes())
         .expect("queue bell");
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while memory.read(USED + 2, 2).expect("used index") != index.wrapping_add(1).to_le_bytes() {
+        while ram.read_u16(USED + 2).expect("used index") != index.wrapping_add(1) {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
@@ -64,6 +64,7 @@ async fn unanswerable_requests_are_used_and_the_queue_keeps_serving() {
     let component = Component::new(&engine, support::artifacts::wasm::BLOCK).expect("component");
     let mut runtime = BoxRuntime::new(&engine, BoxHost::new()).expect("runtime");
     runtime.initialize_mmio().expect("MMIO service");
+    runtime.connect_interrupts(|_| Ok(())).expect("interrupts");
     let channel = terra_runtime::component::block::register_device(
         &mut runtime,
         BlockHost::new(
@@ -71,7 +72,6 @@ async fn unanswerable_requests_are_used_and_the_queue_keeps_serving() {
             DiskGrant::Mem(BoundedDisk::new(4096, AccessMode::ReadWrite)),
         ),
         &component,
-        Arc::new(|_| Ok(())),
     )
     .expect("channel");
     let _runtime = runtime.prepare().await.expect("runtime prepared").start();
@@ -87,10 +87,10 @@ async fn unanswerable_requests_are_used_and_the_queue_keeps_serving() {
         },
     )
     .expect("MMIO setup");
-    let memory = BoundedMemory::new(&ram);
+    let memory = ram.memory();
     submit(
         &channel,
-        &memory,
+        &ram,
         0,
         &[
             descriptor(HEADER, 8, NEXT, 1),
@@ -104,7 +104,7 @@ async fn unanswerable_requests_are_used_and_the_queue_keeps_serving() {
     memory.write(STATUS, &[0xff]).expect("status");
     submit(
         &channel,
-        &memory,
+        &ram,
         1,
         &[
             descriptor(HEADER, 16, NEXT, 1),

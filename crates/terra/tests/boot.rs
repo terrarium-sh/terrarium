@@ -1229,6 +1229,74 @@ fn sequential_execs_reuse_agent_client_slots() {
     }
 }
 
+/// An exec whose input stays open returns as soon as its command ends, and the command gets all
+/// input written so far, also past the 4 KiB one terminal read returns.
+#[test]
+#[ignore = "boots a real microVM - requires a native hypervisor: cargo test --test boot -- --ignored"]
+fn exec_with_open_input_neither_waits_for_it_nor_holds_it_back() {
+    use std::io::{Read as _, Write as _};
+
+    const INPUT_BYTES: usize = 6000;
+    /// How long the input thread waits between two looks at whether the exec has ended.
+    const INPUT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+    let suite = Suite::new();
+    let project = suite.create_project_dir("server");
+    let recipe = suite.get_work_dir().join("server.yaml");
+    std::fs::write(&recipe, "workload:\n  run: exec /bin/sleep infinity\n").unwrap();
+    let project = project.to_str().unwrap();
+    assert_eq!(suite.run_terra_status(&setup_args(&recipe, project)).1, 0);
+    assert_eq!(
+        suite
+            .run_terra_status(&["server", "-d", "--project", project])
+            .1,
+        0
+    );
+    let spawn_exec = |command: &[&str]| {
+        Command::new(&suite.terra)
+            .args(["server", "exec", "--project", project, "--"])
+            .args(command)
+            .env("HOME", &suite.home)
+            .env("USERPROFILE", &suite.home)
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let fastest = (0..10)
+        .map(|_| {
+            let started = Instant::now();
+            let mut child = spawn_exec(&["/bin/true"]);
+            let open_input = child.stdin.take();
+            assert!(child.wait().unwrap().success());
+            drop(open_input);
+            started.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(
+        fastest < INPUT_CHECK_INTERVAL,
+        "every exec waited for its input thread: {fastest:?}"
+    );
+
+    let mut child = spawn_exec(&["head", "-c", &INPUT_BYTES.to_string()]);
+    let mut open_input = child.stdin.take().unwrap();
+    open_input.write_all(&[b'x'; INPUT_BYTES]).unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let (sender, echoed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes).unwrap();
+        let _ = sender.send(bytes.len());
+    });
+    let echoed = echoed.recv_timeout(Duration::from_secs(10));
+    drop(open_input);
+    child.wait().unwrap();
+    assert_eq!(echoed, Ok(INPUT_BYTES), "input stuck until the next write");
+}
+
 #[cfg(target_os = "linux")]
 mod linux_share_descriptor_tests {
     use super::*;
@@ -2936,6 +3004,9 @@ fn attached_console_streams_hooks_before_workload_and_exit() {
     assert!(output.find("WORKLOAD_READY").unwrap() < output.find("HOOK_STOP").unwrap());
 }
 
+/// Volumes and shares share a few edge-triggered interrupt lines here, so an interrupt lost between
+/// two devices of one line would stall the workload. The hundred reads at the end wait for an
+/// interrupt each: a platform that lost every pulse would take 100 ms for each of them.
 #[test]
 #[ignore = "boots a VM at platform CPU/storage capacity and requires a native hypervisor"]
 fn capacity_machine_vcpus_and_storage_devices() {
@@ -2973,7 +3044,7 @@ fn capacity_machine_vcpus_and_storage_devices() {
     std::fs::write(
         &recipe,
         format!(
-            "hw: {{cpus: {cpus}, mem_mib: 512}}\nvolumes:\n{volumes}\nworkload:\n  mounts:\n{mounts}\n  run: |\n      set -e\n      test \"$(nproc)\" = {cpus}\n      test \"$(cat /sys/devices/system/cpu/online)\" = 0-{last_cpu}\n      grep -Eq '0x0*5' /sys/bus/virtio/devices/*/device\n      for target in {targets}; do\n        (\n          i=0\n          while test \"$i\" -lt 16; do\n            value=\"$target:$i\"\n            printf '%s' \"$value\" > \"$target/roundtrip\"\n            test \"$(cat \"$target/roundtrip\")\" = \"$value\"\n            i=$((i + 1))\n          done\n        ) &\n      done\n      wait\n      for index in $(seq 0 {last_mount}); do test \"$(cat /mount-$index/host-seed)\" = host-$index; done\n      echo CAPACITY_OK\n"
+            "hw: {{cpus: {cpus}, mem_mib: 512}}\nvolumes:\n{volumes}\nworkload:\n  mounts:\n{mounts}\n  run: |\n      set -e\n      test \"$(nproc)\" = {cpus}\n      test \"$(cat /sys/devices/system/cpu/online)\" = 0-{last_cpu}\n      grep -Eq '0x0*5' /sys/bus/virtio/devices/*/device\n      for target in {targets}; do\n        (\n          i=0\n          while test \"$i\" -lt 16; do\n            value=\"$target:$i\"\n            printf '%s' \"$value\" > \"$target/roundtrip\"\n            test \"$(cat \"$target/roundtrip\")\" = \"$value\"\n            i=$((i + 1))\n          done\n        ) &\n      done\n      wait\n      grep virtio /proc/interrupts > /tmp/lines\n      grep -qi edge /tmp/lines\n      test -z \"$(grep -vi edge /tmp/lines)\"\n      start=$(cut -d. -f1 /proc/uptime)\n      for index in $(seq 100); do cat /mount-0/host-seed > /dev/null; done\n      test $(($(cut -d. -f1 /proc/uptime) - start)) -lt 10\n      for index in $(seq 0 {last_mount}); do test \"$(cat /mount-$index/host-seed)\" = host-$index; done\n      echo CAPACITY_OK\n"
         ),
     )
     .unwrap();

@@ -4,6 +4,7 @@ pub(crate) mod bindings;
 pub(crate) mod bridge;
 mod device;
 
+use crate::component::interrupts::{DeviceInterrupt, InterruptLines};
 use crate::component::recorded_failure;
 use crate::machine::DeviceKind;
 pub use device::MmioDevice;
@@ -145,6 +146,7 @@ pub(crate) struct DeviceRegistration {
     closing: AtomicBool,
     closed: AtomicBool,
     counts: DeviceRequestCounts,
+    pub(crate) interrupt: DeviceInterrupt,
 }
 
 fn owns_access(device: &DeviceRegistration, address: u64, width: u8) -> bool {
@@ -161,7 +163,6 @@ fn owns_access(device: &DeviceRegistration, address: u64, width: u8) -> bool {
 
 pub(crate) struct DevicePlan {
     pub(crate) device: Arc<DeviceRegistration>,
-    pub(crate) mapping: Option<(u64, u64)>,
     pub(crate) setup: crate::box_runtime::setup::Setup,
 }
 
@@ -174,6 +175,7 @@ pub(crate) struct MmioInstance {
     pub(crate) admission: Arc<Mutex<Option<String>>>,
     pub(crate) devices: DeviceRegistry,
     pub(crate) device_plan: Vec<DevicePlan>,
+    interrupts: Option<InterruptLines>,
     pub(crate) failure: Arc<Mutex<Option<String>>>,
 }
 
@@ -203,6 +205,31 @@ pub(crate) struct Client {
 pub(crate) struct PostedWrite(mpsc::Receiver<Result<RoutedReply, QueueError>>);
 
 impl Client {
+    /// Answers the registers of the guest's interrupt handler without a trip to the device;
+    /// `Ok(None)` means `address` is another register.
+    pub(crate) fn access_interrupt(
+        &self,
+        address: u64,
+        width: u8,
+        value: u64,
+        write: bool,
+    ) -> wasmtime::Result<Option<u64>> {
+        let Some(value) = self
+            .find_register(address, width)
+            .and_then(|(device, offset)| {
+                device
+                    .interrupt
+                    .access_register(offset, width, value, write)
+            })
+        else {
+            return Ok(None);
+        };
+        match recorded_failure(&self.failure) {
+            Some(failure) => Err(wasmtime::Error::msg(failure)),
+            None => Ok(Some(value)),
+        }
+    }
+
     /// Blocks the calling vCPU thread, so a device register access skips the VMM component.
     pub(crate) fn access_from_vcpu(
         &self,
@@ -230,7 +257,11 @@ impl Client {
         width: u8,
         value: u64,
     ) -> wasmtime::Result<Option<PostedWrite>> {
-        if !self.is_queue_notify(address, width) {
+        if width != 4
+            || self
+                .find_register(address, width)
+                .is_none_or(|(_, offset)| offset != QUEUE_NOTIFY)
+        {
             return Ok(None);
         }
         if let Some(failure) = recorded_failure(&self.failure) {
@@ -248,14 +279,14 @@ impl Client {
         self.await_value(&posted.0).map(|_| ())
     }
 
-    fn is_queue_notify(&self, address: u64, width: u8) -> bool {
-        width == 4
-            && self.devices.get().is_some_and(|devices| {
-                devices.iter().any(|device| {
-                    owns_access(device, address, width)
-                        && address - device.base.load(Ordering::Acquire) == QUEUE_NOTIFY
-                })
-            })
+    /// The device that owns an access and the accessed offset within it.
+    fn find_register(&self, address: u64, width: u8) -> Option<(&DeviceRegistration, u64)> {
+        let device = self
+            .devices
+            .get()?
+            .iter()
+            .find(|device| owns_access(device, address, width))?;
+        Some((device, address - device.base.load(Ordering::Acquire)))
     }
 
     fn await_value(
@@ -294,15 +325,34 @@ impl BoxRuntime {
             admission: Arc::new(Mutex::new(None)),
             devices: Arc::new(OnceLock::new()),
             device_plan: Vec::new(),
+            interrupts: None,
             failure: Arc::new(Mutex::new(None)),
         });
+        Ok(())
+    }
+
+    /// Devices granted from here on interrupt the guest through `pulse`, which gets their IRQ.
+    pub fn connect_interrupts(
+        &mut self,
+        pulse: impl Fn(u32) -> wasmtime::Result<()> + Send + Sync + 'static,
+    ) -> wasmtime::Result<()> {
+        let instance = self
+            .mmio
+            .as_mut()
+            .ok_or_else(|| wasmtime::Error::msg("MMIO service missing"))?;
+        wasmtime::ensure!(
+            instance.interrupts.is_none(),
+            "interrupts already connected"
+        );
+        instance.interrupts = Some(InterruptLines::new(pulse));
         Ok(())
     }
 }
 
 #[cfg(test)]
 pub(crate) fn initialize_test_mmio(root: &mut BoxRuntime) -> wasmtime::Result<()> {
-    root.initialize_mmio()
+    root.initialize_mmio()?;
+    root.connect_interrupts(|_| Ok(()))
 }
 
 fn submit(

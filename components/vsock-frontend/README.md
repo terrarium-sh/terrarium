@@ -21,8 +21,9 @@ network role pipe or separate network Wasm store.
 
 Each UDP socket owns one unconnected broker socket. Each destination requires
 broker authorization; a denied send preserves the socket for another
-destination. Only guest-visible host-service address translations remain in
-the frontend; inbound peer authorization and expiry belong to the broker.
+destination. The frontend relays datagram frames without reading them. For TCP and
+UDP, host-service address translation, peer authorization and expiry belong to
+the broker.
 
 The agent stays in a separate store behind one fixed stream. The frontend
 imports bounded guest memory, its interrupt, the restricted broker, the
@@ -34,9 +35,10 @@ a physical device reset disconnects every connection.
 The device reserves agent and control budgets separately from the configured
 combined TCP/UDP/publication limit; the network transport lists the socket
 limit and each stream's payload budgets. Control allows 16 concurrent DNS
-queries. Async broker operations and readiness resume bounded work; TCP
-payloads have no guest read/write RPCs or per-chunk IDs. TCP/UDP opening,
-control startup, and publication headers have a 30-second deadline.
+queries. Async broker operations and readiness resume bounded work. Payload
+bytes move between guest RAM and the agent pipe or broker flow without entering
+Wasm. TCP/UDP opening, control startup, and publication headers have a 30-second
+deadline.
 
 See [frontend.wit](wit/frontend.wit), [the network transport](../../README.dev.md#network-transport),
 and [the authority inventory](../../docs/component-authority.md).

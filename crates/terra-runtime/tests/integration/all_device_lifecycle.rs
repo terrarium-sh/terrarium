@@ -1,16 +1,15 @@
 use crate::support;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use terra_runtime::box_runtime::{BoxHost, BoxRuntime};
+use terra_runtime::component::AccessMode;
 use terra_runtime::component::agent::Agent;
 use terra_runtime::component::block::backing::{BoundedDisk, DiskGrant};
 use terra_runtime::component::context::DeviceContext;
 use terra_runtime::component::network::start_test_broker;
 use terra_runtime::component::share::{ShareGrant, ShareHost, SharePool, root_handles};
-use terra_runtime::component::vsock::streams::{FrontendStreams, StreamEndpoint};
-use terra_runtime::component::{AccessMode, InterruptCallback};
+use terra_runtime::component::vsock::streams::StreamEndpoint;
 use terra_runtime::engine::device_engine;
 use terra_runtime::memory::GuestRam;
 use terra_runtime::test_support::virtio;
@@ -21,10 +20,6 @@ const STATUS_RESET: [u8; 4] = virtio::STATUS_RESET.to_le_bytes();
 const STATUS_ACKNOWLEDGE: [u8; 4] = 1_u32.to_le_bytes();
 const STATUS_DRIVER: [u8; 4] = 3_u32.to_le_bytes();
 const MAGIC: [u8; 4] = virtio::MAGIC.to_le_bytes();
-
-fn no_interrupt() -> InterruptCallback {
-    Arc::new(|_| Ok(()))
-}
 
 fn component(engine: &wasmtime::Engine, bytes: &[u8]) -> Component {
     Component::new(engine, bytes).expect("test component")
@@ -72,6 +67,7 @@ async fn every_device_resets_and_closes_in_one_box_runtime() {
     let mount = std::fs::canonicalize(root.path()).expect("canonical mount directory");
     let mut runtime = BoxRuntime::new(&engine, BoxHost::new()).expect("runtime");
     runtime.initialize_mmio().expect("MMIO service");
+    runtime.connect_interrupts(|_| Ok(())).expect("interrupts");
 
     let block_host = terra_runtime::component::block::BlockHost::new(
         ram.clone(),
@@ -81,7 +77,6 @@ async fn every_device_resets_and_closes_in_one_box_runtime() {
         &mut runtime,
         block_host,
         &block_component,
-        no_interrupt(),
     )
     .expect("block");
     let grant = ShareGrant::new(&mount, AccessMode::ReadWrite).expect("mount grant");
@@ -92,14 +87,12 @@ async fn every_device_resets_and_closes_in_one_box_runtime() {
         &share_component,
         "test",
         u32::try_from(terra_limits::MAX_SHARE_NODES).expect("MAX_SHARE_NODES fits u32"),
-        no_interrupt(),
     )
     .expect("share");
     let memory = terra_runtime::component::mem::register_device(
         &mut runtime,
         DeviceContext::with_ram(ram.clone()),
         &mem_component,
-        no_interrupt(),
     )
     .expect("memory");
     let backend = start_test_broker(terra_network::config::Config {
@@ -108,15 +101,14 @@ async fn every_device_resets_and_closes_in_one_box_runtime() {
     })
     .expect("network broker");
     let artifacts = support::artifacts::trusted_artifacts();
-    let (streams, agent_stream) = FrontendStreams::new();
+    let (agent_frontend, agent_stream) = StreamEndpoint::pair();
     let vsock = terra_runtime::component::vsock::register_device(
         &mut runtime,
         ram,
         artifacts.vsock_frontend,
-        streams,
+        agent_frontend,
         Some(backend),
         Vec::new(),
-        no_interrupt(),
     )
     .expect("vsock frontend");
     let agent = start_agent(&mut runtime, agent_stream);

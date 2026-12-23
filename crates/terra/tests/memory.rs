@@ -207,6 +207,29 @@ fn wait_for_idle_memory(running: &RunningBox, pid: u32) -> u64 {
     )
 }
 
+/// Terra picks the page size of a booted guest's RAM (`hg` or `nh`) by the host's free huge pages,
+/// and never leaves it to the host's own setting.
+#[cfg(target_os = "linux")]
+fn assert_guest_memory_page_size_is_chosen(pid: u32) {
+    let guest_memory_size = 2048 * MIB_KIB;
+    let smaps = std::fs::read_to_string(format!("/proc/{pid}/smaps")).unwrap();
+    let guest_memory_flags = smaps
+        .lines()
+        .skip_while(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            fields.next() != Some("Size:")
+                || fields.next() != Some(guest_memory_size.to_string().as_str())
+        })
+        .find(|line| line.starts_with("VmFlags:"))
+        .expect("guest memory mapping");
+    assert!(
+        guest_memory_flags
+            .split_ascii_whitespace()
+            .any(|flag| flag == "hg" || flag == "nh"),
+        "{guest_memory_flags}"
+    );
+}
+
 /// Sets up and starts a 2 GiB box named `mem` in a fresh home and project.
 fn start_memory_box() -> RunningBox {
     let terra = std::env::var_os("TERRA_BIN")
@@ -267,7 +290,11 @@ fn start_memory_box() -> RunningBox {
 fn guest_memory_grows_and_shrinks_with_its_working_set() {
     let running = start_memory_box();
     let command_line = running.exec(&["cat", "/proc/cmdline"]);
-    for flag in ["init_on_alloc=1", "init_on_free=0"] {
+    for flag in [
+        "init_on_alloc=1",
+        "init_on_free=0",
+        "rcupdate.rcu_expedited=1",
+    ] {
         assert!(
             command_line
                 .split_ascii_whitespace()
@@ -291,6 +318,13 @@ fn guest_memory_grows_and_shrinks_with_its_working_set() {
         "guest kernel compacts, but only when the agent asks"
     );
 
+    let rcu_expedited = running.exec(&["cat", "/sys/kernel/rcu_expedited"]);
+    assert_eq!(
+        rcu_expedited.trim(),
+        "0",
+        "only the boot expedites RCU grace periods"
+    );
+
     let pid = vm_pid(&running);
     let initial = wait_for_memory(
         &running,
@@ -299,6 +333,9 @@ fn guest_memory_grows_and_shrinks_with_its_working_set() {
         MEMORY_SETTLE_TIMEOUT,
         |kib| kib < 512 * MIB_KIB,
     );
+
+    #[cfg(target_os = "linux")]
+    assert_guest_memory_page_size_is_chosen(pid);
 
     for cycle in 1..=2 {
         let before = wait_for_idle_memory(&running, pid);

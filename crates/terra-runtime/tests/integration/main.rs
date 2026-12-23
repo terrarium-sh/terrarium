@@ -16,6 +16,5 @@ mod filesystem_component;
 mod native_boundary;
 mod runtime_lifecycle;
 mod shared_store_grants;
-mod stream_relay;
 mod vmm_boundary;
 mod wasi_version;

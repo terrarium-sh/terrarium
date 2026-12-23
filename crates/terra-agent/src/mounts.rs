@@ -57,18 +57,59 @@ pub(crate) fn unmount_shares(plan: &terra_protocol::Plan) -> Result<()> {
     cleanup
 }
 
+/// Mounts all volumes at once: each mount mostly waits for its own disk. Nested mount points
+/// mount in plan order instead, so that the same volume stays on top at every boot.
 fn mount_volumes(plan: &terra_protocol::Plan) -> Result<()> {
+    let owner = GuestUser::from_plan(plan);
     for volume in &plan.volumes {
-        prepare_mount_point(&volume.guest)?;
-        mount(&volume.dev, &volume.guest, "ext4", DATA_MOUNT_FLAGS)?;
-        if let Err(error) = std::fs::File::open(&volume.guest)
-            .and_then(|root| crate::workload::hand_over(root, GuestUser::from_plan(plan)))
-        {
-            eprintln!(
-                "terra-agent: warning: could not chown {}: {error}",
-                volume.guest
-            );
-        }
+        // `mount_volume` reports a failure; only an existing path shows its symlinks.
+        let _ = prepare_mount_point(&volume.guest);
+    }
+    if has_nested_mount_point(plan.volumes.iter().map(|volume| volume.guest.as_str())) {
+        return plan
+            .volumes
+            .iter()
+            .try_for_each(|volume| mount_volume(volume, owner));
+    }
+    std::thread::scope(|scope| {
+        let mounts: Vec<_> = plan
+            .volumes
+            .iter()
+            .map(|volume| scope.spawn(move || mount_volume(volume, owner)))
+            .collect();
+        mounts
+            .into_iter()
+            .map(|mount| {
+                mount
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .fold(Ok(()), Result::and)
+    })
+}
+
+/// Whether any mount point is, or lies inside, another once symlinks are followed.
+fn has_nested_mount_point<'a>(mount_points: impl Iterator<Item = &'a str>) -> bool {
+    let mut resolved: Vec<_> = mount_points
+        .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into()))
+        .collect();
+    // Component-wise order puts a path right before the paths inside it.
+    resolved.sort();
+    resolved
+        .windows(2)
+        .any(|pair| pair[1].starts_with(&pair[0]))
+}
+
+fn mount_volume(volume: &terra_protocol::VolumeMount, owner: GuestUser) -> Result<()> {
+    prepare_mount_point(&volume.guest)?;
+    mount(&volume.dev, &volume.guest, "ext4", DATA_MOUNT_FLAGS)?;
+    if let Err(error) =
+        std::fs::File::open(&volume.guest).and_then(|root| crate::workload::hand_over(root, owner))
+    {
+        eprintln!(
+            "terra-agent: warning: could not chown {}: {error}",
+            volume.guest
+        );
     }
     Ok(())
 }
@@ -125,6 +166,28 @@ mod tests {
             result.unwrap_err().to_string(),
             format!("creating mount point {}", file.display())
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mount_points_nest_through_a_symlink() {
+        let directory = crate::create_scratch_path("mounts", "nesting");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(directory.join("data/sub")).unwrap();
+        fs::create_dir(directory.join("data-2")).unwrap();
+        std::os::unix::fs::symlink(directory.join("data"), directory.join("link")).unwrap();
+        let nests = |names: &[&str]| {
+            let paths: Vec<_> = names
+                .iter()
+                .map(|name| directory.join(name).to_str().unwrap().to_owned())
+                .collect();
+            has_nested_mount_point(paths.iter().map(String::as_str))
+        };
+
+        assert!(nests(&["link/sub", "data-2", "data"]));
+        assert!(nests(&["data", "link"]));
+        assert!(!nests(&["data/sub", "data-2"]));
+        assert!(nests(&["missing/sub", "missing"]));
         fs::remove_dir_all(directory).unwrap();
     }
 

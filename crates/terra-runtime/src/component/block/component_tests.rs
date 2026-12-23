@@ -4,21 +4,20 @@ use crate::component::block::BlockHost;
 use crate::component::block::backing::{BlockBacking, BoundedDisk, DiskGrant};
 use crate::component::{AccessMode, StandaloneDevice};
 use crate::engine::{device_engine, precompile_component};
-use crate::memory::{BoundedMemory, GuestRam, MemoryError};
+use crate::memory::GuestRam;
+use crate::memory::tests::guest_bytes;
 use crate::test_support::virtio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use terra_hypervisor::memory::MemoryRange as Range;
 use wasmtime::component::Component;
 
-const RAM: u64 = 256 * 1024;
+const RAM: u64 = 1024 * 1024;
 const DATA: u64 = 0x2000;
 const STATUS: u64 = 0x3000;
 const HEADER: u64 = 0x1000;
 const DESCRIPTORS: u64 = 0x21000;
 const AVAILABLE: u64 = 0x22000;
 const USED: u64 = 0x23000;
-const QUEUE_SIZE: u16 = 32;
+const QUEUE_SIZE: u16 = 128;
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
 const T_FLUSH: u32 = 4;
@@ -33,26 +32,18 @@ fn one(addr: u64, len: u64) -> Vec<Range> {
 pub(super) struct Fixture {
     pub(super) device: StandaloneDevice,
     ram: GuestRam,
-    memory_read_calls: Arc<[AtomicU64; 2]>,
     available: u16,
     used: u16,
     is_queue_ready: bool,
 }
 
 impl Fixture {
-    pub(super) fn write(&self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
-        BoundedMemory::new(&self.ram).write(address, bytes)
+    pub(super) fn write(&self, address: u64, bytes: &[u8]) -> Option<()> {
+        self.ram.memory().write(address, bytes)
     }
 
-    pub(super) fn read(&self, address: u64, len: u64) -> Result<Vec<u8>, MemoryError> {
-        BoundedMemory::new(&self.ram).read(address, len)
-    }
-
-    fn memory_read_import_counts(&self) -> (u64, u64) {
-        (
-            self.memory_read_calls[0].load(Ordering::Relaxed),
-            self.memory_read_calls[1].load(Ordering::Relaxed),
-        )
+    pub(super) fn read(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+        self.ram.memory().read(address, len)
     }
 
     fn read_register(&self, offset: u64) -> u64 {
@@ -146,9 +137,9 @@ impl Fixture {
         self.device
             .write(virtio::QUEUE_NOTIFY, &0_u32.to_le_bytes())
             .unwrap();
-        let expected = self.used.wrapping_add(1).to_le_bytes();
+        let expected = self.used.wrapping_add(1);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while self.read(USED + 2, 2).unwrap() != expected {
+            while self.ram.read_u16(USED + 2).unwrap() != expected {
                 assert!(
                     self.device.failure().is_none(),
                     "{:?}",
@@ -183,7 +174,7 @@ async fn fixture(capacity_sectors: usize, access: AccessMode) -> Fixture {
     let engine = device_engine().expect("engine builds");
     let mut disk = BoundedDisk::new(capacity_sectors * 512, access);
     if !access.is_read_only() {
-        disk.write_at(3 * 512, &[0xAB; 512]).ok();
+        disk.write_at(3 * 512, &[&guest_bytes(&[0xAB; 512])]).ok();
     }
     let component = Component::new(&engine, crate::test_fixtures::wasm::BLOCK)
         .expect("block component compiles");
@@ -214,15 +205,12 @@ pub(super) async fn fixture_with_host(
     component: &Component,
 ) -> Fixture {
     let ram = host.context.guest_ram().clone();
-    let memory_read_calls = host.context.memory_read_import_counters();
-    let device =
-        crate::component::block::instantiate(engine, host, component, Arc::new(|_| Ok(())))
-            .await
-            .expect("block worker starts");
+    let device = crate::component::block::instantiate(engine, host, component)
+        .await
+        .expect("block worker starts");
     Fixture {
         device,
         ram,
-        memory_read_calls,
         available: 0,
         used: 0,
         is_queue_ready: false,
@@ -242,7 +230,6 @@ async fn benchmark_block_io(
 
     let bytes = ranges.iter().map(|range| range.len).sum::<u64>();
     let mut ns_per_call = Vec::with_capacity(MEASURED_SAMPLES);
-    let mut memory_calls_per_operation = (0, 0);
     for sample in 0..=MEASURED_SAMPLES {
         if request_type == T_IN {
             for range in ranges {
@@ -254,7 +241,6 @@ async fn benchmark_block_io(
                     .expect("read destination cleared");
             }
         }
-        let before = fixture.memory_read_import_counts();
         let start = std::time::Instant::now();
         for _ in 0..CALLS_PER_SAMPLE {
             let result = fixture
@@ -263,16 +249,11 @@ async fn benchmark_block_io(
             assert_eq!(result, 0);
         }
         let elapsed = start.elapsed();
-        let after = fixture.memory_read_import_counts();
-        memory_calls_per_operation = (
-            (after.0 - before.0) / CALLS_PER_SAMPLE as u64,
-            (after.1 - before.1) / CALLS_PER_SAMPLE as u64,
-        );
         assert_eq!(fixture.read(0x20000, 1).expect("status readable"), [0]);
         if request_type == T_IN {
             for range in ranges {
                 let data = fixture
-                    .read(range.addr, range.len)
+                    .read(range.addr, usize::try_from(range.len).unwrap())
                     .expect("read payload readable");
                 assert!(data.iter().all(|byte| *byte == pattern));
             }
@@ -295,14 +276,12 @@ async fn benchmark_block_io(
     let p95_ns = ns_per_call[(MEASURED_SAMPLES * 95).div_ceil(100) - 1];
     let bytes_per_second = u128::from(bytes) * 1_000_000_000 / median_ns;
     println!(
-        "terra_block_bench path=mmio_queue version={version} operation={} bytes={bytes} calls_per_sample={CALLS_PER_SAMPLE} samples={MEASURED_SAMPLES} median_ns_per_call={median_ns} p95_ns_per_call={p95_ns} median_bytes_per_second={bytes_per_second} memory_read_calls_per_operation={} memory_read_ranges_calls_per_operation={}",
+        "terra_block_bench path=mmio_queue version={version} operation={} bytes={bytes} calls_per_sample={CALLS_PER_SAMPLE} samples={MEASURED_SAMPLES} median_ns_per_call={median_ns} p95_ns_per_call={p95_ns} median_bytes_per_second={bytes_per_second}",
         if request_type == T_IN {
             "read"
         } else {
             "write"
         },
-        memory_calls_per_operation.0,
-        memory_calls_per_operation.1,
     );
 }
 
@@ -342,10 +321,10 @@ async fn benchmark_aot_file_backed_block_transfers() {
             (4 * 1024, one(0x4000, 4 * 1024), 0x41),
             (
                 64 * 1024,
-                (0..4)
+                (0..16)
                     .map(|index| Range {
-                        addr: 0x4000 + index * 16 * 1024,
-                        len: 16 * 1024,
+                        addr: 0x4000 + index * 4096,
+                        len: 4096,
                     })
                     .collect(),
                 0x64,
@@ -399,11 +378,12 @@ async fn component_mmio_state_survives_async_calls_and_close_is_terminal() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn component_advertises_bounded_io_flush_and_discard() {
     let fixture = fixture(256, AccessMode::ReadWrite).await;
-    assert_eq!(fixture.read_register(0x108), u64::from(16 * 1024u32));
-    assert_eq!(fixture.read_register(0x10c), 4);
+    assert_eq!(fixture.read_register(0x108), 4096);
+    assert_eq!(fixture.read_register(0x10c), 64);
+    assert_eq!(fixture.read_register(0x11c) * 512, 256 * 1024);
     assert_eq!(
         fixture.read_register(0x010),
-        u64::from((1u32 << 1) | (1 << 2) | (1 << 9) | (1 << 13))
+        u64::from((1u32 << 1) | (1 << 2) | (1 << 9) | (1 << 10) | (1 << 13))
     );
     assert_eq!(
         fixture.read_register(0x124),
@@ -509,51 +489,39 @@ async fn component_scatters_across_ranges_in_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn component_transfers_the_full_batch_across_distinct_ranges() {
-    let mut fixture = fixture(256, AccessMode::ReadWrite).await;
-    let ranges: Vec<_> = (0..4u64)
+async fn component_transfers_the_largest_request_from_scattered_pages() {
+    const PAGES: u8 = 64;
+    let mut fixture = fixture(512, AccessMode::ReadWrite).await;
+    let mut pages: Vec<_> = (0..u64::from(PAGES))
         .map(|index| Range {
-            addr: 0x4000 + index * 16 * 1024,
-            len: 16 * 1024,
+            addr: 0x4_0000 + index * 2 * 4096,
+            len: 4096,
         })
         .collect();
-    for (range, pattern) in ranges.iter().zip([0x11, 0x22, 0x33, 0x44]) {
+    for (page, pattern) in pages.iter().zip(1..=PAGES) {
+        fixture.write(page.addr, &[pattern; 4096]).unwrap();
+    }
+    assert_eq!(fixture.submit_request(T_OUT, 0, &pages, STATUS).await, 0);
+    for page in &pages {
+        fixture.write(page.addr, &[0; 4096]).unwrap();
+    }
+    assert_eq!(fixture.submit_request(T_IN, 0, &pages, STATUS).await, 0);
+    for (page, pattern) in pages.iter().zip(1..=PAGES) {
+        assert_eq!(fixture.read(page.addr, 4096).unwrap(), [pattern; 4096]);
+    }
+    let oversized_page = one(0x4_0000, 4096 + 1);
+    assert_eq!(
         fixture
-            .write(range.addr, &[pattern; 16 * 1024])
-            .expect("batch payload staged");
-    }
-    let before = fixture.memory_read_import_counts();
-    let write_status = fixture.submit_request(T_OUT, 0, &ranges, STATUS).await;
-    assert_eq!(write_status, 0);
-    let after = fixture.memory_read_import_counts();
-    assert!(after.0 > before.0);
-    assert_eq!(after.1 - before.1, 1);
-    for range in &ranges {
-        fixture
-            .write(range.addr, &[0; 16 * 1024])
-            .expect("batch destination cleared");
-    }
-    let read_status = fixture.submit_request(T_IN, 0, &ranges, STATUS).await;
-    assert_eq!(read_status, 0);
-    for (range, pattern) in ranges.iter().zip([0x11, 0x22, 0x33, 0x44]) {
-        assert_eq!(
-            fixture
-                .read(range.addr, range.len)
-                .expect("batch payload readable"),
-            [pattern; 16 * 1024]
-        );
-    }
-    let mut over_total = ranges;
-    over_total.push(Range {
-        addr: 0x14000,
+            .submit_request(T_OUT, 0, &oversized_page, STATUS)
+            .await,
+        1
+    );
+    pages.push(Range {
+        addr: 0x4_0000,
         len: 512,
     });
-    let oversize_status = fixture.submit_request(T_OUT, 0, &over_total, STATUS).await;
-    assert_eq!(oversize_status, 1);
-    let oversize_status = fixture
-        .submit_request(T_OUT, 0, &one(0x4000, 16 * 1024 + 1), STATUS)
-        .await;
-    assert_eq!(oversize_status, 1);
+    fixture.stage_request(T_OUT, 0, &pages, STATUS);
+    assert_eq!(fixture.complete_request().await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -720,7 +688,8 @@ async fn component_operates_on_shared_machine_ram() {
     let engine = device_engine().expect("engine builds");
     let mem = GuestMemory::from_ranges(&[(0, usize::try_from(RAM).unwrap())]).expect("maps");
     let mut disk = BoundedDisk::new(8 * 512, AccessMode::ReadWrite);
-    disk.write_at(2 * 512, &[0x5E; 512]).expect("pattern in");
+    disk.write_at(2 * 512, &[&guest_bytes(&[0x5E; 512])])
+        .expect("pattern in");
     let component =
         Component::new(&engine, crate::test_fixtures::wasm::BLOCK).expect("component compiles");
     let mut fixture = fixture_with_host(
@@ -752,7 +721,7 @@ async fn component_rejects_malformed_chains_without_writing_the_disk() {
     let data = (DATA, 512, 1, 2);
     let tail = (STATUS, 1, 2, 0);
     let mut too_many_ranges = vec![header];
-    too_many_ranges.extend((2..=18).map(|next| (DATA, 512, 1, next)));
+    too_many_ranges.extend((2..=66).map(|next| (DATA, 512, 1, next)));
     too_many_ranges.push(tail);
     let cases = [
         (
@@ -790,7 +759,7 @@ async fn component_rejects_malformed_chains_without_writing_the_disk() {
         ),
         (
             "oversized buffer",
-            vec![header, (DATA, 32 * 1024, 1, 2), tail],
+            vec![header, (DATA, 4096 + 512, 1, 2), tail],
             true,
         ),
         (

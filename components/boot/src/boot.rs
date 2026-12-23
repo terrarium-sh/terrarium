@@ -19,6 +19,9 @@ const X86_PDPT: u64 = terra_limits::X86_RAM_BASE + 0xa000;
 const X86_PAGE_DIRECTORY: u64 = terra_limits::X86_RAM_BASE + 0xb000;
 const X86_MMIO_SIZE: u64 = 0x200;
 const X86_IRQ_BASE: u8 = 11;
+/// The host pulses its devices' interrupt lines, so the guest must not wait for a level.
+const MP_EDGE_ACTIVE_HIGH: u8 = 0b0101;
+const FDT_EDGE_RISING: u32 = 1;
 const X86_VOLUME_IRQS: [u32; 3] = [20, 21, 22];
 const X86_MOUNT_IRQS: [u32; 3] = [17, 18, 19];
 const X86_PAGE_2M: u64 = 2 * 1024 * 1024;
@@ -296,12 +299,8 @@ fn mp_table(vcpus: u8) -> Result<Vec<u8>, Error> {
     bytes.extend_from_slice(b"ISA   ");
     bytes.extend_from_slice(&[2, vcpus, 0x11, 1]);
     bytes.extend_from_slice(&0xfec0_0000_u32.to_le_bytes());
-    for irq in 0..X86_IRQ_BASE {
-        bytes.extend_from_slice(&[3, 0, 0, 0, 0, irq, 0xff, irq]);
-    }
-    for irq in u32::from(X86_IRQ_BASE)..24 {
-        let irq = u8::try_from(irq).map_err(|_| Error::BootDataTooLarge)?;
-        bytes.extend_from_slice(&[3, 0, 0x0d, 0, 0, irq, 0xff, irq]);
+    for irq in (0..).take(terra_limits::X86_IOAPIC_PINS as usize) {
+        bytes.extend_from_slice(&[3, 0, MP_EDGE_ACTIVE_HIGH, 0, 0, irq, 0xff, irq]);
     }
     for (kind, irq) in [(3, 0), (1, 1)] {
         bytes.extend_from_slice(&[4, kind, 0, 0, 0, irq, 0xff, irq]);
@@ -501,7 +500,7 @@ fn arm_fdt(
         let node = fdt.begin_node(&format!("virtio_mmio@{:x}", device.mmio_base))?;
         fdt.property_string("compatible", "virtio,mmio")?;
         fdt.property_array_u64("reg", &[device.mmio_base, ARM_VIRTIO_MMIO_STRIDE])?;
-        fdt.property_array_u32("interrupts", &[0, device.irq, 4])?;
+        fdt.property_array_u32("interrupts", &[0, device.irq, FDT_EDGE_RISING])?;
         fdt.end_node(node)?;
     }
     fdt.end_node(root)?;
@@ -941,7 +940,7 @@ mod tests {
         }
         assert!(fdt.windows(12).any(|bytes| {
             bytes
-                == [0_u32, ARM_VIRTIO_IRQ_BASE, 4]
+                == [0_u32, ARM_VIRTIO_IRQ_BASE, 1]
                     .into_iter()
                     .flat_map(u32::to_be_bytes)
                     .collect::<Vec<_>>()

@@ -53,11 +53,7 @@ impl From<WHV_RUN_VP_EXIT_CONTEXT> for RunExit {
                 }
             }
             WHV_RUN_VP_EXIT_REASON_X64_IO_PORT_ACCESS => Self::IoPortAccess,
-            WHV_RUN_VP_EXIT_REASON_X64_APIC_EOI => {
-                // SAFETY: the exit reason selects the ApicEoi union member.
-                let eoi = unsafe { context.Anonymous.ApicEoi };
-                Self::ApicEoi(eoi.InterruptVector.to_le_bytes()[0])
-            }
+            WHV_RUN_VP_EXIT_REASON_X64_APIC_EOI => Self::ApicEoi,
             WHV_RUN_VP_EXIT_REASON_X64_HALT => Self::Halt,
             WHV_RUN_VP_EXIT_REASON_CANCELED => Self::Canceled,
             reason => Self::Other(reason),
@@ -83,12 +79,12 @@ impl Machine {
         if write {
             self.memory
                 .write(address, data)
-                .map_err(|_| MachineError::InvalidVcpu)
+                .ok_or(MachineError::InvalidVcpu)
         } else {
             let bytes = self
                 .memory
                 .read(address, data.len())
-                .map_err(|_| MachineError::InvalidVcpu)?;
+                .ok_or(MachineError::InvalidVcpu)?;
             data.copy_from_slice(&bytes);
             Ok(())
         }
@@ -138,13 +134,8 @@ impl Machine {
     }
 
     #[allow(clippy::unused_self)]
-    pub fn inject_interrupt(&self, _: u32, _: bool) -> Result<(), String> {
+    pub fn set_interrupt_line(&self, _: u32, _: bool) -> Result<(), String> {
         Err("native interrupt lines are unavailable".to_owned())
-    }
-
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    pub fn clear_interrupts(&self) -> Result<(), String> {
-        Ok(())
     }
 
     /// Requests an edge-triggered fixed interrupt for the software IOAPIC.

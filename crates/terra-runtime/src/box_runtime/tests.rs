@@ -165,12 +165,12 @@ async fn mmio_service_does_not_reduce_device_admission() {
     let controller = runtime.new_child(crate::box_runtime::store::RootHost::new());
     runtime.attach_child(controller).expect("controller worker");
     runtime.interrupt_controller_configured = true;
-    runtime.initialize_mmio().expect("MMIO service");
+    crate::component::mmio::initialize_test_mmio(&mut runtime).expect("MMIO service");
     for _ in 0..MAX_BOX_COMPONENTS {
         crate::component::mmio::MmioDevice::grant_worker(
             &mut runtime,
             crate::machine::DeviceKind::Block,
-            Box::new(|_| Box::pin(async { unreachable!() })),
+            Box::new(|_, _| Box::pin(async { unreachable!() })),
         )
         .expect("device admission");
     }
@@ -178,7 +178,7 @@ async fn mmio_service_does_not_reduce_device_admission() {
         crate::component::mmio::MmioDevice::grant_worker(
             &mut runtime,
             crate::machine::DeviceKind::Block,
-            Box::new(|_| Box::pin(async { unreachable!() })),
+            Box::new(|_, _| Box::pin(async { unreachable!() })),
         )
         .is_err()
     );

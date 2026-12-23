@@ -13,4 +13,3 @@ wasmtime::component::bindgen!({
 
 pub(crate) use Device as MemComponent;
 pub(crate) use terra as wit;
-pub(crate) use terra::mmio::types::DeviceError as MemDeviceError;

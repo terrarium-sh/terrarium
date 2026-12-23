@@ -1,14 +1,13 @@
 //! Exercise virtio-vsock descriptors, local-only routing, and physical reset.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use terra_protocol::vsock::{AGENT_PORT, CONTROL_PORT, GUEST_CID, HOST_CID, UDP_PORT};
 
 use crate::TrustedArtifacts;
 use crate::box_runtime::{BoxHost, BoxRuntime};
 use crate::component::MmioDevice;
-use crate::component::vsock::streams::{FrontendStreams, StreamEndpoint};
+use crate::component::vsock::streams::StreamEndpoint;
 use crate::memory::GuestRam;
 
 use super::{read_memory, virtio, write_memory};
@@ -34,17 +33,15 @@ pub(super) async fn run(
     let ram = GuestRam::new(2 * 1024 * 1024)
         .ok_or_else(|| wasmtime::Error::msg("vsock device suite RAM allocation"))?;
     let mut runtime = BoxRuntime::new(engine, BoxHost::new())?;
-    runtime.initialize_mmio()?;
-    let (streams, mut agent) = FrontendStreams::new();
-    let (interrupt, events) = create_interrupt();
+    let (agent_frontend, mut agent) = StreamEndpoint::pair();
+    let events = count_interrupts(&mut runtime)?;
     let device = crate::component::vsock::register_device(
         &mut runtime,
         ram.clone(),
         artifacts.vsock_frontend,
-        streams,
+        agent_frontend,
         None,
         Vec::new(),
-        interrupt,
     )?;
     let running = runtime.prepare().await?.start();
     let mut guest = GuestVsock::new(device.clone(), ram, events);
@@ -261,18 +258,16 @@ fn descriptor(address: u64, length: u32, flags: u16, next: u16) -> [u8; 16] {
     bytes
 }
 
-pub(super) fn create_interrupt() -> (
-    crate::component::InterruptCallback,
-    tokio::sync::watch::Receiver<u64>,
-) {
-    let (interrupt, events) = tokio::sync::watch::channel(0_u64);
-    (
-        Arc::new(move |_| {
-            interrupt.send_modify(|revision| *revision = revision.wrapping_add(1));
-            Ok(())
-        }),
-        events,
-    )
+pub(super) fn count_interrupts(
+    runtime: &mut BoxRuntime,
+) -> wasmtime::Result<tokio::sync::watch::Receiver<u64>> {
+    let (count, events) = tokio::sync::watch::channel(0_u64);
+    runtime.initialize_mmio()?;
+    runtime.connect_interrupts(move |_| {
+        count.send_modify(|count| *count += 1);
+        Ok(())
+    })?;
+    Ok(events)
 }
 
 impl GuestVsock {
@@ -434,17 +429,7 @@ impl GuestVsock {
                 .to_le_bytes(),
         );
         write_memory(&self.ram, TRANSMIT_HEADER, &header)?;
-        for (index, chunk) in bytes
-            .chunks(usize::try_from(terra_limits::MAX_SINGLE_GUEST_COPY_BYTES)?)
-            .enumerate()
-        {
-            write_memory(
-                &self.ram,
-                TRANSMIT_PAYLOAD
-                    + u64::try_from(index)? * terra_limits::MAX_SINGLE_GUEST_COPY_BYTES,
-                chunk,
-            )?;
-        }
+        write_memory(&self.ram, TRANSMIT_PAYLOAD, bytes)?;
         write_memory(
             &self.ram,
             TRANSMIT_DESCRIPTOR,
@@ -513,7 +498,7 @@ impl GuestVsock {
                 let bytes = read_memory(
                     &self.ram,
                     RECEIVE_DATA + u64::from(head) * u64::from(RECEIVE_BYTES),
-                    u64::from(length),
+                    usize::try_from(length)?,
                 )?;
                 wasmtime::ensure!(
                     bytes[..8] == u64::from(HOST_CID).to_le_bytes()
@@ -595,9 +580,7 @@ async fn within<T>(
         .map_err(|_| wasmtime::Error::msg(format!("{step}: no progress within {STEP_WAIT:?}")))
 }
 
-fn stream_error(
-    error: crate::component::vsock::streams::stream_types::StreamError,
-) -> wasmtime::Error {
+fn stream_error(error: crate::component::vsock::streams::StreamError) -> wasmtime::Error {
     wasmtime::Error::msg(format!("vsock device suite stream: {error:?}"))
 }
 

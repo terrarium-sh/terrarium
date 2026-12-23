@@ -1,14 +1,13 @@
 //! Trusted TCP and UDP publication over frontend-initiated vsock streams.
 
 use super::{
-    Task, batches, deliver_opening, finish_flow, lock_network, message_bytes, reset_flow,
-    run_before_deadline, shutdown_flow, spawn_abortable, spawn_task, tcp, udp, wait,
-    wait_for_publication,
+    Task, deliver_opening, finish_flow, lock_network, message_bytes, relay_flow, reset_flow,
+    run_before_deadline, spawn_abortable, spawn_task, wait_for_publication, wait_until,
 };
-use crate::terra::network::broker::{self, Listener, Tcp, Udp};
+use crate::terra::network::broker::{self, Listener};
+use crate::terra::network::byte_stream::GuestStream;
 use crate::terra::network::types::Transport;
 use crate::{switch, transport};
-use futures_util::StreamExt as _;
 use futures_util::future::{AbortHandle, AbortRegistration, Abortable, poll_fn};
 use std::{
     num::NonZeroU16,
@@ -54,29 +53,19 @@ pub(super) fn start_listeners(ports: &[PublishedPort]) -> Vec<Task> {
 }
 
 async fn serve_tcp_listener(listener: Listener, guest_port: NonZeroU16) {
-    let (accepted, completion) = listener.accept();
-    let mut sockets = std::pin::pin!(batches(accepted, 1));
-    while let Some(sockets) = sockets.next().await {
-        for socket in sockets {
-            accept(guest_port, socket);
-        }
+    let (mut accepted, completion) = listener.accept();
+    while let Some(socket) = accepted.next().await {
+        accept(guest_port, socket);
     }
     let _ = completion.await;
 }
 
 async fn wait_retired(connection: ConnectionId) {
-    poll_fn(|context| {
-        let mut state = lock_network();
-        let device = switch();
-        if device.is_current(connection)
-            || device.is_connecting(connection)
-            || device.is_retiring(connection)
-        {
-            wait(&mut state, connection, context.waker());
-            Poll::Pending
-        } else {
-            Poll::Ready(())
-        }
+    wait_until(connection, |device| {
+        (!device.is_current(connection)
+            && !device.is_connecting(connection)
+            && !device.is_retiring(connection))
+        .then_some(())
     })
     .await;
 }
@@ -98,17 +87,15 @@ async fn serve_udp_listener(guest_port: NonZeroU16, host_port: u16, ipv6: bool) 
         else {
             return;
         };
-        let mut receiver = udp::DatagramReceiver::new(&reopened);
-        let Ok(Some(datagrams)) = receiver.read().await else {
+        if reopened.wait_readable().await != Ok(true) {
             return;
-        };
-        receiver.first_datagrams = Some(datagrams);
-        socket = Some((reopened, receiver));
+        }
+        socket = Some(reopened);
     }
 }
 
 /// Open the guest stream for one accepted host connection; without capacity the host connection is dropped.
-fn accept(guest_port: NonZeroU16, socket: Tcp) {
+fn accept(guest_port: NonZeroU16, socket: GuestStream) {
     let Some((connection, registration)) = connect_publication(None) else {
         return;
     };
@@ -156,36 +143,22 @@ async fn open_publication(
 }
 
 async fn wait_connected(connection: ConnectionId) -> bool {
-    poll_fn(|context| {
-        let mut state = lock_network();
-        let device = switch();
+    wait_until(connection, |device| {
         if device.is_current(connection) {
-            Poll::Ready(true)
-        } else if device.is_connecting(connection) {
-            wait(&mut state, connection, context.waker());
-            Poll::Pending
+            Some(true)
         } else {
-            Poll::Ready(false)
+            (!device.is_connecting(connection)).then_some(false)
         }
     })
     .await
 }
 
-async fn publish(connection: ConnectionId, guest_port: NonZeroU16, socket: Tcp) {
-    let opened = matches!(
-        run_before_deadline(
-            OPEN_TIMEOUT_SECS,
-            open_publication(connection, Publication::Tcp { guest_port }),
-        )
-        .await,
-        Ok(Ok(()))
-    );
-    if opened {
-        tcp::relay(connection, &socket).await;
-    } else {
-        reset_flow(connection);
-    }
-    finish_flow(connection);
+async fn publish(connection: ConnectionId, guest_port: NonZeroU16, socket: GuestStream) {
+    let opening = async {
+        open_publication(connection, Publication::Tcp { guest_port }).await?;
+        Ok(socket)
+    };
+    relay_publication(connection, opening).await;
 }
 
 async fn publish_udp(
@@ -193,29 +166,27 @@ async fn publish_udp(
     guest_port: NonZeroU16,
     host_port: u16,
     ipv6: bool,
-    socket: Option<(Udp, udp::DatagramReceiver)>,
+    reopened: Option<GuestStream>,
 ) {
     let opening = async {
-        let (socket, receiver) = match socket {
-            Some((socket, receiver)) => (socket, Some(receiver)),
-            None => (
-                broker::published_udp(host_port, ipv6)
-                    .await
-                    .map_err(super::broker_error)?,
-                None,
-            ),
+        let socket = match reopened {
+            Some(socket) => socket,
+            None => broker::published_udp(host_port, ipv6)
+                .await
+                .map_err(super::broker_error)?,
         };
         open_publication(connection, Publication::Udp { guest_port }).await?;
-        Ok::<_, SocketError>((socket, receiver))
+        Ok(socket)
     };
+    relay_publication(connection, opening).await;
+}
+
+async fn relay_publication(
+    connection: ConnectionId,
+    opening: impl Future<Output = Result<GuestStream, SocketError>>,
+) {
     match run_before_deadline(OPEN_TIMEOUT_SECS, opening).await {
-        Ok(Ok((socket, receiver))) => {
-            if udp::relay(connection, &socket, receiver).await.is_err() {
-                reset_flow(connection);
-            } else {
-                shutdown_flow(connection);
-            }
-        }
+        Ok(Ok(socket)) => relay_flow(connection, socket).await,
         Ok(Err(_)) | Err(_) => reset_flow(connection),
     }
     finish_flow(connection);
@@ -224,7 +195,7 @@ async fn publish_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::{drain_flow_tasks, synchronize_flow_tasks};
+    use crate::network::{drain_flow_tasks, shutdown_flow, synchronize_flow_tasks};
     use std::{future::Future as _, task::Context};
     use terra_vsock_device::{VsockHeader, VsockSwitch};
 

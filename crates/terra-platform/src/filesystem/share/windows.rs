@@ -865,16 +865,6 @@ pub(super) fn remove_directory_at(directory: &File, name: &str) -> Result<(), Fi
     })
 }
 
-pub(super) fn read_at(file: &File, offset: u64, buffer: &mut [u8]) -> Result<usize, FileError> {
-    use std::os::windows::fs::FileExt as _;
-    loop {
-        match file.seek_read(buffer, offset) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            result => return result.map_err(map_io),
-        }
-    }
-}
-
 pub(super) fn sync_data(file: &File) -> Result<(), FileError> {
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_WRITE};
     match file.sync_data() {
@@ -948,14 +938,14 @@ impl DirectoryReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filesystem::positional::{
+        self,
+        tests::{guest_bytes, host_bytes},
+    };
     use crate::filesystem::share::open_share_root;
 
     fn open_at(directory: &File, name: &str, access: Access) -> Result<(File, Stat), FileError> {
         create_open_at(directory, name, access, Disposition::Open, 0)
-    }
-
-    fn write_at_all(file: &File, offset: u64, bytes: &[u8]) -> Result<(), FileError> {
-        crate::filesystem::disk::write_all_at(file, offset, bytes).map_err(map_io)
     }
 
     fn set_size(file: &File, size: u64) -> Result<(), FileError> {
@@ -1216,10 +1206,10 @@ mod tests {
         assert_eq!(opened_stat.identity, stat.identity);
         drop(opened);
 
-        write_at_all(&file, 0, b"hello").unwrap();
-        let mut buffer = [0_u8; 5];
-        assert_eq!(read_at(&file, 0, &mut buffer).unwrap(), 5);
-        assert_eq!(&buffer, b"hello");
+        positional::write_all_at(&file, 0, &[&guest_bytes(b"hello")]).unwrap();
+        let guest = guest_bytes(&[0; 5]);
+        assert_eq!(positional::read_at(&file, 0, &[&guest]).unwrap(), 5);
+        assert_eq!(host_bytes(&guest), b"hello");
         set_size(&file, 2).unwrap();
         assert_eq!(stat_file(&file).unwrap().size, 2);
 
@@ -1263,7 +1253,7 @@ mod tests {
         )
         .unwrap()
         .0;
-        write_at_all(&inside, 0, b"x").unwrap();
+        positional::write_all_at(&inside, 0, &[&guest_bytes(b"x")]).unwrap();
         drop(inside);
 
         link_at(&root, "file", &root, "linked").unwrap();

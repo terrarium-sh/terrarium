@@ -9,9 +9,7 @@ const OPENED_DESCRIPTOR: i32 = 10;
 
 static IS_READ_ONLY: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static NATIVE_CALLS: AtomicUsize = AtomicUsize::new(0);
-static LAST_BUFFER_LENGTH: AtomicUsize = AtomicUsize::new(usize::MAX);
-static LAST_READ_WAS_EOF: AtomicBool = AtomicBool::new(false);
-static LARGE_BUFFER: [u8; MAX_COMPONENT_HOSTCALL_BYTES + 1] = [0; MAX_COMPONENT_HOSTCALL_BYTES + 1];
+static GUEST_BYTES: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
 
 fn handle(index: usize, is_read_only: bool) -> ShareHandle {
     handle_in(index, is_read_only, ShareId::mint())
@@ -233,22 +231,9 @@ fn unlink_file_at_model(directory: &File, _name: &str) -> Result<(), FileError> 
     outcome(())
 }
 
-fn read_at_model(file: &File, _offset: u64, buffer: &mut [u8]) -> Result<usize, FileError> {
+fn read_at_model(file: &File, _offset: u64, guest: &[&[AtomicU8]]) -> io::Result<usize> {
     reach(&[file]);
-    assert!(
-        buffer.len() <= MAX_COMPONENT_HOSTCALL_BYTES,
-        "a native read never gets a buffer above the transfer bound"
-    );
-    let count = kani::any_where(|count: &usize| *count <= buffer.len());
-    LAST_READ_WAS_EOF.store(count == 0, Ordering::Relaxed);
-    outcome(count)
-}
-
-fn end_of_file_model(file: &File, _offset: u64, buffer: &mut [u8]) -> Result<usize, FileError> {
-    reach(&[file]);
-    assert!(buffer.len() <= MAX_COMPONENT_HOSTCALL_BYTES);
-    LAST_BUFFER_LENGTH.store(buffer.len(), Ordering::Relaxed);
-    Ok(0)
+    Ok(guest[0].len() + guest[1].len())
 }
 
 fn sync_data_model(file: &File) -> Result<(), FileError> {
@@ -271,12 +256,8 @@ fn sync_all_model(file: &File) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_all_at_model(file: &File, _offset: u64, buffer: &[u8]) -> std::io::Result<()> {
+fn write_all_at_model(file: &File, _offset: u64, guest: &[&[AtomicU8]]) -> io::Result<()> {
     mutate(&[file]);
-    assert!(
-        buffer.len() <= MAX_COMPONENT_HOSTCALL_BYTES,
-        "a native write never gets data above the transfer bound"
-    );
     Ok(())
 }
 
@@ -369,8 +350,8 @@ refusal_proof!(
 refusal_proof!(
     /// `write_at` refuses a read-only handle.
     write_refuses_read_only,
-    crate::filesystem::disk::write_all_at => write_all_at_model,
-    |file| file.write_at(0, b"ab")
+    crate::filesystem::positional::write_all_at => write_all_at_model,
+    |file| file.write_at(0, &[&GUEST_BYTES[..1], &GUEST_BYTES[..1]])
 );
 
 share_proof! {
@@ -552,115 +533,42 @@ share_proof! {
     }
 }
 
-/// A transfer is refused exactly when its end passes `u64::MAX` (`Overflow`, checked first) or it
-/// carries more than `MAX_COMPONENT_HOSTCALL_BYTES` (`MessageSize`); otherwise its buffer is exactly its
-/// length. `read_at` and `write_at` bound every transfer through this rule.
-#[kani::proof]
-#[kani::unwind(2)]
-fn transfers_are_bounded_exactly() {
-    let (offset, length): (u64, u64) = (kani::any(), kani::any());
-    let expected = if offset.checked_add(length).is_none() {
-        Err(FileError::Overflow)
-    } else if length > MAX_COMPONENT_HOSTCALL_BYTES as u64 {
-        Err(FileError::MessageSize)
-    } else {
-        Ok(length as usize)
-    };
-    let result = transfer_length(offset, length);
-    assert!(result == expected);
-    kani::cover!(
-        result == Ok(MAX_COMPONENT_HOSTCALL_BYTES),
-        "a transfer of exactly the bound is accepted"
-    );
-}
-
-share_proof! {
-    /// `read_at` refuses an offset overflow or a length above the bound before any native
-    /// call, and otherwise passes native code a buffer of exactly the length. Lengths of 5
-    /// up to the bound go through the same `transfer_length`, which
-    /// `transfers_are_bounded_exactly` proves for every length.
-    stubs [crate::filesystem::share::unix::read_at => end_of_file_model]
-    unwind 5
-    fn read_refuses_oversized_and_overflowing_requests() {
-        let file = handle(0, kani::any());
-        let (offset, length): (u64, u64) = (kani::any(), kani::any());
-        // CBMC cannot free a buffer of symbolic size, so lengths the bound admits are limited.
-        kani::assume(length <= 4 || length > MAX_COMPONENT_HOSTCALL_BYTES as u64);
-        let result = file.read_at(offset, length);
-        if offset.checked_add(length).is_none() {
-            assert!(result.err() == Some(FileError::Overflow));
-            assert!(calls() == 0);
-        } else if length > MAX_COMPONENT_HOSTCALL_BYTES as u64 {
-            assert!(result.err() == Some(FileError::MessageSize));
-            assert!(calls() == 0);
-        } else {
-            assert!(result.is_ok_and(|bytes| bytes.is_empty()));
-            assert!(length == 0 || LAST_BUFFER_LENGTH.load(Ordering::Relaxed) as u64 == length);
-            kani::cover!(length > 0 && calls() == 1, "an in-bound read reaches native code");
-        }
-    }
-}
-
-share_proof! {
-    /// A read of exactly `MAX_COMPONENT_HOSTCALL_BYTES` is accepted with a buffer of that length, and
-    /// one byte more is refused before any native call.
-    stubs [crate::filesystem::share::unix::read_at => end_of_file_model]
-    unwind 5
-    fn read_accepts_exactly_the_bound() {
-        let file = handle(0, kani::any());
-        let offset = kani::any_where(|offset: &u64| *offset <= u64::MAX - MAX_COMPONENT_HOSTCALL_BYTES as u64 - 1);
-        let accepted = file.read_at(offset, MAX_COMPONENT_HOSTCALL_BYTES as u64);
-        assert!(accepted.is_ok());
-        assert!(calls() == 1);
-        assert!(LAST_BUFFER_LENGTH.load(Ordering::Relaxed) == MAX_COMPONENT_HOSTCALL_BYTES);
-        let refused = file.read_at(offset, MAX_COMPONENT_HOSTCALL_BYTES as u64 + 1);
-        assert!(refused.err() == Some(FileError::MessageSize));
-        assert!(calls() == 1);
-        kani::cover!(offset > 0, "the bound is accepted at a nonzero offset");
-    }
-}
-
-share_proof! {
-    /// `read_at` returns at most `length` bytes, fewer only when native code read nothing.
-    stubs [crate::filesystem::share::unix::read_at => read_at_model]
-    unwind 6
-    fn read_returns_at_most_the_length_and_is_short_only_at_the_end() {
-        let file = handle(0, kani::any());
-        let length = kani::any_where(|length: &u64| *length <= 4);
-        let result = file.read_at(kani::any_where(|offset: &u64| *offset <= u64::MAX - 4), length);
-        if let Ok(bytes) = &result {
-            assert!(bytes.len() as u64 <= length);
-            if (bytes.len() as u64) < length {
-                assert!(LAST_READ_WAS_EOF.load(Ordering::Relaxed));
+macro_rules! transfer_proof {
+    ($(#[$meta:meta])* $name:ident, $native:path => $model:ident, $transfer:ident) => {
+        share_proof! {
+            $(#[$meta])*
+            stubs [$native => $model]
+            unwind 5
+            fn $name() {
+                let file = handle(0, false);
+                let length = kani::any_where(|length: &usize| *length <= GUEST_BYTES.len());
+                let offset: u64 = kani::any();
+                let split = kani::any_where(|split: &usize| *split <= length);
+                let guest = [&GUEST_BYTES[..split], &GUEST_BYTES[split..length]];
+                let result = file.$transfer(offset, &guest);
+                let is_overflow = offset.checked_add(length as u64).is_none();
+                assert!(calls() == usize::from(!is_overflow));
+                assert!(result.err() == is_overflow.then_some(FileError::Overflow));
+                kani::cover!(!is_overflow && length > 0, "a transfer reaches the file");
+                kani::cover!(is_overflow, "an overflowing offset");
             }
-            kani::cover!(bytes.len() as u64 == length && length > 1, "a read fills its length");
-            kani::cover!((bytes.len() as u64) < length, "a read ends short at the end of file");
         }
-    }
+    };
 }
 
-share_proof! {
-    /// `write_at` refuses data above the bound and an offset overflow before any native
-    /// call; a write within both reaches native code with at most the bound.
-    stubs [crate::filesystem::disk::write_all_at => write_all_at_model]
-    unwind 5
-    fn write_refuses_oversized_and_overflowing_data() {
-        let file = handle(0, false);
-        let length = kani::any_where(|length: &usize| *length <= MAX_COMPONENT_HOSTCALL_BYTES + 1);
-        let offset: u64 = kani::any();
-        let result = file.write_at(offset, &LARGE_BUFFER[..length]);
-        if offset.checked_add(length as u64).is_none() {
-            assert!(result.err() == Some(FileError::Overflow));
-            assert!(calls() == 0);
-        } else if length > MAX_COMPONENT_HOSTCALL_BYTES {
-            assert!(result.err() == Some(FileError::MessageSize));
-            assert!(calls() == 0);
-        } else {
-            assert!(calls() == 1);
-            kani::cover!(result.is_ok(), "an in-bound write reaches native code");
-        }
-    }
-}
+transfer_proof!(
+    /// `read_at` refuses an offset overflow before any native call and passes on every other read.
+    read_refuses_overflowing_requests,
+    crate::filesystem::positional::read_at => read_at_model,
+    read_at
+);
+transfer_proof!(
+    /// `write_at` refuses an offset overflow before any native call and passes on every other
+    /// write.
+    write_refuses_overflowing_data,
+    crate::filesystem::positional::write_all_at => write_all_at_model,
+    write_at
+);
 
 /// Every share root is a share of its own and keeps the access it was given, and `reads` and
 /// `writes` are exactly the read and write rights of each access.

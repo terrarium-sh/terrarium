@@ -6,6 +6,7 @@ use crate::component::block::backing::proofs::{
     CALLS, CAPACITY_ASKED, DISCARD, LAST_CALL, LAST_ERROR, LAST_LENGTH, LAST_OFFSET, READ, SYNC,
     WRITE, file_grant,
 };
+use crate::memory::proofs::any_guest_ram;
 use core::future::Future;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
@@ -29,6 +30,26 @@ pub(super) async fn run_blocking<T>(
         JOIN_FAILED.store(true, Ordering::Relaxed);
         Err(disk::DiskError::Io)
     }
+}
+
+static UNMAPPED: AtomicBool = AtomicBool::new(false);
+static MAPPED: [AtomicU8; MAX_GUEST_TRANSFER_BYTES as usize] =
+    [const { AtomicU8::new(0) }; MAX_GUEST_TRANSFER_BYTES as usize];
+
+/// Accepts or refuses arbitrarily, with all accepted bytes in one run; the DMA proofs show which
+/// ranges resolve.
+fn any_resolution<'a>(_: &'a GuestRam, ranges: &[GuestRange]) -> Option<Vec<&'a [AtomicU8]>> {
+    if kani::any() {
+        UNMAPPED.store(true, Ordering::Relaxed);
+        return None;
+    }
+    let total: u64 = ranges.iter().map(|range| range.len).sum();
+    Some(vec![&MAPPED[..total as usize]])
+}
+
+/// Only a packed disk copies decoded bytes.
+fn no_decoded_bytes(_: &[&[AtomicU8]], _: usize, _: &[u8]) -> usize {
+    panic!("a file grant decoded an image")
 }
 
 /// Polls `future` once; the blocking pool model never suspends, so one poll completes it.
@@ -150,16 +171,53 @@ fn backing_errors_reach_the_guest_as_their_own_error() {
     kani::cover!(first != second, "two errors stay apart");
 }
 
-/// A read reaches the grant's handle only at exactly the guest's offset and length, and only when
-/// it carries at most `MAX_BATCH_GUEST_COPY_BYTES` and ends inside the grant's capacity; it then
-/// returns exactly that many bytes. Anything else is refused as too large or out of range. This
-/// holds for every offset and length.
+type Transfer<F> = fn(&DiskGate, &GuestRam, u64, Vec<GuestRange>) -> F;
+
+/// For every disk offset and two guest ranges of any address and length, a transfer reaches the
+/// grant's handle only at exactly the guest's offset and total length, and only when it covers at
+/// most `MAX_GUEST_TRANSFER_BYTES`, ends inside the grant's capacity and lies in guest RAM.
+fn assert_transfers_stay_inside<F>(transfer: Transfer<F>, call: u8)
+where
+    F: Future<Output = Result<(), disk::DiskError>>,
+{
+    let disk = gate();
+    let ram = any_guest_ram();
+    let offset: u64 = kani::any();
+    let ranges: [GuestRange; 2] = core::array::from_fn(|_| GuestRange {
+        offset: kani::any(),
+        len: kani::any(),
+    });
+    let total = ranges[0].len.saturating_add(ranges[1].len);
+    let refusal = expected_refusal(offset, total, MAX_GUEST_TRANSFER_BYTES, disk.capacity);
+    let result = complete(transfer(&disk, &ram, offset, ranges.to_vec()));
+    let has_moved = CALLS.load(Ordering::Relaxed) == 1;
+    let is_unmapped = UNMAPPED.load(Ordering::Relaxed);
+    if refusal.is_none() && is_unmapped && result != Err(disk::DiskError::Io) {
+        assert!(result == Err(disk::DiskError::OutOfRange) && !has_moved);
+    } else {
+        assert_reaches_only_inside(result, call, offset, total, refusal);
+    }
+    kani::cover!(result.is_ok() && has_moved, "a transfer moves");
+    kani::cover!(result.is_err() && has_moved, "a transfer fails");
+    kani::cover!(refusal == Some(disk::DiskError::TooLarge), "too large");
+    kani::cover!(
+        refusal == Some(disk::DiskError::OutOfRange),
+        "past the disk"
+    );
+    kani::cover!(
+        result == Err(disk::DiskError::OutOfRange) && is_unmapped,
+        "outside guest RAM"
+    );
+    core::mem::forget((disk, ram));
+}
+
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::unwind(4)]
 #[kani::stub(
     std::os::fd::OwnedFd::drop,
     crate::component::block::backing::proofs::close_model
 )]
+#[kani::stub(GuestRam::resolve_runs, any_resolution)]
 #[kani::stub(
     terra_platform::filesystem::disk::DiskHandle::read_at,
     crate::component::block::backing::proofs::handle_read_model
@@ -168,68 +226,24 @@ fn backing_errors_reach_the_guest_as_their_own_error() {
     terra_protocol::packed_image::PackedImage::read_at,
     crate::component::block::backing::proofs::image_read_model
 )]
+#[kani::stub(crate::memory::write_runs, no_decoded_bytes)]
 fn reads_reach_the_disk_only_inside_the_grant() {
-    let disk = gate();
-    let (offset, len): (u64, u64) = (kani::any(), kani::any());
-    let refusal = expected_refusal(offset, len, MAX_BATCH_GUEST_COPY_BYTES, disk.capacity);
-    let result = complete(disk_read_at(&disk, offset, len));
-    assert!(
-        result.as_ref().is_err() || result.as_ref().is_ok_and(|bytes| bytes.len() as u64 == len)
-    );
-    let result_is_ok = result.is_ok();
-    assert_reaches_only_inside(result.map(|_| ()), READ, offset, len, refusal);
-    kani::cover!(
-        refusal.is_none() && CALLS.load(Ordering::Relaxed) == 1 && len > 0,
-        "a read reaches the disk"
-    );
-    kani::cover!(result_is_ok && len > 0, "a read succeeds");
-    kani::cover!(
-        refusal == Some(disk::DiskError::TooLarge),
-        "an oversized read is refused"
-    );
-    kani::cover!(
-        refusal == Some(disk::DiskError::OutOfRange),
-        "a read past the disk is refused"
-    );
-    core::mem::forget(disk);
+    assert_transfers_stay_inside(disk_read_into_guest, READ);
 }
 
-/// A write reaches the grant's handle only at exactly the guest's offset and the length of the
-/// data it carries, and only when that is at most `MAX_BATCH_GUEST_COPY_BYTES` and ends inside
-/// the grant's capacity; anything else is refused as too large or out of range. This holds for
-/// every offset and for data of up to one byte past the limit.
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::unwind(4)]
 #[kani::stub(
     std::os::fd::OwnedFd::drop,
     crate::component::block::backing::proofs::close_model
 )]
+#[kani::stub(GuestRam::resolve_runs, any_resolution)]
 #[kani::stub(
     terra_platform::filesystem::disk::DiskHandle::write_at,
     crate::component::block::backing::proofs::handle_write_model
 )]
 fn writes_reach_the_disk_only_inside_the_grant() {
-    let disk = gate();
-    let offset: u64 = kani::any();
-    let len = kani::any_where(|len: &u64| *len <= MAX_BATCH_GUEST_COPY_BYTES + 1);
-    let refusal = expected_refusal(offset, len, MAX_BATCH_GUEST_COPY_BYTES, disk.capacity);
-    let result = complete(disk_write_at(&disk, offset, vec![0; len as usize]));
-    let result_is_ok = result.is_ok();
-    assert_reaches_only_inside(result, WRITE, offset, len, refusal);
-    kani::cover!(
-        refusal.is_none() && CALLS.load(Ordering::Relaxed) == 1 && len > 0,
-        "a write reaches the disk"
-    );
-    kani::cover!(result_is_ok && len > 0, "a write succeeds");
-    kani::cover!(
-        refusal == Some(disk::DiskError::TooLarge),
-        "an oversized write is refused"
-    );
-    kani::cover!(
-        refusal == Some(disk::DiskError::OutOfRange),
-        "a write past the disk is refused"
-    );
-    core::mem::forget(disk);
+    assert_transfers_stay_inside(disk_write_from_guest, WRITE);
 }
 
 /// A discard reaches the grant's handle only at exactly the guest's offset and length, and only

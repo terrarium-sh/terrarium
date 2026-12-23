@@ -11,6 +11,10 @@ impl BoxPolicy {
     }
 }
 
+fn reaches_host_loopback(policy: &BoxPolicy, port: u16) -> bool {
+    policy.authorizes(SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
 fn gateway_addresses() -> [IpAddr; 2] {
     [
         "100.96.0.1".parse().unwrap(),
@@ -86,15 +90,15 @@ fn an_allow_rule_outranks_the_floor() {
             );
         }
 
-        // A range is a rule too: the LAN, the loopback and even multicast
-        // are reachable when the recipe says so.
+        // A range is a rule too: the LAN and even multicast are reachable when the recipe
+        // says so, but never the host's loopback.
         let lan = build_box_policy(mode, &["10.0.0.0/8", "127.0.0.0/8", "224.0.0.0/4"]);
         assert!(
             lan.allows("10.0.0.6".parse().unwrap(), Some(22)),
             "{mode:?}"
         );
         assert!(
-            lan.allows("127.0.0.1".parse().unwrap(), Some(5432)),
+            !lan.allows("127.0.0.1".parse().unwrap(), Some(5432)),
             "{mode:?}"
         );
         assert!(
@@ -199,9 +203,9 @@ fn allowlist_name_lookup_learns_only_granted_public_addresses() {
     );
     assert!(!p.allows(other, Some(443)));
 
-    // The network adapter dials the host on loopback, so the policy grants
-    // it through the separate host-service capability rather than its gateway address.
-    assert_eq!(p.host_service_ports(), [Some(5432), Some(5432)]);
+    // The broker dials the host on loopback, so the rule grants that and not the gateway address.
+    assert!(reaches_host_loopback(&p, 5432));
+    assert!(!reaches_host_loopback(&p, 22));
     assert!(!p.allows(gateway_addresses()[0], Some(5432)));
     let nas: IpAddr = "10.0.0.5".parse().unwrap();
     assert!(p.allows(nas, Some(445)));
@@ -238,7 +242,8 @@ fn unrestricted_public_name_lookup_keeps_the_floor_closed() {
     );
 
     // The host capability and written address across the floor remain scoped.
-    assert_eq!(p.host_service_ports(), [Some(5432), Some(5432)]);
+    assert!(reaches_host_loopback(&p, 5432));
+    assert!(!reaches_host_loopback(&p, 22));
     assert!(!p.allows(gateway_addresses()[0], Some(5432)));
     assert!(p.allows("10.0.0.5".parse().unwrap(), Some(445)));
 }
@@ -388,31 +393,37 @@ fn an_answer_cannot_smuggle_in_a_floored_address_or_a_published_addr() {
         assert!(!p.allows(ip, Some(443)), "rebound onto {hostile}");
         assert!(!p.allows(ip, Some(22)), "rebound onto {hostile}");
     }
-    assert_eq!(p.host_service_ports(), [Some(5432), Some(5432)]);
+    assert!(reaches_host_loopback(&p, 5432));
+    assert!(!reaches_host_loopback(&p, 22));
 }
 
-/// Gateway addresses are never policy grants. `HOST_LOOPBACK` passes its
-/// separate service capability to the adapter, which rewrites it to loopback.
+/// The broker authorizes loopback in place of the gateway address a guest names, so a rule for
+/// every address must open neither.
 #[test]
-fn only_a_host_rule_grants_the_adapter_loopback_services() {
+fn only_a_host_rule_grants_host_loopback() {
     for mode in [NetworkMode::Allowlist, NetworkMode::UnrestrictedPublic] {
         for host in gateway_addresses().iter().copied() {
             for entry in [&[][..], &["0.0.0.0/0", "::/0"]] {
                 let p = build_box_policy(mode, entry);
                 assert!(!p.allows(host, Some(22)), "{mode:?} {host} {entry:?}");
                 assert!(!p.allows(host, None), "{mode:?} {host} {entry:?}");
+                for loopback in ["127.0.0.1:22", "127.0.0.53:22", "[::1]:22"] {
+                    let loopback = loopback.parse().unwrap();
+                    assert!(!p.authorizes(loopback), "{mode:?} {loopback} {entry:?}");
+                }
             }
 
             // The token is not an egress grant for the raw gateway.
             let scoped = build_box_policy(mode, &["HOST_LOOPBACK:5432"]);
             assert!(!scoped.allows(host, Some(5432)), "{mode:?} {host}");
             assert!(!scoped.allows(host, Some(22)), "{mode:?} {host}");
-            assert_eq!(scoped.host_service_ports(), [Some(5432)]);
+            assert!(reaches_host_loopback(&scoped, 5432));
+            assert!(!reaches_host_loopback(&scoped, 22));
 
-            // Portless grants every adapter loopback port.
+            // Portless grants every loopback port.
             let open = build_box_policy(mode, &["host_loopback"]);
             assert!(!open.allows(host, Some(22)), "{mode:?} {host}");
-            assert_eq!(open.host_service_ports(), [None]);
+            assert!(reaches_host_loopback(&open, 22));
         }
 
         // A record resolving to the host answers with it and grants
@@ -501,10 +512,9 @@ fn records_sharing_an_address_share_its_grants() {
         &["db.local:5432", "cache.local:6379"],
     );
     assert_eq!(p.static_answer("db.local"), p.static_answer("cache.local"));
-    assert_eq!(
-        p.host_service_ports(),
-        [Some(5432), Some(5432), Some(6379), Some(6379)]
-    );
+    assert!(reaches_host_loopback(&p, 5432));
+    assert!(reaches_host_loopback(&p, 6379));
+    assert!(!reaches_host_loopback(&p, 22));
     assert!(!p.allows(gateway_addresses()[0], Some(5432)));
     assert!(!p.allows(gateway_addresses()[0], Some(6379)));
 }
@@ -536,7 +546,8 @@ fn a_record_does_not_open_dns_forwarding_for_its_subdomains() {
         &[build_dns_record("api.example.com", HOST_LOOPBACK_SYMBOL)],
         &["*.example.com:8080"],
     );
-    assert_eq!(sub.host_service_ports(), [Some(8080), Some(8080)]);
+    assert!(reaches_host_loopback(&sub, 8080));
+    assert!(!reaches_host_loopback(&sub, 22));
     assert!(!sub.allows(gateway_addresses()[0], Some(8080)));
     assert!(sub.forwards("www.example.com"));
     assert!(!sub.forwards("api.example.com"), "answered here");
@@ -693,7 +704,8 @@ fn an_entry_is_split_on_the_socketaddr_convention() {
         &[build_dns_record("db.local", HOST_LOOPBACK_SYMBOL)],
         &["[db.local]:5432"],
     );
-    assert_eq!(bracketed.host_service_ports(), [Some(5432), Some(5432)]);
+    assert!(reaches_host_loopback(&bracketed, 5432));
+    assert!(!reaches_host_loopback(&bracketed, 22));
     assert!(!bracketed.allows(gateway_addresses()[0], Some(5432)));
 }
 
@@ -773,7 +785,8 @@ fn mapped_addresses_cannot_bypass_host_grants() {
         assert!(!broad.allows(mapped, Some(22)));
         let granted = build_box_policy(mode, &["HOST_LOOPBACK:443"]);
         assert!(!granted.allows(mapped, Some(443)));
-        assert_eq!(granted.host_service_ports(), [Some(443)]);
+        assert!(reaches_host_loopback(&granted, 443));
+        assert!(!reaches_host_loopback(&granted, 22));
     }
 }
 
@@ -877,7 +890,8 @@ fn poisoned_dns_cache_denies_learning_without_revoking_explicit_grants() {
     );
     assert!(!p.allows(public, Some(443)));
     assert!(p.allows("10.0.0.5".parse().unwrap(), Some(80)));
-    assert_eq!(p.host_service_ports(), [Some(22)]);
+    assert!(reaches_host_loopback(&p, 22));
+    assert!(!reaches_host_loopback(&p, 443));
     assert!(!p.allows(gateway_addresses()[0], Some(22)));
     assert_matches!(p.lookup_name("STATIC.TEST."), NameLookup::Static(_));
 }
@@ -891,16 +905,16 @@ fn direct_dns_and_host_service_capabilities_match_the_recipe() {
             empty.authorizes(direct_dns),
             mode == NetworkMode::UnrestrictedPublic
         );
-        assert_eq!(empty.host_service_ports(), []);
+        assert!(!reaches_host_loopback(&empty, 443));
         let static_only = build_published_policy(
             mode,
             &[build_dns_record("host.test", HOST_LOOPBACK_SYMBOL)],
             &[],
         );
         assert!(!static_only.authorizes(direct_dns));
-        assert_eq!(static_only.host_service_ports(), []);
+        assert!(!reaches_host_loopback(&static_only, 443));
         let p = build_box_policy(mode, &["HOST_LOOPBACK", "HOST_LOOPBACK:443"]);
-        assert_eq!(p.host_service_ports(), [None, Some(443)]);
+        assert!(reaches_host_loopback(&p, 22));
         assert!(!p.allows(gateway_addresses()[1], None));
         assert_eq!(
             p.accept_resolved("ungranted.test", &[]),

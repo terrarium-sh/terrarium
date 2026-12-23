@@ -1,13 +1,15 @@
+mod guest_stream;
 pub mod streams;
 
 pub(crate) mod bindings {
     wasmtime::component::bindgen!({
         world: "device",
         path: "../../components/vsock-frontend/wit",
-        imports: { default: trappable },
         exports: { default: async },
         with: {
-            "terra:vsock/frontend-stream@0.1.0": super::streams::frontend_stream,
+            "terra:host/interrupt@0.1.0": crate::component::bindings::interrupt,
+            "terra:host/memory@0.1.0": crate::component::bindings::memory,
+            "terra:network/byte-stream.guest-stream": super::GuestStream,
             "terra:mmio/types@0.1.0": crate::component::mmio::bindings::canonical::types,
         },
     });
@@ -17,16 +19,20 @@ use crate::box_runtime::{BoxRuntime, StoreHost, StoreState};
 use crate::component::context::{DeviceContext, DeviceHost};
 use crate::component::network::{HostServiceAddresses, NetworkBackend, NetworkHost, PortMapping};
 use crate::component::vmm::virtualization::RamGrant;
-use crate::component::{InterruptCallback, MmioDevice};
+use crate::component::{MmioDevice, device_loop};
 use crate::machine::DeviceKind;
-use streams::FrontendStreams;
+use bindings::terra::{network::byte_stream, vsock_frontend::agent};
+pub(crate) use guest_stream::CONNECTION_NUMBER;
+pub use guest_stream::GuestStream;
+use streams::StreamEndpoint;
+use wasmtime::component::{HasSelf, Resource};
 use wasmtime_wasi::{WasiCtxView, WasiView};
 
 const TABLE_SLACK_ENTRIES: usize = 256;
 
 pub struct VsockHost {
     context: DeviceContext,
-    streams: FrontendStreams,
+    agent_frontend: StreamEndpoint,
     network: NetworkHost,
 }
 
@@ -34,7 +40,7 @@ impl VsockHost {
     #[must_use]
     pub fn new(
         mut context: DeviceContext,
-        streams: FrontendStreams,
+        agent_frontend: StreamEndpoint,
         backend: Option<NetworkBackend>,
     ) -> Self {
         context.ctx().table.set_max_capacity(
@@ -42,9 +48,18 @@ impl VsockHost {
         );
         Self {
             context,
-            streams,
+            agent_frontend,
             network: NetworkHost::new(backend),
         }
+    }
+}
+
+impl agent::Host for VsockHost {
+    fn connect(&mut self, connection_number: u64) -> Result<Resource<GuestStream>, ()> {
+        let mut endpoint = self.agent_frontend.clone();
+        endpoint.connect(connection_number).map_err(drop)?;
+        let stream = GuestStream::agent(endpoint, connection_number);
+        self.ctx().table.push(stream).map_err(drop)
     }
 }
 
@@ -74,7 +89,7 @@ impl WasiView for VsockHost {
 
 impl StoreHost for VsockHost {
     fn retire(mut self) {
-        self.streams.retire();
+        self.agent_frontend.retire();
         self.network.disconnect();
     }
 }
@@ -91,9 +106,11 @@ pub fn vsock_component_linker(
         StoreState<VsockHost>,
         wasmtime::component::HasSelf<DeviceContext>,
     >(&mut linker, |state| &mut state.context)?;
-    streams::add_frontend_stream_to_linker(&mut linker, |state: &mut StoreState<VsockHost>| {
-        &mut state.streams
-    })?;
+    agent::add_to_linker::<StoreState<VsockHost>, HasSelf<VsockHost>>(&mut linker, |state| state)?;
+    byte_stream::add_to_linker::<StoreState<VsockHost>, HasSelf<VsockHost>>(
+        &mut linker,
+        |state| state,
+    )?;
     crate::component::clocks::add_monotonic_wait_for(&mut linker)?;
     crate::component::network::add_broker_to_linker(&mut linker)?;
     Ok(linker)
@@ -103,26 +120,24 @@ pub fn register_device(
     runtime: &mut BoxRuntime,
     ram: impl Into<RamGrant> + Send,
     artifact: crate::TrustedArtifact,
-    streams: FrontendStreams,
+    agent_frontend: StreamEndpoint,
     network_backend: Option<NetworkBackend>,
     port_mappings: Vec<PortMapping>,
-    interrupt: InterruptCallback,
 ) -> wasmtime::Result<MmioDevice> {
     let component = artifact.deserialize(runtime.store.engine())?;
     let child = runtime.child_factory();
     let ram = ram.into();
-    let network_config = network_backend.as_ref().map(|backend| {
+    let is_network_enabled = network_backend.is_some();
+    let network_config = is_network_enabled.then(|| {
         HostServiceAddresses::build_component_config(
-            backend.host_service_ports().to_vec(),
             port_mappings,
             runtime.store.data().network_memory_limit(),
         )
     });
-    let is_network_enabled = network_backend.is_some();
     runtime.grant_device_worker(DeviceKind::Vsock, async move {
         let mut child = child(VsockHost::new(
             DeviceContext::with_ram(ram.resolve()?),
-            streams,
+            agent_frontend,
             network_backend,
         ));
         if is_network_enabled {
@@ -139,12 +154,7 @@ pub fn register_device(
         configured
             .map_err(|error| wasmtime::Error::msg(format!("vsock configuration: {error:?}")))?;
         let serve = instance.terra_mmio_device().func_serve();
-        let wake = child.store.data_mut().context.interrupt_notification();
-        crate::component::device_loop::DeviceLoop {
-            run: api.func_run(),
-            interrupt,
-        }
-        .register(&mut child, wake, DeviceKind::Vsock)?;
+        device_loop::register(&mut child, api.func_run(), DeviceKind::Vsock)?;
         Ok((child, serve))
     })
 }

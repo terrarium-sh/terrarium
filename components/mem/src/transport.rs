@@ -2,15 +2,13 @@ use std::ops::Range as ByteRange;
 use std::sync::{LazyLock, Mutex};
 
 use terra_device_transport::{
-    Doorbell, INT_USED_BUFFER, MmioTransport, SPLIT_RING_DESC_F_NEXT, SPLIT_RING_DESC_F_WRITE,
+    DeviceError, Doorbell, MmioTransport, SPLIT_RING_DESC_F_NEXT, SPLIT_RING_DESC_F_WRITE,
     SPLIT_RING_DESCRIPTOR_BYTES, SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome,
-    complete_split_ring_entry, publish_interrupt_asserted, read_split_ring_available,
-    split_ring_chain,
+    clear_interrupt, complete_split_ring_entry, memory, read, read_split_ring_available, read_u16,
+    split_ring_chain, write,
 };
 
-use crate::terra::host::{interrupt, memory};
 use crate::terra::mem::host::{self, Range};
-use crate::terra::mmio::types::DeviceError;
 
 #[derive(Debug, PartialEq, Eq)]
 struct QueueEntry {
@@ -49,21 +47,7 @@ static QUEUES: Doorbell = Doorbell::new();
 fn state<T>(f: impl FnOnce(&mut State) -> Result<T, DeviceError>) -> Result<T, DeviceError> {
     let mut state = STATE.lock().map_err(|_| DeviceError::Io)?;
     let state = state.as_mut().ok_or(DeviceError::NotReady)?;
-    let result = f(state);
-    if let Some(asserted) = state.mmio.take_irq() {
-        publish_interrupt_asserted(asserted, interrupt::set_asserted);
-    }
-    result
-}
-
-terra_device_transport::device_error!(DeviceError);
-
-fn read(addr: u64, len: u64) -> Result<Vec<u8>, DeviceError> {
-    memory::read(addr, len).map_err(|_| DeviceError::Unmapped)
-}
-
-fn write(addr: u64, bytes: &[u8]) -> Result<(), DeviceError> {
-    memory::write(addr, bytes).map_err(|_| DeviceError::Unmapped)
+    f(state)
 }
 
 fn chain(table: &[u8], index: u16, size: u16) -> Result<Vec<SplitRingDescriptor>, DeviceError> {
@@ -85,7 +69,8 @@ fn available(state: &mut State, queue: usize) -> Result<Option<QueueEntry>, Devi
         .mmio
         .queue_addrs_for(queue)
         .ok_or(DeviceError::NotReady)?;
-    let (_, head) = read_split_ring_available(available_ring, size, &mut state.next[queue], read)?;
+    let (_, head) =
+        read_split_ring_available(available_ring, size, &mut state.next[queue], read_u16)?;
     Ok(head.map(|head| QueueEntry {
         descriptor_table,
         available_ring,
@@ -96,9 +81,9 @@ fn available(state: &mut State, queue: usize) -> Result<Option<QueueEntry>, Devi
 }
 
 fn complete(state: &mut State, queue: usize, ring: &QueueEntry) -> Result<(), DeviceError> {
-    complete_split_ring_entry(ring.used_ring, ring.size, ring.head, 0, read, write)?;
+    complete_split_ring_entry(ring.used_ring, ring.size, ring.head, 0, read_u16, write)?;
     state.next[queue] = state.next[queue].wrapping_add(1);
-    state.mmio.signal(INT_USED_BUFFER);
+    state.mmio.signal_used();
     Ok(())
 }
 
@@ -197,7 +182,6 @@ fn discard_report(state: &State, ring: &QueueEntry) -> Result<(), DeviceError> {
 
 pub fn configure() -> Result<(), DeviceError> {
     QUEUES.reset();
-    publish_interrupt_asserted(false, interrupt::set_asserted);
     *STATE.lock().map_err(|_| DeviceError::Io)? = Some(State {
         mmio: MmioTransport::new(
             memory::address_limit(),
@@ -268,6 +252,7 @@ pub async fn run() -> Result<(), DeviceError> {
 
 pub fn reset() {
     if !QUEUES.is_closed() {
+        clear_interrupt();
         let _ = configure();
     }
 }
@@ -275,7 +260,6 @@ pub fn reset() {
 pub fn close() -> Result<(), DeviceError> {
     QUEUES.close();
     *STATE.lock().map_err(|_| DeviceError::Io)? = None;
-    publish_interrupt_asserted(false, interrupt::set_asserted);
     Ok(())
 }
 

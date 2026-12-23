@@ -7,6 +7,8 @@ interface transport {
 }
 
 interface host {
+    use terra:host/memory@0.1.0.{guest-range};
+
     enum error {
         access,
         not-permitted,
@@ -107,8 +109,9 @@ interface host {
     rename: async func(old-parent: borrow<descriptor>, old-name: string, new-parent: borrow<descriptor>, new-name: string) -> result<_, error>;
     unlink: async func(parent: borrow<descriptor>, name: string) -> result<_, error>;
     rmdir: async func(parent: borrow<descriptor>, name: string) -> result<_, error>;
-    read: async func(opened: borrow<opened>, offset: u64, length: u64) -> result<list<u8>, error>;
-    write: async func(opened: borrow<opened>, offset: u64, data: list<u8>) -> result<_, error>;
+    /// Fills the guest ranges in order and returns the bytes read, short only at the end of the file.
+    read-into-guest: async func(opened: borrow<opened>, offset: u64, targets: list<guest-range>) -> result<u64, error>;
+    write-from-guest: async func(opened: borrow<opened>, offset: u64, sources: list<guest-range>) -> result<_, error>;
     read-directory: func(opened: borrow<opened>) -> result<tuple<stream<directory-entry>, future<result<_, error>>>, error>;
     sync-data: async func(opened: borrow<opened>) -> result<_, error>;
     sync-directory: async func(opened: borrow<opened>) -> result<_, error>;

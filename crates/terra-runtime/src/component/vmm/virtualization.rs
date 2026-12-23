@@ -9,8 +9,8 @@ use crate::box_runtime::BoxRuntime;
 use crate::box_runtime::store::BoxHost;
 use crate::component::vmm::bindings::virtualization;
 use crate::component::vmm::bindings::virtualization::Error;
-use crate::machine::{Architecture, Device, DeviceKind, MachineConfig};
-use crate::memory::{BoundedMemory, GuestRam};
+use crate::machine::{Architecture, MachineConfig};
+use crate::memory::GuestRam;
 
 pub(crate) type InitializeMachine = wasmtime::component::TypedFunc<
     (Architecture, Resource<Vm>, Vec<Resource<super::Vcpu>>),
@@ -50,12 +50,7 @@ impl From<GuestRam> for RamGrant {
     }
 }
 
-struct CreatedMachine<M> {
-    machine: Arc<M>,
-    devices: Vec<Device>,
-}
-
-pub struct MachineHandle<M>(Arc<CreatedMachine<M>>);
+pub struct MachineHandle<M>(Arc<M>);
 
 impl<M> Clone for MachineHandle<M> {
     fn clone(&self) -> Self {
@@ -66,19 +61,7 @@ impl<M> Clone for MachineHandle<M> {
 impl<M: VirtualMachine> MachineHandle<M> {
     #[must_use]
     pub fn machine(&self) -> Arc<M> {
-        Arc::clone(&self.0.machine)
-    }
-
-    pub fn bind_interrupt(
-        &self,
-        kind: DeviceKind,
-        ordinal: usize,
-        inject: impl Fn(&M, u32, bool) -> wasmtime::Result<()> + Send + Sync + 'static,
-    ) -> wasmtime::Result<crate::component::InterruptCallback> {
-        let (_, device) = crate::machine::find_device(&self.0.devices, kind, ordinal)?;
-        let irq = device.irq;
-        let machine = self.machine();
-        Ok(Arc::new(move |level| inject(&machine, irq, level)))
+        Arc::clone(&self.0)
     }
 
     #[must_use]
@@ -137,13 +120,13 @@ impl<M: VirtualMachine> PreparedMachine<M> {
             }
         }
         let ram = self.ram()?;
-        let memory = BoundedMemory::new(&ram);
+        let memory = ram.memory();
         wasmtime::ensure!(
-            memory.read(entry.entry, 1).is_ok(),
+            memory.contains_range(entry.entry, 1),
             "VM boot entry outside RAM"
         );
         wasmtime::ensure!(
-            memory.read(entry.boot_argument, 1).is_ok(),
+            memory.contains_range(entry.boot_argument, 1),
             "VM boot argument outside RAM"
         );
         self.boot_entry = Some(entry);
@@ -330,8 +313,7 @@ impl BoxRuntime {
             ram.mapped_bytes() == config.ram_bytes(),
             "backend RAM differs from machine configuration"
         );
-        let devices = config.devices().to_vec();
-        let handle = MachineHandle(Arc::new(CreatedMachine { machine, devices }));
+        let handle = MachineHandle(machine);
         let vm = self.store.data_mut().platform.table.push(Vm)?;
         let mut native_vcpus = Vec::with_capacity(usize::from(config.vcpus()));
         let mut vcpus = Vec::with_capacity(usize::from(config.vcpus()));
@@ -370,6 +352,7 @@ impl BoxRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine::{Device, DeviceKind};
     use std::assert_matches;
 
     struct TestVm(GuestRam);
@@ -416,34 +399,6 @@ mod tests {
             })
             .unwrap_err();
         assert!(error.to_string().contains("x86 boot entry outside low RAM"));
-    }
-
-    #[test]
-    fn interrupt_bindings_validate_the_device_during_setup() {
-        let machine = MachineHandle(Arc::new(CreatedMachine {
-            machine: Arc::new(TestVm(GuestRam::new(32768).unwrap())),
-            devices: vec![Device {
-                kind: DeviceKind::Memory,
-                mmio_base: 0,
-                irq: 15,
-            }],
-        }));
-        let delivered = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let observed = Arc::clone(&delivered);
-        let interrupt = machine
-            .bind_interrupt(DeviceKind::Memory, 0, move |_, irq, level| {
-                assert!(level);
-                observed.store(irq, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            })
-            .unwrap();
-        assert!(
-            machine
-                .bind_interrupt(DeviceKind::Memory, 1, |_, _, _| Ok(()))
-                .is_err()
-        );
-        interrupt(true).unwrap();
-        assert_eq!(delivered.load(std::sync::atomic::Ordering::Relaxed), 15);
     }
 
     #[tokio::test]
@@ -592,15 +547,8 @@ mod tests {
                 .await
                 .unwrap();
             let backend = handle.machine();
-            let memory = BoundedMemory::new(&backend.0);
-            for (index, chunk) in copied.chunks(16384).enumerate() {
-                assert_eq!(
-                    memory
-                        .read(entry + index as u64 * 16384, chunk.len() as u64)
-                        .unwrap(),
-                    chunk
-                );
-            }
+            let memory = backend.0.memory();
+            assert!(memory.read(entry, copied.len()).unwrap() == copied);
             assert_eq!(memory.read(entry + copied.len() as u64, 4).unwrap(), [0; 4]);
             match architecture {
                 Architecture::X86 => {

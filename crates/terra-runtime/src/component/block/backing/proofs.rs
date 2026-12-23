@@ -1,9 +1,10 @@
 //! `DiskHandle` and `PackedImage::read_at` are models that record their calls and results; the
 //! handles and images are never used, so a handle is all zeros.
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const LONGEST_BUFFER: usize = 4;
+const GUEST: [AtomicU8; LONGEST_BUFFER] = [const { AtomicU8::new(0) }; LONGEST_BUFFER];
 const NONE: u8 = 0;
 pub(crate) const READ: u8 = 1;
 pub(crate) const WRITE: u8 = 2;
@@ -35,20 +36,26 @@ fn record(call: u8, offset: u64, len: u64) -> Result<(), DiskError> {
     }
 }
 
+/// The guest bytes of a transfer as two runs, split anywhere.
+fn any_runs(guest: &[AtomicU8]) -> [&[AtomicU8]; 2] {
+    let split = kani::any_where(|split: &usize| *split <= guest.len());
+    guest.split_at(split).into()
+}
+
 pub(crate) fn handle_read_model(
     _: &DiskHandle,
     offset: u64,
-    buf: &mut [u8],
+    guest: &[&[AtomicU8]],
 ) -> Result<(), DiskError> {
-    record(READ, offset, buf.len() as u64)
+    record(READ, offset, total_len(guest) as u64)
 }
 
 pub(crate) fn handle_write_model(
     _: &mut DiskHandle,
     offset: u64,
-    buf: &[u8],
+    guest: &[&[AtomicU8]],
 ) -> Result<(), DiskError> {
-    record(WRITE, offset, buf.len() as u64)
+    record(WRITE, offset, total_len(guest) as u64)
 }
 
 pub(crate) fn handle_discard_model(
@@ -133,12 +140,12 @@ fn packed_disk() -> PackedDisk {
 fn a_file_grant_hands_every_call_to_its_handle() {
     let mut grant = file_grant();
     let offset = kani::any();
-    let mut bytes = [0; LONGEST_BUFFER];
+    let guest = GUEST;
     let len = kani::any_where(|len: &usize| *len <= LONGEST_BUFFER);
     let operation = kani::any_where(|choice: &u8| *choice < 6);
     let result = match operation {
-        0 => grant.read_at(offset, &mut bytes[..len]),
-        1 => grant.write_at(offset, &bytes[..len]),
+        0 => grant.read_at(offset, &any_runs(&guest[..len])),
+        1 => grant.write_at(offset, &any_runs(&guest[..len])),
         2 => grant.discard(offset, len as u64),
         3 => grant.sync(),
         4 => {
@@ -192,17 +199,23 @@ fn a_file_grant_hands_every_call_to_its_handle() {
     kani::cover!(result == Err(BackingError::Io), "an error comes back");
 }
 
+/// The runtime's memory proofs show where decoded bytes land.
+fn decoded_bytes_model(_: &[&[AtomicU8]], _: usize, bytes: &[u8]) -> usize {
+    bytes.len()
+}
+
 /// A packed disk reads the image once, with the guest's offset and length, only for a range
 /// `check_range` admits, and never touches a handle; a failed decode is `Io`.
 #[kani::proof]
 #[kani::unwind(5)]
 #[kani::stub(PackedImage::read_at, image_read_model)]
+#[kani::stub(write_runs, decoded_bytes_model)]
 fn a_packed_disk_reads_the_image_only_inside_capacity() {
     let disk = packed_disk();
     let offset = kani::any();
-    let mut bytes = [0; LONGEST_BUFFER];
+    let guest = GUEST;
     let len = kani::any_where(|len: &usize| *len <= LONGEST_BUFFER);
-    let result = BlockBacking::read_at(&disk, offset, &mut bytes[..len]);
+    let result = BlockBacking::read_at(&disk, offset, &any_runs(&guest[..len]));
     let is_inside = u128::from(offset) + len as u128 <= u128::from(disk.capacity);
     assert!(IMAGE_READS.load(Ordering::Relaxed) == usize::from(is_inside));
     if is_inside {
@@ -225,16 +238,16 @@ fn a_packed_disk_reads_the_image_only_inside_capacity() {
 fn a_packed_disk_is_read_only() {
     let mut disk = packed_disk();
     let (offset, len) = (kani::any(), kani::any());
-    let bytes = [0; LONGEST_BUFFER];
+    let guest = GUEST;
     let write_len = kani::any_where(|len: &usize| *len <= LONGEST_BUFFER);
-    assert!(disk.write_at(offset, &bytes[..write_len]) == Err(BackingError::ReadOnly));
+    assert!(disk.write_at(offset, &any_runs(&guest[..write_len])) == Err(BackingError::ReadOnly));
     assert!(disk.discard(offset, len) == Err(BackingError::ReadOnly));
     assert!(disk.sync().is_ok());
     assert!(IMAGE_READS.load(Ordering::Relaxed) == 0);
     assert!(disk.access() == AccessMode::ReadOnly);
     assert!(BlockBacking::capacity(&disk) == disk.capacity);
     let mut grant = DiskGrant::Packed(disk);
-    assert!(grant.write_at(offset, &bytes[..write_len]) == Err(BackingError::ReadOnly));
+    assert!(grant.write_at(offset, &any_runs(&guest[..write_len])) == Err(BackingError::ReadOnly));
     assert!(grant.discard(offset, len) == Err(BackingError::ReadOnly));
     assert!(grant.sync().is_ok());
     assert!(grant.access() == AccessMode::ReadOnly);

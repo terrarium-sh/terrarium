@@ -14,6 +14,7 @@ pub(super) struct VmObservation {
 
 pub(super) async fn finish_preparation(
     runtime: crate::box_runtime::BoxRuntime,
+    ram: terra_hypervisor::memory::GuestMemory,
     deadline: Option<Duration>,
     start: impl FnOnce(
         Vec<crate::component::vmm::NativeVcpu>,
@@ -28,6 +29,7 @@ pub(super) async fn finish_preparation(
     let teardown = runtime.native_teardown();
     Ok(PreparedVm {
         runtime,
+        ram,
         observation: VmObservation {
             reaper,
             lifecycle,
@@ -307,7 +309,6 @@ mod tests {
         use crate::component::context::DeviceContext;
         use crate::component::vmm::{PreparedMachine, StartedVcpus, VirtualMachine};
         use crate::machine::{Architecture, Device, DeviceKind, MachineConfig};
-        use std::sync::Arc;
         use terra_limits::{X86_MMIO_BASE, X86_MMIO_STRIDE};
 
         struct TestVm(crate::memory::GuestRam);
@@ -374,6 +375,9 @@ mod tests {
         runtime.initialize_mmio().unwrap();
         runtime.initialize_vmm(&vmm).await.unwrap();
         let (mut runtime, machine) = runtime.attach_machine(machine).await.unwrap();
+        runtime
+            .connect_interrupts(|_| panic!("an idle device does not interrupt"))
+            .unwrap();
         let component =
             wasmtime::component::Component::new(&engine, crate::test_fixtures::wasm::MEM).unwrap();
         let ram = machine.ram();
@@ -381,31 +385,12 @@ mod tests {
             &mut runtime,
             move || Ok(DeviceContext::with_ram(ram.resolve()?)),
             &component,
-            Arc::new(|_| Ok(())),
         )
         .unwrap();
-        let injections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let delivered = Arc::clone(&injections);
-        let interrupt = machine
-            .bind_interrupt(DeviceKind::Memory, 0, move |_, irq, level| {
-                assert_eq!(irq, 15);
-                assert!(level);
-                delivered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
-            })
-            .unwrap();
-        assert!(
-            machine
-                .bind_interrupt(DeviceKind::Memory, 1, |_, _, _| panic!(
-                    "ungranted interrupt"
-                ))
-                .is_err()
-        );
         let lifecycle = runtime.lifecycle_notifier();
-        let startup_interrupt = Arc::clone(&interrupt);
         let deadline = Some(std::time::Duration::from_secs(5));
-        let prepared = super::finish_preparation(runtime, deadline, move |controls, _| {
-            startup_interrupt(true)?;
+        let ram = terra_hypervisor::memory::GuestMemory::from_ranges(&[(0, 4096)]).unwrap();
+        let prepared = super::finish_preparation(runtime, ram, deadline, move |controls, _| {
             Ok(StartedVcpus::new(
                 controls,
                 || Ok(()),
@@ -423,7 +408,6 @@ mod tests {
             .await
             .unwrap();
         assert!(machine.ram().resolve().is_ok());
-        assert_eq!(injections.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(channel.read(0, 4).is_err());
         outcome
     }

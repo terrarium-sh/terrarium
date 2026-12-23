@@ -88,7 +88,7 @@ impl Vm {
     #[allow(clippy::unnecessary_wraps)]
     pub const fn capabilities() -> Result<VmCapabilities, String> {
         Ok(VmCapabilities {
-            interrupt_mode: InterruptMode::ArmIrqLines,
+            interrupt_mode: InterruptMode::NativeLines,
             tsc_frequency: None,
         })
     }

@@ -1782,7 +1782,7 @@ name = "terra-device-transport"
 version = "0.1.0"
 dependencies = [
  "futures",
- "terra-limits",
+ "wit-bindgen",
 ]
 
 [[package]]
@@ -1943,8 +1943,6 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "terra-device-transport",
- "terra-limits",
- "terra-policy",
  "terra-protocol",
  "terra-vsock-device",
  "wit-bindgen",

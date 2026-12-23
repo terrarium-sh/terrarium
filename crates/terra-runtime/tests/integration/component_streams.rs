@@ -4,7 +4,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use terra_runtime::component::relay;
 use wasmtime::component::{Component, Linker, StreamReader};
 use wasmtime::{Engine, Store};
 
@@ -182,57 +181,4 @@ async fn closing_an_idle_stream_releases_its_waiting_source() {
         .await
         .expect("source released");
     assert!(dropped.load(Ordering::Acquire));
-}
-
-#[tokio::test]
-async fn bounded_relay_connects_components_without_moving_store_handles() {
-    let engine = terra_runtime::engine::device_engine().expect("engine");
-    let mut origin = store(&engine);
-    let mut destination = store(&engine);
-    let linker = Linker::new(&engine);
-    let forwarder = Component::new(&engine, FORWARD).expect("forwarder");
-    let consumer = Component::new(&engine, CONSUME).expect("consumer");
-    let forwarder = linker
-        .instantiate_async(&mut origin, &forwarder)
-        .await
-        .expect("forwarder instance");
-    let consumer = linker
-        .instantiate_async(&mut destination, &consumer)
-        .await
-        .expect("consumer instance");
-    let forward = forwarder
-        .get_typed_func::<(StreamReader<u8>,), (StreamReader<u8>,)>(&mut origin, "forward")
-        .expect("forward export");
-    let consume = consumer
-        .get_typed_func::<(StreamReader<u8>,), (u32,)>(&mut destination, "consume")
-        .expect("consume export");
-    let input = StreamReader::new(&mut origin, vec![1_u8, 2, 3, 4]).expect("origin stream");
-    let (input,) = forward
-        .call_async(&mut origin, (input,))
-        .await
-        .expect("forward handle inside origin");
-    let (sink, chunks) = relay::byte_channel(16 * 1024);
-    input
-        .pipe(&mut origin, sink)
-        .expect("attach origin endpoint");
-    let relayed = futures_util::stream::unfold(chunks, |mut chunks| async move {
-        let chunk = chunks.next().await?.ok()?;
-        Some((chunk, chunks))
-    });
-    let input = StreamReader::new(&mut destination, relay::ByteStream::new(relayed))
-        .expect("destination endpoint");
-    let (finished, completion) = tokio::sync::oneshot::channel();
-    let sending = origin.run_concurrent(async |_| completion.await);
-    let receiving = async {
-        let result = consume.call_async(&mut destination, (input,)).await;
-        finished.send(()).expect("origin is active");
-        result
-    };
-    let (sent, received) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        tokio::join!(sending, receiving)
-    })
-    .await
-    .expect("cross-store delivery deadline");
-    sent.expect("origin execution").expect("origin completion");
-    assert_eq!(received.expect("received"), (0x0403_0201,));
 }

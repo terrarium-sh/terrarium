@@ -50,10 +50,18 @@ pub const MAX_BOOT_WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// `kern.maxfilesperproc`.
 pub const MAX_VM_OPEN_FILES: usize = 10240;
 pub const MAX_SHARE_NODES: usize = 8192;
-pub const MAX_SINGLE_GUEST_COPY_BYTES: u64 = 16 * 1024;
-pub const MAX_COMPONENT_HOSTCALL_BYTES: usize = 64 * 1024;
-pub const MAX_BATCH_GUEST_COPY_BYTES: u64 = MAX_COMPONENT_HOSTCALL_BYTES as u64;
-pub const MAX_BATCH_GUEST_COPY_RANGES: usize = 32;
+/// What one host call may copy between guest RAM and a component.
+pub const MAX_GUEST_COPY_BYTES: u64 = 64 * 1024;
+/// What one host call may move between guest RAM and a file, disk or stream, and the largest disk
+/// and share request. Doubling it slows parallel share writes: a 256-entry queue then holds only one.
+pub const MAX_GUEST_TRANSFER_BYTES: u64 = 256 * 1024;
+/// The ranges of a transfer whose guest pages are all scattered.
+#[allow(clippy::cast_possible_truncation)]
+pub const MAX_GUEST_TRANSFER_RANGES: usize = (MAX_GUEST_TRANSFER_BYTES / RAM_PAGE_SIZE) as usize;
+/// The largest guest copy together with the offsets and lengths of its ranges.
+#[allow(clippy::cast_possible_truncation)]
+pub const MAX_COMPONENT_HOSTCALL_BYTES: usize =
+    MAX_GUEST_COPY_BYTES as usize + MAX_GUEST_TRANSFER_RANGES * size_of::<[u64; 2]>();
 pub const MAX_GUEST_DISCARD_BYTES: u64 = 1024 * 1024;
 pub const MAX_RECLAIM_REPORT_RANGES: usize = 32;
 pub const MAX_RECLAIM_REPORT_BYTES: u64 = 128 * 1024 * 1024;

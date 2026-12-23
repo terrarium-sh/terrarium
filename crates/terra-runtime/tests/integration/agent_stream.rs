@@ -3,7 +3,7 @@ use std::assert_matches;
 
 use std::time::Duration;
 use support::{AgentGuest, plan_frame};
-use terra_runtime::component::vsock::streams::stream_types::StreamError;
+use terra_runtime::component::vsock::streams::StreamError;
 use terra_runtime::test_support::yamux;
 
 /// Fragmenting every Yamux header and lifecycle frame preserves boot-plan

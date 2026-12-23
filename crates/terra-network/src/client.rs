@@ -1,10 +1,8 @@
 mod tcp;
 #[cfg(test)]
 mod tests;
-mod udp;
 
 pub use self::tcp::{TcpDownload, TcpFlow, TcpUpload};
-pub use self::udp::UdpFlow;
 
 use crate::Error;
 use std::io;
@@ -17,6 +15,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 use tokio_util::sync::CancellationToken;
+
+/// Carries the guest's [`terra_protocol::application`] frames both ways. The broker ends it after
+/// the last frame once this side has shut down, or earlier when the flow failed.
+pub type UdpFlow = Compat<yamux::Stream>;
 
 type OutboundReply = oneshot::Sender<Result<yamux::Stream, yamux::ConnectionError>>;
 
@@ -77,12 +79,12 @@ impl Client {
 
     pub async fn open_udp(&self) -> Result<UdpFlow, Error> {
         let (stream, ()) = self.open_stream(&Open::Udp).await?;
-        Ok(UdpFlow::start(self, stream))
+        Ok(stream)
     }
 
     pub async fn open_published_udp(&self, grant: ListenerGrant) -> Result<UdpFlow, Error> {
         let (stream, ()) = self.open_stream(&Open::PublishedUdp(grant)).await?;
-        Ok(UdpFlow::start(self, stream))
+        Ok(stream)
     }
 
     pub async fn resolve(&self, name: String) -> Result<Vec<IpAddr>, Error> {

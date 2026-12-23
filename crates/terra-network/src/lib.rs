@@ -10,7 +10,7 @@ mod sockets;
 
 pub use client::{Client, TcpDownload, TcpFlow, TcpUpload, UdpFlow};
 pub use mux::broker_yamux_config;
-pub use server::{Broker, bind_listeners, embeds_ipv4};
+pub use server::{Broker, bind_listeners};
 pub use sockets::{OutboundSockets, SocketSource};
 
 pub use terra_protocol::socket::Error;

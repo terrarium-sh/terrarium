@@ -135,9 +135,8 @@ fn run_vcpu(
                     .emulate_io(&mut context, &raw)
                     .map_err(|error| error.to_string())?;
             }
-            RunExit::ApicEoi(vector) => {
-                require_reentry(handler, VcpuExit::IoApicEoi(vector))?;
-            }
+            // Only a level-triggered interrupt exits here, such as one the guest sends itself.
+            RunExit::ApicEoi => {}
             RunExit::Halt => {
                 require_reentry(handler, VcpuExit::Halt)?;
             }

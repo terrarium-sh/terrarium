@@ -11,12 +11,12 @@ use std::time::Duration;
 use terra_runtime::component::AccessMode;
 use terra_runtime::component::share::{ShareGrant, SharePool, root_handles};
 use terra_runtime::engine::device_engine;
-use terra_runtime::memory::BoundedMemory;
 use terra_runtime::test_support::fuse::{
     self, CREATE, EINVAL, EMFILE, ENAMETOOLONG, ENFILE, ENOENT, ENOSYS, EOPNOTSUPP, EPERM, ESTALE,
     FORGET, FSYNC, GETATTR, LINK, LOOKUP, MKDIR, MountedShare, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
     OPEN, OPENDIR, PendingRequest, READ, READDIR, READLINK, RECEIVE_PRUNE, RELEASE, RELEASEDIR,
-    RENAME, RMDIR, ROOT, SETATTR, STATFS, SYMLINK, ShareLayout, ShareLimits, UNLINK, USED, WRITE,
+    RENAME, RMDIR, ROOT, SETATTR, SETXATTR, STATFS, SYMLINK, ShareLayout, ShareLimits, UNLINK,
+    USED, WRITE,
 };
 use terra_runtime::test_support::virtio;
 use wasmtime::component::Component;
@@ -250,7 +250,8 @@ fn is_enfile(error: i32) -> bool {
 }
 
 /// A full-size write fits the host call. A larger one, which only a hostile guest kernel sends,
-/// is refused with EINVAL and leaves the device serving.
+/// is refused with EINVAL, and another request that takes several copies to read gets its answer.
+/// Both leave the device serving.
 #[tokio::test(flavor = "multi_thread")]
 async fn big_write_crosses_guest_pages_and_survives_fsync() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -261,13 +262,13 @@ async fn big_write_crosses_guest_pages_and_survives_fsync() {
     let inode = mounted.lookup(ROOT, "large").await;
     let handle = mounted.open(inode, O_RDWR).await;
 
-    let payload: Vec<u8> = (0..64 * 1024)
+    let payload: Vec<u8> = (0..256 * 1024)
         .map(|index| u8::try_from((index * 37 + 13) % 251).expect("payload byte"))
         .collect();
     let written = mounted
         .request(WRITE, inode, &fuse::write_body(handle, 123, &payload), 0)
         .await;
-    assert_eq!(fuse::reply_u32(&written, 16), 64 * 1024);
+    assert_eq!(fuse::reply_u32(&written, 16), 256 * 1024);
 
     let overwrite = b"across-page-boundary";
     let overwritten = mounted
@@ -280,8 +281,9 @@ async fn big_write_crosses_guest_pages_and_survives_fsync() {
 
     let fsync = fuse::fsync_body(handle);
     mounted.request(FSYNC, inode, &fsync, 0).await;
-    let oversized = fuse::write_body(handle, 123, &vec![0; 80 * 1024]);
+    let oversized = fuse::write_body(handle, 123, &vec![0; 256 * 1024 + 1]);
     mounted.request(WRITE, inode, &oversized, EINVAL).await;
+    mounted.request(SETXATTR, inode, &oversized, ENOSYS).await;
     mounted.request(FSYNC, inode, &fsync, 0).await;
     let mut expected = vec![0; 123];
     expected.extend_from_slice(&payload);
@@ -912,7 +914,7 @@ async fn wasm_worker_drains_a_single_doorbell_without_native_queue_scheduling() 
     assert_eq!(fuse::reply_error(&first), 0);
     assert_eq!(fuse::reply_error(&second), 0);
     // Concurrent requests may complete in either order; virtio only requires each head once.
-    let memory = BoundedMemory::new(mounted.share.ram());
+    let memory = mounted.share.ram().memory();
     let mut used_heads = [USED + 12, USED + 20].map(|offset| {
         let bytes = memory.read(offset, 4).expect("used head");
         u32::from_le_bytes(bytes.try_into().expect("u32 head"))
@@ -1127,7 +1129,7 @@ async fn wasm_filesystem_component_refuses_names_past_the_kernel_limits() {
     let root = tempfile::tempdir().expect("tempdir");
     let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
     mounted.initialize().await;
-    let long = "a".repeat(70 * 1024);
+    let long = "a".repeat(32 * 1024);
     mounted
         .request(LOOKUP, ROOT, &fuse::name_body(&long), ENAMETOOLONG)
         .await;

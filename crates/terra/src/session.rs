@@ -4,7 +4,7 @@
 use crate::state::{BoxRef, Holder};
 use crate::sys::{POLL, wait_for_input};
 use anyhow::{Context, Result};
-use std::io::{Read, Write};
+use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -246,7 +246,6 @@ enum Input {
 
 struct InputReader {
     completed: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for InputReader {
@@ -255,36 +254,30 @@ impl Drop for InputReader {
     }
 }
 
-impl InputReader {
-    async fn stop(mut self) {
-        self.completed.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
-        }
-    }
-}
-
 fn spawn_stdin_reader(escape: Option<u8>, sender: tokio::sync::mpsc::Sender<Input>) -> InputReader {
     let completed = Arc::new(AtomicBool::new(false));
     let stopped = completed.clone();
-    let thread = std::thread::spawn(move || {
-        let mut stdin = std::io::stdin();
-        let mut buf = [0u8; 4096];
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
         while !stopped.load(Ordering::SeqCst) {
-            if !wait_for_input(&stdin) {
+            // Nobody waits for this thread, so it leaves input that arrives after the stop unread.
+            if !wait_for_input(&stdin) || stopped.load(Ordering::SeqCst) {
                 continue;
             }
-            let n = match stdin.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
+            let input = match stdin.fill_buf() {
+                Ok([]) => break,
+                Ok(input) => input,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             };
-            let escape_at = escape.and_then(|key| buf[..n].iter().position(|byte| *byte == key));
-            let keys = &buf[..escape_at.unwrap_or(n)];
+            let escape_at = escape.and_then(|key| input.iter().position(|byte| *byte == key));
+            let keys = input[..escape_at.unwrap_or(input.len())].to_vec();
+            // `wait_for_input` cannot see bytes left in the buffer.
+            let buffered = input.len();
+            stdin.consume(buffered);
             if !keys.is_empty()
                 && sender
-                    .blocking_send(Input::Frame(ClientInput::Keys(keys.to_vec())))
+                    .blocking_send(Input::Frame(ClientInput::Keys(keys)))
                     .is_err()
             {
                 return;
@@ -296,10 +289,7 @@ fn spawn_stdin_reader(escape: Option<u8>, sender: tokio::sync::mpsc::Sender<Inpu
         }
         let _ = sender.blocking_send(Input::Frame(ClientInput::Eof));
     });
-    InputReader {
-        completed,
-        thread: Some(thread),
-    }
+    InputReader { completed }
 }
 
 enum PumpResult {
@@ -407,10 +397,8 @@ async fn pump_output(
     ctx: &'static str,
 ) -> Result<PumpResult> {
     let (input_sender, input) = tokio::sync::mpsc::channel(16);
-    let input_reader = spawn_stdin_reader(escape, input_sender);
-    let result = pump_stream(reader, writer, input, report_resizes, out, err, ctx).await;
-    input_reader.stop().await;
-    result
+    let _input_reader = spawn_stdin_reader(escape, input_sender);
+    pump_stream(reader, writer, input, report_resizes, out, err, ctx).await
 }
 
 /// Run one exec to completion and hand back the command's exit status.

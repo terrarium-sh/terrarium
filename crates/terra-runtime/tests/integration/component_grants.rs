@@ -178,8 +178,10 @@ fn wasi_filesystem_and_socket_resources_are_device_specific() {
 #[test]
 fn broker_resources_are_exclusive_to_vsock_frontend() {
     let engine = device_engine().expect("device engine");
-    let interface = "terra:network/broker@0.1.0";
-    for resource in ["tcp", "udp", "listener"] {
+    for (interface, resource) in [
+        ("terra:network/broker@0.1.0", "listener"),
+        ("terra:network/byte-stream@0.1.0", "guest-stream"),
+    ] {
         assert_resource(
             &vsock_component_linker(&engine).expect("vsock linker"),
             &engine,
@@ -633,13 +635,7 @@ fn agent_has_no_guest_memory_or_interrupt_authority() {
     let engine = device_engine().expect("device engine");
     let agent = agent_component_linker::<AgentHost>(&engine).expect("agent linker");
     assert_ram_import_denied(&agent, &engine);
-    assert_function_denied(
-        &agent,
-        &engine,
-        "terra:host/interrupt@0.1.0",
-        "set-asserted",
-        "(param \"asserted\" bool)",
-    );
+    assert_function_denied(&agent, &engine, "terra:host/interrupt@0.1.0", "raise", "");
 }
 
 #[test]

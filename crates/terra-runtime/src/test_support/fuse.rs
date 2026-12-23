@@ -9,12 +9,12 @@ use std::time::Duration;
 use wasmtime::Engine;
 use wasmtime::component::Component;
 
-use super::virtio;
+use super::{read_memory, virtio, write_memory};
 use crate::box_runtime::{BoxHost, BoxRuntime, BoxRuntimeHandle};
 use crate::component::MmioDevice;
 use crate::component::context::DeviceContext;
 use crate::component::share::{ShareHost, ShareLinker, SharePool, register_device_with_linker};
-use crate::memory::{BoundedMemory, GuestRam};
+use crate::memory::GuestRam;
 
 /// The node every share starts with.
 pub const ROOT: u64 = 1;
@@ -36,6 +36,7 @@ pub const WRITE: u32 = 16;
 pub const STATFS: u32 = 17;
 pub const RELEASE: u32 = 18;
 pub const FSYNC: u32 = 20;
+pub const SETXATTR: u32 = 21;
 pub const INIT: u32 = 26;
 pub const OPENDIR: u32 = 27;
 pub const READDIR: u32 = 28;
@@ -284,11 +285,11 @@ pub struct ShareLayout {
 impl ShareLayout {
     pub const STANDARD: Self = Self {
         queue_size: 8,
-        ram_bytes: 1024 * 1024,
+        ram_bytes: 2 * 1024 * 1024,
         output_base: 0x1_0000,
         output_stride: 0x1000,
         input_base: 0x2_0000,
-        input_stride: 0x2_0000,
+        input_stride: 0x5_0000,
         reply_capacity: 4096,
     };
 
@@ -338,14 +339,12 @@ pub struct PendingRequest {
 }
 
 impl PendingRequest {
-    pub fn try_read_reply(self, memory: &BoundedMemory<'_>) -> wasmtime::Result<Option<Vec<u8>>> {
-        let used = read_u16(memory, USED + 2)?;
+    pub fn try_read_reply(self, ram: &GuestRam) -> wasmtime::Result<Option<Vec<u8>>> {
+        let used = read_u16(ram, USED + 2)?;
         for offset in 0..used.wrapping_sub(self.used_start) {
             let index = self.used_start.wrapping_add(offset);
             let at = USED + 4 + u64::from(index % self.queue_size) * 8;
-            let entry = memory
-                .read(at, 8)
-                .map_err(|error| wasmtime::Error::msg(format!("used entry read: {error:?}")))?;
+            let entry = read_memory(ram, at, 8)?;
             if entry[..4] != u32::from(self.head).to_le_bytes() {
                 continue;
             }
@@ -357,9 +356,7 @@ impl PendingRequest {
                 (16..=self.reply_capacity).contains(&length),
                 "invalid completed FUSE reply length: {length}"
             );
-            let reply = memory
-                .read(self.output, u64::from(length))
-                .map_err(|error| wasmtime::Error::msg(format!("reply read: {error:?}")))?;
+            let reply = read_memory(ram, self.output, usize::try_from(length)?)?;
             wasmtime::ensure!(
                 reply_u32(&reply, 0) == length && reply_u64(&reply, 8) == self.unique,
                 "filesystem reply mismatch"
@@ -431,13 +428,13 @@ impl MountedShare {
         };
         let mut runtime = BoxRuntime::new(engine, BoxHost::new())?;
         runtime.initialize_mmio()?;
+        runtime.connect_interrupts(|_| Ok(()))?;
         let channel = register_device_with_linker(
             &mut runtime,
             create_host,
             component,
             tag,
             max_nodes,
-            Arc::new(|_| Ok(())),
             extend_linker,
         )?;
         let mut share = Self {
@@ -468,9 +465,8 @@ impl MountedShare {
 
     pub fn initialize_transport(&mut self) -> wasmtime::Result<()> {
         self.published = 0;
-        let memory = BoundedMemory::new(&self.ram);
-        write_chunked(&memory, AVAILABLE + 2, &[0; 2])?;
-        write_chunked(&memory, USED + 2, &[0; 2])?;
+        write_memory(&self.ram, AVAILABLE + 2, &[0; 2])?;
+        write_memory(&self.ram, USED + 2, &[0; 2])?;
         virtio::start_single_queue(
             &self.channel,
             0,
@@ -513,11 +509,10 @@ impl MountedShare {
             u64::try_from(payload.len())? <= self.layout.input_stride,
             "filesystem request exceeds input buffer"
         );
-        let memory = BoundedMemory::new(&self.ram);
         let input = self.layout.input(slot);
         let output = self.layout.output(slot);
-        write_chunked(&memory, input, &payload)?;
-        write_chunked(&memory, output, &[0; 16])?;
+        write_memory(&self.ram, input, &payload)?;
+        write_memory(&self.ram, output, &[0; 16])?;
         let head = 2 * slot;
         let mut chain = [0; 32];
         chain[..8].copy_from_slice(&input.to_le_bytes());
@@ -527,8 +522,8 @@ impl MountedShare {
         chain[16..24].copy_from_slice(&output.to_le_bytes());
         chain[24..28].copy_from_slice(&self.layout.reply_capacity.to_le_bytes());
         chain[28..30].copy_from_slice(&2_u16.to_le_bytes());
-        write_chunked(&memory, DESCRIPTORS + 16 * u64::from(head), &chain)?;
-        let used_start = read_u16(&memory, USED + 2)?;
+        write_memory(&self.ram, DESCRIPTORS + 16 * u64::from(head), &chain)?;
+        let used_start = read_u16(&self.ram, USED + 2)?;
         Ok(PendingRequest {
             output,
             unique,
@@ -540,13 +535,12 @@ impl MountedShare {
     }
 
     pub fn publish(&mut self, slots: &[u16]) -> wasmtime::Result<()> {
-        let memory = BoundedMemory::new(&self.ram);
         for slot in slots {
             let at = AVAILABLE + 4 + u64::from(self.published % self.layout.queue_size) * 2;
-            write_chunked(&memory, at, &(2 * slot).to_le_bytes())?;
+            write_memory(&self.ram, at, &(2 * slot).to_le_bytes())?;
             self.published = self.published.wrapping_add(1);
         }
-        write_chunked(&memory, AVAILABLE + 2, &self.published.to_le_bytes())?;
+        write_memory(&self.ram, AVAILABLE + 2, &self.published.to_le_bytes())?;
         self.channel
             .write(virtio::QUEUE_NOTIFY, &REQUEST_QUEUE.to_le_bytes())
     }
@@ -569,9 +563,8 @@ impl MountedShare {
         timeout: Duration,
     ) -> wasmtime::Result<Vec<u8>> {
         tokio::time::timeout(timeout, async {
-            let memory = BoundedMemory::new(&self.ram);
             loop {
-                if let Some(reply) = pending.try_read_reply(&memory)? {
+                if let Some(reply) = pending.try_read_reply(&self.ram)? {
                     return Ok(reply);
                 }
                 if let Some(error) = self.channel.failure() {
@@ -628,22 +621,7 @@ impl MountedShare {
     }
 }
 
-fn read_u16(memory: &BoundedMemory<'_>, offset: u64) -> wasmtime::Result<u16> {
-    let bytes = memory
-        .read(offset, 2)
-        .map_err(|error| wasmtime::Error::msg(format!("guest memory read: {error:?}")))?;
-    bytes
-        .try_into()
-        .map(u16::from_le_bytes)
-        .map_err(|_| wasmtime::Error::msg("u16 read length"))
-}
-
-fn write_chunked(memory: &BoundedMemory<'_>, offset: u64, bytes: &[u8]) -> wasmtime::Result<()> {
-    let chunk_size = usize::try_from(terra_limits::MAX_SINGLE_GUEST_COPY_BYTES)?;
-    for (index, chunk) in bytes.chunks(chunk_size).enumerate() {
-        memory
-            .write(offset + u64::try_from(index * chunk_size)?, chunk)
-            .map_err(|error| wasmtime::Error::msg(format!("guest memory write: {error:?}")))?;
-    }
-    Ok(())
+fn read_u16(ram: &GuestRam, offset: u64) -> wasmtime::Result<u16> {
+    ram.read_u16(offset)
+        .ok_or_else(|| wasmtime::Error::msg("guest index read"))
 }

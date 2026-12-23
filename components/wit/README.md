@@ -30,7 +30,7 @@ shared host definitions but receives no disk, filesystem, socket or VM interface
 | agent | Fixed agent stream, prebound authorized local clients, host-enriched plan, stop stream and clocks |
 | boot | No host functions; supplied machine configuration and kernel prefix |
 | vmm | VM lifecycle, vCPU execution, MMIO client and lifecycle events |
-| interrupt-controller | No host functions; supplied topology and value-based operations |
+| interrupt-controller | No host functions; value-based operations |
 
 Frontend timers bound opening deadlines; the native broker owns peer and DNS
 expiry. Agent uses timers and system time for guest clock synchronization. The

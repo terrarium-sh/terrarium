@@ -8,12 +8,14 @@ use super::nodes::{
     intern_node, node_key, queue_pressure_prunes, release_node, take_id, unpin_node,
 };
 use super::{
-    MAX_DIRECTORIES, MAX_HANDLES, PRESSURE_RETRIES, PRESSURE_RETRY_INTERVAL, State, readdir, wire,
+    MAX_DIRECTORIES, MAX_HANDLES, PRESSURE_RETRIES, PRESSURE_RETRY_INTERVAL, ReplyBody, State,
+    current_reset_count, readdir, wire,
 };
 use crate::terra::share::host;
 use crate::wire::{u32_at, u64_at};
 use futures::FutureExt;
 use std::sync::Arc;
+use terra_device_transport::{GUEST_COPIES, GuestBytes};
 use wire::Request;
 
 /// Table slots held for a request that mutates the host before it can insert its results, so a
@@ -122,10 +124,12 @@ pub(super) enum Dispatch {
 }
 
 /// Answers a request at once, or prepares its host work. Opcodes the server does not serve
-/// are refused before their bodies are read.
+/// are refused before their bodies are read. `guest_data` is what a WRITE sends, or where a READ's
+/// reply data goes.
 pub(super) fn dispatch(
     state: &mut State,
     request: OwnedRequest,
+    guest_data: GuestBytes<'_>,
     reset_count: u64,
 ) -> Result<Dispatch, i32> {
     let node = request.node;
@@ -180,7 +184,7 @@ pub(super) fn dispatch(
         wire::OPEN => defer_to_host(ordering(state)?, request, reset_count, open_file),
         wire::OPENDIR => defer_to_host(ordering(state)?, request, reset_count, open_directory),
         wire::READ | wire::WRITE | wire::FSYNC | wire::FSYNCDIR => {
-            Dispatch::Io(prepare_file_io(state, request)?)
+            Dispatch::Io(prepare_file_io(state, &request, guest_data, reset_count)?)
         }
         _ => return Err(wire::ENOSYS),
     })
@@ -194,8 +198,12 @@ fn defer_to_host(
 ) -> Dispatch {
     Dispatch::Io(PreparedIo {
         keys,
-        work: async move { operation(RequestState(reset_count), &request.borrow()).await }
-            .boxed_local(),
+        work: async move {
+            operation(RequestState(reset_count), &request.borrow())
+                .await
+                .map(ReplyBody::Bytes)
+        }
+        .boxed_local(),
     })
 }
 
@@ -503,6 +511,7 @@ pub(super) struct OwnedRequest {
     pub node: u64,
     pub unique: u64,
     pub bytes: Vec<u8>,
+    pub payload_len: usize,
 }
 
 impl OwnedRequest {
@@ -512,12 +521,30 @@ impl OwnedRequest {
             node: self.node,
             unique: self.unique,
             body: self.bytes.get(wire::HEADER..).unwrap_or_default(),
+            payload_len: self.payload_len,
         }
     }
 }
 
-fn prepare_file_io(state: &State, owned_request: OwnedRequest) -> Result<PreparedIo, i32> {
-    let request = owned_request.borrow();
+/// Lets the host copy a request's data straight between its file and guest RAM, unless a reset
+/// already gave the buffers back to the guest.
+async fn copy_guest_data<T>(
+    reset_count: u64,
+    copy: impl Future<Output = Result<T, host::Error>>,
+) -> Result<T, i32> {
+    if current_reset_count() != Ok(reset_count) {
+        return Err(wire::EIO);
+    }
+    GUEST_COPIES.track(copy).await.map_err(host_error)
+}
+
+fn prepare_file_io(
+    state: &State,
+    request: &OwnedRequest,
+    guest_data: GuestBytes<'_>,
+    reset_count: u64,
+) -> Result<PreparedIo, i32> {
+    let request = request.borrow();
     let id = u64_at(request.body, 0)?;
     let (node, opened, is_writable) = if request.opcode == wire::FSYNCDIR {
         let directory = state.directories.get(&id).ok_or(wire::EBADF)?;
@@ -530,12 +557,13 @@ fn prepare_file_io(state: &State, owned_request: OwnedRequest) -> Result<Prepare
     let work = match request.opcode {
         wire::READ => {
             let offset = u64_at(request.body, 8)?;
-            let size = read_size(&request)?;
-            let length = u64::try_from(size).map_err(|_| wire::EINVAL)?;
+            let targets = guest_data.split_at(read_size(&request)?).0.ranges();
             async move {
-                host::read(&opened, offset, length)
-                    .await
-                    .map_err(host_error)
+                let read = host::read_into_guest(&opened, offset, targets);
+                let count = copy_guest_data(reset_count, read).await?;
+                Ok(ReplyBody::InGuest(
+                    u32::try_from(count).map_err(|_| wire::EIO)?,
+                ))
             }
             .boxed_local()
         }
@@ -545,24 +573,22 @@ fn prepare_file_io(state: &State, owned_request: OwnedRequest) -> Result<Prepare
             if !is_writable {
                 return Err(wire::EBADF);
             }
-            let reply = write_out(u32::try_from(size).map_err(|_| wire::EINVAL)?);
-            let request_bytes = take_write_payload(owned_request.bytes, size);
+            let sources = guest_data.split_at(size.into()).0.ranges();
             async move {
-                host::write(&opened, offset, request_bytes)
-                    .await
-                    .map_err(host_error)?;
-                Ok(reply)
+                let write = host::write_from_guest(&opened, offset, sources);
+                copy_guest_data(reset_count, write).await?;
+                Ok(ReplyBody::Bytes(write_out(size)))
             }
             .boxed_local()
         }
         wire::FSYNC => async move {
             host::sync_data(&opened).await.map_err(host_error)?;
-            Ok(Vec::new())
+            Ok(ReplyBody::Bytes(Vec::new()))
         }
         .boxed_local(),
         wire::FSYNCDIR => async move {
             host::sync_directory(&opened).await.map_err(host_error)?;
-            Ok(Vec::new())
+            Ok(ReplyBody::Bytes(Vec::new()))
         }
         .boxed_local(),
         _ => return Err(wire::ENOSYS),
@@ -570,34 +596,25 @@ fn prepare_file_io(state: &State, owned_request: OwnedRequest) -> Result<Prepare
     Ok(PreparedIo { keys, work })
 }
 
-fn read_size(request: &Request<'_>) -> Result<usize, i32> {
-    let size = usize::try_from(u32_at(request.body, 16)?).map_err(|_| wire::EINVAL)?;
-    if size > wire::MAX_READ {
+fn read_size(request: &Request<'_>) -> Result<u64, i32> {
+    let size = u32_at(request.body, 16)?;
+    if size > wire::MAX_TRANSFER {
+        return Err(wire::EINVAL);
+    }
+    Ok(size.into())
+}
+
+/// The payload size of a WRITE, which must not exceed [`wire::MAX_TRANSFER`] and must match the
+/// bytes the request carries after its `fuse_write_in`.
+fn write_size(request: &Request<'_>) -> Result<u32, i32> {
+    let size = u32_at(request.body, 16)?;
+    if request.body.len() != wire::WRITE_IN
+        || size > wire::MAX_TRANSFER
+        || usize::try_from(size) != Ok(request.payload_len)
+    {
         return Err(wire::EINVAL);
     }
     Ok(size)
-}
-
-/// The payload size of a WRITE, which must not exceed [`wire::MAX_WRITE`] and must match the
-/// bytes the request carries.
-fn write_size(request: &Request<'_>) -> Result<usize, i32> {
-    let size = u32_at(request.body, 16)?;
-    let payload = request.body.get(wire::WRITE_IN..).ok_or(wire::EINVAL)?;
-    if size > wire::MAX_WRITE || usize::try_from(size) != Ok(payload.len()) {
-        return Err(wire::EINVAL);
-    }
-    Ok(payload.len())
-}
-
-fn take_write_payload(mut request_bytes: Vec<u8>, payload_len: usize) -> Vec<u8> {
-    let payload_start = wire::HEADER + wire::WRITE_IN;
-    let payload_end = payload_start + payload_len;
-    if request_bytes.capacity() > payload_end {
-        return request_bytes[payload_start..payload_end].to_vec();
-    }
-    request_bytes.truncate(payload_end);
-    request_bytes.drain(..payload_start);
-    request_bytes
 }
 
 fn file_identity(state: &State, node: u64) -> Result<IdentityKey, i32> {
@@ -607,38 +624,3 @@ fn file_identity(state: &State, node: u64) -> Result<IdentityKey, i32> {
 
 #[cfg(kani)]
 mod proofs;
-
-#[cfg(test)]
-mod tests {
-    use super::take_write_payload;
-    use crate::wire;
-
-    #[test]
-    fn write_payload_reuses_tight_request_allocation() {
-        let mut request_bytes = Vec::with_capacity(wire::HEADER + wire::WRITE_IN + 7);
-        request_bytes.resize(wire::HEADER + wire::WRITE_IN, 0);
-        request_bytes.extend_from_slice(b"payload");
-        let allocation = request_bytes.as_ptr();
-
-        let payload = take_write_payload(request_bytes, 7);
-
-        assert_eq!(payload, b"payload");
-        assert_eq!(payload.as_ptr(), allocation);
-        assert_eq!(payload.capacity(), wire::HEADER + wire::WRITE_IN + 7);
-    }
-
-    #[test]
-    fn write_payload_discards_padded_request_capacity() {
-        let mut request_bytes = Vec::with_capacity(4096);
-        request_bytes.resize(wire::HEADER + wire::WRITE_IN, 0);
-        request_bytes.extend_from_slice(b"payload");
-        request_bytes.extend_from_slice(b"trailing");
-        let allocation = request_bytes.as_ptr();
-
-        let payload = take_write_payload(request_bytes, 7);
-
-        assert_eq!(payload, b"payload");
-        assert_ne!(payload.as_ptr(), allocation);
-        assert!(payload.capacity() <= 7);
-    }
-}

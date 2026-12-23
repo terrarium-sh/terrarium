@@ -9,9 +9,9 @@ pub const DEFAULT_COMPONENT_MEMORY_MIB: u32 = 16;
 /// Admits every flow the vsock switch allows.
 pub const NETWORK_FRONTEND_MEMORY_BYTES: usize = terra_limits::NETWORK_SHARED_MEMORY_BYTES
     + terra_protocol::vsock::MAX_NETWORK_SOCKETS * terra_limits::NETWORK_FLOW_MEMORY_BYTES;
+// A flow's upstream queue is its only payload in the frontend's memory.
 const _: () = assert!(
-    (terra_protocol::vsock::FLOW_UPSTREAM_BYTES + terra_protocol::vsock::FLOW_REPLY_BYTES) as usize
-        <= terra_limits::NETWORK_FLOW_MEMORY_BYTES
+    terra_protocol::vsock::FLOW_UPSTREAM_BYTES as usize <= terra_limits::NETWORK_FLOW_MEMORY_BYTES
 );
 
 #[derive(Clone, Copy, Debug)]
@@ -51,11 +51,6 @@ impl Default for ComponentMemoryLimits {
 /// treating this as a budget.
 pub const STORE_MEMORY_BYTES: usize =
     (crate::box_runtime::store::DEFAULT_COMPONENT_MEMORY_MIB as usize) << 20;
-// Wasmtime charges lifted range records as well as their payloads.
-pub(crate) const MAX_COMPONENT_HOSTCALL_ALLOCATION_BYTES: usize =
-    terra_limits::MAX_COMPONENT_HOSTCALL_BYTES
-        + terra_limits::MAX_BATCH_GUEST_COPY_RANGES
-            * size_of::<crate::component::bindings::memory::WriteRange>();
 
 pub trait StoreHost: Send + 'static {
     fn retire(self)
@@ -262,7 +257,7 @@ pub(super) fn create_store<H: StoreHost>(
     host: StoreState<H>,
 ) -> Store<StoreState<H>> {
     let mut store = crate::engine::device_store(engine, host);
-    store.set_hostcall_fuel(MAX_COMPONENT_HOSTCALL_ALLOCATION_BYTES);
+    store.set_hostcall_fuel(terra_limits::MAX_COMPONENT_HOSTCALL_BYTES);
     store.limiter(|host| host);
     store
 }
@@ -271,45 +266,47 @@ pub(super) fn create_store<H: StoreHost>(
 mod tests {
     use super::*;
 
+    /// One call can carry the largest guest copy with its full range list, and not a byte more.
     #[tokio::test]
-    async fn hostcall_limit_sums_all_lifted_arguments() {
+    async fn a_host_call_fits_exactly_the_largest_guest_copy() {
         use wasmtime::component::{Component, Linker};
         let engine = crate::engine::device_engine().unwrap();
         let component = Component::new(&engine, r#"(component
-            (import "copy" (func $copy (param "a" (list u8)) (param "b" (list u8)) (result u32)))
-            (core module $memory (memory (export "memory") 1))
+            (import "write" (func $write (param "ranges" (list (tuple u64 u64))) (param "bytes" (list u8)) (result u32)))
+            (core module $memory (memory (export "memory") 2))
             (core instance $memory (instantiate $memory))
             (alias core export $memory "memory" (core memory $memory))
-            (core func $copy (canon lower (func $copy) (memory $memory)))
+            (core func $write (canon lower (func $write) (memory $memory)))
             (core module $caller
-                (import "host" "copy" (func $copy (param i32 i32 i32 i32) (result i32)))
-                (func (export "copy") (param i32) (result i32)
-                    i32.const 0 local.get 0 i32.const 0 local.get 0 call $copy))
-            (core instance $caller (instantiate $caller (with "host" (instance (export "copy" (func $copy))))))
-            (func (export "copy") (param "bytes" u32) (result u32)
-                (canon lift (core func $caller "copy"))))"#).unwrap();
+                (import "host" "write" (func $write (param i32 i32 i32 i32) (result i32)))
+                (func (export "write") (param i32 i32) (result i32)
+                    i32.const 0 local.get 0 i32.const 0 local.get 1 call $write))
+            (core instance $caller (instantiate $caller (with "host" (instance (export "write" (func $write))))))
+            (func (export "write") (param "ranges" u32) (param "bytes" u32) (result u32)
+                (canon lift (core func $caller "write"))))"#).unwrap();
         let mut linker = Linker::<BoxHost>::new(&engine);
         linker
             .root()
-            .func_wrap("copy", |_, (a, b): (Vec<u8>, Vec<u8>)| {
-                Ok((u32::try_from(a.len() + b.len()).unwrap(),))
+            .func_wrap("write", |_, (_, bytes): (Vec<(u64, u64)>, Vec<u8>)| {
+                Ok((u32::try_from(bytes.len()).unwrap(),))
             })
             .unwrap();
-        let half_limit = u32::try_from(MAX_COMPONENT_HOSTCALL_ALLOCATION_BYTES / 2).unwrap();
-        for bytes in [half_limit, half_limit + 1] {
+        let ranges = u32::try_from(terra_limits::MAX_GUEST_TRANSFER_RANGES).unwrap();
+        let largest = u32::try_from(terra_limits::MAX_GUEST_COPY_BYTES).unwrap();
+        for bytes in [largest, largest + 1] {
             let mut store = create_store(&engine, BoxHost::new());
             let instance = linker
                 .instantiate_async(&mut store, &component)
                 .await
                 .unwrap();
-            let copy = instance
-                .get_typed_func::<(u32,), (u32,)>(&mut store, "copy")
+            let write = instance
+                .get_typed_func::<(u32, u32), (u32,)>(&mut store, "write")
                 .unwrap();
-            let copied = copy.call_async(&mut store, (bytes,)).await;
-            if bytes == half_limit {
-                assert_eq!(copied.unwrap(), (bytes * 2,));
+            let written = write.call_async(&mut store, (ranges, bytes)).await;
+            if bytes == largest {
+                assert_eq!(written.unwrap(), (largest,));
             } else {
-                let error = copied.unwrap_err();
+                let error = written.unwrap_err();
                 assert!(format!("{error:#}").contains("fuel"), "{error:#}");
             }
         }

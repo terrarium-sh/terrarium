@@ -2,8 +2,8 @@
 
 use super::{
     Arc, AtomicU64, Command, DEVICE_SPAN, DevicePlan, DeviceRegistration, DeviceRequestCounts,
-    Mutex, Operation, Ordering, Queue, QueueError, Reply, enqueue, recorded_failure, submit,
-    submit_async, wait_for_reply,
+    Mutex, Operation, Ordering, Queue, QueueError, enqueue, recorded_failure, submit, submit_async,
+    wait_for_reply,
 };
 use crate::box_runtime::BoxRuntime;
 use crate::machine::{Architecture, DeviceKind};
@@ -59,38 +59,35 @@ impl MmioDevice {
             .mmio
             .as_mut()
             .ok_or_else(|| wasmtime::Error::msg("MMIO service missing"))?;
+        let interrupts = instance
+            .interrupts
+            .as_mut()
+            .ok_or_else(|| wasmtime::Error::msg("device interrupts not connected"))?;
         let slot = u32::try_from(instance.device_plan.len())?;
-        let mapping = if let Some(config) = config {
+        let (mapping, irq) = if let Some(config) = config {
             let ordinal = instance
                 .device_plan
                 .iter()
                 .filter(|plan| plan.device.kind == kind)
                 .count();
-            config
-                .devices()
-                .iter()
-                .filter(|device| device.kind == kind)
-                .nth(ordinal)
-                .map(|device| {
-                    (
-                        device.mmio_base,
-                        match config.architecture() {
-                            Architecture::X86 => DEVICE_SPAN,
-                            Architecture::Arm => 0x200,
-                        },
-                    )
-                })
+            let device = crate::machine::find_device(config.devices(), kind, ordinal)?;
+            let span = match config.architecture() {
+                Architecture::X86 => terra_limits::X86_MMIO_STRIDE,
+                Architecture::Arm => terra_limits::ARM_VIRTIO_MMIO_STRIDE,
+            };
+            ((device.mmio_base, span), device.irq)
         } else {
-            Some((u64::from(slot) * DEVICE_SPAN, DEVICE_SPAN))
+            ((u64::from(slot) * DEVICE_SPAN, DEVICE_SPAN), slot)
         };
         let device = Arc::new(DeviceRegistration {
             kind,
             slot,
-            base: AtomicU64::new(mapping.map_or(u64::from(slot) * DEVICE_SPAN, |(base, _)| base)),
-            size: AtomicU64::new(mapping.map_or(DEVICE_SPAN, |(_, size)| size)),
+            base: AtomicU64::new(mapping.0),
+            size: AtomicU64::new(mapping.1),
             closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             counts: DeviceRequestCounts::default(),
+            interrupt: interrupts.connect(irq),
         });
         let channel = Self {
             device: Arc::clone(&device),
@@ -99,11 +96,7 @@ impl MmioDevice {
             admission: Arc::clone(&instance.admission),
             failure: Arc::clone(&instance.failure),
         };
-        instance.device_plan.push(DevicePlan {
-            device,
-            mapping,
-            setup,
-        });
+        instance.device_plan.push(DevicePlan { device, setup });
         Ok(channel)
     }
 
@@ -132,12 +125,11 @@ impl MmioDevice {
             .mmio
             .as_mut()
             .ok_or_else(|| wasmtime::Error::msg("MMIO service missing"))?;
-        let plan = instance
+        instance
             .device_plan
-            .get_mut(usize::try_from(self.device.slot)?)
+            .get(usize::try_from(self.device.slot)?)
             .filter(|plan| Arc::ptr_eq(&plan.device, &self.device))
             .ok_or_else(|| wasmtime::Error::msg("device belongs to another box"))?;
-        plan.mapping = Some((base, size));
         self.device.base.store(base, Ordering::Release);
         self.device.size.store(size, Ordering::Release);
         Ok(())
@@ -146,9 +138,7 @@ impl MmioDevice {
     pub fn read(&self, offset: u64, len: usize) -> wasmtime::Result<Vec<u8>> {
         validate_width(len)?;
         let width = u8::try_from(len)?;
-        let address = self.device_address(offset)?;
-        let reply = self.request(Command::Access(address, width, 0, false))?;
-        let bytes = reply.value.to_le_bytes();
+        let bytes = self.access(offset, width, 0, false)?.to_le_bytes();
         Ok(bytes
             .get(..len)
             .ok_or_else(|| wasmtime::Error::msg("MMIO reply width invalid"))?
@@ -162,22 +152,13 @@ impl MmioDevice {
             .get_mut(..bytes.len())
             .ok_or_else(|| wasmtime::Error::msg("MMIO width too large"))?
             .copy_from_slice(bytes);
-        let address = self.device_address(offset)?;
-        self.request(Command::Access(
-            address,
+        self.access(
+            offset,
             u8::try_from(bytes.len())?,
             u64::from_le_bytes(value),
             true,
-        ))
+        )
         .map(|_| ())
-    }
-
-    fn device_address(&self, offset: u64) -> wasmtime::Result<u64> {
-        self.device
-            .base
-            .load(Ordering::Acquire)
-            .checked_add(offset)
-            .ok_or_else(|| wasmtime::Error::msg("MMIO address overflow"))
     }
 
     pub fn reset(&self) -> wasmtime::Result<()> {
@@ -242,7 +223,7 @@ impl MmioDevice {
         recorded_failure(&self.failure)
     }
 
-    fn request(&self, command: Command) -> wasmtime::Result<Reply> {
+    fn access(&self, offset: u64, width: u8, value: u64, write: bool) -> wasmtime::Result<u64> {
         if let Some(failure) = recorded_failure(&self.failure) {
             return Err(wasmtime::Error::msg(failure));
         }
@@ -253,9 +234,23 @@ impl MmioDevice {
         if *state != DeviceState::Open {
             return Err(wasmtime::Error::msg("MMIO device unavailable"));
         }
+        if let Some(value) = self
+            .device
+            .interrupt
+            .access_register(offset, width, value, write)
+        {
+            return Ok(value);
+        }
+        let address = self
+            .device
+            .base
+            .load(Ordering::Acquire)
+            .checked_add(offset)
+            .ok_or_else(|| wasmtime::Error::msg("MMIO address overflow"))?;
+        let command = Command::Access(address, width, value, write);
         let response = enqueue(&self.sender, &self.admission, command)?;
         drop(state);
-        Ok(wait_for_reply(&self.failure, &response)?.reply)
+        Ok(wait_for_reply(&self.failure, &response)?.reply.value)
     }
 
     fn control(&self, operation: ControlOperation) -> wasmtime::Result<()> {
@@ -314,7 +309,7 @@ fn validate_width(width: usize) -> wasmtime::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Pending;
+    use super::super::{InterruptLines, Pending};
     use super::*;
 
     fn test_device() -> (MmioDevice, tokio::sync::mpsc::Receiver<Pending>) {
@@ -328,6 +323,7 @@ mod tests {
                 closing: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 counts: DeviceRequestCounts::default(),
+                interrupt: InterruptLines::new(|_| Ok(())).connect(0),
             }),
             sender,
             state: Arc::new(Mutex::new(DeviceState::Open)),
@@ -339,7 +335,7 @@ mod tests {
 
     #[test]
     fn abandoned_sync_waiters_leave_control_completion_to_the_request() {
-        use super::super::{ReplySender, RoutedReply, enqueue_reply};
+        use super::super::{Reply, ReplySender, RoutedReply, enqueue_reply};
 
         for operation in [ControlOperation::Reset, ControlOperation::Close] {
             for resolution in [Some(true), Some(false), None] {
@@ -428,7 +424,7 @@ mod tests {
             let cancelled = tokio_util::sync::CancellationToken::new();
             let owner = cancelled.clone().drop_guard();
             let (entered, started) = tokio::sync::oneshot::channel();
-            let setup: crate::box_runtime::setup::Setup = Box::new(move |_| {
+            let setup: crate::box_runtime::setup::Setup = Box::new(move |_, _| {
                 Box::pin(async move {
                     let _owner = owner;
                     let _ = entered.send(());
@@ -469,7 +465,7 @@ mod tests {
             runtime.attach_child(worker).unwrap();
         }
         let setup: crate::box_runtime::setup::Setup =
-            Box::new(|_| Box::pin(async { panic!("over-capacity setup must not run") }));
+            Box::new(|_, _| Box::pin(async { panic!("over-capacity setup must not run") }));
         let error = MmioDevice::grant_worker(&mut runtime, DeviceKind::Block, setup)
             .err()
             .unwrap();
@@ -492,7 +488,7 @@ mod tests {
         let mut runtime =
             BoxRuntime::new(&engine, crate::box_runtime::store::BoxHost::new()).expect("runtime");
         let setup: crate::box_runtime::setup::Setup =
-            Box::new(|_| Box::pin(async { unreachable!() }));
+            Box::new(|_, _| Box::pin(async { unreachable!() }));
 
         let error = MmioDevice::grant_worker(&mut runtime, DeviceKind::Block, setup)
             .err()

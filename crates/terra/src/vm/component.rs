@@ -212,7 +212,6 @@ fn prepare_network_backend(
         client: terra_network::Client::new(
             terra_platform::local_socket::AsyncLocalStream::from_std(endpoint)?,
         ),
-        ready: metadata.ready.clone(),
         listeners: metadata.listeners.clone(),
     }))
 }
@@ -360,9 +359,6 @@ mod tests {
         assert!(prepare_network_backend(&spec).unwrap().is_none());
         assert!(super::super::supervisor::build_broker_config(&spec).is_err());
         spec.network_broker = Some(super::super::boot::BrokerMetadata {
-            ready: terra_network::config::Ready {
-                host_service_ports: Vec::new(),
-            },
             listeners: Vec::new(),
         });
         assert!(prepare_network_backend(&spec).is_err());

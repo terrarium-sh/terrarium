@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{Descriptor, MIN_OPERATION_DESCRIPTORS, SharePool, capacity_for_limit, lock};
+use super::{Descriptor, MIN_OPERATION_DESCRIPTORS, Opened, SharePool, capacity_for_limit, lock};
 use crate::filesystem::AccessMode;
+use crate::filesystem::positional::tests::{guest_bytes, host_bytes};
 use crate::filesystem::share::{
     Access, Disposition, FileError as Error, Kind, MAX_TARGET_BYTES, ShareHandle, Time,
     open_share_root,
@@ -20,6 +21,12 @@ impl SharePool {
     fn open_count(&self) -> usize {
         self.open.load(Ordering::Acquire)
     }
+}
+
+fn read(opened: &Opened, length: usize) -> Vec<u8> {
+    let guest = guest_bytes(&vec![0; length]);
+    let read = opened.read_at(0, &[&guest]).unwrap();
+    host_bytes(&guest[..read])
 }
 
 fn root_handle(base: &Path, access: AccessMode) -> Arc<ShareHandle> {
@@ -264,7 +271,7 @@ fn open_file_survives_unlink_and_recreation_of_its_name() {
         .root
         .create("file", Access::ReadWrite, Disposition::Create, false, 0o644)
         .unwrap();
-    opened.write_at(0, b"hello").unwrap();
+    opened.write_at(0, &[&guest_bytes(b"hello")]).unwrap();
     mounted.root.unlink("file").unwrap();
     std::fs::write(mounted.base.join("file"), b"new contents").unwrap();
 
@@ -273,7 +280,7 @@ fn open_file_survives_unlink_and_recreation_of_its_name() {
         file.set_attributes(None, Some(2), None, None).unwrap().size,
         2
     );
-    assert_eq!(opened.read_at(0, 10).unwrap(), b"he");
+    assert_eq!(read(&opened, 10), b"he");
     let (fresh, stat) = mounted.root.lookup("file").unwrap();
     assert!(!Arc::ptr_eq(&fresh, &file));
     assert_eq!(stat.size, 12);
@@ -400,7 +407,7 @@ fn mutations_work_end_to_end() {
         err(root.create("file", Access::Write, Disposition::Exclusive, false, 0o600)),
         Error::Exists
     );
-    opened.write_at(0, b"hello").unwrap();
+    opened.write_at(0, &[&guest_bytes(b"hello")]).unwrap();
     opened.sync_data().unwrap();
     assert_eq!(err(opened.sync_directory()), Error::NotDirectory);
 
@@ -413,7 +420,7 @@ fn mutations_work_end_to_end() {
         .unwrap();
     assert_eq!(stat.size, 3);
     assert_eq!(stat.modified.map(|time| time.seconds), Some(times.seconds));
-    assert_eq!(opened.read_at(0, 10).unwrap(), b"hel");
+    assert_eq!(read(&opened, 10), b"hel");
 
     let (dir, _) = root.mkdir("dir", 0o755).unwrap();
     create_file(&dir, "inside");
@@ -694,10 +701,11 @@ fn transfers_are_checked_against_rights_and_kind() {
     let writable = file.open(Access::Write, false).unwrap();
     let directory = mounted.root.open_directory().unwrap();
 
-    readable.read_at(0, 1).unwrap();
-    writable.write_at(0, &[0]).unwrap();
-    assert_eq!(err(writable.read_at(0, 1)), Error::BadDescriptor);
-    assert_eq!(err(readable.write_at(0, &[0])), Error::BadDescriptor);
-    assert_eq!(err(directory.read_at(0, 1)), Error::IsDirectory);
-    assert_eq!(err(directory.write_at(0, &[0])), Error::BadDescriptor);
+    let byte = guest_bytes(&[0]);
+    readable.read_at(0, &[&byte]).unwrap();
+    writable.write_at(0, &[&byte]).unwrap();
+    assert_eq!(err(writable.read_at(0, &[&byte])), Error::BadDescriptor);
+    assert_eq!(err(readable.write_at(0, &[&byte])), Error::BadDescriptor);
+    assert_eq!(err(directory.read_at(0, &[&byte])), Error::IsDirectory);
+    assert_eq!(err(directory.write_at(0, &[&byte])), Error::BadDescriptor);
 }

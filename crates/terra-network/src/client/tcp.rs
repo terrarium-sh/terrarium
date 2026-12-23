@@ -21,7 +21,6 @@ type StreamWrite = WriteHalf<Compat<yamux::Stream>>;
 pub struct TcpFlow {
     upload: TcpUpload,
     download: TcpDownload,
-    close: CancellationToken,
 }
 
 /// Uploads fail with the flow's terminal error once the flow has failed, even after the peer's `Eof`.
@@ -104,11 +103,10 @@ impl Reader {
     }
 }
 
-/// Runs the reader until the flow is closed or both halves are dropped.
-async fn run_reader(reader: Reader, close: CancellationToken) {
+/// Runs the reader until both halves are dropped.
+async fn run_reader(reader: Reader) {
     let both_halves_dropped = reader.state.clone();
     tokio::select! {
-        () = close.cancelled() => {}
         () = both_halves_dropped.closed() => {}
         () = reader.run() => {}
     }
@@ -120,17 +118,13 @@ impl TcpFlow {
         let (data_sender, data) = mpsc::channel(MAX_QUEUED_FRAMES);
         let (state_sender, state) = watch::channel(FlowState::default());
         let is_fin_sent = Arc::new(AtomicBool::new(false));
-        let close = CancellationToken::new();
-        tokio::spawn(run_reader(
-            Reader {
-                stream: read,
-                disconnect: client.0.closed.clone(),
-                data: Some(data_sender),
-                state: state_sender,
-                is_fin_sent: is_fin_sent.clone(),
-            },
-            close.clone(),
-        ));
+        tokio::spawn(run_reader(Reader {
+            stream: read,
+            disconnect: client.0.closed.clone(),
+            data: Some(data_sender),
+            state: state_sender,
+            is_fin_sent: is_fin_sent.clone(),
+        }));
         Self {
             upload: TcpUpload {
                 stream: write,
@@ -141,14 +135,7 @@ impl TcpFlow {
                 data,
                 _state: state,
             },
-            close,
         }
-    }
-
-    /// Cancelling the token ends the flow's reader task.
-    #[must_use]
-    pub fn close_token(&self) -> CancellationToken {
-        self.close.clone()
     }
 
     /// Dropping both halves resets the flow; dropping only the download keeps the upload working.

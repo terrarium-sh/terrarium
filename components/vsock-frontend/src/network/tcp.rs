@@ -1,14 +1,10 @@
 //! One guest TCP socket per vsock stream: an opening handshake, then raw bytes both ways.
 
 use super::{
-    broker_error, consume_upstream, finish_flow, host_socket_address, open_socket, pump_downstream,
-    pump_upstream, reset_flow, resolve_destination, wait_upstream,
+    broker_error, consume_upstream, finish_flow, host_socket_address, open_socket, relay_flow,
+    wait_upstream,
 };
-use crate::{
-    terra::network::broker::{self, Tcp},
-    wit_stream,
-};
-use futures_util::future::try_join;
+use crate::terra::network::{broker, byte_stream::GuestStream};
 use std::net::SocketAddr;
 use terra_protocol::application::{self, Frame as _, GuestFrame, HEADER_BYTES, TcpOpenOptions};
 use terra_protocol::socket::Error as SocketError;
@@ -20,7 +16,7 @@ pub(super) async fn serve(connection: ConnectionId) {
         open(peer, options).await
     };
     if let Some(socket) = open_socket(connection, opening).await {
-        relay(connection, &socket).await;
+        relay_flow(connection, socket).await;
     }
     finish_flow(connection);
 }
@@ -51,9 +47,9 @@ async fn read_tcp_open(
     Ok((peer, options))
 }
 
-async fn open(peer: SocketAddr, options: TcpOpenOptions) -> Result<Tcp, SocketError> {
+async fn open(peer: SocketAddr, options: TcpOpenOptions) -> Result<GuestStream, SocketError> {
     broker::open_tcp(
-        host_socket_address(resolve_destination(peer)?),
+        host_socket_address(peer),
         broker::TcpOpenOptions {
             inline_urgent: options.inline_urgent,
             keepalive: options.keepalive.map(|keepalive| broker::TcpKeepalive {
@@ -65,15 +61,4 @@ async fn open(peer: SocketAddr, options: TcpOpenOptions) -> Result<Tcp, SocketEr
     )
     .await
     .map_err(broker_error)
-}
-
-pub(super) async fn relay(connection: ConnectionId, socket: &Tcp) {
-    let (writer, input) = wit_stream::new();
-    let sent = socket.send(input);
-    let (output, received) = socket.receive();
-    let upstream = try_join(pump_upstream(connection, writer), async { sent.await });
-    let downstream = pump_downstream(connection, output, Some(received));
-    if try_join(upstream, downstream).await.is_err() {
-        reset_flow(connection);
-    }
 }

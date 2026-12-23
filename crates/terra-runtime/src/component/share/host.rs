@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
 use terra_platform::filesystem::share::{self as platform, FileError, FileId, Kind, Stat, Time};
@@ -12,6 +12,7 @@ use wasmtime::component::{
 use wasmtime_wasi::{WasiCtxView, WasiView};
 
 use super::bindings::wit::share::host::{self as wit, Error};
+use crate::component::bindings::memory::GuestRange;
 use crate::component::context::DeviceContext;
 use crate::component::relay;
 
@@ -173,6 +174,21 @@ async fn run_on<T: Send + 'static, E: Send + Sync + 'static, R: Send + 'static>(
 ) -> Result<R, Error> {
     let entry = accessor.with(|mut access| access.get().resource(&resource))?;
     run_blocking(move || operation(entry)).await
+}
+
+/// Runs `operation` on a blocking thread with an open file and the guest bytes it moves.
+async fn run_transfer<T: Send + 'static, R: Send + 'static>(
+    accessor: &Accessor<T, HasSelf<ShareHost>>,
+    opened: Resource<Arc<Opened>>,
+    ranges: Vec<GuestRange>,
+    operation: impl FnOnce(&Opened, &[&[AtomicU8]]) -> Result<R, FileError> + Send + 'static,
+) -> Result<R, Error> {
+    let ram = accessor.with(|mut access| access.get().device.guest_ram().clone());
+    run_on(accessor, opened, move |opened| {
+        let guest = ram.resolve_runs(&ranges).ok_or(FileError::Invalid)?;
+        operation(&opened, &guest)
+    })
+    .await
 }
 
 fn share_error(error: FileError) -> Error {
@@ -492,26 +508,26 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
         })
     }
 
-    async fn read(
+    async fn read_into_guest(
         accessor: &Accessor<T, Self>,
         opened: Resource<Arc<Opened>>,
         offset: u64,
-        length: u64,
-    ) -> Result<Vec<u8>, Error> {
-        run_on(accessor, opened, move |opened| {
-            opened.read_at(offset, length)
+        targets: Vec<GuestRange>,
+    ) -> Result<u64, Error> {
+        run_transfer(accessor, opened, targets, move |opened, guest| {
+            opened.read_at(offset, guest).map(|read| read as u64)
         })
         .await
     }
 
-    async fn write(
+    async fn write_from_guest(
         accessor: &Accessor<T, Self>,
         opened: Resource<Arc<Opened>>,
         offset: u64,
-        data: Vec<u8>,
+        sources: Vec<GuestRange>,
     ) -> Result<(), Error> {
-        run_on(accessor, opened, move |opened| {
-            opened.write_at(offset, &data)
+        run_transfer(accessor, opened, sources, move |opened, guest| {
+            opened.write_at(offset, guest)
         })
         .await
     }

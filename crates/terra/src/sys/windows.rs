@@ -5,7 +5,7 @@
 use super::SignalResult;
 use std::fs::File;
 use std::io::{Error, Result};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::process::Command;
 use terra_platform::process;
@@ -443,13 +443,41 @@ pub(crate) const fn is_executable(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 
-/// Waits up to [`POLL`](super::POLL) for a read on `input` to return without blocking.
-pub fn wait_for_input(input: &impl AsRawHandle) -> bool {
-    let is_ready = input_is_ready(input);
-    if !is_ready {
+/// Waits for a read on `input` to return without blocking, and answers whether it would. The wait
+/// takes at most [`POLL`](super::POLL), except on a pipe: Windows has no timed wait for those.
+pub fn wait_for_input(input: &(impl AsHandle + AsRawHandle)) -> bool {
+    if !input_is_ready(input) {
+        wait_for_input_change(input);
+    }
+    input_is_ready(input)
+}
+
+fn wait_for_input_change(input: &(impl AsHandle + AsRawHandle)) {
+    use std::io::Read as _;
+    use windows_sys::Win32::Foundation::WAIT_FAILED;
+    use windows_sys::Win32::System::Console::GetNumberOfConsoleInputEvents;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let handle = input.as_raw_handle();
+    let mut events = 0;
+    // SAFETY: input owns this handle for the duration of the calls and the count is a writable
+    // local.
+    let has_waited = unsafe {
+        if GetNumberOfConsoleInputEvents(handle, &raw mut events) != 0 {
+            // A console stays signaled while it holds an unfinished line, so that case sleeps.
+            events == 0 && WaitForSingleObject(handle, super::POLL.subsec_millis()) != WAIT_FAILED
+        } else {
+            // An empty read returns once the pipe has data or closes, and takes none of the data.
+            input
+                .as_handle()
+                .try_clone_to_owned()
+                .and_then(|pipe| File::from(pipe).read(&mut []))
+                .is_ok()
+        }
+    };
+    if !has_waited {
         std::thread::sleep(super::POLL);
     }
-    is_ready
 }
 
 fn input_is_ready(input: &impl AsRawHandle) -> bool {
@@ -495,7 +523,7 @@ fn input_is_ready(input: &impl AsRawHandle) -> bool {
 const CONSOLE_PEEK_RECORDS: u32 = 128;
 
 /// Discards the leading records a console read skips, then answers whether the read returns
-/// without waiting for more keys; a blocked read would keep the finished exec alive until Enter.
+/// without waiting for more keys; a blocked read would take keys typed after the session ended.
 fn console_read_would_return(handle: HANDLE) -> bool {
     use windows_sys::Win32::System::Console::{
         ENABLE_LINE_INPUT, GetConsoleMode, INPUT_RECORD, PeekConsoleInputW, ReadConsoleInputW,
@@ -653,6 +681,113 @@ mod tests {
         drop(writer);
         assert!(input_is_ready(&reader));
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
+
+    /// Input that arrives during the wait ends it, instead of being noticed at the next check, and
+    /// the wait leaves that input for the read.
+    #[test]
+    fn waiting_for_pipe_input_ends_when_it_arrives_and_takes_none_of_it() {
+        use std::io::{Read as _, Write as _};
+
+        const ROUNDS: u32 = 10;
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        let (request_byte, requests) = std::sync::mpsc::channel();
+        let writing = std::thread::spawn(move || {
+            for () in requests {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                writer.write_all(b"x").unwrap();
+            }
+        });
+        let started = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            request_byte.send(()).unwrap();
+            while !wait_for_input(&reader) {}
+            assert_eq!(reader.read(&mut [0; 2]).unwrap(), 1);
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < crate::sys::POLL * ROUNDS, "{elapsed:?}");
+        drop(request_byte);
+        writing.join().unwrap();
+        while !wait_for_input(&reader) {}
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
+
+    /// Runs in a child with its own console, so its keys reach no other test.
+    #[test]
+    fn waiting_for_console_input_ends_when_a_key_arrives() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Console::{
+            FOCUS_EVENT, KEY_EVENT, SetConsoleMode, WriteConsoleInputW,
+        };
+        use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+        const ROUNDS: u32 = 10;
+        if std::env::var_os("TERRA_TEST_CONSOLE_INPUT").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sys::imp::tests::waiting_for_console_input_ends_when_a_key_arrives",
+                    "--nocapture",
+                ])
+                .env("TERRA_TEST_CONSOLE_INPUT", "1")
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed;"));
+            return;
+        }
+        let console = File::options()
+            .read(true)
+            .write(true)
+            .open("CONIN$")
+            .unwrap();
+        // SAFETY: this process owns the console.
+        assert_ne!(unsafe { SetConsoleMode(console.as_raw_handle(), 0) }, 0);
+        let keyboard = console.try_clone().unwrap();
+        let (request_key, requests) = std::sync::mpsc::channel();
+        let typing = std::thread::spawn(move || {
+            for () in requests {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let records = [
+                    console_record(FOCUS_EVENT, true, 0),
+                    console_record(KEY_EVENT, true, u16::from(b'a')),
+                ];
+                let mut written = 0;
+                // SAFETY: the buffer holds the two records reported to Windows.
+                let result = unsafe {
+                    WriteConsoleInputW(
+                        keyboard.as_raw_handle(),
+                        records.as_ptr(),
+                        2,
+                        &raw mut written,
+                    )
+                };
+                assert_ne!(result, 0);
+            }
+        });
+        let started = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            request_key.send(()).unwrap();
+            while !wait_for_input(&console) {}
+            let mut key = [windows_sys::Win32::System::Console::INPUT_RECORD::default()];
+            let mut read = 0;
+            // SAFETY: the buffer has the one record slot reported to Windows.
+            let result = unsafe {
+                windows_sys::Win32::System::Console::ReadConsoleInputW(
+                    console.as_raw_handle(),
+                    key.as_mut_ptr(),
+                    1,
+                    &raw mut read,
+                )
+            };
+            assert_ne!(result, 0);
+            assert_eq!(typed_character(&key[0]), Some(u16::from(b'a')));
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < crate::sys::POLL * ROUNDS, "{elapsed:?}");
+        drop(request_key);
+        typing.join().unwrap();
     }
 
     #[test]

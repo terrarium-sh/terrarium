@@ -10,28 +10,27 @@ use std::task::{Context, Poll};
 use futures::future::{Either, poll_fn, select};
 
 use terra_device_transport::{
-    Doorbell, INT_USED_BUFFER, MmioTransport, SPLIT_RING_DESC_F_NEXT, SPLIT_RING_DESC_F_WRITE,
-    SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome, complete_split_ring_entry,
-    read_split_ring_available, split_ring_chain,
+    DeviceError, Doorbell, GuestBytes, MmioTransport, REG_STATUS, SPLIT_RING_DESC_F_NEXT,
+    SPLIT_RING_DESC_F_WRITE, SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome,
+    complete_split_ring_entry, memory, read, read_guest_bytes, read_split_ring_available, read_u16,
+    split_ring_chain, write, write_guest_bytes,
 };
-use terra_limits::MAX_SHARE_NODES;
+use terra_limits::{MAX_GUEST_COPY_BYTES, MAX_SHARE_NODES};
 
 use self::codec::{dirent_size, forget_batch, guest_inode, host_error, push_dirent};
 use self::nodes::{
     DirectoryListing, NodeKey, NodeRecord, OpenDirectory, OpenHandle, clear_runtime, forget,
     node_key, take_prune_reply,
 };
-use crate::terra::mmio::types::DeviceError;
 use crate::terra::share::host;
 use crate::wire;
 use crate::wire::u64_at;
 
-const STATUS: u64 = 0x70;
 const QUEUE_SIZE: u16 = 256;
 const DEVICE_ID: u32 = 26;
-const MAX_CHAIN: usize = 32;
-const MAX_REQUEST: usize = 128 * 1024;
-const _: () = assert!(wire::HEADER + wire::WRITE_IN + wire::MAX_WRITE as usize <= MAX_REQUEST);
+/// The pages of the largest transfer, and one buffer each for both headers and both argument blocks.
+const MAX_CHAIN: usize = wire::MAX_TRANSFER_PAGES as usize + 4;
+const WRITE_PAYLOAD_START: u64 = (wire::HEADER + wire::WRITE_IN) as u64;
 const MAX_HANDLES: usize = 2048;
 const MAX_DIRECTORIES: usize = 2048;
 const CLOSE_FLUSH_TIMEOUT: u64 = 1_000_000_000;
@@ -49,21 +48,37 @@ struct PendingReply {
     reset_count: u64,
 }
 
+/// What follows the reply header.
+enum ReplyBody {
+    Bytes(Vec<u8>),
+    /// This many bytes, which the host already copied behind the header's place in guest RAM.
+    InGuest(u32),
+}
+
 impl PendingReply {
     /// Answers the request unless the device reset since it arrived; a reply the guest cannot
     /// receive completes the chain empty.
-    fn send(&self, result: Result<Vec<u8>, i32>) -> Result<(), DeviceError> {
+    fn send(&self, result: Result<ReplyBody, i32>) -> Result<(), DeviceError> {
         if current_reset_count()? != self.reset_count {
             return Ok(());
         }
-        let reply = match result {
-            Ok(body) => wire::reply(self.unique, 0, &body),
-            Err(errno) => wire::reply(self.unique, errno, &[]),
+        let (errno, body, in_guest) = match result {
+            Ok(ReplyBody::Bytes(body)) => (0, body, 0),
+            Ok(ReplyBody::InGuest(count)) => (0, Vec::new(), count as usize),
+            Err(errno) => (errno, Vec::new(), 0),
         };
-        if send_reply(self.queue, self.head, &self.output, &reply).is_err() {
-            complete(self.queue, self.head, 0)?;
-        }
-        Ok(())
+        let reply = wire::reply(self.unique, errno, &body, in_guest);
+        let is_written = write_guest_bytes(GuestBytes::new(&self.output), &reply).is_ok();
+        let used = if is_written {
+            reply.len() + in_guest
+        } else {
+            0
+        };
+        complete(
+            self.queue,
+            self.head,
+            u32::try_from(used).map_err(|_| DeviceError::TooLarge)?,
+        )
     }
 }
 
@@ -172,9 +187,6 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static TRANSPORT: Mutex<Option<Transport>> = Mutex::new(None);
 static WORK: Doorbell = Doorbell::new();
 
-terra_device_transport::device_error!(DeviceError);
-terra_device_transport::guest_memory!(DeviceError);
-
 fn transport<T>(
     f: impl FnOnce(&mut Transport) -> Result<T, DeviceError>,
 ) -> Result<T, DeviceError> {
@@ -182,14 +194,7 @@ fn transport<T>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let transport = transport.as_mut().ok_or(DeviceError::NotReady)?;
-    let result = f(transport);
-    if let Some(asserted) = transport.mmio.take_irq() {
-        terra_device_transport::publish_interrupt_asserted(
-            asserted,
-            crate::terra::host::interrupt::set_asserted,
-        );
-    }
-    result
+    f(transport)
 }
 
 fn current_reset_count() -> Result<u64, DeviceError> {
@@ -206,15 +211,7 @@ fn send_queued_prunes(state: &mut State, now: u64) -> Result<(), DeviceError> {
         state.parked_prune = Some(reply);
         return Ok(());
     };
-    reply.send(Ok(payload))
-}
-
-fn read(addr: u64, len: u64) -> Result<Vec<u8>, DeviceError> {
-    read_guest_memory(&[(addr, len)])
-}
-
-fn write(addr: u64, bytes: &[u8]) -> Result<(), DeviceError> {
-    write_guest_memory(&[(addr, bytes)])
+    reply.send(Ok(ReplyBody::Bytes(payload)))
 }
 
 /// Takes the next available request chain off `queue`, returning its head, descriptor table and
@@ -229,7 +226,7 @@ fn take_available(queue: usize) -> Result<Option<(u16, u64, u16)>, DeviceError> 
             .queue_addrs_for(queue)
             .ok_or(DeviceError::NotReady)?;
         let mut next = transport.next[queue];
-        let (_, head) = read_split_ring_available(avail, size, &mut next, read)?;
+        let (_, head) = read_split_ring_available(avail, size, &mut next, read_u16)?;
         transport.next[queue] = next.wrapping_add(u16::from(head.is_some()));
         Ok(head.map(|head| (head, desc, size)))
     })
@@ -241,47 +238,10 @@ fn complete(queue: usize, head: u16, used: u32) -> Result<(), DeviceError> {
             .mmio
             .queue_addrs_for(queue)
             .ok_or(DeviceError::NotReady)?;
-        complete_split_ring_entry(used_ring, size, head, used, read, write)?;
-        transport.mmio.signal(INT_USED_BUFFER);
+        complete_split_ring_entry(used_ring, size, head, used, read_u16, write)?;
+        transport.mmio.signal_used();
         Ok(())
     })
-}
-
-/// Splits `payload` across the reply descriptors in order, each piece within its descriptor;
-/// refused when they cannot hold it all.
-fn reply_ranges<'a>(
-    output: &[SplitRingDescriptor],
-    payload: &'a [u8],
-) -> Result<Vec<(u64, &'a [u8])>, DeviceError> {
-    let mut copied = 0_usize;
-    let mut ranges = Vec::new();
-    for descriptor in output {
-        if copied == payload.len() {
-            break;
-        }
-        let available = usize::try_from(descriptor.len).map_err(|_| DeviceError::TooLarge)?;
-        let end = copied.saturating_add(available).min(payload.len());
-        ranges.push((descriptor.addr, &payload[copied..end]));
-        copied = end;
-    }
-    if copied != payload.len() {
-        return Err(DeviceError::TooLarge);
-    }
-    Ok(ranges)
-}
-
-fn send_reply(
-    queue: usize,
-    head: u16,
-    output: &[SplitRingDescriptor],
-    payload: &[u8],
-) -> Result<(), DeviceError> {
-    write_guest_memory(&reply_ranges(output, payload)?)?;
-    complete(
-        queue,
-        head,
-        u32::try_from(payload.len()).map_err(|_| DeviceError::TooLarge)?,
-    )
 }
 
 /// Applies a FORGET or `FORGET_MULTI`, which the guest sends no reply for, and returns whether the
@@ -302,7 +262,9 @@ fn forget_request(state: &mut State, request: &wire::Request<'_>) -> bool {
 }
 
 struct RequestBuffers {
-    input: Vec<u8>,
+    /// The request up to a WRITE's payload, or up to a length no other served request reaches.
+    bytes: Vec<u8>,
+    input: Vec<SplitRingDescriptor>,
     output: Vec<SplitRingDescriptor>,
 }
 
@@ -331,15 +293,16 @@ fn read_request_buffers(desc: u64, head: u16, size: u16) -> Result<RequestBuffer
     {
         return Err(DeviceError::BadLen);
     }
-    let ranges = input
-        .iter()
-        .map(|descriptor| (descriptor.addr, u64::from(descriptor.len)))
-        .collect::<Vec<_>>();
-    if ranges.iter().map(|&(_, len)| len).sum::<u64>() > MAX_REQUEST as u64 {
-        return Err(DeviceError::TooLarge);
+    let (head, rest) = GuestBytes::new(input).split_at(WRITE_PAYLOAD_START);
+    let mut bytes = read_guest_bytes(head)?;
+    if wire::opcode(&bytes) != Ok(wire::WRITE) {
+        // Every other request the device serves is far shorter than one copy.
+        let (body, _) = rest.split_at(MAX_GUEST_COPY_BYTES);
+        bytes.append(&mut read_guest_bytes(body)?);
     }
     Ok(RequestBuffers {
-        input: read_guest_memory(&ranges)?,
+        bytes,
+        input: input.to_vec(),
         output: output.to_vec(),
     })
 }
@@ -351,10 +314,7 @@ fn prune_receiver_refusal(
     body: &[u8],
     output: &[SplitRingDescriptor],
 ) -> Option<i32> {
-    let reply_capacity = output
-        .iter()
-        .map(|descriptor| u64::from(descriptor.len))
-        .sum::<u64>();
+    let reply_capacity = GuestBytes::new(output).len();
     if !state.is_prune_enabled {
         Some(wire::ENODEV)
     } else if state.parked_prune.is_some() {
@@ -381,14 +341,16 @@ fn process_request(
         return Ok(false);
     };
     let Ok(RequestBuffers {
-        input: mut bytes,
+        mut bytes,
+        input,
         output,
     }) = read_request_buffers(desc, head, size)
     else {
         complete(queue, head, 0)?;
         return Ok(true);
     };
-    let parsed = wire::request(&bytes);
+    let input = GuestBytes::new(&input);
+    let parsed = wire::request(&bytes, usize::try_from(input.len()).unwrap_or(usize::MAX));
     let reply = PendingReply {
         queue,
         head,
@@ -409,6 +371,7 @@ fn process_request(
         unique,
         node,
         body,
+        payload_len,
     } = match parsed {
         Ok(request) => request,
         Err(errno) => {
@@ -430,7 +393,7 @@ fn process_request(
         if let Some(parked) = state.parked_prune.take() {
             parked.send(Err(wire::ENODEV))?;
         }
-        reply.send(Ok(Vec::new()))?;
+        reply.send(Ok(ReplyBody::Bytes(Vec::new())))?;
         return Ok(true);
     }
     let request_len = wire::HEADER + body.len();
@@ -440,8 +403,16 @@ fn process_request(
         node,
         unique,
         bytes,
+        payload_len,
     };
-    execute_request(state, scheduler, request, &reply)?;
+    let guest_data = if opcode == wire::WRITE {
+        input.split_at(WRITE_PAYLOAD_START).1
+    } else {
+        GuestBytes::new(&reply.output)
+            .split_at(wire::OUT_HEADER as u64)
+            .1
+    };
+    execute_request(state, scheduler, request, guest_data, &reply)?;
     Ok(true)
 }
 
@@ -450,13 +421,14 @@ fn execute_request(
     state: &mut State,
     scheduler: &mut io::IoScheduler,
     request: requests::OwnedRequest,
+    guest_data: GuestBytes<'_>,
     reply: &PendingReply,
 ) -> Result<(), DeviceError> {
     if request.opcode == wire::INIT && scheduler.has_work_from_reset_count(reply.reset_count) {
         return reply.send(Err(wire::EBUSY));
     }
-    match requests::dispatch(state, request, reply.reset_count) {
-        Ok(requests::Dispatch::Reply(body)) => reply.send(Ok(body)),
+    match requests::dispatch(state, request, guest_data, reply.reset_count) {
+        Ok(requests::Dispatch::Reply(body)) => reply.send(Ok(ReplyBody::Bytes(body))),
         Ok(requests::Dispatch::Io(operation)) => {
             match scheduler.enqueue(operation, reply.clone()) {
                 Ok(()) => Ok(()),
@@ -488,14 +460,8 @@ pub async fn configure(tag: &str, max_nodes: u32) -> Result<(), DeviceError> {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
     *TRANSPORT
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(new_transport(
-        crate::terra::host::memory::address_limit(),
-        config,
-    ));
-    terra_device_transport::publish_interrupt_asserted(
-        false,
-        crate::terra::host::interrupt::set_asserted,
-    );
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(new_transport(memory::address_limit(), config));
     WORK.reset();
     Ok(())
 }
@@ -600,7 +566,7 @@ pub async fn run() -> Result<(), DeviceError> {
 }
 
 pub fn reset() {
-    let _ = mmio_write(STATUS, 4, 0);
+    let _ = mmio_write(REG_STATUS, 4, 0);
 }
 
 pub async fn close() -> Result<(), DeviceError> {
@@ -647,15 +613,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reset_discards_pending_indices_and_interrupts() {
+    fn reset_discards_pending_indices() {
         let mut transport = new_transport(65536, Vec::new());
         transport.next = [3, 7];
         transport.reset_count = 11;
-        transport.mmio.signal(INT_USED_BUFFER);
-        write_register(&mut transport, STATUS, 4, 0).unwrap();
+        write_register(&mut transport, REG_STATUS, 4, 0).unwrap();
         assert_eq!(transport.reset_count, 12);
         assert_eq!(transport.next, [0, 0]);
-        assert_eq!(transport.mmio.read(0x60, 4).unwrap(), 0);
     }
 
     /// A `RECEIVE_PRUNE` that arrives once pruning is off (`CANCEL_PRUNE` came first) gets ENODEV,

@@ -18,14 +18,12 @@ pub struct Config {
     pub listeners: Vec<PublishedListener>,
 }
 
+/// Sent once by a broker that serves.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Ready {
-    pub host_service_ports: Vec<Option<u16>>,
-}
+pub struct Ready;
 
 impl terra_protocol::Message for Ready {
-    const MAX_PAYLOAD_BYTES: usize = 32 * 1024;
+    const MAX_PAYLOAD_BYTES: usize = 0;
 }
 
 pub const GATEWAY_ADDRESSES: [IpAddr; 2] = [

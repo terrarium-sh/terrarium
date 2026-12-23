@@ -4,5 +4,6 @@
 
 pub mod code_memory;
 pub mod filesystem;
+pub mod guest_runs;
 pub mod local_socket;
 pub mod process;

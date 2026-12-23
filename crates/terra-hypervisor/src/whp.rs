@@ -372,7 +372,7 @@ pub enum RunExit {
     #[cfg(target_arch = "x86_64")]
     IoPortAccess,
     #[cfg(target_arch = "x86_64")]
-    ApicEoi(u8),
+    ApicEoi,
     #[cfg(target_arch = "aarch64")]
     Reset {
         reboot: bool,

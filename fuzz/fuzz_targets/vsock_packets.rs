@@ -56,7 +56,7 @@ fuzz_target!(|bytes: &[u8]| {
         }
         if let Some(connection) = switch.connection_for(opening.src_port, opening.dst_port) {
             assert!(switch.available_send_credit(connection) <= switch.output_budget(connection));
-            match (selector >> 1) % 8 {
+            match (selector >> 1) % 10 {
                 0 => {
                     let _ = switch.deliver(connection, chunk.to_vec());
                 }
@@ -91,6 +91,19 @@ fuzz_target!(|bytes: &[u8]| {
                     header.op = 5;
                     header.len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
                     switch.rx(&header, chunk);
+                }
+                7 => {
+                    let mut header = opening;
+                    header.op = 5;
+                    header.len = u32::from(selector);
+                    switch.rx_direct(&header, chunk.len() as u64);
+                }
+                8 => {
+                    let capacity = switch.send_capacity(connection);
+                    let len = chunk.len() * usize::from(selector);
+                    if switch.claim_data_packet(connection, len as u64).is_ok() {
+                        assert!(len <= capacity);
+                    }
                 }
                 _ => switch.reset_connections(),
             }

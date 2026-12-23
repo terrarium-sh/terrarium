@@ -4,7 +4,7 @@ use super::*;
 use std::future::poll_fn;
 use std::time::Duration;
 use terra_protocol::application::{TcpKeepalive, TcpOpenOptions};
-use terra_protocol::network::{DatagramBatch, SendFailure, TcpEvent, UdpReply, UdpRequest};
+use terra_protocol::network::TcpEvent;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -174,113 +174,6 @@ async fn broker_errors_are_returned_without_disconnecting() {
     .await;
 }
 
-fn one_datagram() -> DatagramBatch {
-    let mut batch = DatagramBatch::default();
-    assert!(batch.push(PEER.parse().unwrap(), &[1]));
-    batch
-}
-
-#[tokio::test]
-async fn unrequested_or_empty_udp_replies_disconnect_the_client() {
-    for reply in [UdpReply::Sent(vec![]), UdpReply::Datagrams(one_datagram())] {
-        bounded(async {
-            let (client, mut broker) = fake_broker();
-            let (_flow, (_, mut stream)) = tokio::join!(
-                async { client.open_udp().await.unwrap() },
-                broker.answer(Ok(()))
-            );
-            terra_protocol::write_frame_async(&mut stream, &reply)
-                .await
-                .unwrap();
-            assert_disconnected(&client).await;
-        })
-        .await;
-    }
-    bounded(async {
-        let (client, mut broker) = fake_broker();
-        let (flow, (_, mut stream)) = tokio::join!(
-            async { client.open_udp().await.unwrap() },
-            broker.answer(Ok(()))
-        );
-        let receiving = tokio::spawn(async move { flow.receive().await });
-        let request = terra_protocol::read_frame_async::<UdpRequest>(&mut stream)
-            .await
-            .unwrap();
-        assert_eq!(request, Some(UdpRequest::Receive));
-        terra_protocol::write_frame_async(
-            &mut stream,
-            &UdpReply::Datagrams(DatagramBatch::default()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(receiving.await.unwrap(), Err(Error::Closed));
-        assert_disconnected(&client).await;
-    })
-    .await;
-}
-
-/// A guest that closes its UDP socket while a requested batch is in flight ends only that flow:
-/// the batch has no call left to take it, which is not a broker protocol violation. Two workers let
-/// the drop land while the flow task routes the reply; one thread always sees the close first.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn closing_a_udp_flow_with_a_reply_in_flight_keeps_the_client() {
-    bounded(async {
-        let (client, mut broker) = fake_broker();
-        for yields in (0..16).cycle().take(512) {
-            let (flow, (_, mut stream)) = tokio::join!(
-                async { client.open_udp().await.unwrap() },
-                broker.answer(Ok(()))
-            );
-            let receiving = tokio::spawn({
-                let flow = flow.clone();
-                async move { flow.receive().await }
-            });
-            let request = terra_protocol::read_frame_async::<UdpRequest>(&mut stream)
-                .await
-                .unwrap();
-            assert_eq!(request, Some(UdpRequest::Receive));
-            receiving.abort();
-            let _ = receiving.await;
-            terra_protocol::write_frame_async(&mut stream, &UdpReply::Datagrams(one_datagram()))
-                .await
-                .unwrap();
-            for _ in 0..yields {
-                tokio::task::yield_now().await;
-            }
-            drop(flow);
-            while stream.read(&mut [0; 1]).await.is_ok_and(|read| read > 0) {}
-            assert!(client.is_available());
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn out_of_range_send_failures_disconnect_the_client() {
-    bounded(async {
-        let (client, mut broker) = fake_broker();
-        let (flow, (_, mut stream)) = tokio::join!(
-            async { client.open_udp().await.unwrap() },
-            broker.answer(Ok(()))
-        );
-        let sending = tokio::spawn(async move { flow.send(one_datagram()).await });
-        let request = terra_protocol::read_frame_async::<UdpRequest>(&mut stream)
-            .await
-            .unwrap();
-        assert!(matches!(request, Some(UdpRequest::Send(_))));
-        let reply = UdpReply::Sent(vec![SendFailure {
-            index: 1,
-            error: Error::Io,
-        }]);
-        terra_protocol::write_frame_async(&mut stream, &reply)
-            .await
-            .unwrap();
-        assert_eq!(sending.await.unwrap(), Err(Error::Closed));
-        assert_disconnected(&client).await;
-    })
-    .await;
-}
-
 #[tokio::test]
 async fn a_stream_opened_by_the_broker_disconnects_the_client() {
     bounded(async {
@@ -313,33 +206,6 @@ async fn disconnecting_fails_pending_calls() {
                 .err(),
             Some(Error::Closed)
         );
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_broker_failure_ends_the_udp_flow_with_its_error() {
-    bounded(async {
-        let (client, mut broker) = fake_broker();
-        let (flow, (_, mut stream)) = tokio::join!(
-            async { client.open_udp().await.unwrap() },
-            broker.answer(Ok(()))
-        );
-        let receiving = tokio::spawn({
-            let flow = flow.clone();
-            async move { flow.receive().await }
-        });
-        let request = terra_protocol::read_frame_async::<UdpRequest>(&mut stream)
-            .await
-            .unwrap();
-        assert_eq!(request, Some(UdpRequest::Receive));
-        terra_protocol::write_frame_async(&mut stream, &UdpReply::Failed(Error::Io))
-            .await
-            .unwrap();
-        assert_eq!(receiving.await.unwrap(), Err(Error::Io));
-        assert_eq!(flow.receive().await, Err(Error::Io));
-        assert_eq!(flow.send(DatagramBatch::default()).await, Err(Error::Io));
-        assert!(client.is_available());
     })
     .await;
 }
