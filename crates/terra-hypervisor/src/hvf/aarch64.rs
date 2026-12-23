@@ -389,7 +389,6 @@ mod tests {
                     redistributor_base: terra_limits::ARM_GIC_REDIST_BASE,
                     redistributor_size: terra_limits::ARM_GIC_REDIST_SIZE,
                 }),
-                irq_routes: Vec::new(),
             },
             None,
         )

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::TrustedArtifacts;
 use crate::box_runtime::{BoxHost, BoxRuntime};
-use crate::component::block::backing::{DiskGrant, FileDisk};
+use crate::component::block::backing::{DiskGrant, DiskHandle};
 use crate::component::context::{DeviceContext, DeviceHost};
 use crate::component::{AccessMode, MmioDevice};
 use crate::memory::GuestRam;
@@ -227,7 +227,7 @@ async fn exercise_storage_and_memory(
         &mut runtime,
         crate::component::block::BlockHost::new(
             block_ram.clone(),
-            DiskGrant::File(FileDisk::open(&disk_path, AccessMode::ReadWrite)?),
+            DiskGrant::File(DiskHandle::open(&disk_path, AccessMode::ReadWrite)?),
         ),
         &artifacts.block.deserialize(engine)?,
     )?;

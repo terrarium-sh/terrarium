@@ -99,7 +99,6 @@ impl MachineConfig {
                     redistributor_size: terra_limits::ARM_GIC_REDIST_SIZE,
                 }),
             },
-            irq_routes: self.devices.iter().map(|device| device.irq).collect(),
         }
     }
 }
@@ -156,7 +155,6 @@ pub enum LayoutError {
     ZeroSized,
     RamOverflow,
     TooManyDevices,
-    Overlap,
 }
 
 pub const MAX_VCPUS: usize = if cfg!(target_arch = "aarch64") {
@@ -328,7 +326,6 @@ mod tests {
                         redistributor_size: terra_limits::ARM_GIC_REDIST_SIZE,
                     }),
                 },
-                irq_routes: layout.devices().iter().map(|device| device.irq).collect(),
             };
             assert_eq!(config.to_native_config(), expected);
             assert_eq!(config.architecture(), architecture);

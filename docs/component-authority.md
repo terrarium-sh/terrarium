@@ -26,7 +26,7 @@ so upstream Yamux can use the standard monotonic clock.
 | Block | Guest RAM, interrupt, disk read/write/discard/sync | One fixed-size disk and its interrupt line; every disk range is checked. |
 | Share | Guest RAM, interrupt, Terra share host interface (`descriptor` and `opened` resources), monotonic clock `now` and `wait-for` | One recipe-selected directory grant; its host descriptors come from one VM-wide pool. The clock times the cache, prune and retry timers. No WASI filesystem interface is linked. |
 | Memory | Guest RAM, interrupt, discard | Reclaims checked ranges of its own VM's RAM only. |
-| Vsock frontend | Guest RAM, interrupt, the agent pipe, broker TCP/UDP/DNS methods, configured listeners, `wait-for` | Runs the one vsock device and its network streams. The broker still authorizes every connection. No agent, filesystem or VM imports. |
+| Vsock frontend | Guest RAM, interrupt, the agent pipe, broker TCP/UDP/DNS methods, connections to published ports, `wait-for` | Runs the one vsock device and its network streams. The broker still authorizes every connection. No agent, filesystem or VM imports. |
 | Agent | The agent endpoint, authorized service streams, clocks, WASI CLI | No guest RAM, interrupt, broker or filesystem imports. Its environment is empty, stdin is closed and output goes to sinks. |
 
 ## How grants are wired

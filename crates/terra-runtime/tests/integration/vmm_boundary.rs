@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use terra_limits::{X86_MMIO_BASE, X86_MMIO_STRIDE, X86_ZERO_PAGE};
 use terra_runtime::box_runtime::{BoxHost, BoxRuntime};
-use terra_runtime::component::AccessMode;
 use terra_runtime::component::context::DeviceContext;
 use terra_runtime::component::vmm::{
     BootEntry, Completion, Exit, PreparedMachine, StartedVcpus, VirtualMachine,
@@ -429,15 +428,7 @@ async fn deferred_device_failure_prevents_cpu_launch() {
     runtime.connect_interrupts(|_| Ok(())).expect("interrupts");
     let _channel = terra_runtime::component::block::register_device(
         &mut runtime,
-        terra_runtime::component::block::BlockHost::new(
-            ram,
-            terra_runtime::component::block::backing::DiskGrant::Mem(
-                terra_runtime::component::block::backing::BoundedDisk::new(
-                    0,
-                    AccessMode::ReadWrite,
-                ),
-            ),
-        ),
+        terra_runtime::component::block::BlockHost::new(ram, support::temporary_disk(0)),
         &memory(&engine),
     )
     .expect("grant is deferred until composition");
@@ -465,10 +456,6 @@ async fn deferred_device_failure_prevents_cpu_launch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasi_composes_multiple_deferred_workers_with_their_final_mappings() {
-    use terra_runtime::component::block::backing::BoundedDisk;
-
-    use terra_runtime::component::block::backing::DiskGrant;
-
     let engine = device_engine().expect("engine");
     let ram = GuestRam::new(8 << 20).expect("RAM");
     let mut runtime = BoxRuntime::new(&engine, BoxHost::new()).expect("runtime");
@@ -480,7 +467,7 @@ async fn wasi_composes_multiple_deferred_workers_with_their_final_mappings() {
     for bytes in [4096, 8192] {
         let host = terra_runtime::component::block::BlockHost::new(
             ram.clone(),
-            DiskGrant::Mem(BoundedDisk::new(bytes, AccessMode::ReadWrite)),
+            support::temporary_disk(bytes),
         );
         let channel = terra_runtime::component::block::register_device(&mut runtime, host, &block)
             .expect("deferred block grant");

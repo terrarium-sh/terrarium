@@ -26,9 +26,8 @@ mod mmio {
     use super::transport;
 
     terra_device_transport::mmio_device!(
-        transport::mmio_read,
-        transport::mmio_write,
-        transport::reset,
+        |offset, width| transport::DEVICE.mmio_read(offset, width),
+        |offset, width, value| transport::DEVICE.mmio_write(offset, width, value),
         transport::close
     );
 }
@@ -49,7 +48,8 @@ impl exports::terra::share::transport::Guest for Share {
     }
 
     async fn run() -> Result<(), DeviceError> {
-        transport::run().await
+        transport::run().await;
+        Ok(())
     }
 }
 

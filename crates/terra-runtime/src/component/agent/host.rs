@@ -13,14 +13,14 @@ use terra_protocol::STOP_SIGNAL;
 use terra_protocol::mux::{MAX_CLIENT_STREAMS, MAX_STREAM_FRAME_BYTES};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wasmtime::Engine;
-use wasmtime::component::{Access, FutureReader, Resource, ResourceTable, StreamReader};
+use wasmtime::component::{Access, FutureReader, HasSelf, Resource, ResourceTable, StreamReader};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use super::bindings::wit as terra;
 use crate::component::relay::{
     DirectBuffer, DirectSink, DirectSource, ResourceStream, TryRead, TryWrite,
 };
-use crate::component::vsock::streams::{StreamEndpoint, add_role_stream_to_linker};
+use crate::component::vsock::streams::StreamEndpoint;
 
 pub struct AgentHost {
     ctx: WasiCtx,
@@ -72,7 +72,9 @@ pub fn agent_component_linker<T: WasiView + AsMut<AgentHost> + 'static>(
     terra::agent::host_service::add_to_linker::<T, AgentService>(&mut linker, |host| {
         host.as_mut().agent_service_mut()
     })?;
-    add_role_stream_to_linker(&mut linker, |host: &mut T| &mut host.as_mut().endpoint)?;
+    terra::vsock::role_stream::add_to_linker::<T, HasSelf<StreamEndpoint>>(&mut linker, |host| {
+        &mut host.as_mut().endpoint
+    })?;
     Ok(linker)
 }
 

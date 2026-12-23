@@ -43,7 +43,7 @@ fn blocks(
     disks: &[(PathBuf, AccessMode)],
 ) -> Result<(), String> {
     use crate::component::block::BlockHost;
-    use crate::component::block::backing::{DiskGrant, FileDisk, PackedDisk};
+    use crate::component::block::backing::{DiskGrant, DiskHandle, PackedDisk};
     let component = input
         .artifacts
         .block
@@ -52,7 +52,7 @@ fn blocks(
     let disks = disks
         .iter()
         .map(|(path, access)| {
-            FileDisk::open(path, *access)
+            DiskHandle::open(path, *access)
                 .map(DiskGrant::File)
                 .map_err(|error| format!("opening block backing {}: {error}", path.display()))
         })

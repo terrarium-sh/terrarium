@@ -11,9 +11,6 @@ wasmtime::component::bindgen!({
         "terra:agent/host-service.plan": store | trappable,
         "terra:agent/host-service.stop": store | trappable,
     },
-    with: {
-        "terra:vsock/role-stream@0.1.0": crate::component::vsock::streams::role_stream,
-    },
 });
 
 pub(crate) use Role as AgentBindings;

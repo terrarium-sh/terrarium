@@ -990,7 +990,6 @@ fn expected_error(code: i32) -> FileError {
         31 => FileError::TooManyLinks,
         9 => FileError::BadDescriptor,
         75 => FileError::Overflow,
-        90 => FileError::MessageSize,
         23 | 24 => FileError::DescriptorBudget,
         12 => FileError::OutOfMemory,
         27 => FileError::FileTooLarge,

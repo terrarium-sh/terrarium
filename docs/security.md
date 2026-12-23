@@ -202,7 +202,7 @@ quota.
   fixed size limits. Errors deny access.
 - Device requests have deadlines, and device code can be interrupted. A
   deadline does not interrupt host I/O already running or undo a write.
-- Each component has its own memory limit: 16 MiB by default, 216 MiB for the
+- Each component has its own memory limit: 16 MiB by default, 152 MiB for the
   network device so its 1024-flow table fits. A configured limit must be at
   least 16 MiB. Resource tables and network flows have fixed caps.
 - Guest diagnostics are size-limited and written through an 8 MiB per-file

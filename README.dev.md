@@ -258,7 +258,7 @@ Queued-payload budgets per stream:
 | Each TCP/UDP/publication stream | 64 KiB | 80 KiB |
 
 The 1024 flows' upstream windows total 64 MiB, the most flow payload they can
-queue inside the frontend's 216-MiB Wasm memory floor, which applies whatever
+queue inside the frontend's 152-MiB Wasm memory floor, which applies whatever
 `components.memory_mib` says. A flow's reply figure caps its unacknowledged
 bytes; reply payload stays outside Wasm.
 Local-only boxes use the ordinary component limit. Guest UDP sockets keep a 64-KiB carrier window and a decoded queue
@@ -293,13 +293,13 @@ read-only.
 
 ## Shared mounts
 
-Each mount runs up to 32 filesystem requests at once and queues up to 256,
-counting reads, writes, flushes and metadata calls individually; requests on
-one file run in order. Cancellation bypasses the queue through reserved virtio-fs ring capacity. Each
+Each mount runs the guest's filesystem requests side by side; the guest kernel
+holds back a request that depends on another until that one is answered. Each
 mount has its own runtime with at most 33 blocking threads, so a stalled mount
-does not starve other mounts or disks. A released file closes off the worker
-and keeps its pool slot until it has closed; teardown waits at most one second
-for remaining tasks.
+does not starve other mounts or disks, and a disk runs at most
+`MAX_ACTIVE_DISK_REQUESTS` at once. A released file closes off the worker and
+keeps its pool slot until it has closed; teardown waits at most one second for
+remaining tasks.
 
 Host edits reach the guest only through the share's one-second name and
 attribute cache, never as guest inotify events. To keep the node table bounded, the

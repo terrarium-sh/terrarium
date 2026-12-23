@@ -27,9 +27,6 @@ const MAX_STREAMS: usize = MAX_RESOURCES
     + MAX_LISTENERS
     + terra_protocol::network_control::MAX_DNS_QUERIES
     + MAX_REJECTED_OPEN_STREAMS;
-const _: () = assert!(
-    terra_protocol::network::MAX_NETWORK_CHUNK_BYTES <= terra_limits::NETWORK_TCP_READ_BUFFER_BYTES
-);
 const _: () =
     assert!(terra_policy::MAX_RESOLVED_ADDRESSES <= terra_protocol::network::MAX_NETWORK_ADDRESSES);
 

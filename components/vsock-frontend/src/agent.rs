@@ -1,6 +1,5 @@
 use crate::{network, relay, switch, terra};
 use terra::vsock_frontend::agent;
-use terra_protocol::socket::Error as SocketError;
 use terra_vsock_device::Role;
 
 pub(crate) fn service(relay: &mut Option<network::Flow>) -> bool {
@@ -25,7 +24,6 @@ pub(crate) fn service(relay: &mut Option<network::Flow>) -> bool {
     };
     // Attaching before the guest sees its connection accepted leaves no payload behind.
     let attached = agent::connect(connection.number)
-        .map_err(|()| SocketError::Cancelled)
         .and_then(|stream| relay::Attached::new(connection, stream));
     let Ok(attached) = attached else {
         network::reset_flow(connection);

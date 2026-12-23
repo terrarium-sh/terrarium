@@ -4,7 +4,7 @@ use super::{
     Task, deliver_opening, finish_flow, lock_network, message_bytes, relay_flow, reset_flow,
     run_before_deadline, spawn_abortable, spawn_task, wait_for_publication, wait_until,
 };
-use crate::terra::network::broker::{self, Listener};
+use crate::terra::network::broker;
 use crate::terra::network::byte_stream::GuestStream;
 use crate::terra::network::types::Transport;
 use crate::{switch, transport};
@@ -17,10 +17,11 @@ use std::{
 use terra_protocol::application::OPEN_TIMEOUT_SECS;
 use terra_protocol::network_control::Publication;
 use terra_protocol::socket::Error as SocketError;
-use terra_protocol::vsock::PUBLICATION_HOST_PORTS;
+use terra_protocol::vsock::{MAX_NETWORK_SOCKETS, PUBLICATION_HOST_PORTS};
 use terra_vsock_device::{ConnectionId, VsockError};
+use wit_bindgen::StreamReader;
 
-const MAX_HOST_PORT_ATTEMPTS: usize = terra_protocol::vsock::MAX_NETWORK_SOCKETS + 1;
+const MAX_HOST_PORT_ATTEMPTS: usize = MAX_NETWORK_SOCKETS + 1;
 static NEXT_HOST_PORT: AtomicU32 = AtomicU32::new(PUBLICATION_HOST_PORTS.start);
 
 /// A published port with both ports nonzero.
@@ -39,9 +40,8 @@ pub(super) fn start_listeners(ports: &[PublishedPort]) -> Vec<Task> {
             let host_port = port.host_port.get();
             match port.transport {
                 Transport::Tcp => {
-                    if let Ok(listener) = broker::published_listener(host_port, ipv6) {
-                        listeners.push(spawn_task(serve_tcp_listener(listener, guest_port)));
-                    }
+                    let connections = broker::published_tcp(host_port, ipv6);
+                    listeners.push(spawn_task(serve_tcp_listener(connections, guest_port)));
                 }
                 Transport::Udp => {
                     listeners.push(spawn_task(serve_udp_listener(guest_port, host_port, ipv6)));
@@ -52,12 +52,10 @@ pub(super) fn start_listeners(ports: &[PublishedPort]) -> Vec<Task> {
     listeners
 }
 
-async fn serve_tcp_listener(listener: Listener, guest_port: NonZeroU16) {
-    let (mut accepted, completion) = listener.accept();
-    while let Some(socket) = accepted.next().await {
+async fn serve_tcp_listener(mut connections: StreamReader<GuestStream>, guest_port: NonZeroU16) {
+    while let Some(socket) = connections.next().await {
         accept(guest_port, socket);
     }
-    let _ = completion.await;
 }
 
 async fn wait_retired(connection: ConnectionId) {
@@ -202,10 +200,10 @@ mod tests {
     #[test]
     fn udp_listener_waits_for_publication_capacity_at_startup() {
         let _guard = crate::SWITCH_TEST.lock().unwrap();
-        let mut device = VsockSwitch::with_network_socket_capacity(true, 1);
-        device
-            .connect_publication(PUBLICATION_HOST_PORTS.start)
-            .unwrap();
+        let mut device = VsockSwitch::new();
+        for host_port in PUBLICATION_HOST_PORTS.take(MAX_NETWORK_SOCKETS) {
+            device.connect_publication(host_port).unwrap();
+        }
         let previous = std::mem::replace(&mut *switch(), device);
 
         let mut listener = std::pin::pin!(serve_udp_listener(

@@ -19,6 +19,7 @@ use std::sync::{
     LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use terra::network::types::PublishedPort;
 use terra_device_transport::{
     DeviceError,
     types::{Reply, Request},
@@ -29,12 +30,7 @@ mod agent;
 mod mmio {
     use super::transport;
 
-    terra_device_transport::mmio_device!(
-        transport::mmio_read,
-        transport::mmio_write,
-        super::reset_device,
-        close
-    );
+    terra_device_transport::mmio_device!(transport::mmio_read, transport::mmio_write, close);
 
     async fn close() -> Result<(), DeviceError> {
         super::close_device().await;
@@ -77,24 +73,17 @@ impl exports::terra::mmio::device::Guest for Frontend {
 }
 
 impl exports::terra::vsock_frontend::api::Guest for Frontend {
-    fn configure_device(network: Option<terra::network::types::Config>) -> Result<(), DeviceError> {
+    fn configure_device(published_ports: Option<Vec<PublishedPort>>) -> Result<(), DeviceError> {
         if WORK.is_closed() || CONFIGURED.load(Ordering::Acquire) {
             return Err(DeviceError::NotReady);
         }
-        let capacity = network
-            .as_ref()
-            .map_or(0, |config| config.flow_capacity as usize);
-        let is_network_enabled = network.is_some();
-        if let Some(config) = network {
-            network::configure(config).map_err(|error| match error {
-                terra::network::types::Error::Malformed => DeviceError::BadLen,
-                terra::network::types::Error::Backpressure => DeviceError::TooLarge,
-                terra::network::types::Error::NotReady => DeviceError::NotReady,
-            })?;
+        *switch() = VsockSwitch::with_network(published_ports.is_some());
+        if let Some(published_ports) = published_ports {
+            network::configure(published_ports)?;
         }
         CONFIGURED.store(true, Ordering::Release);
-        *switch() = VsockSwitch::with_network_socket_capacity(is_network_enabled, capacity);
-        transport::configure()
+        transport::configure();
+        Ok(())
     }
 
     async fn run() -> Result<(), DeviceError> {
@@ -108,10 +97,6 @@ async fn close_device() {
     transport::close();
     wake_worker();
     worker::finish().await;
-}
-
-fn reset_device() {
-    let _ = transport::mmio_write(terra_device_transport::REG_STATUS, 4, 0);
 }
 
 #[cfg(target_arch = "wasm32")]

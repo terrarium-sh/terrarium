@@ -981,11 +981,14 @@ fn udp_flows_have_independent_streams_and_share_admission_with_tcp() {
     }
 }
 
-/// A lower configured admission limit covers TCP, UDP, publication, and retiring flows,
-/// while agent and control remain separately available.
+/// Admission covers TCP, UDP, publication, and retiring flows, while agent and control remain
+/// separately available.
 #[test]
-fn configured_capacity_applies_to_every_network_socket_class() {
-    let mut switch = VsockSwitch::with_network_socket_capacity(true, 2);
+fn admission_covers_every_network_socket_class() {
+    let mut switch = VsockSwitch::new();
+    for offset in 2..MAX_NETWORK_SOCKETS {
+        connect_udp(&mut switch, 20000 + u32::try_from(offset).unwrap());
+    }
     let tcp = connect_tcp(&mut switch, 12345);
     let udp = connect_udp(&mut switch, 12346);
     switch.take_replies();
@@ -1009,7 +1012,7 @@ fn configured_capacity_applies_to_every_network_socket_class() {
     switch.rx(&guest(1, CONTROL_PORT, CONTROL_PORT, 0, 0), &[]);
     assert!(switch.connection(Role::Agent).is_some());
     assert!(switch.connection(Role::Control).is_some());
-    assert_eq!(switch.network_socket_count(), 2);
+    assert_eq!(switch.network_socket_count(), MAX_NETWORK_SOCKETS);
 }
 
 fn guest_response(host_port: u32) -> VsockHeader {

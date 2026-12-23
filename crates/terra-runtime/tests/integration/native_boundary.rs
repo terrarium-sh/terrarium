@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicU8;
 use terra_runtime::component::AccessMode;
-use terra_runtime::component::block::backing::{BlockBacking, FileDisk};
+use terra_runtime::component::block::backing::DiskHandle;
 use terra_runtime::memory::GuestRam;
 
 fn filled_guest_bytes(byte: u8, count: usize) -> Vec<AtomicU8> {
@@ -14,7 +14,7 @@ fn file_grants_retain_the_opened_file_after_path_replacement() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("disk");
     std::fs::write(&path, [1; 16]).unwrap();
-    let mut disk = FileDisk::open(&path, AccessMode::ReadWrite).unwrap();
+    let disk = DiskHandle::open(&path, AccessMode::ReadWrite).unwrap();
     std::fs::rename(&path, directory.path().join("original")).unwrap();
     std::fs::write(&path, [2; 16]).unwrap();
     disk.write_at(0, &[&filled_guest_bytes(3, 1)]).unwrap();
@@ -24,7 +24,7 @@ fn file_grants_retain_the_opened_file_after_path_replacement() {
         3
     );
     let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    assert!(FileDisk::open(std::path::Path::new(null_device), AccessMode::ReadWrite).is_err());
+    assert!(DiskHandle::open(std::path::Path::new(null_device), AccessMode::ReadWrite).is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -34,7 +34,7 @@ fn file_discard_reclaims_allocated_blocks() {
 
     let file = tempfile::NamedTempFile::new().unwrap();
     file.as_file().set_len(1 << 20).unwrap();
-    let mut disk = FileDisk::open(file.path(), AccessMode::ReadWrite).unwrap();
+    let disk = DiskHandle::open(file.path(), AccessMode::ReadWrite).unwrap();
     disk.write_at(0, &[&filled_guest_bytes(0xa5, 128 << 10)])
         .unwrap();
     let allocated = file.as_file().metadata().unwrap().blocks();
@@ -47,7 +47,7 @@ fn file_discard_reclaims_allocated_blocks() {
 fn file_discard_reclaims_allocated_bytes() {
     let file = tempfile::NamedTempFile::new().unwrap();
     file.as_file().set_len(1 << 20).unwrap();
-    let mut disk = FileDisk::open(file.path(), AccessMode::ReadWrite).unwrap();
+    let disk = DiskHandle::open(file.path(), AccessMode::ReadWrite).unwrap();
     disk.write_at(0, &[&filled_guest_bytes(0xa5, 128 << 10)])
         .unwrap();
     let allocated = read_allocated_bytes(file.as_file());

@@ -5,13 +5,14 @@ use std::sync::{
 };
 
 use super::State;
+use terra_limits::MAX_DIRECTORY_LISTING_BYTES;
+
 use super::codec::{CACHE_TIMEOUT_SECONDS, host_error, kind_mode, prune_reply};
 use crate::terra::share::host;
 use crate::wire;
 
 const PRUNE_FORGET_TIMEOUT: u64 = 1_000_000_000;
 const PRUNE_RESEND_INTERVAL: u64 = 10_000_000_000;
-const MAX_DIRECTORY_CACHE_BYTES: usize = 4 << 20;
 
 pub(super) type IdentityKey = (u64, u64, u64);
 
@@ -96,7 +97,7 @@ impl DirectoryListing {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(bytes)
-                    .filter(|next| *next <= MAX_DIRECTORY_CACHE_BYTES)
+                    .filter(|next| *next <= MAX_DIRECTORY_LISTING_BYTES)
             })
             .map_err(|_| wire::EMFILE)?;
         self.reserved_bytes += bytes;
@@ -104,26 +105,13 @@ impl DirectoryListing {
     }
 
     pub async fn read(opened: &host::Opened) -> Result<Self, i32> {
-        let (mut stream, completion) = host::read_directory(opened).map_err(host_error)?;
+        // Listings are counted only once they arrived, and several at once would not fit in memory.
+        static ARRIVING: futures::lock::Mutex<()> = futures::lock::Mutex::new(());
+        let _arriving = ARRIVING.lock().await;
         let mut listing = Self::default();
-        loop {
-            let (stream_result, batch) = stream.read(Vec::with_capacity(64)).await;
-            listing.reserve(
-                batch
-                    .iter()
-                    .map(|entry| entry.name.capacity() + 2 * std::mem::size_of_val(entry))
-                    .sum(),
-            )?;
-            listing.entries.extend(batch);
-            if !matches!(
-                stream_result,
-                wit_bindgen::rt::async_support::StreamResult::Complete(_)
-            ) {
-                break;
-            }
-        }
-        drop(stream);
-        completion.await.map_err(host_error)?;
+        listing.entries = host::read_directory(opened).await.map_err(host_error)?;
+        let bytes = |entry: &host::DirectoryEntry| size_of_val(entry) + entry.name.len();
+        listing.reserve(listing.entries.iter().map(bytes).sum())?;
         Ok(listing)
     }
 }
@@ -247,12 +235,18 @@ pub(super) fn queue_pressure_prunes(state: &mut State, now: u64) -> bool {
     if cached.is_empty() {
         return false;
     }
-    let _ = super::send_queued_prunes(state, now);
+    wake_prune_receiver(state);
     true
 }
 
-/// Marks the next queued prune requests as sent and encodes their node IDs as the parked
-/// request's reply. Reads the clock once, and only when a request is queued.
+pub(super) fn wake_prune_receiver(state: &mut State) {
+    if let Some(waker) = state.prune_receiver.take() {
+        waker.wake();
+    }
+}
+
+/// Marks the next queued prune requests as sent and encodes their node IDs as the
+/// receiver's reply. Reads the clock once, and only when a request is queued.
 pub(super) fn take_prune_reply(state: &mut State, mut now: impl FnMut() -> u64) -> Option<Vec<u8>> {
     let mut ids = Vec::new();
     let mut sent_at = None;
@@ -328,7 +322,7 @@ pub(super) mod tests {
     fn directory_cache_budget_is_shared() {
         let baseline = DIRECTORY_CACHE_BYTES.load(Ordering::Acquire);
         let mut first = DirectoryListing::default();
-        assert!(first.reserve(MAX_DIRECTORY_CACHE_BYTES - 1).is_ok());
+        assert!(first.reserve(MAX_DIRECTORY_LISTING_BYTES - 1).is_ok());
         let mut second = DirectoryListing::default();
         assert_eq!(second.reserve(2), Err(wire::EMFILE));
         drop(first);

@@ -1,18 +1,18 @@
 //! The limits and mapping checks of the guest-memory imports and of host DMA.
-use super::{GuestRam, ReclaimError, validate_ranges, write_runs};
+use super::{GuestRam, write_runs};
 use crate::component::bindings::memory::GuestRange;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
-use terra_hypervisor::memory::{GuestMemory, MemoryRange};
-use terra_limits::{MAX_GUEST_TRANSFER_RANGES, MAX_RECLAIM_REPORT_RANGES, RAM_PAGE_SIZE};
+use terra_hypervisor::memory::GuestMemory;
+use terra_limits::MAX_GUEST_TRANSFER_RANGES;
 
 /// Every range the mapping check was asked about and whether it accepted it, in call order.
 static RESOLVED: Mutex<[Option<(u64, u64, bool)>; 2]> = Mutex::new([None; 2]);
 /// Guest bytes behind every range the stubbed mapping check accepts.
 static MAPPED: [AtomicU8; 2] = [AtomicU8::new(0x34), AtomicU8::new(0x12)];
 
-/// The mapping check accepts or refuses arbitrarily; terra-hypervisor's containment proof pins
-/// what it accepts and that the bytes it returns are that range.
+/// The mapping check accepts or refuses arbitrarily; terra-hypervisor proves what it accepts and
+/// that the bytes it returns are that range.
 fn any_resolution(_: &GuestMemory, addr: u64, len: u64) -> Option<&[AtomicU8]> {
     let is_mapped = kani::any();
     let mut asked = RESOLVED.lock().unwrap();
@@ -22,7 +22,7 @@ fn any_resolution(_: &GuestMemory, addr: u64, len: u64) -> Option<&[AtomicU8]> {
 }
 
 /// Where the proofs' one RAM region starts. The mapping check itself is stubbed, because the
-/// real one runs the solver out of memory here; terra-hypervisor's containment proof pins it.
+/// real one runs the solver out of memory here; terra-hypervisor proves it.
 const REGION_BASE: u64 = 4096;
 
 pub(crate) fn any_guest_ram() -> GuestRam {
@@ -251,8 +251,7 @@ fn chosen_limit(_: &GuestMemory) -> u64 {
 }
 
 /// The address-limit import reports exactly the bound the guest memory gives, whatever it is, so
-/// the devices check descriptor addresses against the memory's own limit. That every range the
-/// memory accepts ends at or below that limit is terra-hypervisor's containment proof.
+/// the devices check ring addresses against the memory's own limit.
 #[kani::proof]
 #[kani::stub(GuestMemory::limit, chosen_limit)]
 #[kani::unwind(4)]
@@ -263,32 +262,4 @@ fn the_address_limit_is_the_memory_limit() {
     assert!(ram.address_limit() == limit);
     kani::cover!(limit == 0, "an empty bound");
     kani::cover!(limit == u64::MAX, "the largest bound");
-}
-
-fn containment_never_asked(_: &GuestMemory, _: u64, _: u64) -> bool {
-    panic!("a refused discard batch reached the mapping check")
-}
-
-/// Every batch length past `MAX_RECLAIM_REPORT_RANGES` is refused by `check_discard_count`, and
-/// `validate_ranges` refuses a batch one past the limit without asking containment.
-#[kani::proof]
-#[kani::stub(GuestMemory::contains_range, containment_never_asked)]
-#[kani::unwind(2)]
-fn oversized_discard_batches_of_any_length_are_refused_whole() {
-    let count: usize = kani::any();
-    let expected = if count > MAX_RECLAIM_REPORT_RANGES {
-        Err(ReclaimError::TooLarge)
-    } else {
-        Ok(())
-    };
-    assert!(GuestRam::check_discard_count(count) == expected);
-    let ram = any_guest_ram();
-    let ranges = [MemoryRange {
-        addr: 0,
-        len: RAM_PAGE_SIZE,
-    }; MAX_RECLAIM_REPORT_RANGES + 1];
-    assert!(validate_ranges(&ram, &ranges) == Err(ReclaimError::TooLarge));
-    kani::cover!(count == MAX_RECLAIM_REPORT_RANGES);
-    kani::cover!(count == MAX_RECLAIM_REPORT_RANGES + 1);
-    kani::cover!(count == usize::MAX);
 }

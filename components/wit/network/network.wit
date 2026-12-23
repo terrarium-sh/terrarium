@@ -3,8 +3,6 @@ package terra:network@0.1.0;
 interface types {
     enum transport { tcp, udp }
     record published-port { host-port: u16, guest-port: u16, transport: transport }
-    record config { published-ports: list<published-port>, flow-capacity: u32 }
-    enum error { malformed, backpressure, not-ready }
 }
 
 interface byte-stream {
@@ -41,15 +39,13 @@ interface broker {
         connection-refused, connection-reset, timed-out, name-unresolvable,
         resolver-busy, datagram-too-large, closed, io,
     }
-    resource listener {
-        accept: func() -> tuple<stream<guest-stream>, future<result<_, error>>>;
-    }
     record tcp-keepalive { idle-secs: u16, interval-secs: u16, probe-count: u16 }
     record tcp-open-options { inline-urgent: bool, keepalive: option<tcp-keepalive> }
     open-tcp: async func(peer: socket-address, options: tcp-open-options) -> result<guest-stream, error>;
     /// Its stream, like a published one, carries the guest's datagram frames both ways.
     open-udp: async func() -> result<guest-stream, error>;
-    published-listener: func(host-port: u16, ipv6: bool) -> result<listener, error>;
+    /// Each connection to a published TCP port; ends at once when that port is not published.
+    published-tcp: func(host-port: u16, ipv6: bool) -> stream<guest-stream>;
     published-udp: async func(host-port: u16, ipv6: bool) -> result<guest-stream, error>;
     resolve: async func(name: list<u8>) -> result<list<ip-address>, error>;
 }

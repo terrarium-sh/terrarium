@@ -1845,6 +1845,68 @@ mod tests {
         broker.await.unwrap().unwrap();
     }
 
+    /// The reset has to end the pending accept of the old session, which would otherwise take the
+    /// next connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_published_port_serves_the_guest_again_after_a_reset() {
+        use crate::test_support::virtio::{STATUS, STATUS_RESET};
+
+        async fn accept_published_connection(guest: &mut GuestNetwork, host_port: u16) {
+            let _connection = TcpStream::connect((Ipv4Addr::LOCALHOST, host_port)).unwrap();
+            let stream = guest.stream.accept().await.unwrap();
+            assert_eq!(
+                guest
+                    .stream
+                    .read_message::<Publication>(stream)
+                    .await
+                    .unwrap(),
+                Publication::Tcp {
+                    guest_port: 8080.try_into().unwrap()
+                }
+            );
+        }
+
+        let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let published = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let (backend, broker_task) = create_backend(Endpoints {
+            tcp: 9,
+            udp: 9,
+            published,
+        })
+        .unwrap();
+        let client = backend.client.clone();
+        let (mut guest, _agent, running) = start_guest(
+            &crate::test_fixtures::trusted_artifacts(),
+            &crate::engine::device_engine().unwrap(),
+            backend,
+            vec![PortMapping::new(published, 8080)],
+        )
+        .await
+        .unwrap();
+        accept_published_connection(&mut guest, published).await;
+        let mut transport = guest.stream.guest;
+        transport
+            .device
+            .write(STATUS, &STATUS_RESET.to_le_bytes())
+            .unwrap();
+        transport.configure().unwrap();
+        let mut guest = GuestNetwork::new(GuestStream::new(transport))
+            .await
+            .unwrap();
+        accept_published_connection(&mut guest, published).await;
+        guest.stream.guest.device.close_async().await.unwrap();
+        running.join().await.unwrap();
+        client.disconnect();
+        require_broker_peer_shutdown(
+            tokio::time::timeout(STEP_WAIT, broker_task)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn broker_backed_socket_stream_exercises_dns_tcp_udp_published_and_reconnect() {
         let servers = TestServers::start().unwrap();

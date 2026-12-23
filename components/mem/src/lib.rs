@@ -20,14 +20,15 @@ mod mmio {
     use super::transport;
 
     terra_device_transport::mmio_device!(
-        transport::mmio_read,
+        |offset, width| transport::DEVICE.mmio_read(offset, width),
         transport::mmio_write,
-        transport::reset,
         close
     );
 
+    #[allow(clippy::unused_async)]
     async fn close() -> Result<(), DeviceError> {
-        transport::close()
+        transport::DEVICE.close();
+        Ok(())
     }
 }
 mod transport;
@@ -51,11 +52,13 @@ impl exports::terra::mmio::device::Guest for Mem {
 impl Guest for Mem {
     #[allow(clippy::unused_async_trait_impl)]
     async fn configure(_readonly: bool) -> Result<(), DeviceError> {
-        transport::configure()
+        transport::configure();
+        Ok(())
     }
 
     async fn run() -> Result<(), DeviceError> {
-        transport::run().await
+        transport::run().await;
+        Ok(())
     }
 }
 

@@ -35,12 +35,11 @@ interface disk {
     /// lengths are checked natively; read-only grants reject every mutation.
     /// Sync makes prior writes durable. Data moves between the disk and the
     /// guest-RAM ranges without entering component memory.
-    read-into-guest: async func(offset: u64, targets: list<guest-range>) -> result<_, disk-error>;
-    write-from-guest: async func(offset: u64, sources: list<guest-range>) -> result<_, disk-error>;
-    discard: async func(offset: u64, len: u64) -> result<_, disk-error>;
-    sync: async func() -> result<_, disk-error>;
+    read-into-guest: async func(offset: u64, targets: list<guest-range>) -> result;
+    write-from-guest: async func(offset: u64, sources: list<guest-range>) -> result;
+    discard: async func(offset: u64, len: u64) -> result;
+    sync: async func() -> result;
     capacity: func() -> u64;
-    enum disk-error { out-of-range, readonly, io, too-large }
 }
 
 world host-interfaces {

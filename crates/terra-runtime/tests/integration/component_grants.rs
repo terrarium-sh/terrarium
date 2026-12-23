@@ -35,12 +35,13 @@ fn assert_resource<T: 'static>(
     assert_eq!(result.is_ok(), allowed, "{interface}: {:?}", result.err());
 }
 
-fn assert_function_denied<T: 'static>(
+fn assert_function<T: 'static>(
     linker: &Linker<T>,
     engine: &wasmtime::Engine,
     interface: &str,
     function: &str,
     signature: &str,
+    allowed: bool,
 ) {
     let component = Component::new(
         engine,
@@ -51,26 +52,31 @@ fn assert_function_denied<T: 'static>(
         ),
     )
     .expect("function import probe compiles");
-    assert!(
-        linker.instantiate_pre(&component).is_err(),
-        "{interface}.{function} must not be linked"
+    let result = linker.instantiate_pre(&component);
+    assert_eq!(
+        result.is_ok(),
+        allowed,
+        "{interface}.{function}: {:?}",
+        result.err()
     );
 }
 
 fn assert_unused_clock_functions<T: 'static>(linker: &Linker<T>, engine: &wasmtime::Engine) {
-    assert_function_denied(
+    assert_function(
         linker,
         engine,
         "wasi:clocks/monotonic-clock@0.3.1",
         "get-resolution",
         "(result u64)",
+        false,
     );
-    assert_function_denied(
+    assert_function(
         linker,
         engine,
         "wasi:clocks/monotonic-clock@0.3.1",
         "wait-until",
         "(param \"when\" u64)",
+        false,
     );
 }
 
@@ -101,12 +107,13 @@ fn clock_linkers_exclude_unused_methods() {
     assert_unused_clock_functions(&share, &engine);
     assert_unused_clock_functions(&frontend, &engine);
     assert_unused_clock_functions(&agent, &engine);
-    assert_function_denied(
+    assert_function(
         &frontend,
         &engine,
         "wasi:clocks/monotonic-clock@0.3.1",
         "now",
         "(result u64)",
+        false,
     );
     assert_system_clock_now_denied(&share, &engine);
     assert_system_clock_now_denied(&frontend, &engine);
@@ -175,64 +182,55 @@ fn wasi_filesystem_and_socket_resources_are_device_specific() {
     }
 }
 
+fn assert_broker_access<T: 'static>(linker: &Linker<T>, engine: &wasmtime::Engine, allowed: bool) {
+    let stream = "terra:network/byte-stream@0.1.0";
+    assert_resource(linker, engine, stream, "guest-stream", allowed);
+    let broker = "terra:network/broker@0.1.0";
+    assert_function(
+        linker,
+        engine,
+        broker,
+        "closed",
+        "(result (future))",
+        allowed,
+    );
+}
+
 #[test]
-fn broker_resources_are_exclusive_to_vsock_frontend() {
+fn the_broker_is_exclusive_to_vsock_frontend() {
     let engine = device_engine().expect("device engine");
-    for (interface, resource) in [
-        ("terra:network/broker@0.1.0", "listener"),
-        ("terra:network/byte-stream@0.1.0", "guest-stream"),
-    ] {
-        assert_resource(
-            &vsock_component_linker(&engine).expect("vsock linker"),
-            &engine,
-            interface,
-            resource,
-            true,
-        );
-        assert_resource(
-            &block_component_linker::<BlockHost>(&engine).expect("block linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &share_component_linker::<ShareHost>(&engine).expect("share linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &agent_component_linker::<AgentHost>(&engine).expect("agent linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &mem_component_linker::<terra_runtime::component::context::DeviceContext>(&engine)
-                .expect("memory linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &terra_runtime::component::vmm::vmm_component_linker(&engine).expect("VMM linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &Linker::<()>::new(&engine),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-    }
+    assert_broker_access(
+        &vsock_component_linker(&engine).expect("vsock linker"),
+        &engine,
+        true,
+    );
+    assert_broker_access(
+        &block_component_linker::<BlockHost>(&engine).expect("block linker"),
+        &engine,
+        false,
+    );
+    assert_broker_access(
+        &share_component_linker::<ShareHost>(&engine).expect("share linker"),
+        &engine,
+        false,
+    );
+    assert_broker_access(
+        &agent_component_linker::<AgentHost>(&engine).expect("agent linker"),
+        &engine,
+        false,
+    );
+    assert_broker_access(
+        &mem_component_linker::<terra_runtime::component::context::DeviceContext>(&engine)
+            .expect("memory linker"),
+        &engine,
+        false,
+    );
+    assert_broker_access(
+        &terra_runtime::component::vmm::vmm_component_linker(&engine).expect("VMM linker"),
+        &engine,
+        false,
+    );
+    assert_broker_access(&Linker::<()>::new(&engine), &engine, false);
 }
 
 #[test]
@@ -292,12 +290,13 @@ fn terra_share_resources_are_exclusive_to_share() {
         "wasi:filesystem/preopens@0.3.1",
     ] {
         assert_resource(&share, &engine, interface, "descriptor", false);
-        assert_function_denied(
+        assert_function(
             &share,
             &engine,
             interface,
             "get-directories",
             "(result (list u32))",
+            false,
         );
     }
 }
@@ -484,12 +483,13 @@ fn assert_random_imports_denied<T: 'static>(linker: &Linker<T>, engine: &wasmtim
         ("insecure", "get-insecure-random-u64", "u64"),
         ("insecure-seed", "get-insecure-seed", "(tuple u64 u64)"),
     ] {
-        assert_function_denied(
+        assert_function(
             linker,
             engine,
             &format!("wasi:random/{interface}@0.3.1"),
             function,
             &format!("(result {result})"),
+            false,
         );
     }
 }
@@ -635,7 +635,14 @@ fn agent_has_no_guest_memory_or_interrupt_authority() {
     let engine = device_engine().expect("device engine");
     let agent = agent_component_linker::<AgentHost>(&engine).expect("agent linker");
     assert_ram_import_denied(&agent, &engine);
-    assert_function_denied(&agent, &engine, "terra:host/interrupt@0.1.0", "raise", "");
+    assert_function(
+        &agent,
+        &engine,
+        "terra:host/interrupt@0.1.0",
+        "raise",
+        "",
+        false,
+    );
 }
 
 #[test]
@@ -651,20 +658,22 @@ fn vsock_frontend_has_no_filesystem_or_agent_service_authority() {
         assert_resource(&frontend, &engine, interface, resource, false);
     }
     for (function, result) in [("plan", "(list u8)"), ("stop", "(stream u8)")] {
-        assert_function_denied(
+        assert_function(
             &frontend,
             &engine,
             "terra:agent/host-service@0.1.0",
             function,
             &format!("(result {result})"),
+            false,
         );
     }
-    assert_function_denied(
+    assert_function(
         &frontend,
         &engine,
         "terra:vsock/role-stream@0.1.0",
         "accept",
         "async (param \"output\" (stream u8)) (result (option (stream u8)))",
+        false,
     );
 }
 
@@ -699,7 +708,7 @@ fn agent_and_frontend_exports_match_their_single_setup_flow() {
                     if name == "configure-device" {
                         let parameters = function.params().collect::<Vec<_>>();
                         assert_eq!(parameters.len(), 1);
-                        assert_eq!(parameters[0].0, "network");
+                        assert_eq!(parameters[0].0, "published-ports");
                         assert_matches!(
                             parameters[0].1,
                             wasmtime::component::types::Type::Option(_)

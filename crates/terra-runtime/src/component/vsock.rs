@@ -17,7 +17,7 @@ pub(crate) mod bindings {
 
 use crate::box_runtime::{BoxRuntime, StoreHost, StoreState};
 use crate::component::context::{DeviceContext, DeviceHost};
-use crate::component::network::{HostServiceAddresses, NetworkBackend, NetworkHost, PortMapping};
+use crate::component::network::{NetworkBackend, NetworkHost, PortMapping};
 use crate::component::vmm::virtualization::RamGrant;
 use crate::component::{MmioDevice, device_loop};
 use crate::machine::DeviceKind;
@@ -43,9 +43,8 @@ impl VsockHost {
         agent_frontend: StreamEndpoint,
         backend: Option<NetworkBackend>,
     ) -> Self {
-        context.ctx().table.set_max_capacity(
-            terra_network::MAX_RESOURCES + terra_network::MAX_LISTENERS + TABLE_SLACK_ENTRIES,
-        );
+        let max_entries = terra_network::MAX_RESOURCES + TABLE_SLACK_ENTRIES;
+        context.ctx().table.set_max_capacity(max_entries);
         Self {
             context,
             agent_frontend,
@@ -127,12 +126,11 @@ pub fn register_device(
     let component = artifact.deserialize(runtime.store.engine())?;
     let child = runtime.child_factory();
     let ram = ram.into();
-    let is_network_enabled = network_backend.is_some();
-    let network_config = is_network_enabled.then(|| {
-        HostServiceAddresses::build_component_config(
-            port_mappings,
-            runtime.store.data().network_memory_limit(),
-        )
+    let published_ports = network_backend.is_some().then(|| {
+        port_mappings
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<_>>()
     });
     runtime.grant_device_worker(DeviceKind::Vsock, async move {
         let mut child = child(VsockHost::new(
@@ -140,7 +138,7 @@ pub fn register_device(
             agent_frontend,
             network_backend,
         ));
-        if is_network_enabled {
+        if published_ports.is_some() {
             child.store.data_mut().use_network_memory_limit();
         }
         let linker = vsock_component_linker(child.store.engine())?;
@@ -149,7 +147,7 @@ pub fn register_device(
         let api = instance.terra_vsock_frontend_api();
         let (configured,) = api
             .func_configure_device()
-            .call_async(&mut child.store, (network_config.as_ref(),))
+            .call_async(&mut child.store, (published_ports.as_deref(),))
             .await?;
         configured
             .map_err(|error| wasmtime::Error::msg(format!("vsock configuration: {error:?}")))?;

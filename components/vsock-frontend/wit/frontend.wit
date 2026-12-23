@@ -2,8 +2,9 @@ package terra:vsock-frontend@0.1.0;
 
 interface api {
     use terra:mmio/types@0.1.0.{device-error};
-    use terra:network/types@0.1.0.{config};
-    configure-device: func(network: option<config>) -> result<_, device-error>;
+    use terra:network/types@0.1.0.{published-port};
+    /// No list of published ports leaves the box without a network.
+    configure-device: func(published-ports: option<list<published-port>>) -> result<_, device-error>;
     run: async func() -> result<_, device-error>;
 }
 

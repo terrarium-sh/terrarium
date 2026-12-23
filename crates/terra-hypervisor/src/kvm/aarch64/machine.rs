@@ -118,7 +118,7 @@ impl Machine {
     pub(crate) fn set_interrupt_line(&self, irq: u32, level: bool) -> Result<(), String> {
         let spi = GIC_SPI_OFFSET
             .checked_add(irq)
-            .ok_or_else(|| KvmError::IrqOutOfRange(irq).to_string())?;
+            .ok_or_else(|| format!("IRQ {irq} is outside the interrupt controller"))?;
         self.vm
             .set_irq_line(
                 (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | spi,

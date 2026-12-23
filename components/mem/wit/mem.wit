@@ -1,9 +1,10 @@
 package terra:mem@0.1.0;
 
 interface host {
-    record range { addr: u64, len: u64 }
-    enum error { invalid, too-large, io }
-    discard: func(ranges: list<range>) -> result<_, error>;
+    use terra:host/memory@0.1.0.{guest-range};
+    /// Returns the host pages inside free guest memory to the host. One range outside guest RAM or
+    /// without a whole page refuses them all.
+    discard: func(ranges: list<guest-range>);
 }
 
 world device {

@@ -245,7 +245,6 @@ mod tests {
                 ram_bytes: 2 << 20,
                 vcpus: 2,
                 interrupt_controller: InterruptControllerConfig::Arm(gic),
-                irq_routes: vec![],
             },
             None,
         )

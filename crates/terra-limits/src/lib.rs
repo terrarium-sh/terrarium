@@ -34,10 +34,6 @@ const _: () = {
     assert!(X86_KVM_IDENTITY_MAP_ADDR + RAM_PAGE_SIZE == X86_KVM_TSS_ADDR);
     assert!(X86_KVM_TSS_ADDR + 3 * RAM_PAGE_SIZE <= X86_HIGH_RAM_BASE);
 };
-pub const NETWORK_TCP_READ_BUFFER_BYTES: usize = 64 * 1024;
-pub const NETWORK_SHARED_MEMORY_BYTES: usize = 8 << 20;
-// Admission estimates include payload queues, task state, and allocation overhead.
-pub const NETWORK_FLOW_MEMORY_BYTES: usize = 3 * NETWORK_TCP_READ_BUFFER_BYTES + (16 << 10);
 
 pub const MAX_BOOT_KERNEL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_BOOT_KERNEL_PREFIX_BYTES: usize = 64 * 1024;
@@ -63,8 +59,8 @@ pub const MAX_GUEST_TRANSFER_RANGES: usize = (MAX_GUEST_TRANSFER_BYTES / RAM_PAG
 pub const MAX_COMPONENT_HOSTCALL_BYTES: usize =
     MAX_GUEST_COPY_BYTES as usize + MAX_GUEST_TRANSFER_RANGES * size_of::<[u64; 2]>();
 pub const MAX_GUEST_DISCARD_BYTES: u64 = 1024 * 1024;
-pub const MAX_RECLAIM_REPORT_RANGES: usize = 32;
-pub const MAX_RECLAIM_REPORT_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_ACTIVE_DISK_REQUESTS: usize = 8;
+pub const MAX_DIRECTORY_LISTING_BYTES: usize = 4 << 20;
 
 pub const ARM_RAM_BASE: u64 = 0x4000_0000;
 pub const ARM_GIC_DIST_BASE: u64 = 0x0800_0000;

@@ -30,13 +30,7 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(count, 0);
         assert_eq!(cursor, available);
     }
-    if let Ok(chain) = split_ring_chain(
-        data,
-        head,
-        size,
-        usize::from(max_descriptors),
-        SPLIT_RING_DESC_F_NEXT,
-    ) {
+    if let Ok(chain) = split_ring_chain(data, head, size, usize::from(max_descriptors)) {
         assert!(chain.len() <= usize::from(max_descriptors));
         let Some((last, preceding)) = chain.split_last() else {
             return;
@@ -47,8 +41,7 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(last.flags & SPLIT_RING_DESC_F_NEXT, 0);
     }
 
-    let mut transport =
-        MmioTransport::new(0x4000, 2, u64::MAX, 256, vec![0; 8]).with_queue_count(4);
+    let mut transport = MmioTransport::new(0x4000, 2, u64::MAX, vec![0; 8]).with_queue_count(4);
     let Ok(operations) = input.arbitrary_iter::<Operation>() else {
         return;
     };

@@ -108,7 +108,6 @@ pub(super) fn map_errno(error: rustix::io::Errno) -> FileError {
         libc::EMLINK => FileError::TooManyLinks,
         libc::EBADF => FileError::BadDescriptor,
         libc::EOVERFLOW => FileError::Overflow,
-        libc::EMSGSIZE => FileError::MessageSize,
         libc::EMFILE | libc::ENFILE => FileError::DescriptorBudget,
         libc::ENOMEM => FileError::OutOfMemory,
         libc::EFBIG => FileError::FileTooLarge,

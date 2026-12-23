@@ -116,7 +116,6 @@ pub enum FileError {
     TooManyLinks,
     BadDescriptor,
     Overflow,
-    MessageSize,
     DescriptorBudget,
     LogicalCapacity,
     OutOfMemory,

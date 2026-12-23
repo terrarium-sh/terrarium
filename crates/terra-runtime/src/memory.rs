@@ -2,13 +2,8 @@
 
 use std::sync::atomic::{AtomicU8, Ordering, fence};
 
-use terra_hypervisor::memory::{
-    DiscardError, GuestMemory, MemoryRange, append_from_guest, copy_to_guest,
-};
-use terra_limits::{
-    MAX_GUEST_COPY_BYTES, MAX_GUEST_TRANSFER_BYTES, MAX_GUEST_TRANSFER_RANGES,
-    MAX_RECLAIM_REPORT_BYTES, MAX_RECLAIM_REPORT_RANGES, RAM_PAGE_SIZE,
-};
+use terra_hypervisor::memory::{GuestMemory, append_from_guest, copy_to_guest};
+use terra_limits::{MAX_GUEST_COPY_BYTES, MAX_GUEST_TRANSFER_BYTES, MAX_GUEST_TRANSFER_RANGES};
 use terra_platform::guest_runs::{runs_after, total_len};
 
 use crate::component::bindings::memory::GuestRange;
@@ -116,55 +111,6 @@ pub(crate) fn append_runs(runs: &[&[AtomicU8]], target: &mut Vec<u8>) {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReclaimError {
-    Invalid,
-    Unsupported,
-    TooLarge,
-    Io,
-}
-
-impl GuestRam {
-    fn check_discard_count(count: usize) -> Result<(), ReclaimError> {
-        if count > MAX_RECLAIM_REPORT_RANGES {
-            return Err(ReclaimError::TooLarge);
-        }
-        Ok(())
-    }
-
-    pub fn discard(&self, ranges: &[MemoryRange]) -> Result<(), ReclaimError> {
-        validate_ranges(self, ranges)?;
-        self.memory().discard(ranges).map_err(map_discard_error)
-    }
-}
-
-fn validate_ranges(ram: &GuestRam, ranges: &[MemoryRange]) -> Result<(), ReclaimError> {
-    GuestRam::check_discard_count(ranges.len())?;
-
-    let mut total: u64 = 0;
-    for range in ranges {
-        if range.len == 0 || range.addr % RAM_PAGE_SIZE != 0 || range.len % RAM_PAGE_SIZE != 0 {
-            return Err(ReclaimError::Invalid);
-        }
-        total = total.checked_add(range.len).ok_or(ReclaimError::TooLarge)?;
-        if total > MAX_RECLAIM_REPORT_BYTES {
-            return Err(ReclaimError::TooLarge);
-        }
-        if !ram.memory().contains_range(range.addr, range.len) {
-            return Err(ReclaimError::Invalid);
-        }
-    }
-    Ok(())
-}
-
-const fn map_discard_error(error: DiscardError) -> ReclaimError {
-    match error {
-        DiscardError::Invalid => ReclaimError::Invalid,
-        DiscardError::Unsupported => ReclaimError::Unsupported,
-        DiscardError::Io => ReclaimError::Io,
-    }
-}
-
 #[cfg(kani)]
 pub(crate) mod proofs;
 
@@ -180,26 +126,5 @@ pub(crate) mod tests {
         let mut bytes = Vec::new();
         append_from_guest(guest, &mut bytes);
         bytes
-    }
-
-    /// The proofs stub the native discard, so this test runs a batch of exactly the byte limit
-    /// through the real one, twice: the limit applies to each batch.
-    #[test]
-    fn discard_limit_applies_to_each_batch() {
-        let ram = GuestRam::new(2 * MAX_RECLAIM_REPORT_BYTES).expect("RAM");
-        let result = ram.discard(&[MemoryRange {
-            addr: 0,
-            len: MAX_RECLAIM_REPORT_BYTES,
-        }]);
-        #[cfg(target_os = "macos")]
-        if result == Err(ReclaimError::Unsupported) {
-            return;
-        }
-        result.expect("first discard");
-        ram.discard(&[MemoryRange {
-            addr: MAX_RECLAIM_REPORT_BYTES,
-            len: MAX_RECLAIM_REPORT_BYTES,
-        }])
-        .expect("second discard");
     }
 }

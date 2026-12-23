@@ -5,7 +5,6 @@ use std::time::Duration;
 use terra_runtime::box_runtime::{BoxHost, BoxRuntime};
 use terra_runtime::component::AccessMode;
 use terra_runtime::component::agent::Agent;
-use terra_runtime::component::block::backing::{BoundedDisk, DiskGrant};
 use terra_runtime::component::context::DeviceContext;
 use terra_runtime::component::network::start_test_broker;
 use terra_runtime::component::share::{ShareGrant, ShareHost, SharePool, root_handles};
@@ -69,10 +68,8 @@ async fn every_device_resets_and_closes_in_one_box_runtime() {
     runtime.initialize_mmio().expect("MMIO service");
     runtime.connect_interrupts(|_| Ok(())).expect("interrupts");
 
-    let block_host = terra_runtime::component::block::BlockHost::new(
-        ram.clone(),
-        DiskGrant::Mem(BoundedDisk::new(4096, AccessMode::ReadWrite)),
-    );
+    let block_host =
+        terra_runtime::component::block::BlockHost::new(ram.clone(), support::temporary_disk(4096));
     let block = terra_runtime::component::block::register_device(
         &mut runtime,
         block_host,

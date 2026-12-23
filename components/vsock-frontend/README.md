@@ -16,8 +16,7 @@ Each published UDP listener family owns at most one publication stream carrying
 datagram frames; the broker permits replies only to recent inbound peers.
 After a stream closes or resets, the listener retires its old flow and grant;
 the next host datagram opens a fresh stream and peer grant without periodic retry.
-The frontend calls the existing broker operations directly; there is no native
-network role pipe or separate network Wasm store.
+The frontend calls the broker operations directly.
 
 Each UDP socket owns one unconnected broker socket. Each destination requires
 broker authorization; a denied send preserves the socket for another
@@ -32,13 +31,14 @@ session services. Local-only mode denies network endpoints. Broker loss
 retires and disables network connections while the agent remains available;
 a physical device reset disconnects every connection.
 
-The device reserves agent and control budgets separately from the configured
-combined TCP/UDP/publication limit; the network transport lists the socket
-limit and each stream's payload budgets. Control allows 16 concurrent DNS
-queries. Async broker operations and readiness resume bounded work. Payload
-bytes move between guest RAM and the agent pipe or broker flow without entering
-Wasm. TCP/UDP opening, control startup, and publication headers have a 30-second
-deadline.
+The device reserves agent and control budgets separately from the socket limit
+that TCP, UDP and publications share; the network transport lists that limit and
+each stream's payload budgets. Control allows 16 concurrent DNS queries. Async
+broker operations and readiness resume bounded work. The host moves the payload
+of an open stream between guest RAM and the agent pipe or broker flow. Only
+headers, control messages, and what the guest sends before its stream has a host
+peer enter Wasm. TCP/UDP opening, control startup, and publication headers have
+a 30-second deadline.
 
 See [frontend.wit](wit/frontend.wit), [the network transport](../../README.dev.md#network-transport),
 and [the authority inventory](../../docs/component-authority.md).

@@ -219,7 +219,9 @@ mod tests {
         .await
         .expect("worker completes poisoned report");
         assert_eq!(memory.read(0x5000, 4096).unwrap(), vec![0x5a; 4096]);
-        channel.reset().unwrap();
+        channel
+            .write(crate::test_support::virtio::STATUS, &[0; 4])
+            .unwrap();
         assert_eq!(
             channel
                 .read(crate::test_support::virtio::INTERRUPT_STATUS, 4)

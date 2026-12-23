@@ -1782,6 +1782,7 @@ name = "terra-device-transport"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "terra-limits",
  "wit-bindgen",
 ]
 
@@ -1814,7 +1815,6 @@ dependencies = [
  "quinn-udp",
  "serde",
  "socket2",
- "terra-limits",
  "terra-policy",
  "terra-protocol",
  "tokio",
@@ -1883,7 +1883,6 @@ dependencies = [
 name = "terra-runtime"
 version = "0.0.1"
 dependencies = [
- "bytes",
  "futures-util",
  "log",
  "rustix",

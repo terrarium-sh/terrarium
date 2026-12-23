@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use terra::recipe::{Network, NetworkMode, StaticDnsRecord};
 use terra_policy::normalize_hostname;
 use terra_policy::{BoxPolicy, NameLookup};
-use terra_runtime::component::network::HostServiceAddresses;
+use terra_protocol::socket::{HOST_SERVICE_IPV4, HOST_SERVICE_IPV6};
 
 #[allow(dead_code)]
 #[path = "../../crates/terra-policy/src/address.rs"]
@@ -30,10 +30,9 @@ impl Address {
             Self::V6(bytes) => Ipv6Addr::from(bytes).into(),
             Self::Mapped(bytes) => Ipv4Addr::from(bytes).to_ipv6_mapped().into(),
             Self::Special(index) => {
-                let layout = HostServiceAddresses::default();
                 let choices = [
-                    layout.gateway_ip.into(),
-                    layout.gateway_ip6.into(),
+                    HOST_SERVICE_IPV4.into(),
+                    HOST_SERVICE_IPV6.into(),
                     Ipv4Addr::LOCALHOST.into(),
                     Ipv6Addr::LOCALHOST.into(),
                     Ipv4Addr::new(169, 254, 169, 254).into(),
@@ -42,7 +41,7 @@ impl Address {
                     Ipv4Addr::new(224, 0, 0, 1).into(),
                     Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
                     Ipv4Addr::new(1, 1, 1, 1).into(),
-                    layout.gateway_ip.to_ipv6_mapped().into(),
+                    HOST_SERVICE_IPV4.to_ipv6_mapped().into(),
                 ];
                 choices[usize::from(index) % choices.len()]
             }
@@ -58,19 +57,17 @@ enum Step {
 }
 
 fn build_policy(network: &Network) -> Result<BoxPolicy, String> {
-    let layout = HostServiceAddresses::default();
     BoxPolicy::new(
         &network.into(),
-        [layout.gateway_ip.into(), layout.gateway_ip6.into()],
+        [HOST_SERVICE_IPV4.into(), HOST_SERVICE_IPV6.into()],
     )
 }
 
 fn check_host(policy: &BoxPolicy) {
-    let layout = HostServiceAddresses::default();
     for address in [
-        IpAddr::V4(layout.gateway_ip),
-        IpAddr::V6(layout.gateway_ip6),
-        IpAddr::V6(layout.gateway_ip.to_ipv6_mapped()),
+        IpAddr::V4(HOST_SERVICE_IPV4),
+        IpAddr::V6(HOST_SERVICE_IPV6),
+        IpAddr::V6(HOST_SERVICE_IPV4.to_ipv6_mapped()),
         Ipv4Addr::LOCALHOST.into(),
         Ipv6Addr::LOCALHOST.into(),
     ] {
@@ -165,9 +162,8 @@ fuzz_target!(|data: &[u8]| {
             Ok(Step::Check(address, query_port)) => {
                 let ip = address.ip();
                 let canonical = ip.to_canonical();
-                let layout = HostServiceAddresses::default();
-                let host = canonical == IpAddr::V4(layout.gateway_ip)
-                    || canonical == IpAddr::V6(layout.gateway_ip6);
+                let host = canonical == IpAddr::V4(HOST_SERVICE_IPV4)
+                    || canonical == IpAddr::V6(HOST_SERVICE_IPV6);
                 let expected = if host {
                     false
                 } else {

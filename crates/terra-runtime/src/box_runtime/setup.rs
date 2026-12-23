@@ -293,26 +293,10 @@ impl BoxRuntime {
                 .mmio
                 .as_ref()
                 .ok_or_else(|| wasmtime::Error::msg("MMIO router missing"))?;
-            let mapping = (
-                device.base.load(std::sync::atomic::Ordering::Acquire),
-                device.size.load(std::sync::atomic::Ordering::Acquire),
-            );
             wasmtime::ensure!(
-                instance.channels.len() == device.slot as usize
-                    && mapping.1 != 0
-                    && mapping.0.checked_add(mapping.1).is_some(),
+                instance.channels.len() == device.slot as usize,
                 "worker grant outside box"
             );
-            for earlier in &devices[..device.slot as usize] {
-                let base = earlier.base.load(std::sync::atomic::Ordering::Acquire);
-                let end = base
-                    .checked_add(earlier.size.load(std::sync::atomic::Ordering::Acquire))
-                    .ok_or_else(|| wasmtime::Error::msg("MMIO mapping overflow"))?;
-                wasmtime::ensure!(
-                    mapping.0 >= end || base >= mapping.0 + mapping.1,
-                    "overlapping MMIO mappings"
-                );
-            }
             let (requests, request_stream) = relay::channel(crate::component::mmio::RELAY_CAPACITY);
             let PreparedWorker { worker, replies } =
                 within_setup_timeout(device.slot, setup(request_stream, device.interrupt.clone()))

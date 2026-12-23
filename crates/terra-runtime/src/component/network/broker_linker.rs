@@ -6,99 +6,28 @@ use super::host::Denial;
 use crate::component::context::DeviceHost;
 use crate::component::relay::ResourceStream;
 use crate::component::vsock::GuestStream;
-use futures_util::StreamExt;
 use futures_util::stream;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use terra_network::{Client, Error, TcpFlow, UdpFlow};
+use terra_network::{Client, Error, UdpFlow};
 use terra_protocol::application::{TcpKeepalive, TcpOpenOptions};
 use terra_protocol::network::{ListenerGrant, MAX_NETWORK_NAME_BYTES, ResourceKind};
-use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
-use wasmtime::component::{FutureReader, Resource, ResourceType, StreamReader, WasmList};
-use wasmtime::{AsContext, AsContextMut, StoreContextMut};
+use wasmtime::component::{FutureReader, Resource, StreamReader, WasmList};
+use wasmtime::{AsContext, AsContextMut};
 use wasmtime_wasi::WasiView;
 
 const BROKER_INTERFACE: &str = "terra:network/broker@0.1.0";
 
-struct BrokerListener {
-    client: Client,
-    grant: ListenerGrant,
-    closed: CancellationToken,
-    is_accepting: bool,
-}
-
-impl Drop for BrokerListener {
-    fn drop(&mut self) {
-        self.closed.cancel();
-    }
-}
-
-struct Completion(Option<oneshot::Sender<Result<(), Error>>>);
-
-impl Completion {
-    fn finish(&mut self, result: Result<(), Error>) {
-        if let Some(sender) = self.0.take() {
-            let _ = sender.send(result);
-        }
-    }
-}
-
-impl Drop for Completion {
-    fn drop(&mut self) {
-        self.finish(Err(Error::Cancelled));
-    }
-}
-
-fn create_completion<T: 'static>(
-    store: &mut StoreContextMut<T>,
-) -> wasmtime::Result<(Completion, FutureReader<Result<(), BrokerError>>)> {
-    let (sender, receiver) = oneshot::channel();
-    let future = FutureReader::new(store, async move {
-        let result = receiver.await.unwrap_or(Err(Error::Cancelled));
-        Ok::<_, wasmtime::Error>(result.map_err(broker_error))
-    })?;
-    Ok((Completion(Some(sender)), future))
-}
-
-async fn until_closed<R>(
-    closed: &CancellationToken,
-    operation: impl Future<Output = Result<R, Error>>,
-) -> Result<R, Error> {
-    tokio::select! {
-        biased;
-        () = closed.cancelled() => Err(Error::Closed),
-        result = operation => result,
-    }
-}
-
-fn begin_accept<D: WasiView + 'static>(
+/// Accepts connections until one fails; no listener ends the stream at once.
+fn accept_connections<D: WasiView + 'static>(
     store: impl AsContextMut<Data = D>,
-    client: Client,
-    grant: ListenerGrant,
-    closed: CancellationToken,
-    is_duplicate: bool,
-    mut completion: Completion,
+    listener: Option<(Client, ListenerGrant)>,
 ) -> wasmtime::Result<StreamReader<Resource<GuestStream>>> {
-    let flows = if is_duplicate {
-        completion.finish(Err(Error::InvalidState));
-        stream::empty().boxed()
-    } else {
-        stream::unfold((client, closed), move |(client, closed)| async move {
-            let flow = until_closed(&closed, client.accept(grant)).await;
-            Some((flow, (client, closed)))
-        })
-        .boxed()
-    };
-    let push = move |host: &mut D, accepted: Result<TcpFlow, Error>| {
-        let pushed = accepted.and_then(|flow| push_resource(host, GuestStream::tcp(flow)));
-        match pushed {
-            Ok(resource) => Ok(Some(resource)),
-            Err(error) => {
-                completion.finish(Err(error));
-                Ok(None)
-            }
-        }
-    };
+    let flows = stream::unfold(listener, |listener| async {
+        let (client, grant) = listener?;
+        let flow = client.accept(grant).await.ok()?;
+        Some((flow, Some((client, grant))))
+    });
+    let push = |host: &mut D, flow| Ok(push_resource(host, GuestStream::tcp(flow)).ok());
     StreamReader::new(store, ResourceStream::new(flows, push))
 }
 
@@ -138,32 +67,19 @@ fn native_socket_address(address: SocketAddress) -> SocketAddr {
     SocketAddr::new(ip, address.port)
 }
 
-fn grant_listener(host: &NetworkHost, host_port: u16, ipv6: bool) -> Result<BrokerListener, Error> {
-    let client = host.clone_broker_client()?;
-    let grant = resolve_listener_grant(host, host_port, ipv6, ResourceKind::Tcp)?;
-    Ok(BrokerListener {
-        client,
-        grant,
-        closed: CancellationToken::new(),
-        is_accepting: false,
-    })
-}
-
-fn resolve_listener_grant(
+fn published_listener(
     host: &NetworkHost,
     host_port: u16,
     ipv6: bool,
     transport: ResourceKind,
-) -> Result<ListenerGrant, Error> {
-    host.listener_grants
-        .iter()
-        .find(|listener| {
-            listener.address.port() == host_port
-                && listener.address.is_ipv6() == ipv6
-                && listener.transport == transport
-        })
-        .map(|listener| listener.grant)
-        .ok_or(Error::AccessDenied)
+) -> Result<(Client, ListenerGrant), Error> {
+    let client = host.clone_broker_client()?;
+    let listener = host.listener_grants.iter().find(|listener| {
+        listener.address.port() == host_port
+            && listener.address.is_ipv6() == ipv6
+            && listener.transport == transport
+    });
+    Ok((client, listener.ok_or(Error::AccessDenied)?.grant))
 }
 
 fn push_resource<T: WasiView, R: Send + 'static>(
@@ -184,29 +100,12 @@ fn push_udp<T: WasiView + AsMut<NetworkHost>>(
     push_resource(host, GuestStream::udp(flow, denials))
 }
 
-fn drop_resource<T: WasiView, R: 'static>(
-    mut store: StoreContextMut<T>,
-    rep: u32,
-) -> wasmtime::Result<()> {
-    store
-        .data_mut()
-        .ctx()
-        .table
-        .delete(Resource::<R>::new_own(rep))?;
-    Ok(())
-}
-
 pub(crate) fn add<T: DeviceHost + AsMut<NetworkHost>>(
     linker: &mut wasmtime::component::Linker<T>,
 ) -> wasmtime::Result<()> {
     let mut interface = linker.instance(BROKER_INTERFACE)?;
-    interface.resource(
-        "listener",
-        ResourceType::host::<BrokerListener>(),
-        drop_resource::<T, BrokerListener>,
-    )?;
     add_open(&mut interface)?;
-    add_listener(&mut interface)?;
+    add_published(&mut interface)?;
     add_resolve(&mut interface)?;
     interface.func_wrap("closed", |mut store, (): ()| {
         let client = store.data_mut().as_mut().clone_broker_client();
@@ -270,19 +169,15 @@ fn add_open<T: WasiView + AsMut<NetworkHost> + 'static>(
     Ok(())
 }
 
-fn add_listener<T: WasiView + AsMut<NetworkHost> + 'static>(
+fn add_published<T: WasiView + AsMut<NetworkHost> + 'static>(
     interface: &mut wasmtime::component::LinkerInstance<'_, T>,
 ) -> wasmtime::Result<()> {
     interface.func_wrap_concurrent("published-udp", |access, (host_port, ipv6): (u16, bool)| {
         Box::pin(async move {
-            let granted = access.with(|mut store| {
-                let host = store.get().as_mut();
-                Ok::<_, Error>((
-                    host.clone_broker_client()?,
-                    resolve_listener_grant(host, host_port, ipv6, ResourceKind::Udp)?,
-                ))
+            let listener = access.with(|mut store| {
+                published_listener(store.get().as_mut(), host_port, ipv6, ResourceKind::Udp)
             });
-            let result = match granted {
+            let result = match listener {
                 Ok((client, grant)) => client.open_published_udp(grant).await,
                 Err(error) => Err(error),
             };
@@ -292,26 +187,11 @@ fn add_listener<T: WasiView + AsMut<NetworkHost> + 'static>(
         })
     })?;
     interface.func_wrap(
-        "published-listener",
+        "published-tcp",
         |mut store, (host_port, ipv6): (u16, bool)| {
-            let result = grant_listener(store.data_mut().as_mut(), host_port, ipv6)
-                .and_then(|listener| push_resource(store.data_mut(), listener));
-            Ok((result.map_err(broker_error),))
-        },
-    )?;
-    interface.func_wrap(
-        "[method]listener.accept",
-        |mut store, (resource,): (Resource<BrokerListener>,)| {
-            let listener = store.data_mut().ctx().table.get_mut(&resource)?;
-            let is_duplicate = std::mem::replace(&mut listener.is_accepting, true);
-            let (client, grant, closed) = (
-                listener.client.clone(),
-                listener.grant,
-                listener.closed.clone(),
-            );
-            let (completion, future) = create_completion(&mut store)?;
-            let stream = begin_accept(&mut store, client, grant, closed, is_duplicate, completion)?;
-            Ok(((stream, future),))
+            let host = store.data_mut().as_mut();
+            let listener = published_listener(host, host_port, ipv6, ResourceKind::Tcp).ok();
+            Ok((accept_connections(&mut store, listener)?,))
         },
     )?;
     Ok(())
@@ -387,6 +267,7 @@ pub(crate) mod tests {
     use std::time::Duration;
     use terra_network::config::{Config, Network, PublishedListener};
     use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
 
     pub(crate) async fn bounded<T>(future: impl Future<Output = T>) -> T {
         tokio::time::timeout(Duration::from_secs(10), future)
@@ -408,13 +289,8 @@ pub(crate) mod tests {
         Client::new(worker)
     }
 
-    fn completion() -> (Completion, oneshot::Receiver<Result<(), Error>>) {
-        let (sender, receiver) = oneshot::channel();
-        (Completion(Some(sender)), receiver)
-    }
-
     #[tokio::test]
-    async fn published_listener_resources_have_only_the_configured_family_and_port() {
+    async fn published_listeners_have_only_the_configured_family_and_port() {
         let client = broker_client(vec![]);
         let host = NetworkHost::new(Some(super::super::NetworkBackend {
             client: client.clone(),
@@ -431,50 +307,17 @@ pub(crate) mod tests {
                 },
             ],
         }));
-        assert_eq!(grant_listener(&host, 4000, false).unwrap().grant, 11);
-        assert_eq!(
-            resolve_listener_grant(&host, 4000, false, ResourceKind::Udp),
-            Ok(12)
-        );
-        assert_eq!(
-            resolve_listener_grant(&host, 4000, true, ResourceKind::Udp),
-            Err(Error::AccessDenied)
-        );
-        assert_eq!(
-            resolve_listener_grant(&host, 4001, false, ResourceKind::Udp),
-            Err(Error::AccessDenied)
-        );
-        assert!(matches!(
-            grant_listener(&host, 4000, true),
-            Err(Error::AccessDenied)
-        ));
-        assert!(matches!(
-            grant_listener(&host, 4001, false),
-            Err(Error::AccessDenied)
-        ));
-        client.disconnect();
-    }
-
-    #[tokio::test]
-    async fn second_accept_is_invalid_state() {
-        let client = broker_client(vec![]);
-        let host = crate::component::vsock::VsockHost::new(
-            crate::component::context::DeviceContext::new(4096).unwrap(),
-            crate::component::vsock::streams::StreamEndpoint::new(),
-            None,
-        );
-        let mut store = crate::engine::device_store(&crate::engine::device_engine().unwrap(), host);
-        let (done, outcome) = completion();
-        begin_accept(
-            &mut store,
-            client.clone(),
-            11,
-            CancellationToken::new(),
-            true,
-            done,
-        )
-        .unwrap();
-        assert_eq!(outcome.await.unwrap(), Err(Error::InvalidState));
+        for (port, ipv6, transport, expected) in [
+            (4000, false, ResourceKind::Tcp, Ok(11)),
+            (4000, false, ResourceKind::Udp, Ok(12)),
+            (4000, true, ResourceKind::Tcp, Err(Error::AccessDenied)),
+            (4000, true, ResourceKind::Udp, Err(Error::AccessDenied)),
+            (4001, false, ResourceKind::Tcp, Err(Error::AccessDenied)),
+            (4001, false, ResourceKind::Udp, Err(Error::AccessDenied)),
+        ] {
+            let listener = published_listener(&host, port, ipv6, transport);
+            assert_eq!(listener.map(|(_, grant)| grant), expected);
+        }
         client.disconnect();
     }
 
@@ -496,16 +339,7 @@ pub(crate) mod tests {
             );
             let mut store =
                 crate::engine::device_store(&crate::engine::device_engine().unwrap(), host);
-            let (done, outcome) = completion();
-            let input = begin_accept(
-                &mut store,
-                client.clone(),
-                11,
-                CancellationToken::new(),
-                false,
-                done,
-            )
-            .unwrap();
+            let input = accept_connections(&mut store, Some((client.clone(), 11))).unwrap();
             let (unread_sink, _unread) =
                 relay::channel::<Resource<GuestStream>>(std::num::NonZeroUsize::MIN);
             input.pipe(&mut store, unread_sink).unwrap();
@@ -522,7 +356,6 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             drop(store);
-            assert_eq!(outcome.await.unwrap(), Err(Error::Cancelled));
             let accepting = tokio::spawn({
                 let client = client.clone();
                 async move { client.accept(11).await }

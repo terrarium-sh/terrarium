@@ -344,16 +344,15 @@ fn host_names_holding_a_colon_or_backslash_are_listed_but_refused() {
             "{name}"
         );
     }
-    let mut names = Vec::new();
-    mounted
+    let mut names: Vec<_> = mounted
         .root
         .open_directory()
         .unwrap()
-        .read_directory(|entry| {
-            names.push(entry.name);
-            true
-        })
-        .unwrap();
+        .read_directory(usize::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
     names.sort();
     assert_eq!(names, ["10:00.log", "a\\b"]);
 }
@@ -425,13 +424,12 @@ fn mutations_work_end_to_end() {
     let (dir, _) = root.mkdir("dir", 0o755).unwrap();
     create_file(&dir, "inside");
     let listing = dir.open_directory().unwrap();
-    let mut names = Vec::new();
-    listing
-        .read_directory(|entry| {
-            names.push(entry.name);
-            true
-        })
-        .unwrap();
+    let names: Vec<_> = listing
+        .read_directory(usize::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
     assert_eq!(names, ["inside"]);
     listing.sync_directory().unwrap();
     assert_eq!(err(listing.sync_data()), Error::IsDirectory);

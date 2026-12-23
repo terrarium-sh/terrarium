@@ -856,22 +856,23 @@ impl Opened {
         self.file.sync_directory()
     }
 
-    /// Lists the directory through its own cursor, passing entries on while `deliver` accepts.
-    pub fn read_directory(
-        &self,
-        mut deliver: impl FnMut(DirectoryEntry) -> bool,
-    ) -> Result<(), FileError> {
+    /// Lists the directory through its own cursor; one that takes more than `max_bytes` is refused.
+    pub fn read_directory(&self, max_bytes: usize) -> Result<Vec<DirectoryEntry>, FileError> {
         if self.descriptor.kind != Kind::Directory {
             return Err(FileError::NotDirectory);
         }
         let _cursor = self.descriptor.share.pool.charge()?;
         let mut entries = self.file.directory_reader()?;
+        let mut listing = Vec::new();
+        let mut bytes = 0;
         while let Some(entry) = entries.next()? {
-            if !deliver(entry) {
-                break;
+            bytes += size_of_val(&entry) + entry.name.len();
+            if bytes > max_bytes {
+                return Err(FileError::OutOfMemory);
             }
+            listing.push(entry);
         }
-        Ok(())
+        Ok(listing)
     }
 }
 
@@ -910,7 +911,6 @@ fn map_record_error(error: FileError) -> FileError {
         | FileError::TooManyLinks
         | FileError::BadDescriptor
         | FileError::Overflow
-        | FileError::MessageSize
         | FileError::DescriptorBudget
         | FileError::OutOfMemory
         | FileError::FileTooLarge

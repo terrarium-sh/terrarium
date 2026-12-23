@@ -68,7 +68,6 @@ pub const ENOTEMPTY: i32 = 39;
 pub const ELOOP: i32 = 40;
 pub const EOVERFLOW: i32 = 75;
 pub const EILSEQ: i32 = 84;
-pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;
 pub const ESTALE: i32 = 116;
 const INIT_EXT: u32 = 1 << 30;

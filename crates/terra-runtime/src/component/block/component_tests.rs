@@ -1,7 +1,8 @@
 //! Block regressions through the production MMIO queues, memory, and disk imports.
 
 use crate::component::block::BlockHost;
-use crate::component::block::backing::{BlockBacking, BoundedDisk, DiskGrant};
+use crate::component::block::backing::tests::temporary_disk;
+use crate::component::block::backing::{DiskGrant, DiskHandle};
 use crate::component::{AccessMode, StandaloneDevice};
 use crate::engine::{device_engine, precompile_component};
 use crate::memory::GuestRam;
@@ -11,21 +12,23 @@ use terra_hypervisor::memory::MemoryRange as Range;
 use wasmtime::component::Component;
 
 const RAM: u64 = 1024 * 1024;
-const DATA: u64 = 0x2000;
-const STATUS: u64 = 0x3000;
+pub(super) const DATA: u64 = 0x2000;
+pub(super) const STATUS: u64 = 0x3000;
 const HEADER: u64 = 0x1000;
 const DESCRIPTORS: u64 = 0x21000;
+/// The descriptor of a staged request's first range.
+pub(super) const DATA_DESCRIPTOR: u64 = DESCRIPTORS + 16;
 const AVAILABLE: u64 = 0x22000;
-const USED: u64 = 0x23000;
+pub(super) const USED: u64 = 0x23000;
 const QUEUE_SIZE: u16 = 128;
-const T_IN: u32 = 0;
+pub(super) const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
-const T_FLUSH: u32 = 4;
+pub(super) const T_FLUSH: u32 = 4;
 const T_DISCARD: u32 = 11;
 
 type Descriptor = (u64, u32, u16, u16);
 
-fn one(addr: u64, len: u64) -> Vec<Range> {
+pub(super) fn one(addr: u64, len: u64) -> Vec<Range> {
     vec![Range { addr, len }]
 }
 
@@ -60,28 +63,21 @@ impl Fixture {
         interrupt != 0
     }
 
-    fn configure_queue(&mut self) {
-        virtio::start_single_queue(
-            &self.device,
-            0,
-            0,
-            virtio::QueueLayout {
-                size: QUEUE_SIZE,
-                descriptors: DESCRIPTORS,
-                available: AVAILABLE,
-                used: USED,
-            },
-        )
-        .unwrap();
+    fn configure_queue_without_driver_ok(&mut self) {
+        let layout = virtio::QueueLayout {
+            size: QUEUE_SIZE,
+            descriptors: DESCRIPTORS,
+            available: AVAILABLE,
+            used: USED,
+        };
+        virtio::negotiate_features(&self.device, 0).unwrap();
+        virtio::enable_queue(&self.device, 0, layout).unwrap();
         self.is_queue_ready = true;
     }
 
-    pub(super) fn clear_queue(&mut self) {
-        self.write(AVAILABLE, &[0; 4]).unwrap();
-        self.write(USED, &[0; 4]).unwrap();
-        self.available = 0;
-        self.used = 0;
-        self.is_queue_ready = false;
+    fn configure_queue(&mut self) {
+        self.configure_queue_without_driver_ok();
+        virtio::set_driver_ok(&self.device).unwrap();
     }
 
     fn stage_descriptors(&mut self, descriptors: &[Descriptor]) {
@@ -170,20 +166,15 @@ impl Fixture {
     }
 }
 
-async fn fixture(capacity_sectors: usize, access: AccessMode) -> Fixture {
+async fn fixture(capacity_sectors: u64, access: AccessMode) -> Fixture {
+    fixture_with_grant(temporary_disk(capacity_sectors * 512, access)).await
+}
+
+async fn fixture_with_grant(disk: DiskGrant) -> Fixture {
     let engine = device_engine().expect("engine builds");
-    let mut disk = BoundedDisk::new(capacity_sectors * 512, access);
-    if !access.is_read_only() {
-        disk.write_at(3 * 512, &[&guest_bytes(&[0xAB; 512])]).ok();
-    }
     let component = Component::new(&engine, crate::test_fixtures::wasm::BLOCK)
         .expect("block component compiles");
-    fixture_with_host(
-        &engine,
-        BlockHost::new(GuestRam::new(RAM).unwrap(), DiskGrant::Mem(disk)),
-        &component,
-    )
-    .await
+    fixture_with_disk(&engine, disk, &component).await
 }
 
 async fn fixture_with_disk(
@@ -289,8 +280,6 @@ async fn benchmark_block_io(
 #[ignore = "AOT file-backed MMIO queue benchmark; run with --release --ignored --nocapture"]
 #[allow(unsafe_code)]
 async fn benchmark_aot_file_backed_block_transfers() {
-    use crate::component::block::backing::FileDisk;
-
     let engine = device_engine().expect("engine builds");
     let current_wasm = std::fs::read(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -333,7 +322,7 @@ async fn benchmark_aot_file_backed_block_transfers() {
             let disk = tempfile::NamedTempFile::new().expect("disk file");
             disk.as_file().set_len(128 * 1024).expect("disk capacity");
             let backing =
-                FileDisk::open(disk.path(), AccessMode::ReadWrite).expect("file-backed disk");
+                DiskHandle::open(disk.path(), AccessMode::ReadWrite).expect("file-backed disk");
             let mut fixture =
                 fixture_with_disk(&engine, DiskGrant::File(backing), &component).await;
             for range in &ranges {
@@ -371,7 +360,6 @@ async fn component_mmio_state_survives_async_calls_and_close_is_terminal() {
         [0; 4]
     );
     fixture.device.close().unwrap();
-    assert!(fixture.device.reset().is_err());
     assert!(fixture.device.read(0x044, 4).is_err());
 }
 
@@ -520,8 +508,7 @@ async fn component_transfers_the_largest_request_from_scattered_pages() {
         addr: 0x4_0000,
         len: 512,
     });
-    fixture.stage_request(T_OUT, 0, &pages, STATUS);
-    assert_eq!(fixture.complete_request().await, 0);
+    assert_eq!(fixture.submit_request(T_OUT, 0, &pages, STATUS).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -596,6 +583,7 @@ async fn invalid_later_range_does_not_partially_write_a_batch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn component_readonly_and_oob_are_ioerr() {
     let mut fixture = fixture(8, AccessMode::ReadOnly).await;
+    assert_ne!(fixture.read_register(0x010) & (1 << 5), 0);
     fixture.write(DATA, &[0xCDu8; 512]).expect("payload staged");
     let result = fixture
         .submit_request(T_OUT, 0, &one(DATA, 512), STATUS)
@@ -638,23 +626,35 @@ async fn component_flush_identify_and_unsupported() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn component_reset_discards_the_old_queue_until_renegotiated() {
+async fn a_reset_disk_drops_its_queue_and_stays_off() {
     let mut fixture = fixture(8, AccessMode::ReadWrite).await;
-    fixture.configure_queue();
+    assert_eq!(fixture.submit_request(T_FLUSH, 0, &[], STATUS).await, 0);
+    while fixture.read_register(virtio::INTERRUPT_STATUS) == 0 {
+        tokio::task::yield_now().await;
+    }
     fixture.write(DATA, &[0xCD; 512]).unwrap();
     fixture.stage_request(T_OUT, 1, &one(DATA, 512), STATUS);
-    fixture.device.reset().unwrap();
+    fixture.device.write(virtio::STATUS, &[0; 4]).unwrap();
+    assert_eq!(fixture.read_register(virtio::INTERRUPT_STATUS), 0);
     assert_eq!(fixture.read_register(0x044), 0);
+    fixture.configure_queue();
+    assert_eq!(fixture.read_register(virtio::STATUS), 0);
+    fixture.device.write(virtio::QUEUE_NOTIFY, &[0; 4]).unwrap();
+    fixture.device.close().unwrap();
+    assert_eq!(status(&fixture), 0xFF);
+    assert_eq!(fixture.read(USED + 2, 2).unwrap(), 1_u16.to_le_bytes());
+}
+
+/// A request that ran before `DRIVER_OK` could outlive a reset and complete for the next driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_doorbell_before_driver_ok_starts_no_request() {
+    let mut fixture = fixture(8, AccessMode::ReadWrite).await;
+    fixture.configure_queue_without_driver_ok();
+    fixture.stage_request(T_IN, 0, &one(DATA, 512), STATUS);
+    fixture.device.write(virtio::QUEUE_NOTIFY, &[0; 4]).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(status(&fixture), 0xFF);
     assert_eq!(fixture.read(USED + 2, 2).unwrap(), [0; 2]);
-    fixture.clear_queue();
-    assert_eq!(
-        fixture
-            .submit_request(T_IN, 1, &one(DATA, 512), STATUS)
-            .await,
-        0
-    );
-    assert_eq!(fixture.read(DATA, 512).unwrap(), [0; 512]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -668,7 +668,7 @@ async fn component_aot_deserialize_runs() {
     let component = unsafe { Component::deserialize(&engine, &artifact).expect("deserializes") };
     let mut fixture = fixture_with_disk(
         &engine,
-        DiskGrant::Mem(BoundedDisk::new(8 * 512, AccessMode::ReadWrite)),
+        temporary_disk(8 * 512, AccessMode::ReadWrite),
         &component,
     )
     .await;
@@ -687,14 +687,14 @@ async fn component_operates_on_shared_machine_ram() {
     use terra_hypervisor::memory::GuestMemory;
     let engine = device_engine().expect("engine builds");
     let mem = GuestMemory::from_ranges(&[(0, usize::try_from(RAM).unwrap())]).expect("maps");
-    let mut disk = BoundedDisk::new(8 * 512, AccessMode::ReadWrite);
+    let disk = temporary_disk(8 * 512, AccessMode::ReadWrite);
     disk.write_at(2 * 512, &[&guest_bytes(&[0x5E; 512])])
         .expect("pattern in");
     let component =
         Component::new(&engine, crate::test_fixtures::wasm::BLOCK).expect("component compiles");
     let mut fixture = fixture_with_host(
         &engine,
-        BlockHost::new(GuestRam::from_memory(mem.clone()), DiskGrant::Mem(disk)),
+        BlockHost::new(GuestRam::from_memory(mem.clone()), disk),
         &component,
     )
     .await;
@@ -743,11 +743,6 @@ async fn component_rejects_malformed_chains_without_writing_the_disk() {
         ("empty status", vec![header, data, (STATUS, 0, 2, 0)], false),
         ("long status", vec![header, data, (STATUS, 2, 2, 0)], false),
         (
-            "status outside RAM",
-            vec![header, data, (u64::MAX, 1, 2, 0)],
-            false,
-        ),
-        (
             "wrong direction",
             vec![header, (DATA, 512, 3, 2), tail],
             true,
@@ -770,7 +765,7 @@ async fn component_rejects_malformed_chains_without_writing_the_disk() {
         ("indirect descriptor", vec![header, (DATA, 32, 4, 0)], false),
         ("cycle", vec![(header_addr, 16, 1, 0)], false),
         ("invalid next", vec![(header_addr, 16, 1, 99)], false),
-        ("too many ranges", too_many_ranges, false),
+        ("too many ranges", too_many_ranges, true),
         (
             "partial sector",
             vec![header, (DATA, 100, 1, 2), tail],
@@ -793,4 +788,36 @@ async fn component_rejects_malformed_chains_without_writing_the_disk() {
         .await;
     assert_eq!(result, 0);
     assert_eq!(fixture.read(DATA, 512).unwrap(), [0; 512]);
+    // The write itself is valid; only its answer has nowhere to go. An unused request would be
+    // retried forever and stall the guest's disk.
+    fixture.stage_descriptors(&[header, data, (u64::MAX, 1, 2, 0)]);
+    assert_eq!(fixture.complete_request().await, 0);
+    let result = fixture
+        .submit_request(T_IN, 0, &one(DATA, 512), STATUS)
+        .await;
+    assert_eq!(result, 0);
+}
+
+/// An image that its host file no longer covers fails reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn component_completes_a_failed_host_read_with_ioerr() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(4096).unwrap();
+    let disk = DiskHandle::open(file.path(), AccessMode::ReadWrite).unwrap();
+    file.as_file().set_len(0).unwrap();
+    let mut fixture = fixture_with_grant(DiskGrant::File(disk)).await;
+    let result = fixture
+        .submit_request(T_IN, 0, &one(DATA, 512), STATUS)
+        .await;
+    assert_eq!(result, 1);
+}
+
+/// procfs files cannot be synced, so the flush fails on the host.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn component_completes_a_failed_host_sync_with_ioerr() {
+    let path = std::path::Path::new("/proc/self/comm");
+    let disk = DiskHandle::open(path, AccessMode::ReadOnly).unwrap();
+    let mut fixture = fixture_with_grant(DiskGrant::File(disk)).await;
+    assert_eq!(fixture.submit_request(T_FLUSH, 0, &[], STATUS).await, 1);
 }

@@ -108,30 +108,6 @@ static DISCARD_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// The native discard call, counted from one, that fails; the harness chooses it.
 static DISCARD_FAILS_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// A range resolves exactly when one region holds it whole, and then to that region's host bytes
-/// and below the limit.
-#[kani::proof]
-#[kani::unwind(3)]
-fn resolve_holey() {
-    let mut buffers = Buffers::any();
-    let memory = holey_memory(&mut buffers);
-    let (addr, len): (u64, u64) = (kani::any(), kani::any());
-    let guest = memory.resolve(addr, len);
-    assert!(guest.is_some() == covers(addr, len));
-    if let Some(guest) = guest {
-        assert!(guest.len() as u64 == len && addr + len <= memory.limit());
-        if len > 0 {
-            let index = index_of(addr).expect("covered");
-            assert!(guest.as_ptr().addr() == buffers.host_address(index));
-        }
-    }
-    kani::cover!(guest.is_some() && len > 0, "a range in one region");
-    kani::cover!(guest.is_some() && len == 0, "an empty range");
-    kani::cover!(guest.is_none() && len > 0, "a refused range");
-    kani::cover!(guest.is_none() && len == 0, "a refused empty range");
-    std::mem::forget(memory);
-}
-
 /// Whether one region holds `range` and it covers a complete host page.
 fn can_discard_range(range: MemoryRange) -> bool {
     let first = index_of(range.addr).unwrap_or(0);

@@ -7,22 +7,11 @@ use futures_util::future::BoxFuture;
 use terra_platform::guest_runs::total_len;
 use tokio::sync::watch;
 use wasmtime::AsContextMut;
-use wasmtime::component::{Accessor, Linker, StreamReader};
+use wasmtime::component::{Accessor, StreamReader};
 
+use crate::component::agent::bindings::wit::vsock::role_stream;
 use crate::component::relay::{DirectBuffer, DirectSink, DirectSource, TryRead, TryWrite};
 use crate::memory::{append_runs, write_runs};
-
-mod role_bindings {
-    wasmtime::component::bindgen!({
-        world: "stream-hosts",
-        path: "../../components/wit/vsock",
-        imports: {
-            default: trappable,
-        },
-    });
-}
-
-pub use role_bindings::terra::vsock::role_stream;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamError {
@@ -34,7 +23,7 @@ pub enum StreamError {
     Full,
 }
 
-/// The guest may send this much before the agent component takes any of it.
+/// What a pipe holds in each direction, so the guest may send this much before the host takes any.
 pub const STREAM_BUFFER_BYTES: usize = terra_protocol::vsock::AGENT_UPSTREAM_BYTES as usize;
 
 /// Bytes of the `offered` ones that a queue already holding `queued` may take.
@@ -464,13 +453,6 @@ impl TryWrite for OutputEnd {
     fn try_write(&mut self, bytes: &[u8]) -> Option<usize> {
         self.endpoint.try_write(self.connection_number, bytes).ok()
     }
-}
-
-pub fn add_role_stream_to_linker<T: Send + 'static>(
-    linker: &mut Linker<T>,
-    get: fn(&mut T) -> &mut StreamEndpoint,
-) -> wasmtime::Result<()> {
-    role_stream::add_to_linker::<T, wasmtime::component::HasSelf<StreamEndpoint>>(linker, get)
 }
 
 #[cfg(kani)]

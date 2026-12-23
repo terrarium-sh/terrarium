@@ -29,7 +29,6 @@ interface host {
         too-many-links,
         bad-descriptor,
         overflow,
-        message-size,
         descriptor-budget,
         logical-capacity,
         out-of-memory,
@@ -97,7 +96,7 @@ interface host {
     root: async func() -> result<entry, error>;
     lookup: async func(parent: borrow<descriptor>, name: string) -> result<entry, error>;
     stat: async func(descriptor: borrow<descriptor>) -> result<file-stat, error>;
-    identity-at: async func(parent: borrow<descriptor>, name: string) -> result<identity, error>;
+    identities-at: async func(parent: borrow<descriptor>, names: list<string>) -> result<list<result<identity, error>>, error>;
     open: async func(descriptor: borrow<descriptor>, access: access, truncate: bool) -> result<opened, error>;
     open-directory: async func(descriptor: borrow<descriptor>) -> result<opened, error>;
     create: async func(parent: borrow<descriptor>, name: string, access: access, disposition: disposition, truncate: bool, mode: u32) -> result<tuple<entry, opened>, error>;
@@ -112,7 +111,7 @@ interface host {
     /// Fills the guest ranges in order and returns the bytes read, short only at the end of the file.
     read-into-guest: async func(opened: borrow<opened>, offset: u64, targets: list<guest-range>) -> result<u64, error>;
     write-from-guest: async func(opened: borrow<opened>, offset: u64, sources: list<guest-range>) -> result<_, error>;
-    read-directory: func(opened: borrow<opened>) -> result<tuple<stream<directory-entry>, future<result<_, error>>>, error>;
+    read-directory: async func(opened: borrow<opened>) -> result<list<directory-entry>, error>;
     sync-data: async func(opened: borrow<opened>) -> result<_, error>;
     sync-directory: async func(opened: borrow<opened>) -> result<_, error>;
     statfs: async func(descriptor: borrow<descriptor>) -> result<filesystem-stat, error>;

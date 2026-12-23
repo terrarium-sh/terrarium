@@ -50,12 +50,12 @@ const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 enum Command {
     Access(u64, u8, u64, bool),
-    Control(u32, Operation),
+    Close(u32),
 }
 
 impl Command {
     const fn is_control(&self) -> bool {
-        matches!(self, Self::Control(..))
+        matches!(self, Self::Close(_))
     }
 }
 
@@ -141,8 +141,8 @@ struct DeviceRequestCounts {
 pub(crate) struct DeviceRegistration {
     pub(super) kind: DeviceKind,
     pub(crate) slot: u32,
-    pub(crate) base: AtomicU64,
-    pub(crate) size: AtomicU64,
+    base: u64,
+    size: u64,
     closing: AtomicBool,
     closed: AtomicBool,
     counts: DeviceRequestCounts,
@@ -150,15 +150,11 @@ pub(crate) struct DeviceRegistration {
 }
 
 fn owns_access(device: &DeviceRegistration, address: u64, width: u8) -> bool {
-    let base = device.base.load(Ordering::Acquire);
-    let Some(end) = base.checked_add(device.size.load(Ordering::Acquire)) else {
-        return false;
-    };
     !device.closed.load(Ordering::Acquire)
-        && address >= base
         && address
-            .checked_add(u64::from(width))
-            .is_some_and(|access_end| access_end <= end)
+            .checked_sub(device.base)
+            .and_then(|offset| offset.checked_add(u64::from(width)))
+            .is_some_and(|end| end <= device.size)
 }
 
 pub(crate) struct DevicePlan {
@@ -286,7 +282,7 @@ impl Client {
             .get()?
             .iter()
             .find(|device| owns_access(device, address, width))?;
-        Some((device, address - device.base.load(Ordering::Acquire)))
+        Some((device, address - device.base))
     }
 
     fn await_value(
@@ -360,7 +356,7 @@ fn submit(
     admission: &Arc<Mutex<Option<String>>>,
     failure: &Mutex<Option<String>>,
     command: Command,
-    control: Option<device::ControlGuard>,
+    control: Option<device::CloseGuard>,
 ) -> wasmtime::Result<RoutedReply> {
     if let Some(failure) = recorded_failure(failure) {
         return Err(wasmtime::Error::msg(failure));
@@ -404,7 +400,7 @@ enum ReplySender {
 
 struct ReplyOwner {
     sender: Option<ReplySender>,
-    control: Option<device::ControlGuard>,
+    control: Option<device::CloseGuard>,
     admission: Arc<Mutex<Option<String>>>,
 }
 
@@ -414,9 +410,7 @@ impl ReplyOwner {
     }
 
     fn complete(&mut self, result: Result<RoutedReply, QueueError>) {
-        if let Some(control) = self.control.take() {
-            control.complete(result.is_ok());
-        }
+        drop(self.control.take());
         match self.sender.take() {
             Some(ReplySender::Sync(sender)) => {
                 let _ = sender.send(result);
@@ -444,7 +438,7 @@ fn enqueue_reply(
     admission: &Arc<Mutex<Option<String>>>,
     command: Command,
     reply: ReplySender,
-    control: Option<device::ControlGuard>,
+    control: Option<device::CloseGuard>,
 ) -> wasmtime::Result<()> {
     let queue_permit = sender.try_acquire(&command)?;
     let pending = Pending {
@@ -473,7 +467,7 @@ async fn submit_async(
     admission: &Arc<Mutex<Option<String>>>,
     failure: &Mutex<Option<String>>,
     command: Command,
-    control: Option<device::ControlGuard>,
+    control: Option<device::CloseGuard>,
 ) -> Result<RoutedReply, QueueError> {
     if let Some(failure) = recorded_failure(failure) {
         return Err(QueueError::Failure(wasmtime::Error::msg(failure)));

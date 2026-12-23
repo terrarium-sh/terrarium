@@ -373,10 +373,11 @@ mod tests {
 
     /// A guest that sends and closes at once loses nothing: the write finishes only after the
     /// broker sent every datagram.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_finished_udp_stream_has_sent_every_datagram() {
         bounded(async {
             let (stream, socket, client) = opened_udp().await;
+            let socket = socket.into_std().unwrap();
             let side = &stream.0;
             for index in 0..20 {
                 let datagram = GuestFrame::UdpSend(UdpRun {
@@ -387,12 +388,12 @@ mod tests {
                 send_guest_bytes(side, &datagram.encode().unwrap());
             }
             side.finish_write().await.unwrap();
-            assert_eq!(wait_readable(side).await, Ok(false));
             for index in 0..20 {
                 let mut bytes = [0; 1001];
-                let (length, _) = socket.try_recv_from(&mut bytes).unwrap();
+                let (length, _) = socket.recv_from(&mut bytes).unwrap();
                 assert_eq!(bytes[..length], [index; 1000]);
             }
+            assert_eq!(wait_readable(side).await, Ok(false));
             client.disconnect();
         })
         .await;

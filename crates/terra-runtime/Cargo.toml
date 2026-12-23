@@ -18,7 +18,6 @@ terra-hypervisor = { path = "../terra-hypervisor" }
 terra-platform = { path = "../terra-platform" }
 terra-network = { path = "../terra-network" }
 terra-protocol = { path = "../terra-protocol", features = ["packed-image", "mux"] }
-bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 terra-limits = { path = "../terra-limits" }
 log = "0.4.35"
@@ -26,7 +25,7 @@ target-lexicon = "0.13"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt", "compat"] }
 yamux = "=0.14.1"
-wasmtime = { version = "=51.0.2", default-features = false, features = ["component-model-async", "component-model-bytes", "std"] }
+wasmtime = { version = "=51.0.2", default-features = false, features = ["component-model-async", "std"] }
 wasmtime-internal-jit-icache-coherence = "=51.0.2"
 wasmtime-wasi = { version = "=51.0.2", default-features = false, features = ["p3"] }
 

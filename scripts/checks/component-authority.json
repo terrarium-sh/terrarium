@@ -105,7 +105,7 @@
       "[resource-drop]descriptor",
       "[resource-drop]opened",
       "create",
-      "identity-at",
+      "identities-at",
       "link",
       "lookup",
       "mkdir",
@@ -160,12 +160,10 @@
     ],
     "terra:mmio@0.1.0/types": [],
     "terra:network@0.1.0/broker": [
-      "[method]listener.accept",
-      "[resource-drop]listener",
       "closed",
       "open-tcp",
       "open-udp",
-      "published-listener",
+      "published-tcp",
       "published-udp",
       "resolve"
     ],

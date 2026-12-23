@@ -16,6 +16,8 @@ use std::{
 };
 use terra::network::broker::{self, IpAddress as HostIpAddress, SocketAddress};
 use terra::network::byte_stream::GuestStream;
+use terra::network::types::PublishedPort;
+use terra_device_transport::DeviceError;
 use terra_protocol::Message;
 use terra_protocol::application::{HostFrame, OPEN_TIMEOUT_SECS};
 use terra_protocol::socket::Error as SocketError;
@@ -73,15 +75,10 @@ impl Drop for Task {
     }
 }
 
-/// The network configuration `configure` admitted.
-#[derive(Clone)]
-struct NetworkConfig {
-    published_ports: Vec<publish::PublishedPort>,
-}
-
 #[derive(Default)]
 struct State {
-    config: Option<NetworkConfig>,
+    /// `None` without a network.
+    published_ports: Option<Vec<publish::PublishedPort>>,
     control: Option<(ConnectionId, Task)>,
     is_control_ready: bool,
     flow_tasks: BTreeMap<ConnectionId, Task>,
@@ -146,43 +143,33 @@ fn spawn_abortable(
     });
 }
 
-pub fn configure(
-    config: crate::terra::network::types::Config,
-) -> Result<(), crate::terra::network::types::Error> {
-    use crate::terra::network::types::Error;
-    if crate::WORK.is_closed() || crate::CONFIGURED.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(Error::NotReady);
-    }
-    let config = parse_config(config)?;
+pub fn configure(ports: Vec<PublishedPort>) -> Result<(), DeviceError> {
+    let published_ports = parse_published_ports(ports)?;
     reset();
-    lock_network().config = Some(config);
+    lock_network().published_ports = Some(published_ports);
     wake_worker();
     Ok(())
 }
 
-fn parse_config(
-    config: crate::terra::network::types::Config,
-) -> Result<NetworkConfig, crate::terra::network::types::Error> {
-    use crate::terra::network::types::{Error, Transport};
-    if config.flow_capacity == 0
-        || config.flow_capacity as usize > terra_protocol::vsock::MAX_NETWORK_SOCKETS
-        || config.published_ports.len() > terra_protocol::MAX_PUBLISHED_PORTS
-    {
-        return Err(Error::Malformed);
+fn parse_published_ports(
+    ports: Vec<PublishedPort>,
+) -> Result<Vec<publish::PublishedPort>, DeviceError> {
+    if ports.len() > terra_protocol::MAX_PUBLISHED_PORTS {
+        return Err(DeviceError::BadLen);
     }
     let mut published_ports = Vec::<publish::PublishedPort>::new();
-    for port in config.published_ports {
+    for port in ports {
         let (Some(host_port), Some(guest_port)) = (
             NonZeroU16::new(port.host_port),
             NonZeroU16::new(port.guest_port),
         ) else {
-            return Err(Error::Malformed);
+            return Err(DeviceError::BadLen);
         };
         if published_ports
             .iter()
             .any(|other| other.host_port == host_port && other.transport == port.transport)
         {
-            return Err(Error::Malformed);
+            return Err(DeviceError::BadLen);
         }
         published_ports.push(publish::PublishedPort {
             host_port,
@@ -190,27 +177,19 @@ fn parse_config(
             transport: port.transport,
         });
     }
-    let udp_stream_count = published_ports
-        .iter()
-        .filter(|port| port.transport == Transport::Udp)
-        .count()
-        * 2;
-    if udp_stream_count > config.flow_capacity as usize {
-        return Err(Error::Backpressure);
-    }
-    Ok(NetworkConfig { published_ports })
+    Ok(published_ports)
 }
 
 pub fn reset() {
     let mut state = lock_network();
-    let config = state.config.take();
+    let published_ports = state.published_ports.take();
     let broker_watcher = state.broker_watcher.take();
     let waiters = std::mem::take(&mut state.waiters);
     let publication_waiters = std::mem::take(&mut state.publication_waiters);
     let retired = std::mem::replace(
         &mut *state,
         State {
-            config,
+            published_ports,
             broker_watcher,
             ..State::default()
         },
@@ -225,7 +204,7 @@ pub fn reset() {
 pub fn close() {
     reset();
     let mut state = lock_network();
-    let retired = (state.config.take(), state.broker_watcher.take());
+    let retired = (state.published_ports.take(), state.broker_watcher.take());
     drop(state);
     drop(retired);
 }
@@ -332,10 +311,10 @@ pub(crate) async fn wait_receive_closed(connection: ConnectionId) {
     .await;
 }
 
-pub(crate) async fn wait_send_closed(connection: ConnectionId) -> Result<(), SocketError> {
+pub(crate) async fn wait_send_closed(connection: ConnectionId) -> Result<(), ()> {
     wait_until(connection, |device| {
         if !device.is_current(connection) {
-            return Some(Err(SocketError::Cancelled));
+            return Some(Err(()));
         }
         device.guest_send_closed(connection).then_some(Ok(()))
     })
@@ -412,7 +391,7 @@ async fn open_socket<T>(
 async fn relay_flow(connection: ConnectionId, socket: GuestStream) {
     match Attached::new(connection, socket) {
         Ok(attached) => attached.relay().await,
-        Err(_) => reset_flow(connection),
+        Err(()) => reset_flow(connection),
     }
 }
 
@@ -512,7 +491,7 @@ fn synchronize_control() -> bool {
         return true;
     }
     if let Some(connection) = current
-        && lock_network().config.is_some()
+        && lock_network().published_ports.is_some()
     {
         let task = spawn_task(control::serve(connection));
         lock_network().control = Some((connection, task));
@@ -526,18 +505,18 @@ fn mark_control_ready() {
         return;
     }
     state.is_control_ready = true;
-    let Some(config) = state.config.clone() else {
+    let Some(published_ports) = state.published_ports.clone() else {
         return;
     };
     drop(state);
-    let listeners = publish::start_listeners(&config.published_ports);
+    let listeners = publish::start_listeners(&published_ports);
     lock_network().listeners = listeners;
 }
 
 pub fn service() -> bool {
     {
         let mut state = lock_network();
-        if state.config.is_some() && state.broker_watcher.is_none() {
+        if state.published_ports.is_some() && state.broker_watcher.is_none() {
             state.broker_watcher = Some(spawn_task(async {
                 broker::closed().await;
                 disable_networking();
@@ -566,8 +545,8 @@ fn synchronize_flow_tasks() -> bool {
     let mut progressed = !retired.is_empty();
     for connection in connections {
         let task = match connection.role {
-            Role::Tcp if state.config.is_some() => spawn_task(tcp::serve(connection)),
-            Role::Udp if state.config.is_some() => spawn_task(udp::serve(connection)),
+            Role::Tcp if state.published_ports.is_some() => spawn_task(tcp::serve(connection)),
+            Role::Udp if state.published_ports.is_some() => spawn_task(udp::serve(connection)),
             Role::Tcp | Role::Udp => {
                 refused.push(connection);
                 continue;
@@ -651,46 +630,23 @@ mod tests {
         assert_eq!(wakes[2].0.load(Ordering::Relaxed), 1);
     }
 
-    /// Both UDP listener families need admission; TCP and UDP may publish the same host port.
+    /// TCP and UDP may publish the same host port.
     #[test]
-    fn publication_configuration_reserves_udp_capacity_and_distinguishes_transports() {
-        use crate::terra::network::types::{Config, Error, PublishedPort, Transport};
-        let mut config = Config {
-            published_ports: vec![PublishedPort {
-                host_port: 5353,
-                guest_port: 53,
-                transport: Transport::Udp,
-            }],
-            flow_capacity: 1,
+    fn published_ports_are_nonzero_and_unique_per_transport() {
+        use crate::terra::network::types::Transport;
+        let port = |host_port, guest_port, transport| PublishedPort {
+            host_port,
+            guest_port,
+            transport,
         };
-        let parse = |config: &Config| parse_config(config.clone()).map(|_| ());
-        assert_eq!(parse(&config), Err(Error::Backpressure));
-        config.flow_capacity = 2;
-        assert_eq!(parse(&config), Ok(()));
-        config.published_ports.push(PublishedPort {
-            host_port: 5353,
-            guest_port: 53,
-            transport: Transport::Tcp,
-        });
-        assert_eq!(parse(&config), Ok(()));
-        for zero_port in [
-            PublishedPort {
-                host_port: 0,
-                guest_port: 53,
-                transport: Transport::Tcp,
-            },
-            PublishedPort {
-                host_port: 5354,
-                guest_port: 0,
-                transport: Transport::Tcp,
-            },
-        ] {
-            let mut zeroed = config.clone();
-            zeroed.published_ports.push(zero_port);
-            assert_eq!(parse(&zeroed), Err(Error::Malformed));
-        }
-        config.published_ports.push(config.published_ports[0]);
-        assert_eq!(parse(&config), Err(Error::Malformed));
+        let udp = port(5353, 53, Transport::Udp);
+        let tcp = port(5353, 53, Transport::Tcp);
+        let is_valid = |ports: &[PublishedPort]| parse_published_ports(ports.to_vec()).is_ok();
+        assert!(is_valid(&[]));
+        assert!(is_valid(&[udp, tcp]));
+        assert!(!is_valid(&[udp, tcp, udp]));
+        assert!(!is_valid(&[port(0, 53, Transport::Tcp)]));
+        assert!(!is_valid(&[port(5354, 0, Transport::Tcp)]));
     }
 
     #[test]

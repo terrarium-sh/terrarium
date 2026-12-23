@@ -4,7 +4,3 @@ interface role-stream {
     /// Waits for the frontend to connect the role and returns its input; none once the frontend retired.
     accept: async func(output: stream<u8>) -> option<stream<u8>>;
 }
-
-world stream-hosts {
-    import role-stream;
-}

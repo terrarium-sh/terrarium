@@ -6,13 +6,13 @@ use wasmtime::{Engine, ResourceLimiter, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 pub const DEFAULT_COMPONENT_MEMORY_MIB: u32 = 16;
+/// A flow's task, and the payload the guest may send before the flow has a host stream. The buffer
+/// for it grows by doubling, so it may be up to twice as large.
+const NETWORK_FLOW_MEMORY_BYTES: usize =
+    2 * terra_protocol::vsock::FLOW_UPSTREAM_BYTES as usize + (16 << 10);
 /// Admits every flow the vsock switch allows.
-pub const NETWORK_FRONTEND_MEMORY_BYTES: usize = terra_limits::NETWORK_SHARED_MEMORY_BYTES
-    + terra_protocol::vsock::MAX_NETWORK_SOCKETS * terra_limits::NETWORK_FLOW_MEMORY_BYTES;
-// A flow's upstream queue is its only payload in the frontend's memory.
-const _: () = assert!(
-    terra_protocol::vsock::FLOW_UPSTREAM_BYTES as usize <= terra_limits::NETWORK_FLOW_MEMORY_BYTES
-);
+pub const NETWORK_FRONTEND_MEMORY_BYTES: usize =
+    (8 << 20) + terra_protocol::vsock::MAX_NETWORK_SOCKETS * NETWORK_FLOW_MEMORY_BYTES;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ComponentMemoryLimits {
@@ -89,12 +89,8 @@ impl<H: StoreHost> StoreState<H> {
         }
     }
 
-    pub(crate) fn network_memory_limit(&self) -> usize {
-        self.memory_limits.network_bytes()
-    }
-
     pub(crate) fn use_network_memory_limit(&mut self) {
-        self.component_memory_limit = self.network_memory_limit();
+        self.component_memory_limit = self.memory_limits.network_bytes();
     }
 
     pub(super) fn memory_limits(&self) -> ComponentMemoryLimits {
@@ -413,16 +409,16 @@ mod tests {
     fn network_frontend_memory_fits_full_flow_capacity() {
         let defaults = ComponentMemoryLimits::default();
         assert_eq!(defaults.component_bytes(), 16 << 20);
-        assert_eq!(defaults.network_bytes(), 216 << 20);
+        assert_eq!(defaults.network_bytes(), 152 << 20);
         let large = ComponentMemoryLimits::new(512 << 20).unwrap();
         assert_eq!(large.network_bytes(), 512 << 20);
         let mut ordinary = BoxHost::with_memory_limits(defaults);
         let mut network = BoxHost::with_memory_limits(defaults);
         network.use_network_memory_limit();
         assert!(!ResourceLimiter::memory_growing(&mut ordinary, 0, 17 << 20, None).unwrap());
-        assert!(ResourceLimiter::memory_growing(&mut network, 0, 216 << 20, None).unwrap());
+        assert!(ResourceLimiter::memory_growing(&mut network, 0, 152 << 20, None).unwrap());
         assert!(
-            !ResourceLimiter::memory_growing(&mut network, 216 << 20, 217 << 20, None).unwrap()
+            !ResourceLimiter::memory_growing(&mut network, 152 << 20, 153 << 20, None).unwrap()
         );
     }
 }

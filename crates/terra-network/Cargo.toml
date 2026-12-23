@@ -9,7 +9,6 @@ rust-version.workspace = true
 [dependencies]
 terra-policy = { path = "../terra-policy" }
 terra-protocol = { path = "../terra-protocol", features = ["tokio", "mux"] }
-terra-limits = { path = "../terra-limits" }
 serde.workspace = true
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }

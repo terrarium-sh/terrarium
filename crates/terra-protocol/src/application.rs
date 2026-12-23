@@ -31,7 +31,7 @@ pub const UDP_FRAME_OVERHEAD_BYTES: usize = HEADER_BYTES + ENDPOINT_BYTES + UDP_
 pub const MAX_DATAGRAM_SEGMENTS: usize = 64;
 /// Largest datagram the kernel frames carry.
 pub const MAX_NETWORK_DATAGRAM_BYTES: usize = 4096;
-/// The guest carrier buffer and the host flow upstream buffer are both this size.
+/// The guest's carrier buffer and a flow's upstream window are both this size.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// Largest datagram run one UDP frame can carry.
 pub(crate) const MAX_UDP_RUN_BYTES: usize = MAX_FRAME_BYTES - UDP_FRAME_OVERHEAD_BYTES;

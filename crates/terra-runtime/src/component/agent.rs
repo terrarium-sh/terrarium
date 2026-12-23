@@ -1,6 +1,6 @@
 //! Agent sessions over the fixed vsock endpoint.
 
-mod bindings;
+pub(crate) mod bindings;
 mod host;
 
 use crate::component::relay;

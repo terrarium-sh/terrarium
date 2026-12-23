@@ -69,7 +69,7 @@ fn all_devices_closed(context: &BridgeContext) -> bool {
 
 fn command_slot(context: &BridgeContext, command: &Command) -> Option<u32> {
     match command {
-        Command::Control(slot, _) => Some(*slot),
+        Command::Close(slot) => Some(*slot),
         Command::Access(address, width, ..) => context
             .devices
             .get()
@@ -140,12 +140,12 @@ fn request_fields(
                 } else {
                     Operation::Read
                 },
-                address - device.base.load(Ordering::Acquire),
+                address - device.base,
                 width,
                 value,
             ))
         }
-        Command::Control(_, operation) => Ok((operation, 0, 0, 0)),
+        Command::Close(_) => Ok((Operation::Close, 0, 0, 0)),
     }
 }
 
@@ -317,9 +317,7 @@ mod tests {
         crate::component::relay::Stream<super::super::Request>,
         crate::component::relay::Sink<Reply>,
     ) {
-        use super::super::{
-            AtomicBool, AtomicU64, DeviceRegistration, DeviceRequestCounts, OnceLock,
-        };
+        use super::super::{AtomicBool, DeviceRegistration, DeviceRequestCounts, OnceLock};
         use crate::component::interrupts::InterruptLines;
         use crate::component::mmio::RELAY_CAPACITY;
         use crate::component::relay::channel;
@@ -333,8 +331,8 @@ mod tests {
                         .map(|slot| Arc::new(DeviceRegistration {
                             kind: DeviceKind::Block,
                             slot,
-                            base: AtomicU64::new(0x1000 * (u64::from(slot) + 1)),
-                            size: AtomicU64::new(0x200),
+                            base: 0x1000 * (u64::from(slot) + 1),
+                            size: 0x200,
                             closing: AtomicBool::new(false),
                             closed: AtomicBool::new(false),
                             counts: DeviceRequestCounts::default(),
@@ -410,12 +408,7 @@ mod tests {
     async fn native_dispatch_preserves_typed_device_errors_and_failed_counts() {
         let (context, channel, mut requests, mut replies) = native_device(1);
         let (queue, mut receiver) = Queue::new();
-        let response = enqueue(
-            &queue,
-            &context.admission,
-            Command::Control(0, Operation::Reset),
-        )
-        .unwrap();
+        let response = enqueue(&queue, &context.admission, Command::Close(0)).unwrap();
         replies
             .send(Reply {
                 sequence: 7,
@@ -431,7 +424,7 @@ mod tests {
             Some(channel),
         )
         .await;
-        assert_eq!(requests.next().await.unwrap().operation, Operation::Reset);
+        assert_eq!(requests.next().await.unwrap().operation, Operation::Close);
         assert_matches!(
             &result,
             Err(QueueError::Failure(error)) if error.to_string() == format!("MMIO block device error {:?}", super::super::DeviceError::BadLen)
@@ -783,10 +776,9 @@ mod tests {
             enqueue(&queue, &admission, access()).expect("data queue accepts capacity");
         }
         assert!(enqueue(&queue, &admission, access()).is_err());
-        enqueue(&queue, &admission, Command::Control(0, Operation::Reset))
-            .expect("reset bypasses data saturation");
-        enqueue(&queue, &admission, Command::Control(1, Operation::Close))
-            .expect("close bypasses data saturation");
+        enqueue(&queue, &admission, Command::Close(0))
+            .expect("first close bypasses data saturation");
+        enqueue(&queue, &admission, Command::Close(1)).expect("close bypasses data saturation");
 
         let commands = std::iter::from_fn(|| receiver.try_recv().ok())
             .map(|pending| pending.command)
@@ -794,12 +786,12 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .any(|command| matches!(command, Command::Control(0, Operation::Reset)))
+                .any(|command| matches!(command, Command::Close(0)))
         );
         assert!(
             commands
                 .iter()
-                .any(|command| matches!(command, Command::Control(1, Operation::Close)))
+                .any(|command| matches!(command, Command::Close(1)))
         );
     }
 
@@ -808,14 +800,14 @@ mod tests {
         let admission = Arc::new(Mutex::new(None));
         let (queue, mut receiver) = Queue::new();
         enqueue(&queue, &admission, access()).expect("access queues");
-        enqueue(&queue, &admission, Command::Control(0, Operation::Reset)).expect("reset queues");
+        enqueue(&queue, &admission, Command::Close(0)).expect("close queues");
         assert!(matches!(
             receiver.try_recv().unwrap().command,
             Command::Access(..)
         ));
         assert!(matches!(
             receiver.try_recv().unwrap().command,
-            Command::Control(0, Operation::Reset)
+            Command::Close(0)
         ));
     }
 
@@ -824,10 +816,8 @@ mod tests {
         let admission = Arc::new(Mutex::new(None));
         let (queue, mut receiver) = Queue::new();
         enqueue(&queue, &admission, access()).expect("access queues");
-        enqueue(&queue, &admission, Command::Control(0, Operation::Reset))
-            .expect("same-device reset queues");
-        enqueue(&queue, &admission, Command::Control(1, Operation::Reset))
-            .expect("other-device reset queues");
+        enqueue(&queue, &admission, Command::Close(0)).expect("same-device close queues");
+        enqueue(&queue, &admission, Command::Close(1)).expect("other-device close queues");
         let pending = VecDeque::from([
             (receiver.try_recv().unwrap(), Some(0)),
             (receiver.try_recv().unwrap(), Some(0)),

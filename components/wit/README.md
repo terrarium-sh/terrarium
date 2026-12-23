@@ -2,8 +2,8 @@
 
 Terra contracts live in `terra/` (host capabilities and block API), `mmio/`
 (device MMIO streams), `vmm/` (VM lifecycle and vCPU resources),
-`network/` (restricted broker methods), and
-`vsock/` (the fixed agent pipe). Pinned upstream WASI packages live in `wasi/`;
+`network/` (guest byte streams and restricted broker methods), and
+`vsock/` (the agent's end of the fixed agent pipe). Pinned upstream WASI packages live in `wasi/`;
 see [their provenance](wasi/README.md).
 
 Component WIT directories use relative symbolic links to these sources. Git
@@ -11,7 +11,7 @@ stores the links, not copies of their contents. Edit the shared definition;
 there is no mirror-generation step. Each component world still explicitly
 selects its imports and exports: sharing a package does not grant its interfaces.
 
-`terra:mmio/device.serve` carries device reads, writes, reset and close.
+`terra:mmio/device.serve` carries device reads, writes and close.
 Device interfaces retain configuration and device-specific operations;
 they share `terra:mmio/types.device-error` instead of defining their own copies.
 
@@ -26,7 +26,7 @@ shared host definitions but receives no disk, filesystem, socket or VM interface
 | block | Bounded guest RAM, its interrupt, its disk grant |
 | share | Bounded guest RAM, its interrupt, Terra share host interface (`descriptor` and `opened` resources) for one mounted grant, monotonic clock for cache, prune and retry timers |
 | mem | Bounded guest RAM, its interrupt, bounded page discard |
-| vsock-frontend | Bounded guest RAM, its interrupt, fixed agent pipe, policy-controlled TCP/UDP and DNS, trusted listener grants |
+| vsock-frontend | Bounded guest RAM, its interrupt, fixed agent pipe, policy-controlled TCP/UDP and DNS, connections to published ports |
 | agent | Fixed agent stream, prebound authorized local clients, host-enriched plan, stop stream and clocks |
 | boot | No host functions; supplied machine configuration and kernel prefix |
 | vmm | VM lifecycle, vCPU execution, MMIO client and lifecycle events |

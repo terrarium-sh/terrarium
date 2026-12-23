@@ -1,9 +1,8 @@
 //! Native device handles for host-issued MMIO and lifecycle requests.
 
 use super::{
-    Arc, AtomicU64, Command, DEVICE_SPAN, DevicePlan, DeviceRegistration, DeviceRequestCounts,
-    Mutex, Operation, Ordering, Queue, QueueError, enqueue, recorded_failure, submit, submit_async,
-    wait_for_reply,
+    Arc, Command, DEVICE_SPAN, DevicePlan, DeviceRegistration, DeviceRequestCounts, Mutex,
+    Ordering, Queue, QueueError, enqueue, recorded_failure, submit, submit_async, wait_for_reply,
 };
 use crate::box_runtime::BoxRuntime;
 use crate::machine::{Architecture, DeviceKind};
@@ -12,24 +11,8 @@ use std::sync::atomic::AtomicBool;
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum DeviceState {
     Open,
-    Resetting,
     Closing,
     Closed,
-}
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum ControlOperation {
-    Reset,
-    Close,
-}
-
-impl From<ControlOperation> for Operation {
-    fn from(operation: ControlOperation) -> Self {
-        match operation {
-            ControlOperation::Reset => Self::Reset,
-            ControlOperation::Close => Self::Close,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -64,7 +47,7 @@ impl MmioDevice {
             .as_mut()
             .ok_or_else(|| wasmtime::Error::msg("device interrupts not connected"))?;
         let slot = u32::try_from(instance.device_plan.len())?;
-        let (mapping, irq) = if let Some(config) = config {
+        let (base, size, irq) = if let Some(config) = config {
             let ordinal = instance
                 .device_plan
                 .iter()
@@ -75,15 +58,15 @@ impl MmioDevice {
                 Architecture::X86 => terra_limits::X86_MMIO_STRIDE,
                 Architecture::Arm => terra_limits::ARM_VIRTIO_MMIO_STRIDE,
             };
-            ((device.mmio_base, span), device.irq)
+            (device.mmio_base, span, device.irq)
         } else {
-            ((u64::from(slot) * DEVICE_SPAN, DEVICE_SPAN), slot)
+            (u64::from(slot) * DEVICE_SPAN, DEVICE_SPAN, slot)
         };
         let device = Arc::new(DeviceRegistration {
             kind,
             slot,
-            base: AtomicU64::new(mapping.0),
-            size: AtomicU64::new(mapping.1),
+            base,
+            size,
             closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             counts: DeviceRequestCounts::default(),
@@ -116,25 +99,6 @@ impl MmioDevice {
         Ok(())
     }
 
-    pub fn map_mmio(&self, runtime: &mut BoxRuntime, base: u64, size: u64) -> wasmtime::Result<()> {
-        wasmtime::ensure!(
-            size != 0 && base.checked_add(size).is_some(),
-            "invalid MMIO mapping"
-        );
-        let instance = runtime
-            .mmio
-            .as_mut()
-            .ok_or_else(|| wasmtime::Error::msg("MMIO service missing"))?;
-        instance
-            .device_plan
-            .get(usize::try_from(self.device.slot)?)
-            .filter(|plan| Arc::ptr_eq(&plan.device, &self.device))
-            .ok_or_else(|| wasmtime::Error::msg("device belongs to another box"))?;
-        self.device.base.store(base, Ordering::Release);
-        self.device.size.store(size, Ordering::Release);
-        Ok(())
-    }
-
     pub fn read(&self, offset: u64, len: usize) -> wasmtime::Result<Vec<u8>> {
         validate_width(len)?;
         let width = u8::try_from(len)?;
@@ -161,51 +125,50 @@ impl MmioDevice {
         .map(|_| ())
     }
 
-    pub fn reset(&self) -> wasmtime::Result<()> {
-        self.control(ControlOperation::Reset)
-    }
-
-    fn begin_control(&self, operation: ControlOperation) -> wasmtime::Result<Option<ControlGuard>> {
+    /// Returns `None` for a device that is closed already.
+    fn begin_close(&self) -> wasmtime::Result<Option<CloseGuard>> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match *state {
             DeviceState::Open => {
-                *state = match operation {
-                    ControlOperation::Reset => DeviceState::Resetting,
-                    ControlOperation::Close => {
-                        self.device.closing.store(true, Ordering::Release);
-                        DeviceState::Closing
-                    }
-                }
+                self.device.closing.store(true, Ordering::Release);
+                *state = DeviceState::Closing;
             }
-            DeviceState::Closed if operation == ControlOperation::Close => return Ok(None),
-            DeviceState::Closed | DeviceState::Resetting | DeviceState::Closing => {
-                return Err(wasmtime::Error::msg("MMIO device unavailable"));
-            }
+            DeviceState::Closed => return Ok(None),
+            DeviceState::Closing => return Err(wasmtime::Error::msg("MMIO device unavailable")),
         }
-        Ok(Some(ControlGuard {
+        Ok(Some(CloseGuard {
             state: Arc::clone(&self.state),
             device: Arc::clone(&self.device),
-            succeeded: false,
         }))
     }
 
     pub fn close(&self) -> wasmtime::Result<()> {
-        self.control(ControlOperation::Close)
+        let Some(closing) = self.begin_close()? else {
+            return Ok(());
+        };
+        submit(
+            &self.sender,
+            &self.admission,
+            &self.failure,
+            Command::Close(self.device.slot),
+            Some(closing),
+        )
+        .map(|_| ())
     }
 
     pub async fn close_async(&self) -> wasmtime::Result<()> {
-        let Some(control) = self.begin_control(ControlOperation::Close)? else {
+        let Some(closing) = self.begin_close()? else {
             return Ok(());
         };
         submit_async(
             &self.sender,
             &self.admission,
             &self.failure,
-            Command::Control(self.device.slot, ControlOperation::Close.into()),
-            Some(control),
+            Command::Close(self.device.slot),
+            Some(closing),
         )
         .await
         .map(|_| ())
@@ -244,7 +207,6 @@ impl MmioDevice {
         let address = self
             .device
             .base
-            .load(Ordering::Acquire)
             .checked_add(offset)
             .ok_or_else(|| wasmtime::Error::msg("MMIO address overflow"))?;
         let command = Command::Access(address, width, value, write);
@@ -252,50 +214,21 @@ impl MmioDevice {
         drop(state);
         Ok(wait_for_reply(&self.failure, &response)?.reply.value)
     }
-
-    fn control(&self, operation: ControlOperation) -> wasmtime::Result<()> {
-        let Some(control) = self.begin_control(operation)? else {
-            return Ok(());
-        };
-        submit(
-            &self.sender,
-            &self.admission,
-            &self.failure,
-            Command::Control(self.device.slot, operation.into()),
-            Some(control),
-        )
-        .map(|_| ())
-    }
 }
 
-pub(super) struct ControlGuard {
+/// Marks the device closed once its close was answered or given up.
+pub(super) struct CloseGuard {
     state: Arc<Mutex<DeviceState>>,
     device: Arc<DeviceRegistration>,
-    succeeded: bool,
 }
 
-impl ControlGuard {
-    pub(super) fn complete(mut self, succeeded: bool) {
-        self.succeeded = succeeded;
-    }
-}
-
-impl Drop for ControlGuard {
+impl Drop for CloseGuard {
     fn drop(&mut self) {
-        let mut state = self
+        *self
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *state = match *state {
-            DeviceState::Resetting if self.succeeded => DeviceState::Open,
-            DeviceState::Open
-            | DeviceState::Resetting
-            | DeviceState::Closing
-            | DeviceState::Closed => DeviceState::Closed,
-        };
-        self.device
-            .closed
-            .store(*state == DeviceState::Closed, Ordering::Release);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = DeviceState::Closed;
+        self.device.closed.store(true, Ordering::Release);
     }
 }
 
@@ -318,8 +251,8 @@ mod tests {
             device: Arc::new(DeviceRegistration {
                 kind: DeviceKind::Block,
                 slot: 0,
-                base: AtomicU64::new(0),
-                size: AtomicU64::new(DEVICE_SPAN),
+                base: 0,
+                size: DEVICE_SPAN,
                 closing: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 counts: DeviceRequestCounts::default(),
@@ -334,64 +267,54 @@ mod tests {
     }
 
     #[test]
-    fn abandoned_sync_waiters_leave_control_completion_to_the_request() {
+    fn abandoned_sync_waiters_leave_the_close_to_the_request() {
         use super::super::{Reply, ReplySender, RoutedReply, enqueue_reply};
 
-        for operation in [ControlOperation::Reset, ControlOperation::Close] {
-            for resolution in [Some(true), Some(false), None] {
-                let (device, mut controls) = test_device();
-                let control = device.begin_control(operation).unwrap().unwrap();
-                let (reply, response) = std::sync::mpsc::sync_channel(1);
-                enqueue_reply(
-                    &device.sender,
-                    &device.admission,
-                    Command::Control(0, operation.into()),
-                    ReplySender::Sync(reply),
-                    Some(control),
-                )
-                .unwrap();
-                drop(response);
-                assert!(device.reset().is_err());
-                assert!(device.close().is_err());
-                assert!(device.read(0, 4).is_err());
-                let pending = controls.try_recv().unwrap();
-                match resolution {
-                    Some(true) => pending.reply.send(Ok(RoutedReply {
-                        slot: 0,
-                        reply: Reply {
-                            sequence: 0,
-                            value: 0,
-                            error: None,
-                        },
-                    })),
-                    Some(false) => {
-                        pending
-                            .reply
-                            .send(Err(QueueError::Failure(wasmtime::Error::msg(
-                                "control failed",
-                            ))));
-                    }
-                    None => drop(pending),
+        for resolution in [Some(true), Some(false), None] {
+            let (device, mut controls) = test_device();
+            let closing = device.begin_close().unwrap().unwrap();
+            let (reply, response) = std::sync::mpsc::sync_channel(1);
+            enqueue_reply(
+                &device.sender,
+                &device.admission,
+                Command::Close(0),
+                ReplySender::Sync(reply),
+                Some(closing),
+            )
+            .unwrap();
+            drop(response);
+            assert!(device.close().is_err());
+            assert!(device.read(0, 4).is_err());
+            let pending = controls.try_recv().unwrap();
+            match resolution {
+                Some(true) => pending.reply.send(Ok(RoutedReply {
+                    slot: 0,
+                    reply: Reply {
+                        sequence: 0,
+                        value: 0,
+                        error: None,
+                    },
+                })),
+                Some(false) => {
+                    pending
+                        .reply
+                        .send(Err(QueueError::Failure(wasmtime::Error::msg(
+                            "close failed",
+                        ))));
                 }
-                let expected = if operation == ControlOperation::Reset && resolution == Some(true) {
-                    DeviceState::Open
-                } else {
-                    DeviceState::Closed
-                };
-                assert!(*device.state.lock().unwrap() == expected);
+                None => drop(pending),
             }
+            assert!(*device.state.lock().unwrap() == DeviceState::Closed);
         }
     }
 
     #[test]
-    fn rejected_controls_close_the_device() {
-        for operation in [ControlOperation::Reset, ControlOperation::Close] {
-            let (device, _controls) = test_device();
-            *device.admission.lock().unwrap() = Some("stopped".to_owned());
-            assert!(device.control(operation).is_err());
-            assert!(*device.state.lock().unwrap() == DeviceState::Closed);
-            device.close().unwrap();
-        }
+    fn a_rejected_close_closes_the_device() {
+        let (device, _controls) = test_device();
+        *device.admission.lock().unwrap() = Some("stopped".to_owned());
+        assert!(device.close().is_err());
+        assert!(*device.state.lock().unwrap() == DeviceState::Closed);
+        device.close().unwrap();
     }
 
     #[tokio::test]

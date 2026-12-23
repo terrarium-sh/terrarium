@@ -66,12 +66,7 @@ fn empty_child_stores_cannot_bypass_box_capacity() {
     let engine = device_engine().expect("engine");
     let mut root = BoxRuntime::new(&engine, BoxHost::new()).expect("root");
     for _ in 0..MAX_BOX_COMPONENTS {
-        let child = root.new_child(crate::component::block::BlockHost::new(
-            crate::memory::GuestRam::new(4096).unwrap(),
-            crate::component::block::backing::DiskGrant::Mem(
-                crate::component::block::backing::BoundedDisk::new(0, AccessMode::ReadWrite),
-            ),
-        ));
+        let child = root.new_child(crate::box_runtime::store::RootHost::new());
         root.attach_child(child).expect("available slot");
     }
     let child = root.new_child(crate::box_runtime::store::RootHost::new());

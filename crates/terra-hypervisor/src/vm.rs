@@ -25,7 +25,6 @@ pub struct VmConfig {
     pub ram_bytes: u64,
     pub vcpus: u8,
     pub interrupt_controller: InterruptControllerConfig,
-    pub irq_routes: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

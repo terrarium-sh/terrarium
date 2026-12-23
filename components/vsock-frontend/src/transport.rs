@@ -1,10 +1,9 @@
 use std::sync::{LazyLock, Mutex};
 
 use terra_device_transport::{
-    DeviceError, GuestBytes, MmioTransport, SPLIT_RING_DESC_F_NEXT, SPLIT_RING_DESC_F_WRITE,
-    SPLIT_RING_DESCRIPTOR_BYTES, SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome, memory,
-    read, read_guest_bytes, read_u16, resync_pending_queue_entries, split_ring_chain, write,
-    write_guest_bytes,
+    DeviceError, GuestBytes, MmioTransport, SPLIT_RING_DESC_F_WRITE, SPLIT_RING_DESCRIPTOR_BYTES,
+    SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome, memory, read, read_guest_bytes,
+    read_u16, resync_pending_queue_entries, split_ring_chain, write, write_guest_bytes,
 };
 use terra_vsock_device::{ConnectionId, Reply, VSOCK_HEADER_BYTES, VsockHeader};
 
@@ -12,7 +11,6 @@ use crate::relay;
 
 const RX: usize = 0;
 const TX: usize = 1;
-const QUEUE_SIZE: u16 = 256;
 const DESC_BYTES: u64 = SPLIT_RING_DESCRIPTOR_BYTES as u64;
 const MAX_CHAIN: usize = 16;
 const MAX_PACKET: usize =
@@ -53,12 +51,6 @@ impl QueueBatch {
     }
 }
 
-enum RxStep {
-    Completed(u32),
-    Retry,
-    Idle,
-}
-
 fn reset_transport(state: &mut State) {
     state.next = [0; 2];
     state.pending_rx = None;
@@ -75,7 +67,6 @@ fn new_state() -> State {
             memory::address_limit(),
             19,
             VIRTIO_F_VERSION_1,
-            QUEUE_SIZE,
             u64::from(terra_protocol::vsock::GUEST_CID)
                 .to_le_bytes()
                 .to_vec(),
@@ -93,7 +84,7 @@ static STATE: LazyLock<Mutex<Option<State>>> = LazyLock::new(|| Mutex::new(None)
 #[cfg(test)]
 pub(super) fn set_test_pending_reply(reply: Option<Reply>) {
     *STATE.lock().unwrap() = reply.map(|reply| State {
-        mmio: MmioTransport::new(4096, 19, VIRTIO_F_VERSION_1, QUEUE_SIZE, Vec::new()),
+        mmio: MmioTransport::new(4096, 19, VIRTIO_F_VERSION_1, Vec::new()),
         next: [0; 2],
         pending_rx: Some(reply),
         pending: [false; 2],
@@ -111,17 +102,6 @@ fn state<T>(f: impl FnOnce(&mut State) -> Result<T, DeviceError>) -> Result<T, D
 
 fn at(base: u64, offset: u64) -> Result<u64, DeviceError> {
     base.checked_add(offset).ok_or(DeviceError::Unmapped)
-}
-
-fn chain(table: &[u8], index: u16, size: u16) -> Result<Vec<SplitRingDescriptor>, DeviceError> {
-    split_ring_chain(
-        table,
-        index,
-        size,
-        MAX_CHAIN,
-        SPLIT_RING_DESC_F_NEXT | SPLIT_RING_DESC_F_WRITE,
-    )
-    .map_err(DeviceError::from)
 }
 
 fn capture_queue_batch(
@@ -263,7 +243,7 @@ fn read_tx_header(
 /// Returns whether the packet carried payload, as opposed to a header-only control packet.
 fn process_tx(batch: &QueueBatch, head: u16) -> bool {
     if let Some(table) = batch.descriptor_table.as_deref()
-        && let Ok(descriptors) = chain(table, head, batch.size)
+        && let Ok(descriptors) = split_ring_chain(table, head, batch.size, MAX_CHAIN)
         && let Ok(Some((header, payload))) = read_tx_header(&descriptors, read)
         && let Ok(touched) = receive_packet(&header, payload)
     {
@@ -298,79 +278,60 @@ fn receive_packet(
     Ok(touched)
 }
 
+/// Fills the buffers behind `head` and returns how many bytes they got; `None` leaves them to the
+/// guest until there is a packet.
 fn process_rx(
     state: &mut State,
     batch: &QueueBatch,
     head: u16,
     write_packet: impl FnOnce(GuestBytes<'_>, &[u8]) -> Result<(), DeviceError>,
-) -> RxStep {
+) -> Option<u32> {
     let Some(table) = batch.descriptor_table.as_deref() else {
-        return RxStep::Completed(0);
+        return Some(0);
     };
-    let Ok(chain) = chain(table, head, batch.size) else {
-        return RxStep::Completed(0);
+    let Ok(chain) = split_ring_chain(table, head, batch.size, MAX_CHAIN) else {
+        return Some(0);
     };
     let targets = GuestBytes::new(&chain);
-    if chain.iter().any(|d| d.flags & SPLIT_RING_DESC_F_WRITE == 0) {
-        return RxStep::Completed(0);
-    }
-    if !(VSOCK_HEADER_BYTES as u64..=MAX_PACKET as u64).contains(&targets.len()) {
-        return RxStep::Completed(0);
-    }
-    if state
-        .pending_rx
-        .as_ref()
-        .is_some_and(|reply| !super::switch().is_reply_current(reply))
+    if chain.iter().any(|d| d.flags & SPLIT_RING_DESC_F_WRITE == 0)
+        || !(VSOCK_HEADER_BYTES as u64..=MAX_PACKET as u64).contains(&targets.len())
     {
-        state.pending_rx = None;
+        return Some(0);
     }
-    if state.pending_rx.is_none() {
-        state.pending_rx = super::switch().take_reply(MAX_PACKET);
-        if let Some(reply) = &state.pending_rx {
-            let connection =
-                super::switch().connection_for(reply.header.dst_port, reply.header.src_port);
-            if let Some(connection) = connection {
-                super::network::notify_connection(connection);
-            }
-        }
-        if state
-            .pending_rx
-            .as_ref()
-            .is_some_and(|reply| !super::switch().is_reply_current(reply))
-        {
-            state.pending_rx = None;
-            return RxStep::Retry;
-        }
-    }
-    let Some(reply) = state.pending_rx.as_mut() else {
+    let is_current = |reply: &Reply| super::switch().is_reply_current(reply);
+    let pending = state.pending_rx.take().filter(is_current);
+    let Some(mut reply) =
+        pending.or_else(|| std::iter::from_fn(take_queued_reply).find(is_current))
+    else {
         return write_direct_packet(targets, write_packet);
     };
-    let Ok(len) = write_rx_packet(reply, targets, write_packet) else {
-        return RxStep::Completed(0);
-    };
-    if reply.payload.is_empty() {
-        state.pending_rx = None;
+    let written = write_rx_packet(&mut reply, targets, write_packet);
+    if written.is_err() || !reply.payload.is_empty() {
+        state.pending_rx = Some(reply);
     }
-    RxStep::Completed(len)
+    Some(written.unwrap_or(0))
+}
+
+fn take_queued_reply() -> Option<Reply> {
+    let reply = super::switch().take_reply(MAX_PACKET)?;
+    let connection = super::switch().connection_for(reply.header.dst_port, reply.header.src_port);
+    if let Some(connection) = connection {
+        super::network::notify_connection(connection);
+    }
+    Some(reply)
 }
 
 /// Lets the host fill the payload part of `targets`, then writes the header in front of it.
 fn write_direct_packet(
     targets: GuestBytes<'_>,
     write_packet: impl FnOnce(GuestBytes<'_>, &[u8]) -> Result<(), DeviceError>,
-) -> RxStep {
+) -> Option<u32> {
     let (header_target, payload_target) = targets.split_at(VSOCK_HEADER_BYTES as u64);
-    let Some(header) = relay::next_packet(payload_target) else {
-        return RxStep::Idle;
-    };
-    let written = header
-        .map_err(|_| DeviceError::Unmapped)
-        .and_then(|header| {
-            write_packet(header_target, &header.encode())?;
-            u32::try_from(VSOCK_HEADER_BYTES + header.len as usize)
-                .map_err(|_| DeviceError::TooLarge)
-        });
-    RxStep::Completed(written.unwrap_or(0))
+    let written = relay::next_packet(payload_target)?.and_then(|header| {
+        write_packet(header_target, &header.encode()).map_err(drop)?;
+        u32::try_from(VSOCK_HEADER_BYTES + header.len as usize).map_err(drop)
+    });
+    Some(written.unwrap_or(0))
 }
 
 fn write_rx_packet(
@@ -393,18 +354,14 @@ fn write_rx_packet(
     u32::try_from(packet.len()).map_err(|_| DeviceError::TooLarge)
 }
 
-pub fn configure() -> Result<(), DeviceError> {
-    if super::WORK.is_closed() {
-        return Err(DeviceError::NotReady);
-    }
+pub fn configure() {
     *STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(new_state());
-    Ok(())
 }
 
 pub fn mmio_read(addr: u64, width: u8) -> Result<u64, DeviceError> {
-    state(|state| state.mmio.read(addr, width).map_err(DeviceError::from))
+    state(|state| state.mmio.read(addr, width))
 }
 
 pub fn mmio_write(addr: u64, width: u8, value: u64) -> Result<(), DeviceError> {
@@ -520,13 +477,11 @@ pub fn process_pending(max_steps: usize) -> Result<bool, DeviceError> {
                 && let Some(batch) = batches[RX].as_mut()
                 && let Some(head) = batch.next_head()
             {
-                match process_rx(state, batch, head, write_guest_bytes) {
-                    RxStep::Completed(len) => {
-                        batch.completions.push((head, len));
-                        moved = true;
-                    }
-                    RxStep::Retry => moved = true,
-                    RxStep::Idle => rx_enabled = false,
+                if let Some(len) = process_rx(state, batch, head, write_guest_bytes) {
+                    batch.completions.push((head, len));
+                    moved = true;
+                } else {
+                    rx_enabled = false;
                 }
             }
             progressed |= moved;
@@ -605,7 +560,7 @@ pub fn close() {
 
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_tx_descriptors(bytes: &[u8], head: u16, queue_size: u16) {
-    if let Ok(descriptors) = chain(bytes, head, queue_size) {
+    if let Ok(descriptors) = split_ring_chain(bytes, head, queue_size, MAX_CHAIN) {
         let _ = read_tx_header(&descriptors, |address, len| {
             let start = usize::try_from(address).map_err(|_| DeviceError::Unmapped)?;
             let len = usize::try_from(len).map_err(|_| DeviceError::TooLarge)?;
@@ -621,7 +576,7 @@ pub fn fuzz_tx_descriptors(bytes: &[u8], head: u16, queue_size: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use terra_device_transport::GuestRange;
+    use terra_device_transport::{GuestRange, SPLIT_RING_DESC_F_NEXT};
     use terra_protocol::vsock::MAX_PACKET_DATA_BYTES;
     use terra_protocol::vsock::{AGENT_PORT, AGENT_UPSTREAM_BYTES, GUEST_CID, HOST_CID};
 
@@ -698,8 +653,8 @@ mod tests {
     }
 
     fn queue_mmio(size: u16) -> MmioTransport {
-        let mut mmio = MmioTransport::new(65536, 19, VIRTIO_F_VERSION_1, QUEUE_SIZE, Vec::new())
-            .with_queue_count(3);
+        let mut mmio =
+            MmioTransport::new(65536, 19, VIRTIO_F_VERSION_1, Vec::new()).with_queue_count(3);
         for (offset, value) in [
             (0x38, u32::from(size)),
             (0x80, 0x1000),
@@ -1130,7 +1085,9 @@ mod tests {
         assert!(!batch.has_more);
         assert_eq!(batch.used_index, 7);
         assert_eq!(
-            chain(batch.descriptor_table.as_deref().unwrap(), 0, 8).unwrap()[0].addr,
+            split_ring_chain(batch.descriptor_table.as_deref().unwrap(), 0, 8, MAX_CHAIN).unwrap()
+                [0]
+            .addr,
             100
         );
     }
@@ -1199,12 +1156,12 @@ mod tests {
             held_tx_completions: 0,
         };
         for head in [0, 1] {
-            assert!(matches!(
+            assert_eq!(
                 process_rx(&mut state, &batch, head, |_, _| panic!(
                     "unmapped table must not write"
                 )),
-                RxStep::Completed(0)
-            ));
+                Some(0)
+            );
             batch.completions.push((head, 0));
         }
         assert!(state.pending_rx.is_some());
@@ -1278,26 +1235,26 @@ mod tests {
             held_tx_completions: 0,
         };
         let batch = capture(RX, &mut 0, 1, 32).unwrap();
-        assert!(matches!(
+        assert_eq!(
             process_rx(&mut state, &batch, 8, |_, _| panic!(
                 "invalid head must not write"
             )),
-            RxStep::Completed(0)
-        ));
+            Some(0)
+        );
         assert_eq!(state.pending_rx.as_ref().unwrap().header, pending.header);
-        assert!(matches!(
+        assert_eq!(
             process_rx(&mut state, &batch, 0, |_, _| Err(DeviceError::Unmapped)),
-            RxStep::Completed(0)
-        ));
+            Some(0)
+        );
         assert_eq!(state.pending_rx.as_ref().unwrap().header, pending.header);
         let mut written = Vec::new();
-        assert!(matches!(
+        assert_eq!(
             process_rx(&mut state, &batch, 0, |_, bytes| {
                 written.extend_from_slice(bytes);
                 Ok(())
             }),
-            RxStep::Completed(44)
-        ));
+            Some(44)
+        );
         assert_eq!(written, pending.header.encode());
         assert!(state.pending_rx.is_none());
     }
@@ -1436,7 +1393,6 @@ mod tests {
                     4096,
                     19,
                     VIRTIO_F_VERSION_1,
-                    QUEUE_SIZE,
                     u64::from(GUEST_CID).to_le_bytes().to_vec(),
                 )
                 .with_queue_count(3),

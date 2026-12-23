@@ -12,16 +12,17 @@ Guest CID 3 initiates streams to host CID 2:
 | UDP | Nonzero, excluding 6000/6001/6004 | 6003 | 64 KiB per flow | 80 KiB per flow |
 | Publication (frontend initiated) | 6004 | `0x100000..0x200000` | 64 KiB per flow | 80 KiB per flow |
 
-TCP, UDP, and publication share the frontend's configured admission limit,
-at most 1024 sockets. Retiring flows keep their slot until the frontend releases
-their binding and queued reset. Flow input windows total at most 64 MiB;
-flow replies and outstanding send credits total at most 80 MiB. Agent and control
+TCP, UDP, and publication share at most 1024 sockets. Retiring
+flows keep their slot until the frontend releases their binding and queued
+reset. Flow input windows total at most 64 MiB, and the bytes that guests have
+not acknowledged at most 80 MiB. Agent and control
 reserves are separate. Guest-initiated publication requests are refused.
 TCP publication consumes one stream per accepted host connection; UDP
 publication consumes one stream per listener family.
-Input queues reserve their receive window as a byte FIFO. Reply queues also cap
-items at 128 per connection; rejected tuples retain at most
-32 empty resets. These payload limits exclude bounded queue/header metadata
+Direct packets spend the same receive window and send credit, but their payload
+never enters the library. Other input waits in a byte FIFO that the receive
+window bounds. Reply queues also cap items at 128 per connection; rejected
+tuples retain at most 32 empty resets. These payload limits exclude bounded queue/header metadata
 and buffers owned by the caller.
 
 A `ConnectionId` binds endpoint kind, guest source port, and a fresh connection

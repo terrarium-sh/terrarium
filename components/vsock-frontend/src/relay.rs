@@ -10,29 +10,24 @@ use std::{
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
 use terra_device_transport::GuestBytes;
-use terra_protocol::socket::Error as SocketError;
 use terra_vsock_device::{ConnectionId, Role, VsockHeader};
 
 /// The host side of one connection's payload.
 pub(crate) trait Endpoint: Send + Sync {
     /// Takes all of `sources`; an error fails the connection.
-    fn write_from_guest(&self, sources: GuestBytes<'_>) -> Result<(), SocketError>;
+    fn write_from_guest(&self, sources: GuestBytes<'_>) -> Result<(), ()>;
     /// Fills `targets` from the front with waiting output and returns how many bytes there were.
-    fn read_into_guest(&self, targets: GuestBytes<'_>) -> Result<u64, SocketError>;
+    fn read_into_guest(&self, targets: GuestBytes<'_>) -> Result<u64, ()>;
 }
 
 impl Endpoint for GuestStream {
-    fn write_from_guest(&self, sources: GuestBytes<'_>) -> Result<(), SocketError> {
-        self.write_from_guest(&sources.ranges()).map_err(io_error)
+    fn write_from_guest(&self, sources: GuestBytes<'_>) -> Result<(), ()> {
+        self.write_from_guest(&sources.ranges())
     }
 
-    fn read_into_guest(&self, targets: GuestBytes<'_>) -> Result<u64, SocketError> {
-        self.read_into_guest(&targets.ranges()).map_err(io_error)
+    fn read_into_guest(&self, targets: GuestBytes<'_>) -> Result<u64, ()> {
+        self.read_into_guest(&targets.ranges())
     }
-}
-
-fn io_error((): ()) -> SocketError {
-    SocketError::Io
 }
 
 #[derive(Default)]
@@ -73,10 +68,10 @@ pub(crate) fn endpoint(connection: ConnectionId) -> Option<Arc<dyn Endpoint>> {
 
 /// Copies waiting output into `targets` and returns the header of the packet that carries it. An
 /// error uses up `targets` without a packet; `None` means that no output waits.
-pub(crate) fn next_packet(targets: GuestBytes<'_>) -> Option<Result<VsockHeader, SocketError>> {
+pub(crate) fn next_packet(targets: GuestBytes<'_>) -> Option<Result<VsockHeader, ()>> {
     if targets.is_empty() {
         let has_output = !flows().offered.is_empty();
-        return has_output.then_some(Err(SocketError::InvalidArgument));
+        return has_output.then_some(Err(()));
     }
     loop {
         let (connection, endpoint) = flows().take_offered()?;
@@ -94,9 +89,9 @@ pub(crate) fn next_packet(targets: GuestBytes<'_>) -> Option<Result<VsockHeader,
             Ok(0) => {}
             Ok(count) => {
                 let header = switch().claim_data_packet(connection, count);
-                return Some(header.map_err(|_| SocketError::Cancelled));
+                return Some(header.map_err(drop));
             }
-            Err(error) => return Some(Err(error)),
+            Err(()) => return Some(Err(())),
         }
     }
 }
@@ -120,9 +115,9 @@ impl<E> Drop for Attached<E> {
 
 impl<E: Endpoint + 'static> Attached<E> {
     /// Refused once the guest has sent payload, which the endpoint would miss.
-    pub(crate) fn new(connection: ConnectionId, endpoint: E) -> Result<Self, SocketError> {
+    pub(crate) fn new(connection: ConnectionId, endpoint: E) -> Result<Self, ()> {
         if !switch().peek_upstream(connection, 1).is_empty() {
-            return Err(SocketError::Protocol);
+            return Err(());
         }
         let endpoint = Arc::new(endpoint);
         flows().endpoints.insert(connection, endpoint.clone());
@@ -133,11 +128,8 @@ impl<E: Endpoint + 'static> Attached<E> {
     }
 
     /// Offers waiting output to the guest until none is left or the send credit ran out.
-    async fn offer_output(&self) -> Result<(), SocketError> {
-        let capacity = network::wait_capacity(self.connection, 1)
-            .await
-            .map_err(|()| SocketError::Cancelled)?;
-        if capacity == 0 {
+    async fn offer_output(&self) -> Result<(), ()> {
+        if network::wait_capacity(self.connection, 1).await? == 0 {
             return Ok(());
         }
         flows().offer(self.connection);
@@ -158,25 +150,24 @@ impl Attached<GuestStream> {
         }
     }
 
-    async fn upload(&self) -> Result<(), SocketError> {
+    async fn upload(&self) -> Result<(), ()> {
         while let Some(written) = self.next_written().await? {
             let written = usize::try_from(written).unwrap_or(usize::MAX);
-            network::consume_upstream(self.connection, written)
-                .map_err(|()| SocketError::Cancelled)?;
+            network::consume_upstream(self.connection, written)?;
         }
-        self.endpoint.finish_write().await.map_err(io_error)
+        self.endpoint.finish_write().await
     }
 
     /// `None` once the guest stopped sending.
-    async fn next_written(&self) -> Result<Option<u64>, SocketError> {
+    async fn next_written(&self) -> Result<Option<u64>, ()> {
         let guest_closed = pin!(network::wait_send_closed(self.connection));
         match select(guest_closed, pin!(self.endpoint.wait_written())).await {
             Either::Left((closed, _)) => closed.map(|()| None),
-            Either::Right((written, _)) => written.map(Some).map_err(io_error),
+            Either::Right((written, _)) => written.map(Some),
         }
     }
 
-    async fn download(&self) -> Result<(), SocketError> {
+    async fn download(&self) -> Result<(), ()> {
         while let Some(is_readable) = self.next_readable().await? {
             if !is_readable {
                 network::shutdown_flow(self.connection);
@@ -189,11 +180,11 @@ impl Attached<GuestStream> {
     }
 
     /// `None` once the guest stopped receiving.
-    async fn next_readable(&self) -> Result<Option<bool>, SocketError> {
+    async fn next_readable(&self) -> Result<Option<bool>, ()> {
         let guest_closed = pin!(network::wait_receive_closed(self.connection));
         match select(guest_closed, pin!(self.endpoint.wait_readable())).await {
             Either::Left(_) => Ok(None),
-            Either::Right((is_readable, _)) => is_readable.map(Some).map_err(io_error),
+            Either::Right((is_readable, _)) => is_readable.map(Some),
         }
     }
 }
@@ -210,14 +201,14 @@ mod tests {
     struct Counted(AtomicU64);
 
     impl Endpoint for Arc<Counted> {
-        fn write_from_guest(&self, _: GuestBytes<'_>) -> Result<(), SocketError> {
+        fn write_from_guest(&self, _: GuestBytes<'_>) -> Result<(), ()> {
             Ok(())
         }
 
-        fn read_into_guest(&self, targets: GuestBytes<'_>) -> Result<u64, SocketError> {
+        fn read_into_guest(&self, targets: GuestBytes<'_>) -> Result<u64, ()> {
             let left = self.0.load(Ordering::Relaxed);
             if left == u64::MAX {
-                return Err(SocketError::InvalidArgument);
+                return Err(());
             }
             let count = left.min(targets.len());
             self.0.store(left - count, Ordering::Relaxed);
@@ -328,11 +319,11 @@ mod tests {
         assert!(next_packet(GuestBytes::new(&[])).is_none());
         let connection = connect(50_001, TCP_PORT);
         let (attached, output) = attach(connection, 5);
-        assert!(matches!(next_packet(GuestBytes::new(&[])), Some(Err(_))));
+        assert!(matches!(next_packet(GuestBytes::new(&[])), Some(Err(()))));
         output.0.store(u64::MAX, Ordering::Relaxed);
         assert!(matches!(
             next_packet(GuestBytes::new(&buffer(10))),
-            Some(Err(_))
+            Some(Err(()))
         ));
         drop(attached);
         assert!(endpoint(connection).is_none());

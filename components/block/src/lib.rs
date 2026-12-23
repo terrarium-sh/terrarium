@@ -15,26 +15,21 @@ mod bindings {
 }
 
 use bindings::exports::terra::host::device_api::Guest;
-use bindings::{exports, terra, wit_stream};
-use core::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use bindings::{exports, terra::host::disk, wit_stream};
 use terra_device_transport::{
-    DeviceError, Doorbell, GUEST_COPIES, GuestBytes, MmioTransport, REG_STATUS,
-    SPLIT_RING_DESC_F_NEXT, SPLIT_RING_DESC_F_WRITE, SPLIT_RING_DESCRIPTOR_BYTES,
-    SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome, complete_split_ring_entry, memory, read,
-    read_split_ring_available, read_u16, split_ring_chain,
+    DeviceError, GUEST_COPIES, GuestBytes, MmioTransport, REG_STATUS, RequestDevice,
+    SPLIT_RING_DESC_F_WRITE, SplitRingDescriptor, VIRTIO_F_VERSION_1, memory, read,
+    read_guest_bytes,
     types::{Reply, Request},
-    write,
 };
 
 mod mmio {
-    use super::Block;
+    use super::{DEVICE, close};
 
     terra_device_transport::mmio_device!(
-        Block::mmio_read,
-        Block::mmio_write,
-        Block::reset,
-        Block::close
+        |offset, width| DEVICE.mmio_read(offset, width),
+        |offset, width, value| DEVICE.mmio_write(offset, width, value),
+        close
     );
 }
 
@@ -121,37 +116,7 @@ fn parse_discard_range(bytes: &[u8], capacity: u64) -> Result<(u64, u64), u8> {
     .ok_or(STATUS_IOERR)
 }
 
-async fn execute_discard(data: &[SplitRingDescriptor], capacity: u64) -> Result<(), u8> {
-    let [range] = data else {
-        return Err(STATUS_IOERR);
-    };
-    if range.len as usize != DISCARD_BYTES {
-        return Err(STATUS_IOERR);
-    }
-    let bytes = read(range.addr, DISCARD_BYTES as u64).map_err(|_| STATUS_IOERR)?;
-    let (offset, len) = parse_discard_range(&bytes, capacity)?;
-    terra::host::disk::discard(offset, len)
-        .await
-        .map_err(|_| STATUS_IOERR)
-}
-
-static EPOCH: AtomicU64 = AtomicU64::new(0);
-static QUEUES: Doorbell = Doorbell::new();
-
-struct TransportState {
-    transport: MmioTransport,
-    avail: u16,
-}
-
-static TRANSPORT: LazyLock<Mutex<Option<TransportState>>> = LazyLock::new(|| Mutex::new(None));
-
-fn transport<T>(
-    f: impl FnOnce(&mut TransportState) -> Result<T, DeviceError>,
-) -> Result<T, DeviceError> {
-    let mut state = TRANSPORT.lock().map_err(|_| DeviceError::Io)?;
-    let state = state.as_mut().ok_or(DeviceError::NotReady)?;
-    f(state)
-}
+static DEVICE: RequestDevice = RequestDevice::new();
 
 fn sector_start(sector: u64, total: u64, capacity: u64) -> Option<u64> {
     let start = sector.checked_mul(SECTOR_BYTES)?;
@@ -162,39 +127,77 @@ fn sector_start(sector: u64, total: u64, capacity: u64) -> Option<u64> {
     Some(start)
 }
 
-fn is_current(epoch: u64) -> bool {
-    !QUEUES.is_closed() && epoch == EPOCH.load(Ordering::Acquire)
-}
-
-fn write_status(status_addr: u64, status: u8, epoch: u64) -> Option<u8> {
-    if !is_current(epoch) || write(status_addr, &[status]).is_err() {
-        return None;
-    }
-    Some(status)
-}
-
-fn request_type(header: &SplitRingDescriptor) -> Result<(u32, u64), DeviceError> {
+fn request_type(header: &SplitRingDescriptor) -> Result<(u32, u64), u8> {
     if header.len < 16 || header.flags & SPLIT_RING_DESC_F_WRITE != 0 {
-        return Err(DeviceError::BadLen);
+        return Err(STATUS_IOERR);
     }
-    let bytes = read(header.addr, 16).map_err(|_| DeviceError::BadLen)?;
+    let bytes = read(header.addr, 16).map_err(|_| STATUS_IOERR)?;
     Ok((
-        u32::from_le_bytes(bytes[0..4].try_into().map_err(|_| DeviceError::BadLen)?),
-        u64::from_le_bytes(bytes[8..16].try_into().map_err(|_| DeviceError::BadLen)?),
+        u32::from_le_bytes(bytes[0..4].try_into().map_err(|_| STATUS_IOERR)?),
+        u64::from_le_bytes(bytes[8..16].try_into().map_err(|_| STATUS_IOERR)?),
     ))
 }
 
-fn ioerr_completion(status_addr: u64, epoch: u64) -> Result<u32, DeviceError> {
-    write_status(status_addr, STATUS_IOERR, epoch).ok_or(DeviceError::NotReady)?;
-    Ok(1)
+/// Answers one request and returns how many bytes of its buffers were written.
+async fn answer(_queue: usize, buffers: Vec<SplitRingDescriptor>) -> u32 {
+    let [header, data @ .., status] = buffers.as_slice() else {
+        return 0;
+    };
+    if status.len != 1 || status.flags & SPLIT_RING_DESC_F_WRITE == 0 {
+        return 0;
+    }
+    let (code, data_len) = match execute(header, data).await {
+        Ok(data_len) => (STATUS_OK, data_len),
+        Err(code) => (code, 0),
+    };
+    let status = GuestBytes::new(std::slice::from_ref(status));
+    DEVICE
+        .write_reply(status, &[code])
+        .map_or(0, |()| data_len + 1)
 }
 
-fn status_tail(chain: &[SplitRingDescriptor]) -> Option<u64> {
-    (chain.len() >= 2)
-        .then(|| chain.last())
-        .flatten()
-        .filter(|status| status.len == 1 && status.flags & SPLIT_RING_DESC_F_WRITE != 0)
-        .map(|status| status.addr)
+/// Runs one request and returns how many data bytes the guest got, or the status that refuses it.
+async fn execute(header: &SplitRingDescriptor, data: &[SplitRingDescriptor]) -> Result<u32, u8> {
+    let (request_type, sector) = request_type(header)?;
+    let is_guest_filled = !matches!(request_type, T_OUT | T_DISCARD);
+    if data
+        .iter()
+        .any(|part| (part.flags & SPLIT_RING_DESC_F_WRITE != 0) != is_guest_filled)
+    {
+        return Err(STATUS_IOERR);
+    }
+    let guest = GuestBytes::new(data);
+    let disk_offset = || sector_start(sector, guest.len(), disk::capacity()).ok_or(STATUS_IOERR);
+    let (outcome, filled) = match request_type {
+        T_IN => {
+            let copy = disk::read_into_guest(disk_offset()?, guest.ranges());
+            (DEVICE.copy(copy).await, guest.len())
+        }
+        T_OUT => {
+            let copy = disk::write_from_guest(disk_offset()?, guest.ranges());
+            (DEVICE.copy(copy).await, 0)
+        }
+        T_FLUSH if sector == 0 && guest.is_empty() => (Some(disk::sync().await), 0),
+        T_FLUSH => (None, 0),
+        T_DISCARD => {
+            let bytes = read_guest_bytes(guest).map_err(|_| STATUS_IOERR)?;
+            let (offset, len) = parse_discard_range(&bytes, disk::capacity())?;
+            (Some(disk::discard(offset, len).await), 0)
+        }
+        _ => return Err(STATUS_UNSUPP),
+    };
+    match outcome {
+        Some(Ok(())) => u32::try_from(filled).map_err(|_| STATUS_IOERR),
+        Some(Err(())) | None => Err(STATUS_IOERR),
+    }
+}
+
+async fn close() -> Result<(), DeviceError> {
+    // Resetting first lets running writes finish before the sync that makes them durable.
+    let _ = DEVICE.mmio_write(REG_STATUS, 4, 0);
+    GUEST_COPIES.wait_finished().await;
+    DEVICE.close();
+    disk::sync().await.map_err(|()| DeviceError::Io)
 }
 
 struct Block;
@@ -210,251 +213,17 @@ impl exports::terra::mmio::device::Guest for Block {
 impl Guest for Block {
     #[allow(clippy::unused_async_trait_impl)]
     async fn configure(readonly: bool) -> Result<(), DeviceError> {
-        if QUEUES.is_closed() {
-            return Err(DeviceError::NotReady);
-        }
-        EPOCH.fetch_add(1, Ordering::AcqRel);
-        QUEUES.clear();
-        let capacity = terra::host::disk::capacity();
-        let (features, config) = build_block_configuration(capacity, readonly)?;
-        *TRANSPORT.lock().map_err(|_| DeviceError::Io)? = Some(TransportState {
-            transport: MmioTransport::new(memory::address_limit(), 2, features, 256, config),
-            avail: 0,
-        });
+        let (features, config) = build_block_configuration(disk::capacity(), readonly)?;
+        let limit = memory::address_limit();
+        DEVICE.configure(MmioTransport::new(limit, 2, features, config));
         Ok(())
     }
 
     async fn run() -> Result<(), DeviceError> {
-        while !QUEUES.is_closed() {
-            QUEUES.wait().await;
-            if QUEUES.is_closed() {
-                break;
-            }
-            while process_pending().await? {
-                wit_bindgen::rt::async_support::yield_async().await;
-            }
-        }
+        DEVICE
+            .serve(terra_limits::MAX_ACTIVE_DISK_REQUESTS, answer)
+            .await;
         Ok(())
-    }
-}
-
-impl Block {
-    async fn execute(
-        req_type: u32,
-        sector: u64,
-        data: &[SplitRingDescriptor],
-        status_addr: u64,
-        epoch: u64,
-    ) -> u8 {
-        if !is_current(epoch) {
-            return STATUS_IOERR;
-        }
-        let capacity = terra::host::disk::capacity();
-        let guest = GuestBytes::new(data);
-        let total = guest.len();
-        let fail = || write_status(status_addr, STATUS_IOERR, epoch).unwrap_or(STATUS_IOERR);
-        match req_type {
-            T_IN => {
-                let Some(disk_offset) = sector_start(sector, total, capacity) else {
-                    return fail();
-                };
-                let copy = terra::host::disk::read_into_guest(disk_offset, guest.ranges());
-                if GUEST_COPIES.track(copy).await.is_err() {
-                    return fail();
-                }
-                write_status(status_addr, STATUS_OK, epoch).unwrap_or(STATUS_IOERR)
-            }
-            T_OUT => {
-                let Some(disk_offset) = sector_start(sector, total, capacity) else {
-                    return fail();
-                };
-                let copy = terra::host::disk::write_from_guest(disk_offset, guest.ranges());
-                if GUEST_COPIES.track(copy).await.is_err() {
-                    return fail();
-                }
-                write_status(status_addr, STATUS_OK, epoch).unwrap_or(STATUS_IOERR)
-            }
-            T_FLUSH => {
-                if sector != 0 || total != 0 {
-                    return fail();
-                }
-                let status = match terra::host::disk::sync().await {
-                    Ok(()) => STATUS_OK,
-                    Err(_) => STATUS_IOERR,
-                };
-                write_status(status_addr, status, epoch).unwrap_or(STATUS_IOERR)
-            }
-            T_DISCARD => {
-                let status = execute_discard(data, capacity)
-                    .await
-                    .err()
-                    .unwrap_or(STATUS_OK);
-                write_status(status_addr, status, epoch).unwrap_or(STATUS_IOERR)
-            }
-            _ => write_status(status_addr, STATUS_UNSUPP, epoch).unwrap_or(STATUS_IOERR),
-        }
-    }
-
-    async fn execute_chain(
-        head: u16,
-        desc_table: u64,
-        queue_size: u16,
-        epoch: u64,
-    ) -> Result<u32, DeviceError> {
-        if !is_current(epoch) {
-            return Err(DeviceError::NotReady);
-        }
-        if queue_size == 0
-            || queue_size > 256
-            || !queue_size.is_power_of_two()
-            || head >= queue_size
-        {
-            return Err(DeviceError::BadQueue);
-        }
-        let table = read(
-            desc_table,
-            u64::from(queue_size) * SPLIT_RING_DESCRIPTOR_BYTES as u64,
-        )
-        .map_err(|_| DeviceError::BadLen)?;
-        let chain = split_ring_chain(
-            &table,
-            head,
-            queue_size,
-            MAX_RANGES + 2,
-            SPLIT_RING_DESC_F_NEXT | SPLIT_RING_DESC_F_WRITE,
-        )
-        .map_err(DeviceError::from)?;
-        let Some(status_addr) = status_tail(&chain) else {
-            return Err(DeviceError::BadLen);
-        };
-        read(status_addr, 1).map_err(|_| DeviceError::BadLen)?;
-        let Ok((req_type, sector)) = request_type(&chain[0]) else {
-            return ioerr_completion(status_addr, epoch);
-        };
-        let writable_data = !matches!(req_type, T_OUT | T_DISCARD);
-        let data = &chain[1..chain.len() - 1];
-        let total = GuestBytes::new(data).len();
-        if data.iter().any(|desc| {
-            (desc.flags & SPLIT_RING_DESC_F_WRITE != 0) != writable_data
-                || u64::from(desc.len) > MAX_SEGMENT_BYTES
-        }) {
-            return ioerr_completion(status_addr, epoch);
-        }
-        let status = Self::execute(req_type, sector, data, status_addr, epoch).await;
-        if !is_current(epoch) {
-            return Err(DeviceError::NotReady);
-        }
-        let payload = if req_type == T_IN && status == STATUS_OK {
-            total
-        } else {
-            0
-        };
-        u32::try_from(payload.checked_add(1).ok_or(DeviceError::TooLarge)?)
-            .map_err(|_| DeviceError::TooLarge)
-    }
-}
-
-impl Block {
-    fn mmio_read(addr: u64, width: u8) -> Result<u64, DeviceError> {
-        transport(|state| state.transport.read(addr, width).map_err(DeviceError::from))
-    }
-
-    fn mmio_write(addr: u64, width: u8, value: u64) -> Result<(), DeviceError> {
-        let outcome = transport(|state| {
-            let outcome = state
-                .transport
-                .write(addr, width, value)
-                .map_err(DeviceError::from)?;
-            if outcome == WriteOutcome::Reset {
-                state.avail = 0;
-            }
-            Ok(outcome)
-        })?;
-        match outcome {
-            WriteOutcome::None => {}
-            WriteOutcome::QueueNotify(_) => QUEUES.ring(1),
-            WriteOutcome::Reset => {
-                EPOCH.fetch_add(1, Ordering::AcqRel);
-                QUEUES.clear();
-            }
-        }
-        Ok(())
-    }
-
-    fn reset() {
-        EPOCH.fetch_add(1, Ordering::AcqRel);
-        QUEUES.clear();
-        let _ = transport(|state| {
-            state
-                .transport
-                .write(REG_STATUS, 4, 0)
-                .map_err(DeviceError::from)?;
-            state.avail = 0;
-            Ok(())
-        });
-    }
-
-    async fn close() -> Result<(), DeviceError> {
-        QUEUES.close();
-        Self::reset();
-        terra::host::disk::sync().await.map_err(|_| DeviceError::Io)
-    }
-}
-
-async fn process_pending() -> Result<bool, DeviceError> {
-    if QUEUES.is_closed() {
-        return Ok(false);
-    }
-    let epoch = EPOCH.load(Ordering::Acquire);
-    let (desc, avail, used, size, mut next) = match transport(|state| {
-        let (desc, avail, used, size) = state
-            .transport
-            .queue_addrs_for(0)
-            .ok_or(DeviceError::NotReady)?;
-        Ok((desc, avail, used, size, state.avail))
-    }) {
-        Ok(state) => state,
-        Err(DeviceError::NotReady) => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    // An unaddressable ring cannot be served; wait for reset or another doorbell, as mem does.
-    let Ok((available, head)) = read_split_ring_available(avail, size, &mut next, read_u16) else {
-        return Ok(false);
-    };
-    let Some(head) = head else {
-        if !is_current(epoch) {
-            return Ok(false);
-        }
-        transport(|state| {
-            state.avail = next;
-            Ok(())
-        })?;
-        return Ok(false);
-    };
-    let used_len = match Block::execute_chain(head, desc, size, epoch).await {
-        Ok(used_len) => used_len,
-        Err(DeviceError::NotReady) => return Ok(false),
-        Err(DeviceError::BadLen | DeviceError::BadQueue | DeviceError::TooLarge) => 0,
-        Err(error) => return Err(error),
-    };
-    if !is_current(epoch) {
-        return Ok(false);
-    }
-    if complete_split_ring_entry(used, size, head, used_len, read_u16, write).is_err() {
-        return Ok(false);
-    }
-    next = next.wrapping_add(1);
-    match transport(|state| {
-        if !is_current(epoch) {
-            return Err(DeviceError::NotReady);
-        }
-        state.avail = next;
-        state.transport.signal_used();
-        Ok(())
-    }) {
-        Ok(()) => Ok(next != available),
-        Err(DeviceError::NotReady) => Ok(false),
-        Err(error) => Err(error),
     }
 }
 
@@ -540,23 +309,5 @@ mod tests {
             Err(STATUS_IOERR)
         );
         assert_eq!(parse_discard_range(&[0; 15], 16 * 512), Err(STATUS_IOERR));
-    }
-
-    #[test]
-    fn malformed_request_retains_a_valid_status_tail() {
-        let header = SplitRingDescriptor {
-            addr: 0,
-            len: 0,
-            flags: SPLIT_RING_DESC_F_NEXT,
-            next: 1,
-        };
-        let status = SplitRingDescriptor {
-            addr: 0x1000,
-            len: 1,
-            flags: SPLIT_RING_DESC_F_WRITE,
-            next: 0,
-        };
-        assert_eq!(status_tail(&[header, status]), Some(0x1000));
-        assert_eq!(status_tail(&[status]), None);
     }
 }

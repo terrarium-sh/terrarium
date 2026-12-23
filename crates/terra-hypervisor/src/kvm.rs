@@ -25,7 +25,6 @@ pub enum KvmError {
     Memory(&'static str),
     Kvm(kvm_ioctls::Error),
     Operation(&'static str, kvm_ioctls::Error),
-    IrqOutOfRange(u32),
     #[cfg(target_arch = "aarch64")]
     InvalidInterruptController,
     UnexpectedExit(&'static str),
@@ -61,9 +60,6 @@ impl fmt::Display for KvmError {
             Self::Memory(operation) => write!(formatter, "KVM memory {operation} failed"),
             Self::Kvm(error) => write!(formatter, "KVM error: {error}"),
             Self::Operation(operation, error) => write!(formatter, "{operation}: {error}"),
-            Self::IrqOutOfRange(irq) => {
-                write!(formatter, "IRQ {irq} is outside the interrupt controller")
-            }
             #[cfg(target_arch = "aarch64")]
             Self::InvalidInterruptController => {
                 formatter.write_str("ARM interrupt controller required")
@@ -102,7 +98,6 @@ impl error::Error for KvmError {
             Self::InvalidInterruptController => None,
             Self::BadVcpuCount(_)
             | Self::Memory(_)
-            | Self::IrqOutOfRange(_)
             | Self::UnexpectedExit(_)
             | Self::Handler(_) => None,
         }

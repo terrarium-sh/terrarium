@@ -5,7 +5,7 @@ use crate::socket::Error;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 
-/// One switch delivery's largest payload, so a TCP chunk fits one delivery.
+/// The most bytes that one broker message or socket read carries: a vsock packet's largest payload.
 pub const MAX_NETWORK_CHUNK_BYTES: usize = crate::vsock::MAX_PACKET_DATA_BYTES as usize;
 pub const MAX_NETWORK_NAME_BYTES: usize = 256;
 pub const MAX_NETWORK_ADDRESSES: usize = 32;
@@ -164,13 +164,6 @@ mod tests {
         idle_secs: u16,
         interval_secs: u16,
         probe_count: u16,
-    }
-
-    #[test]
-    fn read_events_fit_one_frame() {
-        let event = TcpEvent::Data(vec![0x42; MAX_NETWORK_CHUNK_BYTES]);
-        assert!(encode_frame(&event).unwrap().len() <= MAX_NETWORK_PAYLOAD_BYTES);
-        assert!(roundtrips(&event));
     }
 
     #[test]

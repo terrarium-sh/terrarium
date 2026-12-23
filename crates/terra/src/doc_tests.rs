@@ -255,7 +255,7 @@ fn vsock_device_readme_quotes_the_enforced_limits() {
         ),
         format!("at most {MAX_NETWORK_SOCKETS} sockets"),
         format!(
-            "Flow input windows total at most {} MiB; flow replies and outstanding send credits total at most {} MiB",
+            "Flow input windows total at most {} MiB, and the bytes that guests have not acknowledged at most {} MiB",
             MAX_FLOW_UPSTREAM_BYTES >> 20,
             MAX_FLOW_REPLY_BYTES >> 20
         ),

@@ -5,11 +5,10 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 
-use bytes::Bytes;
 use futures_util::FutureExt as _;
 use tokio::sync::oneshot;
 use wasmtime::StoreContextMut;
-use wasmtime::component::{Destination, StreamProducer, StreamResult};
+use wasmtime::component::{Destination, StreamProducer, StreamResult, VecBuffer};
 
 /// Sets its flag when dropped, so a test sees when a stream released its source.
 struct DropFlag(Arc<AtomicBool>);
@@ -38,13 +37,13 @@ pub fn delayed_bytes(
 
 impl<D> StreamProducer<D> for DelayedBytes {
     type Item = u8;
-    type Buffer = Bytes;
+    type Buffer = VecBuffer<u8>;
 
     fn poll_produce<'a>(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
         _: StoreContextMut<'a, D>,
-        mut destination: Destination<'a, u8, Bytes>,
+        mut destination: Destination<'a, u8, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let received = self

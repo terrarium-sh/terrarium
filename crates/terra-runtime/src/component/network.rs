@@ -8,7 +8,7 @@ pub(super) mod tcp;
 pub(super) mod udp;
 
 pub(crate) use broker_linker::add as add_broker_to_linker;
-pub use config::{HostServiceAddresses, PortMapping};
+pub use config::PortMapping;
 pub(super) use host::DenialDiagnostics;
 pub use host::{NetworkBackend, NetworkHost};
 

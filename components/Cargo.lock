@@ -553,6 +553,7 @@ name = "terra-device-transport"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "terra-limits",
  "wit-bindgen",
 ]
 

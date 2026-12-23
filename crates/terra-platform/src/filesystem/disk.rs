@@ -61,13 +61,13 @@ impl DiskHandle {
         }
     }
 
-    pub fn write_at(&mut self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), DiskError> {
+    pub fn write_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), DiskError> {
         self.ensure_writable()?;
         check_range(self.capacity, offset, total_len(guest) as u64)?;
         positional::write_all_at(&self.file, offset, guest).map_err(|_| DiskError::Io)
     }
 
-    pub fn discard(&mut self, offset: u64, len: u64) -> Result<(), DiskError> {
+    pub fn discard(&self, offset: u64, len: u64) -> Result<(), DiskError> {
         self.ensure_writable()?;
         check_range(self.capacity, offset, len)?;
         discard(&self.file, offset, len).map_err(|_| DiskError::Io)

@@ -921,7 +921,11 @@ async fn wasm_worker_drains_a_single_doorbell_without_native_queue_scheduling() 
     });
     used_heads.sort_unstable();
     assert_eq!(used_heads, [0, 2]);
-    mounted.share.channel().reset().expect("reset stays live");
+    mounted
+        .share
+        .channel()
+        .write(virtio::STATUS, &[0; 4])
+        .expect("reset stays live");
     assert_eq!(
         mounted
             .share
