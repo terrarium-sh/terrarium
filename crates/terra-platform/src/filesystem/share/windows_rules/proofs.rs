@@ -243,15 +243,23 @@ fn no_dos_device_name(_name: &str) -> bool {
 fn walk_opens_the_parents_in_order_and_returns_the_leaf() {
     let mut buffer = [0; 5];
     let path = any_path([b'a', b'/'], &mut buffer);
-    let mut expected = path.split(is_separator);
+    let base = path.as_ptr() as usize;
     let mut opened = 0_usize;
+    let mut next_start = 0_usize;
     let walked = walk_to_parent(0_usize, path, |depth, name| {
-        assert!(expected.next() == Some(name.as_str()));
+        let name = name.as_str();
+        assert!(name.as_ptr() as usize == base + next_start);
+        assert!(name.bytes().all(|byte| byte != b'/'));
+        next_start += name.len() + 1;
+        assert!(path.as_bytes()[next_start - 1] == b'/');
         opened += 1;
         Ok(depth + 1)
     });
     if let Ok((depth, leaf)) = walked {
-        assert!(expected.next() == Some(leaf.as_str()) && expected.next().is_none());
+        let leaf = leaf.as_str();
+        assert!(leaf.as_ptr() as usize == base + next_start);
+        assert!(leaf.bytes().all(|byte| byte != b'/'));
+        assert!(next_start + leaf.len() == path.len());
         assert!(depth == opened);
     }
     kani::cover!(walked.is_ok() && opened > 0);

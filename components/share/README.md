@@ -15,6 +15,7 @@ imports or preopens.
 The guest kernel parks a `FUSE_TERRA_RECEIVE_PRUNE` request; the component answers it
 with the nodes the guest should drop so the node table stays bounded. Host edits
 reach the guest only through its one-second name and attribute cache.
+File contents move between guest RAM and the host file without entering Wasm.
 
 The protocol, grants and wire format are described in
 [the transport](src/transport.rs), [wire format](src/wire.rs), and

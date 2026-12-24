@@ -1,19 +1,16 @@
 use crate::bindings::wasi::clocks::monotonic_clock;
-use crate::{WORK, agent, network, switch, terra, transport, wait_for_work};
+use crate::{WORK, agent, network, relay, switch, transport, wait_for_work};
 use futures_util::future::{Either, select};
-use terra::mmio::types::DeviceError;
+use terra_device_transport::DeviceError;
 
 const MAX_DEVICE_STEPS: usize = 32;
 static RUN: futures_util::lock::Mutex<()> = futures_util::lock::Mutex::new(());
 
 fn retire_connections() -> bool {
-    let candidates: Vec<_> = {
-        let device = switch();
-        device
-            .retirements()
-            .filter(|connection| !device.has_pending_replies_for(*connection))
-            .collect()
-    };
+    let candidates: Vec<_> = switch()
+        .finished_retirements()
+        .filter(|connection| relay::endpoint(*connection).is_none())
+        .collect();
     let mut progressed = false;
     for connection in candidates {
         if !transport::has_pending_reply_for(connection) && switch().retire_connection(connection) {
@@ -27,14 +24,14 @@ fn retire_connections() -> bool {
 
 pub async fn run() -> Result<(), DeviceError> {
     let _guard = RUN.try_lock().ok_or(DeviceError::NotReady)?;
-    let mut relay = None;
+    let mut agent_flow = None;
     let result = async {
         while !WORK.is_closed() {
             transport::suppress_transmit_notifications()?;
             let mut progressed = retire_connections();
             progressed |= transport::process_pending(MAX_DEVICE_STEPS)?;
             progressed |= retire_connections();
-            progressed |= agent::service(&mut relay);
+            progressed |= agent::service(&mut agent_flow);
             progressed |= network::service();
             if progressed {
                 wit_bindgen::yield_async().await;
@@ -48,7 +45,7 @@ pub async fn run() -> Result<(), DeviceError> {
     switch().reset_connections();
     retire_connections();
     network::close();
-    drop(relay);
+    drop(agent_flow);
     result
 }
 

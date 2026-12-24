@@ -1,8 +1,8 @@
 #![no_std]
 
-pub const X86_MAX_DEVICES: usize = 37;
+pub const X86_MAX_DEVICES: usize = 36;
 pub const X86_MAX_VCPUS: u8 = 32;
-pub const ARM_MAX_DEVICES: usize = 16;
+pub const ARM_MAX_DEVICES: usize = 15;
 pub const ARM_MAX_VCPUS: u8 = 8;
 pub const MAX_DEVICES: usize = if X86_MAX_DEVICES > ARM_MAX_DEVICES {
     X86_MAX_DEVICES
@@ -34,10 +34,6 @@ const _: () = {
     assert!(X86_KVM_IDENTITY_MAP_ADDR + RAM_PAGE_SIZE == X86_KVM_TSS_ADDR);
     assert!(X86_KVM_TSS_ADDR + 3 * RAM_PAGE_SIZE <= X86_HIGH_RAM_BASE);
 };
-pub const NETWORK_TCP_READ_BUFFER_BYTES: usize = 64 * 1024;
-pub const NETWORK_SHARED_MEMORY_BYTES: usize = 8 << 20;
-// Admission estimates include payload queues, task state, and allocation overhead.
-pub const NETWORK_FLOW_MEMORY_BYTES: usize = 3 * NETWORK_TCP_READ_BUFFER_BYTES + (16 << 10);
 
 pub const MAX_BOOT_KERNEL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_BOOT_KERNEL_PREFIX_BYTES: usize = 64 * 1024;
@@ -50,13 +46,21 @@ pub const MAX_BOOT_WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// `kern.maxfilesperproc`.
 pub const MAX_VM_OPEN_FILES: usize = 10240;
 pub const MAX_SHARE_NODES: usize = 8192;
-pub const MAX_SINGLE_GUEST_COPY_BYTES: u64 = 16 * 1024;
-pub const MAX_COMPONENT_HOSTCALL_BYTES: usize = 64 * 1024;
-pub const MAX_BATCH_GUEST_COPY_BYTES: u64 = MAX_COMPONENT_HOSTCALL_BYTES as u64;
-pub const MAX_BATCH_GUEST_COPY_RANGES: usize = 32;
+/// What one host call may copy between guest RAM and a component.
+pub const MAX_GUEST_COPY_BYTES: u64 = 64 * 1024;
+/// What one host call may move between guest RAM and a file, disk or stream, and the largest disk
+/// and share request. Doubling it slows parallel share writes: a 256-entry queue then holds only one.
+pub const MAX_GUEST_TRANSFER_BYTES: u64 = 256 * 1024;
+/// The ranges of a transfer whose guest pages are all scattered.
+#[allow(clippy::cast_possible_truncation)]
+pub const MAX_GUEST_TRANSFER_RANGES: usize = (MAX_GUEST_TRANSFER_BYTES / RAM_PAGE_SIZE) as usize;
+/// The largest guest copy together with the offsets and lengths of its ranges.
+#[allow(clippy::cast_possible_truncation)]
+pub const MAX_COMPONENT_HOSTCALL_BYTES: usize =
+    MAX_GUEST_COPY_BYTES as usize + MAX_GUEST_TRANSFER_RANGES * size_of::<[u64; 2]>();
 pub const MAX_GUEST_DISCARD_BYTES: u64 = 1024 * 1024;
-pub const MAX_RECLAIM_REPORT_RANGES: usize = 32;
-pub const MAX_RECLAIM_REPORT_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_ACTIVE_DISK_REQUESTS: usize = 8;
+pub const MAX_DIRECTORY_LISTING_BYTES: usize = 4 << 20;
 
 pub const ARM_RAM_BASE: u64 = 0x4000_0000;
 pub const ARM_GIC_DIST_BASE: u64 = 0x0800_0000;

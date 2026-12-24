@@ -74,6 +74,7 @@ pub use windows::set_owner_only;
 mod windows;
 
 pub mod disk;
+mod positional;
 pub mod share;
 pub mod share_pool;
 

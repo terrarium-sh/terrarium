@@ -2,20 +2,18 @@
 
 #![allow(unsafe_code)]
 
-use super::super::KvmError;
+use super::super::{
+    KvmError, exchange, exchange_and_reenter, read_mmio, unexpected_action, write_mmio,
+};
 
 use crate::memory::GuestMemory;
 use crate::vcpus::Stop;
-use crate::vm::{
-    MmioRead, MmioWrite, PioRead, PioWrite, VcpuAction, VcpuExit, VcpuHandler, VcpuOutcome,
-};
+use crate::vm::{PioRead, PioWrite, VcpuAction, VcpuExit, VcpuHandler, VcpuOutcome};
 use kvm_bindings::{KVM_API_VERSION, kvm_userspace_memory_region};
 use kvm_ioctls::{Cap, Kvm, VcpuExit as KvmVcpuExit, VcpuFd, VmFd};
 
 /// Largest PIO transfer completed in one exit (the `kvm_run` buffer).
 pub const MAX_IO_BYTES: usize = 8192;
-/// Largest MMIO transfer: architecturally 1/2/4/8 bytes.
-pub const MAX_MMIO_BYTES: usize = 8;
 
 pub fn open_kvm() -> Result<Kvm, KvmError> {
     let kvm = Kvm::new()?;
@@ -116,15 +114,10 @@ impl Machine {
         &self.vm
     }
 
-    pub fn inject_interrupt(&self, irq: u32, level: bool) -> Result<(), String> {
+    pub fn set_interrupt_line(&self, irq: u32, level: bool) -> Result<(), String> {
         self.vm_fd()
             .set_irq_line(irq, level)
             .map_err(|error| format!("KVM interrupt: {error}"))
-    }
-
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    pub fn clear_interrupts(&self) -> Result<(), String> {
-        Ok(())
     }
 
     #[allow(clippy::unused_self)]
@@ -145,42 +138,11 @@ fn trace_exit(exit: &str) {
     }
 }
 
-fn handler_action(handler: &mut dyn VcpuHandler, exit: VcpuExit) -> Result<VcpuAction, KvmError> {
-    handler
-        .exchange(exit)
-        .map_err(|error| KvmError::Handler(format!("vCPU handler: {error}")))
-}
-
-fn require_reentry(action: VcpuAction) -> Result<(), KvmError> {
-    matches!(action, VcpuAction::Reenter)
-        .ok_or_else(|| KvmError::Handler("vCPU action must reenter".to_owned()))
-}
-
-fn mmio_width(length: usize) -> Result<u8, KvmError> {
-    match length {
-        1 | 2 | 4 | 8 => u8::try_from(length).map_err(|_| KvmError::ExitTooLarge),
-        _ => Err(KvmError::ExitTooLarge),
-    }
-}
-
 fn pio_length(length: usize) -> Result<u32, KvmError> {
     if length > MAX_IO_BYTES {
-        return Err(KvmError::ExitTooLarge);
+        return Err(KvmError::UnsupportedExitSize);
     }
-    u32::try_from(length).map_err(|_| KvmError::ExitTooLarge)
-}
-
-fn mmio_value(bytes: &[u8]) -> Result<u64, KvmError> {
-    let mut value = [0; MAX_MMIO_BYTES];
-    value
-        .get_mut(..bytes.len())
-        .ok_or(KvmError::ExitTooLarge)?
-        .copy_from_slice(bytes);
-    Ok(u64::from_le_bytes(value))
-}
-
-fn unexpected_action(expected: &'static str) -> KvmError {
-    KvmError::Handler(format!("vCPU action must be {expected}"))
+    u32::try_from(length).map_err(|_| KvmError::UnsupportedExitSize)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -191,7 +153,7 @@ fn dispatch_kernel_exit(
 ) -> Result<Option<VcpuOutcome>, KvmError> {
     match exit {
         KvmVcpuExit::IoIn(port, data) => {
-            let action = handler_action(
+            let action = exchange(
                 handler,
                 VcpuExit::PioRead(PioRead {
                     port,
@@ -204,45 +166,28 @@ fn dispatch_kernel_exit(
             data.fill(0);
         }
         KvmVcpuExit::IoOut(port, data) => {
-            require_reentry(handler_action(
+            exchange_and_reenter(
                 handler,
                 VcpuExit::PioWrite(PioWrite {
                     port,
                     length: pio_length(data.len())?,
                 }),
-            )?)?;
+            )?;
         }
-        KvmVcpuExit::MmioRead(address, data) => {
-            let width = mmio_width(data.len())?;
-            let action = handler_action(handler, VcpuExit::MmioRead(MmioRead { address, width }))?;
-            let VcpuAction::MmioRead(value) = action else {
-                return Err(unexpected_action("mmio-read"));
-            };
-            data.copy_from_slice(&value.to_le_bytes()[..usize::from(width)]);
-        }
-        KvmVcpuExit::MmioWrite(address, data) => {
-            let width = mmio_width(data.len())?;
-            require_reentry(handler_action(
-                handler,
-                VcpuExit::MmioWrite(MmioWrite {
-                    address,
-                    width,
-                    value: mmio_value(data)?,
-                }),
-            )?)?;
-        }
+        KvmVcpuExit::MmioRead(address, data) => read_mmio(handler, address, data)?,
+        KvmVcpuExit::MmioWrite(address, data) => write_mmio(handler, address, data)?,
         KvmVcpuExit::X86Rdmsr(_) => return Err(KvmError::UnexpectedExit("rdmsr")),
         KvmVcpuExit::X86Wrmsr(_) => return Err(KvmError::UnexpectedExit("wrmsr")),
         KvmVcpuExit::Hlt => {
             trace_exit("hlt");
-            require_reentry(handler_action(handler, VcpuExit::Halt)?)?;
+            exchange_and_reenter(handler, VcpuExit::Halt)?;
         }
         KvmVcpuExit::Intr | KvmVcpuExit::IoapicEoi(_) => {
             if stop.is_requested() {
                 return Ok(Some(VcpuOutcome::Stopped));
             }
             trace_exit("interrupted");
-            require_reentry(handler_action(handler, VcpuExit::Interrupted)?)?;
+            exchange_and_reenter(handler, VcpuExit::Interrupted)?;
         }
         KvmVcpuExit::Shutdown => {
             stop.request();
@@ -387,8 +332,6 @@ mod tests {
 
     #[test]
     fn oversized_transfers_rejected() {
-        assert!(mmio_width(9).is_err());
-        assert!(mmio_value(&[0; MAX_MMIO_BYTES + 1]).is_err());
         assert!(pio_length(MAX_IO_BYTES + 1).is_err());
     }
 }

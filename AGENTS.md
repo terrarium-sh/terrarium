@@ -84,6 +84,37 @@ should not add elaborate defenses without a new threat-model requirement.
 *   **Delete a test a proof fully covers;** keep tests for real-OS behaviour,
     inputs past the proof's bound, and code Kani cannot build (Windows).
 
+## Safety
+
+*   **Put a limit on what a guest or peer can grow:** each queue, buffer and table
+    has a fixed bound in a named constant. A component also has a memory limit,
+    and an allocation past it traps. At a bound, refuse, reset or log; never lose
+    stream or file data silently.
+*   **Every wait can end:** a wait on the guest or a peer ends with a deadline, a
+    closed channel or shutdown. A retry that can fail again at once pauses first.
+*   **No recursion over a guest-controlled depth,** and that includes `Drop`: walk
+    it in a loop (`impl Drop for Descriptor` in `share_pool.rs`), because a stack
+    overflow cannot be handled.
+*   **Overflow panics in releases too** (`overflow-checks = true`), so arithmetic
+    on untrusted values uses `checked_*`, or `saturating_*` where the clamped
+    value is correct; `wrapping_*` is for counters that wrap by design (virtio
+    ring indexes, vsock credit).
+*   **Check related constants at compile time:** when one constant must fit
+    another, put `const _: () = assert!(...)` beside it. Do the same for the size
+    of a `#[repr(C)]` struct with padding or reserved fields.
+*   **Handle every error, or discard it on purpose:** `let _ =` is for failures
+    that leave nothing to do (best-effort cleanup, a peer that already left).
+    Otherwise return or log it.
+*   **Copy a header, descriptor or control message out of guest RAM once,** then
+    validate and use that copy: vCPUs keep running and can rewrite the original
+    between two reads.
+*   **Set the library options a design relies on explicitly,** even when they match
+    the default (`apply_device_settings` for Wasmtime, `yamux_config`), so an
+    upgrade cannot change them.
+*   **Test what must be rejected:** unless a proof covers it, a check is tested
+    with the last accepted value, the first rejected one and malformed input, and
+    an error path with a test that makes the failure happen.
+
 ## Portability
 
 `crates/terra-agent/` and `crates/terra-protocol/` must be built with portability in mind for Linux, macOS, and Windows. Isolate platform-specific APIs behind explicit conditional compilation and keep shared code platform-neutral.
@@ -178,6 +209,13 @@ or it is already pinned elsewhere, the comment goes.
     `MAX_GUEST_CLAIMED_BYTES` over `MAX_CP_BYTES`).
 *   **Related names stay consistent:** use one term for one concept and keep
     shared stems and parts of speech aligned across an API.
+*   **Units go last:** a raw number's name ends in its unit (`_BYTES`, `_SECS`,
+    `_NANOS`), above all the `u64` nanoseconds that components pass to WASI
+    clocks. A `Duration` needs no unit. Limits keep the `MAX_` prefix.
+*   **Swappable parameters:** neighboring parameters of the same type keep one
+    order across the API (`guest_port, host_port`), because neither the compiler
+    nor clippy sees a swap; values that travel together become a struct
+    (`ConnectionId`).
 *   **Avoid Shadowing:** Do not name a local variable the same as a module it calls (e.g., don't use `state` if calling `state::get()`).
 *   **Extract Closures:** Turn complex inline closures into named functions.
 *   **CLI Flags:** Name them for what they actually do (`--rebuild`), not past usage (`--force`). Update the README when renaming.
@@ -195,17 +233,41 @@ or it is already pinned elsewhere, the comment goes.
     restating its value. Tests that pin an external contract keep the literal.
 *   **Component streams go through `component::relay`:** host code hands the
     guest an async stream, channel, or `TryWrite` buffer and stays plain async;
-    `StreamProducer`/`StreamConsumer` impls live only in `relay`. A writer doing
-    its own I/O drains a `byte_channel` on a tokio task; a writer into host
-    memory uses `DirectSink`.
+    `StreamProducer`/`StreamConsumer` impls live only in `relay`. A writer into
+    host memory uses `DirectSink`.
+*   **Bulk bytes never enter a device component:** a component names guest
+    ranges, and the host moves the bytes between guest RAM and the file, socket
+    or pipe through `GuestRam::resolve_runs`. Only headers, descriptors and
+    control messages are read into Wasm.
 *   **Derive facts from types and tests; hardcode only decisions.** A UI
     decision ("does `terra <verb> dev` get a hint") is written down, not
     computed at runtime.
+*   **Split long functions along their branches:** the parent keeps the branches
+    and the state; helpers do straight-line work and return what should change.
+    `#[allow(clippy::too_many_lines)]` is for tests and for one exhaustive match
+    that reads best whole (`dispatch_kernel_exit`).
+*   **Fix, don't defer:** a defect in the code being changed is fixed now or
+    reported, never left as a `TODO`. `ponytail:` marks a chosen limit and says
+    when to lift it.
+*   **A new dependency is code to trust and audit,** and on Linux it can change the
+    seccomp policy: use std or a crate already in the tree first.
 *   **Test-only code lives in test modules:** new or moved test-only code (a
     helper, constructor, or accessor only tests use) goes in the owning
     module's `#[cfg(test)] mod tests` (`pub(crate)` when other modules' tests
     need it), never as a `#[cfg(test)]` item beside production code. Existing
     helpers outside a test module move when they are next touched.
+
+## Performance
+
+*   **Sketch before building:** for a change to a data path or to what each box
+    costs, first estimate memory per box, guest exits and interrupts, copies, and
+    idle wakeups.
+*   **Then measure against the base commit,** and report the cost next to the gain.
+    Many boxes share a host, so a modest speedup does not justify more memory per
+    box.
+*   **Batch what is ready; do not wait for more:** the host already merges a
+    device's raises into one interrupt (`DeviceInterrupt`), and holding back a
+    completion stalls a guest that idles until it arrives.
 
 ## User-facing text
 

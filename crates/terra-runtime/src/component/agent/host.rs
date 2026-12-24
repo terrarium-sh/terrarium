@@ -13,14 +13,14 @@ use terra_protocol::STOP_SIGNAL;
 use terra_protocol::mux::{MAX_CLIENT_STREAMS, MAX_STREAM_FRAME_BYTES};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wasmtime::Engine;
-use wasmtime::component::{Access, FutureReader, Resource, ResourceTable, StreamReader};
+use wasmtime::component::{Access, FutureReader, HasSelf, Resource, ResourceTable, StreamReader};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use super::bindings::wit as terra;
 use crate::component::relay::{
     DirectBuffer, DirectSink, DirectSource, ResourceStream, TryRead, TryWrite,
 };
-use crate::component::vsock::streams::{StreamEndpoint, add_role_stream_to_linker};
+use crate::component::vsock::streams::StreamEndpoint;
 
 pub struct AgentHost {
     ctx: WasiCtx,
@@ -72,7 +72,9 @@ pub fn agent_component_linker<T: WasiView + AsMut<AgentHost> + 'static>(
     terra::agent::host_service::add_to_linker::<T, AgentService>(&mut linker, |host| {
         host.as_mut().agent_service_mut()
     })?;
-    add_role_stream_to_linker(&mut linker, |host: &mut T| &mut host.as_mut().endpoint)?;
+    terra::vsock::role_stream::add_to_linker::<T, HasSelf<StreamEndpoint>>(&mut linker, |host| {
+        &mut host.as_mut().endpoint
+    })?;
     Ok(linker)
 }
 
@@ -181,8 +183,8 @@ impl<T: Send + 'static> terra::agent::host_service::HostClientWithStore<T> for A
         });
         output.pipe(&mut access, sink)?;
         let input = SocketInput {
-            socket: Some(socket),
-            _lease: Some(lease),
+            socket,
+            _lease: lease,
         };
         StreamReader::new(
             &mut access,
@@ -258,19 +260,17 @@ fn reserve_client(slots: &Arc<Semaphore>) -> Option<Lease> {
     Arc::clone(slots).try_acquire_owned().ok().map(Arc::new)
 }
 
-/// A host socket's bytes, read straight into the guest; no socket reads as an immediate end.
+/// A host socket's bytes, read straight into the guest.
 struct SocketInput {
-    socket: Option<Socket>,
-    _lease: Option<Lease>,
+    socket: Socket,
+    _lease: Lease,
 }
 
 impl DirectBuffer for SocketInput {
     fn changed(&mut self) -> BoxFuture<'static, ()> {
-        let socket = self.socket.clone();
+        let socket = Arc::clone(&self.socket);
         async move {
-            if let Some(socket) = socket {
-                let _ = socket.readable().await;
-            }
+            let _ = socket.readable().await;
         }
         .boxed()
     }
@@ -279,7 +279,7 @@ impl DirectBuffer for SocketInput {
 /// A read error ends the stream like EOF.
 impl TryRead for SocketInput {
     fn try_read(&mut self, buffer: &mut [u8]) -> Option<usize> {
-        match self.socket.as_ref()?.try_read(buffer) {
+        match self.socket.try_read(buffer) {
             Ok(0) => None,
             Ok(count) => Some(count),
             Err(error) => would_block(&error),
@@ -408,7 +408,7 @@ mod tests {
         let mut service = AgentHostService::default();
         let (entry, _peer) = connected_client(&mut service);
         let client_rep = entry.rep();
-        let host = AgentHost::new(StreamEndpoint::new(), service);
+        let host = AgentHost::new(StreamEndpoint::pair().1, service);
         let engine = crate::engine::device_engine().expect("engine");
         let mut store = crate::engine::device_store(&engine, host);
         store

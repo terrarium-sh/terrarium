@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{Descriptor, MIN_OPERATION_DESCRIPTORS, SharePool, capacity_for_limit, lock};
+use super::{Descriptor, MIN_OPERATION_DESCRIPTORS, Opened, SharePool, capacity_for_limit, lock};
 use crate::filesystem::AccessMode;
+use crate::filesystem::positional::tests::{guest_bytes, host_bytes};
 use crate::filesystem::share::{
     Access, Disposition, FileError as Error, Kind, MAX_TARGET_BYTES, ShareHandle, Time,
     open_share_root,
@@ -20,6 +21,12 @@ impl SharePool {
     fn open_count(&self) -> usize {
         self.open.load(Ordering::Acquire)
     }
+}
+
+fn read(opened: &Opened, length: usize) -> Vec<u8> {
+    let guest = guest_bytes(&vec![0; length]);
+    let read = opened.read_at(0, &[&guest]).unwrap();
+    host_bytes(&guest[..read])
 }
 
 fn root_handle(base: &Path, access: AccessMode) -> Arc<ShareHandle> {
@@ -264,7 +271,7 @@ fn open_file_survives_unlink_and_recreation_of_its_name() {
         .root
         .create("file", Access::ReadWrite, Disposition::Create, false, 0o644)
         .unwrap();
-    opened.write_at(0, b"hello").unwrap();
+    opened.write_at(0, &[&guest_bytes(b"hello")]).unwrap();
     mounted.root.unlink("file").unwrap();
     std::fs::write(mounted.base.join("file"), b"new contents").unwrap();
 
@@ -273,7 +280,7 @@ fn open_file_survives_unlink_and_recreation_of_its_name() {
         file.set_attributes(None, Some(2), None, None).unwrap().size,
         2
     );
-    assert_eq!(opened.read_at(0, 10).unwrap(), b"he");
+    assert_eq!(read(&opened, 10), b"he");
     let (fresh, stat) = mounted.root.lookup("file").unwrap();
     assert!(!Arc::ptr_eq(&fresh, &file));
     assert_eq!(stat.size, 12);
@@ -337,16 +344,15 @@ fn host_names_holding_a_colon_or_backslash_are_listed_but_refused() {
             "{name}"
         );
     }
-    let mut names = Vec::new();
-    mounted
+    let mut names: Vec<_> = mounted
         .root
         .open_directory()
         .unwrap()
-        .read_directory(|entry| {
-            names.push(entry.name);
-            true
-        })
-        .unwrap();
+        .read_directory()
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
     names.sort();
     assert_eq!(names, ["10:00.log", "a\\b"]);
 }
@@ -400,7 +406,7 @@ fn mutations_work_end_to_end() {
         err(root.create("file", Access::Write, Disposition::Exclusive, false, 0o600)),
         Error::Exists
     );
-    opened.write_at(0, b"hello").unwrap();
+    opened.write_at(0, &[&guest_bytes(b"hello")]).unwrap();
     opened.sync_data().unwrap();
     assert_eq!(err(opened.sync_directory()), Error::NotDirectory);
 
@@ -413,18 +419,17 @@ fn mutations_work_end_to_end() {
         .unwrap();
     assert_eq!(stat.size, 3);
     assert_eq!(stat.modified.map(|time| time.seconds), Some(times.seconds));
-    assert_eq!(opened.read_at(0, 10).unwrap(), b"hel");
+    assert_eq!(read(&opened, 10), b"hel");
 
     let (dir, _) = root.mkdir("dir", 0o755).unwrap();
     create_file(&dir, "inside");
     let listing = dir.open_directory().unwrap();
-    let mut names = Vec::new();
-    listing
-        .read_directory(|entry| {
-            names.push(entry.name);
-            true
-        })
-        .unwrap();
+    let names: Vec<_> = listing
+        .read_directory()
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
     assert_eq!(names, ["inside"]);
     listing.sync_directory().unwrap();
     assert_eq!(err(listing.sync_data()), Error::IsDirectory);
@@ -694,10 +699,38 @@ fn transfers_are_checked_against_rights_and_kind() {
     let writable = file.open(Access::Write, false).unwrap();
     let directory = mounted.root.open_directory().unwrap();
 
-    readable.read_at(0, 1).unwrap();
-    writable.write_at(0, &[0]).unwrap();
-    assert_eq!(err(writable.read_at(0, 1)), Error::BadDescriptor);
-    assert_eq!(err(readable.write_at(0, &[0])), Error::BadDescriptor);
-    assert_eq!(err(directory.read_at(0, 1)), Error::IsDirectory);
-    assert_eq!(err(directory.write_at(0, &[0])), Error::BadDescriptor);
+    let byte = guest_bytes(&[0]);
+    readable.read_at(0, &[&byte]).unwrap();
+    writable.write_at(0, &[&byte]).unwrap();
+    assert_eq!(err(writable.read_at(0, &[&byte])), Error::BadDescriptor);
+    assert_eq!(err(readable.write_at(0, &[&byte])), Error::BadDescriptor);
+    assert_eq!(err(directory.read_at(0, &[&byte])), Error::IsDirectory);
+    assert_eq!(err(directory.write_at(0, &[&byte])), Error::BadDescriptor);
+}
+
+/// A link's size is its target's length in every reply that carries one, not only in the reply
+/// that created it.
+#[test]
+fn every_stat_of_a_link_reports_its_target_length() {
+    let mounted = Mounted::new(AccessMode::ReadWrite);
+    let target = "a/longer/target";
+    let (link, created) = mounted.root.symlink("link", target).unwrap();
+    let hard_linked = link.link(&mounted.root, "same-link").unwrap();
+    let looked_up = mounted.root.lookup("link").unwrap().1;
+    for stat in [created, hard_linked, looked_up, link.stat().unwrap()] {
+        assert_eq!(stat.kind, Kind::SymbolicLink);
+        assert_eq!(stat.size, target.len() as u64);
+    }
+}
+
+#[test]
+fn a_listing_past_the_byte_limit_is_refused() {
+    let mounted = Mounted::new(AccessMode::ReadOnly);
+    let name_bytes = 200;
+    for index in 0..=terra_limits::MAX_DIRECTORY_LISTING_BYTES / name_bytes {
+        let name = format!("{index:0name_bytes$}");
+        std::fs::write(mounted.base.join(name), b"").unwrap();
+    }
+    let directory = mounted.root.open_directory().unwrap();
+    assert_eq!(err(directory.read_directory()), Error::LogicalCapacity);
 }

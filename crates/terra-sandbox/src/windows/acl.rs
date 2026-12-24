@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use terra_platform::filesystem::share::windows::is_wsl_symlink_file;
 use windows_sys::Win32::Foundation::{WAIT_ABANDONED_0, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Authorization::{
     BuildTrusteeWithSidW, ConvertSidToStringSidW, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS,
@@ -22,8 +23,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
@@ -67,7 +69,7 @@ impl<'a> Grants<'a> {
             .with_context(|| format!("resolving Windows sandbox grant {}", path.display()))?;
         self.roots.push(path.clone());
         let _lock = AclLock::acquire()?;
-        for path in walk_objects(&path, false)? {
+        for path in walk_objects(&path, MissingEntry::Fail)? {
             ensure!(
                 self.objects.len() < MAX_GRANTED_OBJECTS,
                 "Windows sandbox exceeds {MAX_GRANTED_OBJECTS} filesystem grants"
@@ -153,7 +155,7 @@ impl<'a> Grants<'a> {
             }
         }
         for root in self.roots.drain(..) {
-            let result = walk_objects(&root, true)
+            let result = walk_objects(&root, MissingEntry::Skip)
                 .and_then(|paths| remove_grants_from_paths(&paths, self.profile));
             if let Err(error) = result {
                 first_error.get_or_insert(error);
@@ -173,17 +175,32 @@ impl Drop for Grants<'_> {
     }
 }
 
-/// Cleanup skips deleted entries when `skip_missing` is true.
-fn walk_objects(root: &Path, skip_missing: bool) -> Result<Vec<PathBuf>> {
+/// What a walk does about an entry that was deleted before the walk reached it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingEntry {
+    Fail,
+    Skip,
+}
+
+/// Reparse points are skipped, since Windows could follow them out of the grant, except the guest
+/// symlinks it never follows.
+fn walk_objects(root: &Path, missing_entry: MissingEntry) -> Result<Vec<PathBuf>> {
+    let is_skipped = |error: &std::io::Error| {
+        missing_entry == MissingEntry::Skip && error.kind() == ErrorKind::NotFound
+    };
     let mut paths = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(error) if skip_missing && error.kind() == ErrorKind::NotFound => continue,
+            Err(error) if is_skipped(&error) => continue,
             Err(error) => return Err(error.into()),
         };
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && !open_without_following(&path, FILE_READ_ATTRIBUTES)
+                .and_then(|link| is_wsl_symlink_file(&link))
+                .unwrap_or(false)
+        {
             continue;
         }
         ensure!(
@@ -193,13 +210,13 @@ fn walk_objects(root: &Path, skip_missing: bool) -> Result<Vec<PathBuf>> {
         if metadata.is_dir() {
             let entries = match std::fs::read_dir(&path) {
                 Ok(entries) => entries,
-                Err(error) if skip_missing && error.kind() == ErrorKind::NotFound => continue,
+                Err(error) if is_skipped(&error) => continue,
                 Err(error) => return Err(error.into()),
             };
             for entry in entries {
                 let entry = match entry {
                     Ok(entry) => entry,
-                    Err(error) if skip_missing && error.kind() == ErrorKind::NotFound => {
+                    Err(error) if is_skipped(&error) => {
                         continue;
                     }
                     Err(error) => return Err(error.into()),
@@ -234,15 +251,20 @@ fn remove_grants_from_paths(paths: &[PathBuf], profile: &Profile) -> Result<()> 
     Ok(())
 }
 
-fn open_security_object(path: &Path) -> Result<File> {
-    let object = std::fs::OpenOptions::new()
-        .access_mode(READ_CONTROL | WRITE_DAC)
+fn open_without_following(path: &Path, access: u32) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
+}
+
+fn open_security_object(path: &Path) -> Result<File> {
+    let object = open_without_following(path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
         .with_context(|| format!("opening Windows sandbox grant {}", path.display()))?;
     ensure!(
-        object.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        object.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            || is_wsl_symlink_file(&object)?,
         "Windows sandbox grant cannot target a reparse point: {}",
         path.display()
     );
@@ -588,14 +610,17 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let missing = directory.path().join("deleted");
         assert_eq!(
-            walk_objects(&missing, false)
+            walk_objects(&missing, MissingEntry::Fail)
                 .unwrap_err()
                 .downcast_ref::<std::io::Error>()
                 .unwrap()
                 .kind(),
             ErrorKind::NotFound
         );
-        assert_eq!(walk_objects(&missing, true)?, Vec::<PathBuf>::new());
+        assert_eq!(
+            walk_objects(&missing, MissingEntry::Skip)?,
+            Vec::<PathBuf>::new()
+        );
         Ok(())
     }
 
@@ -715,6 +740,52 @@ mod tests {
         Ok(())
     }
 
+    /// A symlink a guest left on a share is granted to the next VM like any file there, and one
+    /// made while the VM ran loses its inherited grant with the rest. A Windows symlink is
+    /// skipped, and so is the file it names outside the share.
+    #[test]
+    fn guest_symlinks_are_granted_and_revoked_but_windows_symlinks_are_skipped() -> Result<()> {
+        use terra_platform::filesystem::AccessMode;
+        use terra_platform::filesystem::share::{ShareHandle, open_share_root};
+
+        for writable in [true, false] {
+            let outside = tempfile::NamedTempFile::new()?;
+            let outside_entries = read_file_acl_entries(outside.path())?;
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            let share = ShareHandle::share_root(open_share_root(&root)?, AccessMode::ReadWrite);
+            let create_link = |name| {
+                share
+                    .symlink_at(&share, name, "target")
+                    .map_err(|error| anyhow::anyhow!("creating {name}: {error:?}"))
+            };
+            create_link("existing")?;
+            let windows_link = root.join("windows-link");
+            std::os::windows::fs::symlink_file(outside.path(), &windows_link)?;
+            let existing = root.join("existing");
+            let original_entries = read_file_acl_entries(&existing)?;
+
+            let profile = Profile::create(Role::Vm)?;
+            let mut grants = Grants::new(&profile);
+            grants.add(&root, writable)?;
+            assert!(read_file_acl_entries(&existing)?.len() > original_entries.len());
+            assert_eq!(read_file_acl_entries(outside.path())?, outside_entries);
+            assert!(!walk_objects(&root, MissingEntry::Fail)?.contains(&windows_link));
+            create_link("made-while-running")?;
+            let made_while_running = root.join("made-while-running");
+            assert_ne!(
+                read_file_acl_entries(&made_while_running)?,
+                original_entries
+            );
+
+            grants.clear()?;
+            for link in [&existing, &made_while_running] {
+                assert_eq!(read_file_acl_entries(link)?, original_entries);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn readonly_child_grants_restore_inherited_and_protected_dacls() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -789,7 +860,7 @@ mod tests {
         grants.add(directory.path(), true)?;
         assert!(count_file_acl_entries(&surviving)? > original_entries);
 
-        let paths = walk_objects(directory.path(), false)?;
+        let paths = walk_objects(directory.path(), MissingEntry::Fail)?;
         grants.objects.clear();
         std::fs::remove_file(&deleted)?;
         remove_grants_from_paths(&paths, &profile)?;

@@ -1,29 +1,33 @@
-//! UDP sockets and the pull-based request loop of one UDP stream.
+//! UDP sockets and the stream that carries one guest socket's datagram frames.
 
-use super::peer::validate_peer;
+use super::peer::{to_guest_peer, to_host_peer, validate_peer};
 use super::tcp::bound_socket_buffers;
 use crate::{Error, SocketSource, map_io_error};
-use futures_util::future::BoxFuture;
 use lru::LruCache;
 use quinn_udp::{RecvMeta, Transmit, UdpSocketState};
 use socket2::SockRef;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
-use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use terra_policy::BoxPolicy;
-use terra_protocol::application::MAX_NETWORK_DATAGRAM_BYTES;
-use terra_protocol::network::{
-    DatagramBatch, ListenerGrant, MAX_NETWORK_CHUNK_BYTES, SendFailure, UdpReply, UdpRequest,
+use terra_protocol::application::{
+    GuestFrame, HostFrame, MAX_NETWORK_DATAGRAM_BYTES, StreamDecoder, UDP_FRAME_OVERHEAD_BYTES,
+    UdpRun, encode_udp_datagram_header, max_guest_run_bytes,
 };
-use tokio::io::{Interest, ReadHalf};
+use terra_protocol::network::MAX_NETWORK_CHUNK_BYTES;
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadHalf, WriteHalf,
+};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
-use tokio_util::compat::Compat;
 
 pub(super) const UDP_PEER_TTL: Duration =
     Duration::from_secs(terra_protocol::network::UDP_PEER_TTL_SECS);
+
+/// How long an error report waits for a guest that reads no replies. A guest that closed looks the
+/// same, and its published port cannot reopen before the wait ends.
+const ERROR_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One receive buffer holds the largest run the kernel coalesces (GRO) into a single read.
 const RECEIVE_BUFFER_BYTES: usize = MAX_NETWORK_CHUNK_BYTES;
@@ -82,44 +86,18 @@ impl OffloadSocket {
     }
 }
 
-/// Unbatched remainder of a read: `bytes` of the receive buffer, in `stride`-byte datagrams.
-struct PendingRun {
+/// What one read took from a socket: `length` bytes in `stride`-byte datagrams from `peer`.
+struct ReceivedRun {
     peer: SocketAddr,
     stride: usize,
-    bytes: Range<usize>,
+    length: usize,
 }
 
-/// A read taken from a socket: kept for the batch, or dropped for its datagram size or its peer.
-enum Received {
-    Kept(PendingRun),
-    Dropped,
-}
-
-#[derive(Default)]
-pub(super) struct ReceiveState {
-    buffer: Vec<u8>,
-    pending: Option<PendingRun>,
-}
-
-impl ReceiveState {
-    fn move_pending_into(&mut self, batch: &mut DatagramBatch) {
-        let Some(run) = &mut self.pending else {
-            return;
-        };
-        run.bytes.start += batch.push_run(run.peer, &self.buffer[run.bytes.clone()], run.stride);
-        if run.bytes.is_empty() {
-            self.pending = None;
-        }
-    }
-}
-
-#[derive(Clone)]
 pub(super) struct UdpResource {
     pub(super) ipv4: Option<Arc<OffloadSocket>>,
     pub(super) ipv6: Option<Arc<OffloadSocket>>,
-    pub(super) peers: Arc<Mutex<UdpPeers>>,
-    pub(super) publication_grant: Option<ListenerGrant>,
-    pub(super) receiving: Arc<tokio::sync::Mutex<ReceiveState>>,
+    pub(super) peers: Mutex<UdpPeers>,
+    pub(super) is_published: bool,
 }
 
 pub(super) struct UdpPeers {
@@ -132,12 +110,12 @@ pub(super) struct UdpPeers {
 
 impl UdpPeers {
     /// The tables grow on demand: most sockets talk to one peer.
-    pub(super) fn shared(capacity: usize) -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self {
+    pub(super) fn new(capacity: usize) -> Mutex<Self> {
+        Mutex::new(Self {
             capacity,
             remembered: LruCache::unbounded(),
             authorized: LruCache::unbounded(),
-        }))
+        })
     }
 
     fn forget_expired(&mut self, now: Instant) {
@@ -157,7 +135,7 @@ impl UdpResource {
     }
 
     pub(super) fn authorize_send(&self, policy: &BoxPolicy, peer: SocketAddr) -> bool {
-        if self.publication_grant.is_some() {
+        if self.is_published {
             self.knows_peer(peer)
         } else {
             self.authorize(policy, peer)
@@ -367,16 +345,17 @@ fn send_pending(
     }
 }
 
-async fn send_entry(
+pub(super) async fn send_run(
     udp: &UdpResource,
     policy: &BoxPolicy,
-    peer: SocketAddr,
-    segment: u16,
-    bytes: &[u8],
+    run: UdpRun<&[u8]>,
 ) -> Result<(), Error> {
-    if segment == 0 && bytes.len() > MAX_NETWORK_DATAGRAM_BYTES {
-        return Err(Error::DatagramTooLarge);
-    }
+    let UdpRun { segment, bytes, .. } = run;
+    let peer = if udp.is_published {
+        run.peer
+    } else {
+        to_host_peer(run.peer)
+    };
     validate_peer(peer)?;
     let socket = if peer.is_ipv4() { &udp.ipv4 } else { &udp.ipv6 }
         .as_deref()
@@ -397,7 +376,7 @@ async fn send_entry(
         }
         match send_pending(socket, peer, bytes, stride, &mut sent) {
             Ok(()) => {
-                if udp.publication_grant.is_none() {
+                if !udp.is_published {
                     udp.remember_peer(peer);
                 }
                 return Ok(());
@@ -410,7 +389,7 @@ async fn send_entry(
 
 /// Publication sockets learn loopback senders; other sockets accept only recent authorized peers.
 fn accept_datagram_from(udp: &UdpResource, policy: &BoxPolicy, peer: SocketAddr) -> bool {
-    if udp.publication_grant.is_some() {
+    if udp.is_published {
         if !peer.ip().is_loopback() {
             return false;
         }
@@ -421,48 +400,22 @@ fn accept_datagram_from(udp: &UdpResource, policy: &BoxPolicy, peer: SocketAddr)
     }
 }
 
-/// Reads one run of equal-size datagrams from one peer into `buffer`.
+/// Reads one run of equal-size datagrams into `buffer`; `None` drops it for its size or its peer.
 fn try_receive_run(
     socket: &OffloadSocket,
     udp: &UdpResource,
     policy: &BoxPolicy,
     buffer: &mut [u8],
-) -> io::Result<Received> {
+) -> io::Result<Option<ReceivedRun>> {
     let meta = socket.try_receive(buffer)?;
     let peer = SocketAddr::new(meta.addr.ip().to_canonical(), meta.addr.port());
-    Ok(
-        if meta.stride <= MAX_NETWORK_DATAGRAM_BYTES && accept_datagram_from(udp, policy, peer) {
-            Received::Kept(PendingRun {
-                peer,
-                stride: meta.stride,
-                bytes: 0..meta.len,
-            })
-        } else {
-            Received::Dropped
-        },
-    )
-}
-
-/// Take one already-queued run from either family without waiting; `None` means none is queued.
-fn try_receive_queued_run(
-    udp: &UdpResource,
-    policy: &BoxPolicy,
-    buffer: &mut [u8],
-) -> Result<Option<Received>, Error> {
-    for socket in [udp.ipv4.as_deref(), udp.ipv6.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        match try_receive_run(socket, udp, policy, buffer) {
-            Ok(run) => return Ok(Some(run)),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => match map_datagram_error(error) {
-                Error::ConnectionReset | Error::ConnectionRefused | Error::DatagramTooLarge => {}
-                error => return Err(error),
-            },
-        }
-    }
-    Ok(None)
+    let is_accepted =
+        meta.stride <= MAX_NETWORK_DATAGRAM_BYTES && accept_datagram_from(udp, policy, peer);
+    Ok(is_accepted.then_some(ReceivedRun {
+        peer,
+        stride: meta.stride,
+        length: meta.len,
+    }))
 }
 
 /// Wait for one run on either family; ICMP-reported peer errors are not socket failures.
@@ -470,7 +423,7 @@ async fn receive_run(
     udp: &UdpResource,
     policy: &BoxPolicy,
     buffer: &mut [u8],
-) -> Result<Received, Error> {
+) -> io::Result<Option<ReceivedRun>> {
     async fn readable(socket: Option<&OffloadSocket>) -> io::Result<&OffloadSocket> {
         let Some(socket) = socket else {
             return std::future::pending().await;
@@ -487,22 +440,24 @@ async fn receive_run(
         match received {
             Ok(run) => return Ok(run),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => match map_datagram_error(error) {
-                Error::ConnectionReset | Error::ConnectionRefused | Error::DatagramTooLarge => {
-                    tokio::task::yield_now().await;
-                }
-                error => return Err(error),
-            },
+            Err(error) if is_about_one_datagram(&error) => tokio::task::yield_now().await,
+            Err(error) => return Err(error),
         }
     }
 }
 
-fn map_datagram_error(error: io::Error) -> Error {
+fn is_about_one_datagram(error: &io::Error) -> bool {
     #[cfg(windows)]
     if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) {
-        return Error::DatagramTooLarge;
+        return true;
     }
-    map_io_error(error)
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
 pub(super) fn open(sockets: &SocketSource) -> Result<UdpResource, Error> {
@@ -515,127 +470,102 @@ pub(super) fn open(sockets: &SocketSource) -> Result<UdpResource, Error> {
     Ok(UdpResource {
         ipv4,
         ipv6,
-        peers: UdpPeers::shared(crate::MAX_UDP_OUTBOUND_PEERS),
-        publication_grant: None,
-        receiving: Arc::default(),
+        peers: UdpPeers::new(crate::MAX_UDP_OUTBOUND_PEERS),
+        is_published: false,
     })
 }
 
-pub(super) fn open_published(
-    socket: Arc<OffloadSocket>,
-    grant: ListenerGrant,
-) -> Result<UdpResource, Error> {
+pub(super) fn open_published(socket: Arc<OffloadSocket>) -> Result<UdpResource, Error> {
     let is_ipv4 = socket.local_addr().map_err(map_io_error)?.is_ipv4();
     Ok(UdpResource {
         ipv4: is_ipv4.then(|| socket.clone()),
         ipv6: (!is_ipv4).then_some(socket),
-        peers: UdpPeers::shared(terra_protocol::network::MAX_UDP_PUBLICATION_PEERS),
-        publication_grant: Some(grant),
-        receiving: Arc::default(),
+        peers: UdpPeers::new(terra_protocol::network::MAX_UDP_PUBLICATION_PEERS),
+        is_published: true,
     })
 }
 
-pub(super) async fn send_datagrams(
-    udp: UdpResource,
-    policy: Arc<BoxPolicy>,
-    datagrams: DatagramBatch,
-) -> Vec<SendFailure> {
-    let mut failures = Vec::new();
-    for (index, (peer, segment, bytes)) in (0..).zip(datagrams.entries()) {
-        if let Err(error) = send_entry(&udp, &policy, peer, segment, bytes).await {
-            failures.push(SendFailure { index, error });
-        }
-    }
-    failures
-}
+type Replies<S> = tokio::sync::Mutex<WriteHalf<S>>;
 
-/// Batches the runs the kernel hands over, merging equal-size datagrams from one peer. A run
-/// that does not fit the batch stays in `udp.receiving` for the next call.
-pub(super) async fn receive_datagrams(
-    udp: UdpResource,
-    policy: Arc<BoxPolicy>,
-) -> Result<DatagramBatch, Error> {
-    let receiving = &mut *udp.receiving.lock().await;
-    if receiving.buffer.is_empty() {
-        receiving.buffer.resize(RECEIVE_BUFFER_BYTES, 0);
-    }
-    let mut batch = DatagramBatch::default();
-    receiving.move_pending_into(&mut batch);
-    while receiving.pending.is_none() && batch.has_room_for_datagram() {
-        let run = if batch.is_empty() {
-            receive_run(&udp, &policy, &mut receiving.buffer).await?
-        } else if let Some(run) = try_receive_queued_run(&udp, &policy, &mut receiving.buffer)? {
-            run
-        } else {
-            break;
-        };
-        match run {
-            Received::Kept(run) => {
-                receiving.pending = Some(run);
-                receiving.move_pending_into(&mut batch);
-            }
-            Received::Dropped => tokio::task::yield_now().await,
-        }
-    }
-    Ok(batch)
-}
-
-type StreamRead = ReadHalf<Compat<yamux::Stream>>;
-
-async fn next_request(mut read: StreamRead) -> (StreamRead, Option<UdpRequest>) {
-    let request = terra_protocol::read_frame_async(&mut read)
-        .await
-        .ok()
-        .flatten();
-    (read, request)
-}
-
-/// Resolves when the slot's future completes, then empties the slot; pends while it is empty.
-async fn finish<T>(slot: &mut Option<BoxFuture<'static, T>>) -> T {
-    let output = match slot {
-        Some(future) => future.await,
-        None => std::future::pending().await,
+/// Carries datagrams both ways until the guest closes its socket; a failed send is answered with
+/// its error. Ending before the guest closed resets the flow.
+pub(super) async fn serve<S: AsyncRead + AsyncWrite>(
+    stream: S,
+    udp: &UdpResource,
+    policy: &BoxPolicy,
+) {
+    let (frames, replies) = tokio::io::split(stream);
+    let replies = Replies::new(replies);
+    let _ended = tokio::select! {
+        sent = send_datagrams(frames, &replies, udp, policy) => sent,
+        received = receive_datagrams(&replies, udp, policy) => received,
     };
-    *slot = None;
-    output
 }
 
-/// Serves pull-based requests until the client closes the stream, sends a second concurrent
-/// `Send` or `Receive`, or a socket fails (reported as `UdpReply::Failed`). Dropping the futures that remain abandons them.
-pub(super) async fn serve(stream: Compat<yamux::Stream>, udp: UdpResource, policy: Arc<BoxPolicy>) {
-    let (read, mut write) = tokio::io::split(stream);
-    let mut request = Box::pin(next_request(read));
-    let mut sending: Option<BoxFuture<'static, Vec<SendFailure>>> = None;
-    let mut receiving: Option<BoxFuture<'static, Result<DatagramBatch, Error>>> = None;
+/// Sends the guest's datagrams in order until its stream ends.
+async fn send_datagrams<S: AsyncRead + AsyncWrite>(
+    mut stream: ReadHalf<S>,
+    replies: &Replies<S>,
+    udp: &UdpResource,
+    policy: &BoxPolicy,
+) -> io::Result<()> {
+    let mut frames = StreamDecoder::default();
     loop {
-        let reply = tokio::select! {
-            (read, next) = &mut request => {
-                match next {
-                    Some(UdpRequest::Send(datagrams)) if sending.is_none() => {
-                        sending = Some(Box::pin(send_datagrams(udp.clone(), policy.clone(), datagrams)));
-                    }
-                    Some(UdpRequest::Receive) if receiving.is_none() => {
-                        receiving = Some(Box::pin(receive_datagrams(udp.clone(), policy.clone())));
-                    }
-                    Some(UdpRequest::Send(_) | UdpRequest::Receive) | None => return,
-                }
-                request = Box::pin(next_request(read));
-                continue;
+        while let Some(frame) = frames.next_frame().map_err(io::Error::other)? {
+            let GuestFrame::UdpSend(run) = frame else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            if let Err(error) = send_run(udp, policy, run).await {
+                let peer = run.peer;
+                let report = HostFrame::UdpError { peer, error };
+                let report = report.encode().map_err(io::Error::other)?;
+                tokio::time::timeout(ERROR_REPORT_TIMEOUT, async {
+                    replies.lock().await.write_all(&report).await
+                })
+                .await??;
             }
-            failures = finish(&mut sending) => UdpReply::Sent(failures),
-            datagrams = finish(&mut receiving) => match datagrams {
-                Ok(datagrams) => UdpReply::Datagrams(datagrams),
-                Err(error) => {
-                    let _ = terra_protocol::write_frame_async(&mut write, &UdpReply::Failed(error)).await;
-                    return;
-                }
-            },
+        }
+        match stream.read(frames.read_buffer()).await? {
+            0 => return Ok(()),
+            count => frames.commit(count),
+        }
+    }
+}
+
+/// Hands every datagram run to the guest as soon as a socket has it.
+pub(super) async fn receive_datagrams<S: AsyncWrite>(
+    replies: &Replies<S>,
+    udp: &UdpResource,
+    policy: &BoxPolicy,
+) -> io::Result<()> {
+    let mut buffer = vec![0; UDP_FRAME_OVERHEAD_BYTES + RECEIVE_BUFFER_BYTES];
+    loop {
+        let run = receive_run(udp, policy, &mut buffer[UDP_FRAME_OVERHEAD_BYTES..]).await?;
+        let Some(run) = run else {
+            tokio::task::yield_now().await;
+            continue;
         };
-        if terra_protocol::write_frame_async(&mut write, &reply)
-            .await
-            .is_err()
-        {
-            return;
+        let peer = if udp.is_published {
+            run.peer
+        } else {
+            to_guest_peer(run.peer)
+        };
+        let mut start = 0;
+        loop {
+            let bytes = max_guest_run_bytes(run.stride.max(1)).min(run.length - start);
+            let header = encode_udp_datagram_header(UdpRun {
+                peer,
+                segment: u16::try_from(run.stride).map_err(io::Error::other)?,
+                bytes,
+            });
+            // The header lands on the end of the frame before, which has already left.
+            let frame = &mut buffer[start..][..UDP_FRAME_OVERHEAD_BYTES + bytes];
+            frame[..UDP_FRAME_OVERHEAD_BYTES].copy_from_slice(&header.map_err(io::Error::other)?);
+            replies.lock().await.write_all(frame).await?;
+            start += bytes;
+            if start == run.length {
+                break;
+            }
         }
     }
 }

@@ -1,21 +1,21 @@
 use std::sync::{LazyLock, Mutex};
 
 use terra_device_transport::{
-    INT_USED_BUFFER, MmioTransport, SPLIT_RING_DESC_F_NEXT, SPLIT_RING_DESC_F_WRITE,
-    SPLIT_RING_DESCRIPTOR_BYTES, SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome,
-    resync_pending_queue_entries, split_ring_chain,
+    DeviceError, GuestBytes, MmioTransport, SPLIT_RING_DESC_F_WRITE, SPLIT_RING_DESCRIPTOR_BYTES,
+    SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome, memory, parse_split_ring_descriptor,
+    read, read_guest_bytes, read_u16, resync_pending_queue_entries, ring_address, split_ring_chain,
+    write, write_guest_bytes,
 };
-use terra_vsock_device::{Reply, VSOCK_HEADER_BYTES, VsockHeader};
+use terra_limits::MAX_GUEST_TRANSFER_RANGES;
+use terra_vsock_device::{ConnectionId, Reply, VSOCK_HEADER_BYTES, VsockHeader};
 
-use crate::terra::host::memory;
-
-use crate::terra::mmio::types::DeviceError;
+use crate::relay;
 
 const RX: usize = 0;
 const TX: usize = 1;
-const QUEUE_SIZE: u16 = 256;
 const DESC_BYTES: u64 = SPLIT_RING_DESCRIPTOR_BYTES as u64;
-const MAX_CHAIN: usize = 16;
+/// The packet header and the most payload pieces that the host moves at once.
+const MAX_CHAIN: usize = 1 + MAX_GUEST_TRANSFER_RANGES;
 const MAX_PACKET: usize =
     VSOCK_HEADER_BYTES + terra_protocol::vsock::MAX_PACKET_DATA_BYTES as usize;
 const NO_INTERRUPT: u16 = 1;
@@ -33,29 +33,18 @@ struct State {
     held_tx_completions: usize,
 }
 
-enum QueueSnapshot {
-    WithDescriptors(Vec<u8>),
-    RingsOnly(Vec<u8>),
-}
-
 struct QueueBatch {
     size: u16,
     used_ring: u64,
     used_index: u16,
-    snapshot: Vec<u8>,
-    descriptor_table_offset: Option<usize>,
+    /// `None` when the guest placed the table outside its RAM.
+    descriptor_table: Option<Vec<u8>>,
     heads: Vec<u16>,
     completions: Vec<(u16, u32)>,
     has_more: bool,
 }
 
 impl QueueBatch {
-    fn descriptor_table(&self) -> Option<&[u8]> {
-        self.descriptor_table_offset.map(|offset| {
-            &self.snapshot[offset..offset + usize::from(self.size) * SPLIT_RING_DESCRIPTOR_BYTES]
-        })
-    }
-
     fn next_head(&self) -> Option<u16> {
         self.heads.get(self.completions.len()).copied()
     }
@@ -63,12 +52,6 @@ impl QueueBatch {
     fn has_remaining(&self) -> bool {
         self.next_head().is_some() || self.has_more
     }
-}
-
-enum RxStep {
-    Completed(u32),
-    Retry,
-    Idle,
 }
 
 fn reset_transport(state: &mut State) {
@@ -87,7 +70,6 @@ fn new_state() -> State {
             memory::address_limit(),
             19,
             VIRTIO_F_VERSION_1,
-            QUEUE_SIZE,
             u64::from(terra_protocol::vsock::GUEST_CID)
                 .to_le_bytes()
                 .to_vec(),
@@ -102,66 +84,12 @@ fn new_state() -> State {
 
 static STATE: LazyLock<Mutex<Option<State>>> = LazyLock::new(|| Mutex::new(None));
 
-#[cfg(test)]
-pub(super) fn set_test_pending_reply(reply: Option<Reply>) {
-    *STATE.lock().unwrap() = reply.map(|reply| State {
-        mmio: MmioTransport::new(4096, 19, VIRTIO_F_VERSION_1, QUEUE_SIZE, Vec::new()),
-        next: [0; 2],
-        pending_rx: Some(reply),
-        pending: [false; 2],
-        held_tx_completions: 0,
-    });
-}
-
-terra_device_transport::device_error!(DeviceError);
-terra_device_transport::guest_memory!(DeviceError);
-
-fn publish_interrupt_asserted(asserted: bool) {
-    terra_device_transport::publish_interrupt_asserted(
-        asserted,
-        crate::terra::host::interrupt::set_asserted,
-    );
-}
-
 fn state<T>(f: impl FnOnce(&mut State) -> Result<T, DeviceError>) -> Result<T, DeviceError> {
     let mut state = STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let state = state.as_mut().ok_or(DeviceError::NotReady)?;
-    let result = f(state);
-    if let Some(asserted) = state.mmio.take_irq() {
-        publish_interrupt_asserted(asserted);
-    }
-    result
-}
-
-fn read(addr: u64, len: u64) -> Result<Vec<u8>, DeviceError> {
-    if len > MAX_PACKET as u64 {
-        return Err(DeviceError::TooLarge);
-    }
-    read_guest_memory(&[(addr, len)])
-}
-
-fn write(addr: u64, bytes: &[u8]) -> Result<(), DeviceError> {
-    if bytes.len() > MAX_PACKET {
-        return Err(DeviceError::TooLarge);
-    }
-    write_guest_memory(&[(addr, bytes)])
-}
-
-fn at(base: u64, offset: u64) -> Result<u64, DeviceError> {
-    base.checked_add(offset).ok_or(DeviceError::Unmapped)
-}
-
-fn chain(table: &[u8], index: u16, size: u16) -> Result<Vec<SplitRingDescriptor>, DeviceError> {
-    split_ring_chain(
-        table,
-        index,
-        size,
-        MAX_CHAIN,
-        SPLIT_RING_DESC_F_NEXT | SPLIT_RING_DESC_F_WRITE,
-    )
-    .map_err(DeviceError::from)
+    f(state)
 }
 
 fn capture_queue_batch(
@@ -169,127 +97,43 @@ fn capture_queue_batch(
     queue: usize,
     next: &mut u16,
     max_steps: usize,
-    read_index: impl FnOnce(u64, u64) -> Result<Vec<u8>, DeviceError>,
-    mut read_snapshot: impl FnMut(&[memory::ReadRange]) -> Result<Vec<u8>, DeviceError>,
+    read_index: impl FnOnce(u64) -> Result<u16, DeviceError>,
+    mut read_memory: impl FnMut(u64, u64) -> Result<Vec<u8>, DeviceError>,
 ) -> Result<Option<QueueBatch>, DeviceError> {
     let Some((descriptor_table, available_ring, used_ring, size)) = mmio.queue_addrs_for(queue)
     else {
         return Ok(None);
     };
-    let available = terra_device_transport::read_ring_index(at(available_ring, 2)?, read_index)?;
-    if resync_pending_queue_entries(next, available, size) == 0 {
+    let available = read_index(ring_address(available_ring, 2)?)?;
+    let count = resync_pending_queue_entries(next, available, size);
+    if count == 0 {
         return Ok(None);
     }
-    let ranges = [
-        memory::ReadRange {
-            offset: available_ring,
-            len: 4 + u64::from(size) * 2,
-        },
-        memory::ReadRange {
-            offset: descriptor_table,
-            len: u64::from(size) * DESC_BYTES,
-        },
-        memory::ReadRange {
-            offset: at(used_ring, 2)?,
-            len: 2,
-        },
-    ];
-    let snapshot = match read_snapshot(&ranges) {
-        Ok(bytes) => QueueSnapshot::WithDescriptors(bytes),
-        Err(DeviceError::Unmapped) => {
-            let [available_ring, _, used_index] = ranges;
-            QueueSnapshot::RingsOnly(read_snapshot(&[available_ring, used_index])?)
-        }
-        Err(error) => return Err(error),
-    };
-    decode_queue_batch(next, available, size, max_steps, used_ring, snapshot).map(Some)
-}
-
-fn decode_queue_batch(
-    next: &mut u16,
-    available: u16,
-    size: u16,
-    max_steps: usize,
-    used_ring: u64,
-    snapshot: QueueSnapshot,
-) -> Result<QueueBatch, DeviceError> {
-    let available_bytes = 4 + usize::from(size) * 2;
-    let (snapshot, descriptor_table_offset, used_offset) = match snapshot {
-        QueueSnapshot::WithDescriptors(bytes) => (
-            bytes,
-            Some(available_bytes),
-            available_bytes + usize::from(size) * SPLIT_RING_DESCRIPTOR_BYTES,
-        ),
-        QueueSnapshot::RingsOnly(bytes) => (bytes, None, available_bytes),
-    };
-    if size == 0
-        || size > QUEUE_SIZE
-        || !size.is_power_of_two()
-        || max_steps == 0
-        || snapshot.len() != used_offset + 2
-    {
-        return Err(DeviceError::BadLen);
-    }
-    let count = usize::from(resync_pending_queue_entries(next, available, size));
-    let head_count = u16::try_from(count.min(max_steps)).map_err(|_| DeviceError::BadLen)?;
-    let heads = (0..head_count)
-        .map(|offset| {
-            let index = next.wrapping_add(offset) % size;
-            let offset = 4 + usize::from(index) * 2;
-            u16::from_le_bytes([snapshot[offset], snapshot[offset + 1]])
-        })
-        .collect();
-    Ok(QueueBatch {
+    let entries = read_memory(ring_address(available_ring, 4)?, u64::from(size) * 2)?;
+    let descriptor_table = read_memory(descriptor_table, u64::from(size) * DESC_BYTES).ok();
+    let used_index = read_memory(ring_address(used_ring, 2)?, 2)?;
+    let heads = available_heads(&entries, size, *next, usize::from(count).min(max_steps));
+    Ok(Some(QueueBatch {
         size,
         used_ring,
-        used_index: u16::from_le_bytes([snapshot[used_offset], snapshot[used_offset + 1]]),
-        snapshot,
-        descriptor_table_offset,
+        used_index: u16::from_le_bytes(used_index.try_into().map_err(|_| DeviceError::BadLen)?),
+        descriptor_table,
+        completions: Vec::with_capacity(heads.len()),
+        has_more: usize::from(count) > heads.len(),
         heads,
-        completions: Vec::with_capacity(usize::from(head_count)),
-        has_more: count > usize::from(head_count),
-    })
+    }))
 }
 
-fn completion_ranges(
-    used_ring: u64,
-    size: u16,
-    used_index: u16,
-    completions: &[(u16, u32)],
-) -> Result<Vec<memory::WriteRange>, DeviceError> {
-    if size == 0
-        || size > QUEUE_SIZE
-        || !size.is_power_of_two()
-        || completions.len() > usize::from(size)
-    {
-        return Err(DeviceError::BadLen);
-    }
-    if completions.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut ranges = Vec::with_capacity(3);
-    let mut index = used_index;
-    let mut completions = completions;
-    while !completions.is_empty() {
-        let slot = index % size;
-        let count = completions.len().min(usize::from(size - slot));
-        let mut data = Vec::with_capacity(count * 8);
-        for (head, len) in &completions[..count] {
-            data.extend_from_slice(&u32::from(*head).to_le_bytes());
-            data.extend_from_slice(&len.to_le_bytes());
-        }
-        ranges.push(memory::WriteRange {
-            offset: at(used_ring, 4 + u64::from(slot) * 8)?,
-            data,
-        });
-        index = index.wrapping_add(u16::try_from(count).map_err(|_| DeviceError::BadLen)?);
-        completions = &completions[count..];
-    }
-    ranges.push(memory::WriteRange {
-        offset: at(used_ring, 2)?,
-        data: index.to_le_bytes().to_vec(),
-    });
-    Ok(ranges)
+fn available_heads(entries: &[u8], size: u16, next: u16, count: usize) -> Vec<u16> {
+    let (entries, _) = entries.as_chunks::<2>();
+    let start = usize::from(next % size);
+    entries
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(count)
+        .map(|entry| u16::from_le_bytes(*entry))
+        .collect()
 }
 
 /// `Ok(true)` means the guest wants an interrupt for the published completions.
@@ -297,176 +141,202 @@ fn publish_batch(
     state: &mut State,
     queue: usize,
     batch: &QueueBatch,
-    write_memory: impl FnOnce(&[memory::WriteRange]) -> Result<(), DeviceError>,
-    read_flags: impl FnOnce(u64, u64) -> Result<Vec<u8>, DeviceError>,
+    mut write_memory: impl FnMut(u64, &[u8]) -> Result<(), DeviceError>,
+    read_flags: impl FnOnce(u64) -> Result<u16, DeviceError>,
 ) -> Result<bool, DeviceError> {
     if batch.completions.is_empty() {
         return Ok(false);
     }
-    let ranges = completion_ranges(
-        batch.used_ring,
-        batch.size,
-        batch.used_index,
-        &batch.completions,
-    )?;
-    write_memory(&ranges)?;
-    state.next[queue] = state.next[queue]
-        .wrapping_add(u16::try_from(batch.completions.len()).map_err(|_| DeviceError::BadLen)?);
+    let mut used_index = batch.used_index;
+    let mut completions = batch.completions.as_slice();
+    while !completions.is_empty() {
+        let slot = used_index % batch.size;
+        let (run, rest) =
+            completions.split_at(completions.len().min(usize::from(batch.size - slot)));
+        let entries: Vec<u8> = run
+            .iter()
+            .flat_map(|&(head, len)| [u32::from(head), len])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        write_memory(
+            ring_address(batch.used_ring, 4 + u64::from(slot) * 8)?,
+            &entries,
+        )?;
+        used_index =
+            used_index.wrapping_add(u16::try_from(run.len()).map_err(|_| DeviceError::BadLen)?);
+        completions = rest;
+    }
+    write_memory(ring_address(batch.used_ring, 2)?, &used_index.to_le_bytes())?;
+    state.next[queue] = state.next[queue].wrapping_add(used_index.wrapping_sub(batch.used_index));
     let flags = state
         .mmio
         .queue_addrs_for(queue)
-        .and_then(|(_, available_ring, _, _)| {
-            terra_device_transport::read_ring_index(available_ring, read_flags).ok()
-        });
+        .and_then(|(_, available_ring, _, _)| read_flags(available_ring).ok());
     Ok(flags.is_none_or(|flags| flags & NO_INTERRUPT == 0))
 }
 
 /// One interrupt makes the guest service every queue, so completions of header-only TX packets
 /// (credit updates during bulk receive) ride on a later RX interrupt. A TX packet with payload
 /// signals at once: holding a request delays a guest that idles until its reply.
-fn request_used_interrupt(
+#[must_use]
+fn needs_interrupt_now(
     state: &mut State,
     is_rx_requested: bool,
     has_tx_payload: bool,
     tx_requested: usize,
-) {
+) -> bool {
     state.held_tx_completions += tx_requested;
-    if is_rx_requested || has_tx_payload || state.held_tx_completions >= MAX_HELD_TX_COMPLETIONS {
+    let is_due =
+        is_rx_requested || has_tx_payload || state.held_tx_completions >= MAX_HELD_TX_COMPLETIONS;
+    if is_due {
         state.held_tx_completions = 0;
-        state.mmio.signal(INT_USED_BUFFER);
     }
+    is_due
 }
 
 fn rx_used_len(capacity: usize, payload: &[u8]) -> Option<u32> {
     (capacity == VSOCK_HEADER_BYTES && !payload.is_empty()).then_some(0)
 }
 
-fn read_tx_packet(
-    descriptors: &[SplitRingDescriptor],
-    mut read_memory: impl FnMut(u64, u64) -> Result<Vec<u8>, DeviceError>,
-) -> Result<Option<(VsockHeader, Vec<u8>)>, DeviceError> {
-    let Some(first) = descriptors.first().filter(|descriptor| {
-        descriptor.flags & SPLIT_RING_DESC_F_WRITE == 0
-            && descriptor.len as usize == VSOCK_HEADER_BYTES
-    }) else {
-        return Ok(None);
-    };
-    let header_bytes = read_memory(first.addr, u64::from(first.len))?;
-    let Some((header, _)) = VsockHeader::parse(&header_bytes) else {
-        return Ok(None);
-    };
-    let payload_len = header.len as usize;
-    let data_len = descriptors[1..].iter().try_fold(0usize, |len, descriptor| {
-        len.checked_add(descriptor.len as usize)
-    });
-    if payload_len > terra_protocol::vsock::MAX_PACKET_DATA_BYTES as usize
-        || data_len != Some(payload_len)
-        || descriptors[1..]
-            .iter()
-            .any(|descriptor| descriptor.flags & SPLIT_RING_DESC_F_WRITE != 0)
-    {
-        return Ok(None);
+/// The header at the front of a guest packet; `None` when no connection can be named.
+fn read_tx_header(
+    table: &[u8],
+    head: u16,
+    size: u16,
+    read_memory: impl FnOnce(u64, u64) -> Result<Vec<u8>, DeviceError>,
+) -> Option<VsockHeader> {
+    let first = parse_split_ring_descriptor(table, head, size).ok()?;
+    if first.flags & SPLIT_RING_DESC_F_WRITE != 0 || (first.len as usize) < VSOCK_HEADER_BYTES {
+        return None;
     }
-    if let [descriptor] = &descriptors[1..] {
-        let data = read_memory(descriptor.addr, u64::from(descriptor.len))?;
-        if data.len() != descriptor.len as usize {
-            return Err(DeviceError::BadLen);
-        }
-        return Ok(Some((header, data)));
-    }
-    let mut data = Vec::with_capacity(payload_len);
-    for descriptor in &descriptors[1..] {
-        let bytes = read_memory(descriptor.addr, u64::from(descriptor.len))?;
-        if bytes.len() != descriptor.len as usize {
-            return Err(DeviceError::BadLen);
-        }
-        data.extend(bytes);
-    }
-    Ok(Some((header, data)))
+    let header = read_memory(first.addr, VSOCK_HEADER_BYTES as u64).ok()?;
+    VsockHeader::parse(&header).map(|(header, _)| header)
+}
+
+/// The descriptors behind the packet header; `None` for a malformed chain.
+fn tx_payload(chain: &[SplitRingDescriptor]) -> Option<GuestBytes<'_>> {
+    let (first, payload) = chain.split_first()?;
+    let is_readable = chain
+        .iter()
+        .all(|descriptor| descriptor.flags & SPLIT_RING_DESC_F_WRITE == 0);
+    (first.len as usize == VSOCK_HEADER_BYTES && is_readable).then(|| GuestBytes::new(payload))
 }
 
 /// Returns whether the packet carried payload, as opposed to a header-only control packet.
-fn process_tx(batch: &QueueBatch, head: u16) -> bool {
-    if let Some(table) = batch.descriptor_table()
-        && let Ok(descriptors) = chain(table, head, batch.size)
-        && let Ok(Some((header, data))) = read_tx_packet(&descriptors, read)
-    {
-        let touched = super::switch().rx(&header, &data);
-        if let Some(connection) = touched {
-            super::network::notify_connection(connection);
-        }
-        return !data.is_empty();
+fn process_tx(
+    batch: &QueueBatch,
+    head: u16,
+    read_memory: impl FnOnce(u64, u64) -> Result<Vec<u8>, DeviceError>,
+    read_payload: impl FnOnce(GuestBytes<'_>) -> Result<Vec<u8>, DeviceError>,
+) -> bool {
+    let Some(table) = batch.descriptor_table.as_deref() else {
+        return false;
+    };
+    let Some(header) = read_tx_header(table, head, batch.size, read_memory) else {
+        return false;
+    };
+    let chain = split_ring_chain(table, head, batch.size, MAX_CHAIN).unwrap_or_default();
+    let payload = tx_payload(&chain);
+    let touched = match payload {
+        Some(payload) => receive_packet(&header, payload, read_payload),
+        None => super::switch().refuse(&header),
+    };
+    if let Some(connection) = touched {
+        super::network::notify_connection(connection);
     }
-    false
+    payload.is_some_and(|payload| !payload.is_empty())
 }
 
+/// Passes the payload to the connection's endpoint, or buffers it while there is none.
+fn receive_packet(
+    header: &VsockHeader,
+    payload: GuestBytes<'_>,
+    read_payload: impl FnOnce(GuestBytes<'_>) -> Result<Vec<u8>, DeviceError>,
+) -> Option<ConnectionId> {
+    let connection = super::switch().connection_for(header.src_port, header.dst_port);
+    let endpoint = connection
+        .filter(|_| !payload.is_empty())
+        .and_then(relay::endpoint);
+    let Some(endpoint) = endpoint else {
+        let bytes = read_payload(payload);
+        let mut switch = super::switch();
+        return match bytes {
+            Ok(bytes) => switch.rx(header, &bytes),
+            Err(_) => switch.refuse(header),
+        };
+    };
+    let touched = super::switch().rx_direct(header, payload.len());
+    let receiver = touched.filter(|connection| super::switch().is_current(*connection));
+    if let Some(connection) = receiver
+        && endpoint.write_from_guest(payload).is_err()
+    {
+        let _ = super::switch().reset_connection(connection);
+    }
+    touched
+}
+
+/// Fills the buffers behind `head` and returns how many bytes they got; `None` leaves them to the
+/// guest until there is a packet.
 fn process_rx(
     state: &mut State,
     batch: &QueueBatch,
     head: u16,
-    write_memory: impl FnMut(u64, &[u8]) -> Result<(), DeviceError>,
-) -> RxStep {
-    let Some(table) = batch.descriptor_table() else {
-        return RxStep::Completed(0);
+    write_packet: impl FnOnce(GuestBytes<'_>, &[u8]) -> Result<(), DeviceError>,
+) -> Option<u32> {
+    let Some(table) = batch.descriptor_table.as_deref() else {
+        return Some(0);
     };
-    let Ok(chain) = chain(table, head, batch.size) else {
-        return RxStep::Completed(0);
+    let Ok(chain) = split_ring_chain(table, head, batch.size, MAX_CHAIN) else {
+        return Some(0);
     };
-    let capacity = chain
-        .iter()
-        .try_fold(0usize, |n, d| n.checked_add(d.len as usize));
-    let Some(capacity) = capacity else {
-        return RxStep::Completed(0);
-    };
-    if chain.iter().any(|d| d.flags & SPLIT_RING_DESC_F_WRITE == 0) {
-        return RxStep::Completed(0);
-    }
-    if !(VSOCK_HEADER_BYTES..=MAX_PACKET).contains(&capacity) {
-        return RxStep::Completed(0);
-    }
-    if state
-        .pending_rx
-        .as_ref()
-        .is_some_and(|reply| !super::switch().is_reply_current(reply))
+    let targets = GuestBytes::new(&chain);
+    if chain.iter().any(|d| d.flags & SPLIT_RING_DESC_F_WRITE == 0)
+        || !(VSOCK_HEADER_BYTES as u64..=MAX_PACKET as u64).contains(&targets.len())
     {
-        state.pending_rx = None;
+        return Some(0);
     }
-    if state.pending_rx.is_none() {
-        state.pending_rx = super::switch().take_reply(MAX_PACKET);
-        if let Some(reply) = &state.pending_rx {
-            let connection =
-                super::switch().connection_for(reply.header.dst_port, reply.header.src_port);
-            if let Some(connection) = connection {
-                super::network::notify_connection(connection);
-            }
-        }
-        if state
-            .pending_rx
-            .as_ref()
-            .is_some_and(|reply| !super::switch().is_reply_current(reply))
-        {
-            state.pending_rx = None;
-            return RxStep::Retry;
-        }
-    }
-    let Some(reply) = state.pending_rx.as_mut() else {
-        return RxStep::Idle;
+    let is_current = |reply: &Reply| super::switch().is_reply_current(reply);
+    let pending = state.pending_rx.take().filter(is_current);
+    let Some(mut reply) =
+        pending.or_else(|| std::iter::from_fn(take_queued_reply).find(is_current))
+    else {
+        return write_direct_packet(targets, write_packet);
     };
-    let Ok(len) = write_rx_packet(reply, &chain, capacity, write_memory) else {
-        return RxStep::Completed(0);
-    };
-    if reply.payload.is_empty() {
-        state.pending_rx = None;
+    let written = write_rx_packet(&mut reply, targets, write_packet);
+    if written.is_err() || !reply.payload.is_empty() {
+        state.pending_rx = Some(reply);
     }
-    RxStep::Completed(len)
+    Some(written.unwrap_or(0))
+}
+
+fn take_queued_reply() -> Option<Reply> {
+    let reply = super::switch().take_reply()?;
+    let connection = super::switch().connection_for(reply.header.dst_port, reply.header.src_port);
+    if let Some(connection) = connection {
+        super::network::notify_connection(connection);
+    }
+    Some(reply)
+}
+
+/// Lets the host fill the payload part of `targets`, then writes the header in front of it.
+fn write_direct_packet(
+    targets: GuestBytes<'_>,
+    write_packet: impl FnOnce(GuestBytes<'_>, &[u8]) -> Result<(), DeviceError>,
+) -> Option<u32> {
+    let (header_target, payload_target) = targets.split_at(VSOCK_HEADER_BYTES as u64);
+    let written = relay::next_packet(payload_target)?.and_then(|header| {
+        write_packet(header_target, &header.encode()).map_err(drop)?;
+        u32::try_from(VSOCK_HEADER_BYTES + header.len as usize).map_err(drop)
+    });
+    Some(written.unwrap_or(0))
 }
 
 fn write_rx_packet(
     reply: &mut Reply,
-    descriptors: &[SplitRingDescriptor],
-    capacity: usize,
-    mut write_memory: impl FnMut(u64, &[u8]) -> Result<(), DeviceError>,
+    targets: GuestBytes<'_>,
+    write_packet: impl FnOnce(GuestBytes<'_>, &[u8]) -> Result<(), DeviceError>,
 ) -> Result<u32, DeviceError> {
+    let capacity = usize::try_from(targets.len()).map_err(|_| DeviceError::TooLarge)?;
     if let Some(len) = rx_used_len(capacity, &reply.payload) {
         return Ok(len);
     }
@@ -476,35 +346,19 @@ fn write_rx_packet(
     let mut packet = Vec::with_capacity(VSOCK_HEADER_BYTES + take);
     packet.extend_from_slice(&header.encode());
     packet.extend_from_slice(&reply.payload[..take]);
-    let mut rest = packet.as_slice();
-    for descriptor in descriptors {
-        let take = rest.len().min(descriptor.len as usize);
-        write_memory(descriptor.addr, &rest[..take])?;
-        rest = &rest[take..];
-        if rest.is_empty() {
-            break;
-        }
-    }
-    if !rest.is_empty() {
-        return Err(DeviceError::BadLen);
-    }
+    write_packet(targets, &packet)?;
     reply.payload.drain(..take);
     u32::try_from(packet.len()).map_err(|_| DeviceError::TooLarge)
 }
 
-pub fn configure() -> Result<(), DeviceError> {
-    if super::WORK.is_closed() {
-        return Err(DeviceError::NotReady);
-    }
-    publish_interrupt_asserted(false);
+pub fn configure() {
     *STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(new_state());
-    Ok(())
 }
 
 pub fn mmio_read(addr: u64, width: u8) -> Result<u64, DeviceError> {
-    state(|state| state.mmio.read(addr, width).map_err(DeviceError::from))
+    state(|state| state.mmio.read(addr, width))
 }
 
 pub fn mmio_write(addr: u64, width: u8, value: u64) -> Result<(), DeviceError> {
@@ -539,21 +393,19 @@ fn suppress_tx_notifications(
 
 fn rearm_tx_notifications(
     state: &mut State,
-    mut read_memory: impl FnMut(u64, u64) -> Result<Vec<u8>, DeviceError>,
+    mut read_index: impl FnMut(u64) -> Result<u16, DeviceError>,
     write_memory: impl FnOnce(u64, &[u8]) -> Result<(), DeviceError>,
 ) -> Result<bool, DeviceError> {
     let Some((_, available_ring, used_ring, size)) = state.mmio.queue_addrs_for(TX) else {
         state.pending[TX] = false;
         return Ok(false);
     };
-    if let Err(error) = write_memory(used_ring, &0_u16.to_le_bytes()) {
-        let flags = terra_device_transport::read_ring_index(used_ring, &mut read_memory).ok();
-        if flags.is_some_and(|flags| flags & NO_NOTIFY != 0) {
-            return Err(error);
-        }
+    if let Err(error) = write_memory(used_ring, &0_u16.to_le_bytes())
+        && read_index(used_ring).is_ok_and(|flags| flags & NO_NOTIFY != 0)
+    {
+        return Err(error);
     }
-    let available =
-        terra_device_transport::read_ring_index(at(available_ring, 2)?, &mut read_memory)?;
+    let available = read_index(ring_address(available_ring, 2)?)?;
     state.pending[TX] = resync_pending_queue_entries(&mut state.next[TX], available, size) != 0;
     Ok(state.pending[TX])
 }
@@ -567,14 +419,14 @@ pub fn suppress_transmit_notifications() -> Result<(), DeviceError> {
 
 /// `Ok(true)` means advertised TX heads still need processing.
 pub fn rearm_transmit_notifications() -> Result<bool, DeviceError> {
-    state(|state| rearm_tx_notifications(state, read, write))
+    state(|state| rearm_tx_notifications(state, read_u16, write))
 }
 
 fn capture_pending_batches(
     state: &mut State,
     max_steps: usize,
-    mut read_index: impl FnMut(u64, u64) -> Result<Vec<u8>, DeviceError>,
-    mut read_snapshot: impl FnMut(&[memory::ReadRange]) -> Result<Vec<u8>, DeviceError>,
+    mut read_index: impl FnMut(u64) -> Result<u16, DeviceError>,
+    mut read_memory: impl FnMut(u64, u64) -> Result<Vec<u8>, DeviceError>,
 ) -> Result<[Option<QueueBatch>; 2], DeviceError> {
     let mut batches: [Option<QueueBatch>; 2] = [None, None];
     for queue in [TX, RX] {
@@ -591,7 +443,7 @@ fn capture_pending_batches(
                 &mut state.next[queue],
                 max_steps,
                 &mut read_index,
-                &mut read_snapshot,
+                &mut read_memory,
             )?;
         }
     }
@@ -600,9 +452,7 @@ fn capture_pending_batches(
 
 pub fn process_pending(max_steps: usize) -> Result<bool, DeviceError> {
     state(|state| {
-        let mut batches = capture_pending_batches(state, max_steps, read, |ranges| {
-            memory::read_ranges(ranges).map_err(|_| DeviceError::Unmapped)
-        })?;
+        let mut batches = capture_pending_batches(state, max_steps, read_u16, read)?;
         let mut rx_enabled = state.pending[RX]
             || batches[TX]
                 .as_ref()
@@ -615,7 +465,7 @@ pub fn process_pending(max_steps: usize) -> Result<bool, DeviceError> {
             if let Some(batch) = batches[TX].as_mut()
                 && let Some(head) = batch.next_head()
             {
-                has_tx_payload |= process_tx(batch, head);
+                has_tx_payload |= process_tx(batch, head, read, read_guest_bytes);
                 batch.completions.push((head, 0));
                 moved = true;
                 rx_enabled = true;
@@ -624,13 +474,11 @@ pub fn process_pending(max_steps: usize) -> Result<bool, DeviceError> {
                 && let Some(batch) = batches[RX].as_mut()
                 && let Some(head) = batch.next_head()
             {
-                match process_rx(state, batch, head, write) {
-                    RxStep::Completed(len) => {
-                        batch.completions.push((head, len));
-                        moved = true;
-                    }
-                    RxStep::Retry => moved = true,
-                    RxStep::Idle => rx_enabled = false,
+                if let Some(len) = process_rx(state, batch, head, write_guest_bytes) {
+                    batch.completions.push((head, len));
+                    moved = true;
+                } else {
+                    rx_enabled = false;
                 }
             }
             progressed |= moved;
@@ -644,30 +492,27 @@ pub fn process_pending(max_steps: usize) -> Result<bool, DeviceError> {
                 .as_ref()
                 .is_some_and(|batch| batch.has_remaining() && (queue == TX || rx_enabled));
             if let Some(batch) = batches[queue].as_ref() {
-                is_interrupt_requested[queue] = publish_batch(
-                    state,
-                    queue,
-                    batch,
-                    |ranges| memory::write_ranges(ranges).map_err(|_| DeviceError::Unmapped),
-                    read,
-                )?;
+                is_interrupt_requested[queue] =
+                    publish_batch(state, queue, batch, write, read_u16)?;
             }
         }
         let tx_requested = batches[TX]
             .as_ref()
             .filter(|_| is_interrupt_requested[TX])
             .map_or(0, |batch| batch.completions.len());
-        request_used_interrupt(
+        if needs_interrupt_now(
             state,
             is_interrupt_requested[RX],
             has_tx_payload,
             tx_requested,
-        );
+        ) {
+            state.mmio.signal_used();
+        }
         Ok(progressed)
     })
 }
 
-pub fn has_pending_reply_for(connection: terra_vsock_device::ConnectionId) -> bool {
+pub fn has_pending_reply_for(connection: ConnectionId) -> bool {
     state(|state| {
         Ok(state.pending_rx.as_ref().is_some_and(|reply| {
             reply.header.src_port == connection.host_port
@@ -687,7 +532,7 @@ pub fn flush_held_interrupt() -> Result<(), DeviceError> {
     state(|state| {
         if state.held_tx_completions != 0 {
             state.held_tx_completions = 0;
-            state.mmio.signal(INT_USED_BUFFER);
+            state.mmio.signal_used();
         }
         Ok(())
     })
@@ -702,41 +547,46 @@ pub fn schedule_receive_queue() {
     super::wake_worker();
 }
 
-pub fn reset() {
-    if !super::WORK.is_closed() {
-        let _ = configure();
-        super::switch().reset_connections();
-    }
-}
 pub fn close() {
     super::WORK.close();
     *STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    publish_interrupt_asserted(false);
     super::switch().reset_connections();
 }
 
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_tx_descriptors(bytes: &[u8], head: u16, queue_size: u16) {
-    if let Ok(descriptors) = chain(bytes, head, queue_size) {
-        let _ = read_tx_packet(&descriptors, |address, len| {
-            let start = usize::try_from(address).map_err(|_| DeviceError::Unmapped)?;
-            let len = usize::try_from(len).map_err(|_| DeviceError::TooLarge)?;
-            let end = start.checked_add(len).ok_or(DeviceError::Unmapped)?;
-            bytes
-                .get(start..end)
-                .map(<[u8]>::to_vec)
-                .ok_or(DeviceError::Unmapped)
-        });
+    let _ = read_tx_header(bytes, head, queue_size, |address, len| {
+        let start = usize::try_from(address).map_err(|_| DeviceError::Unmapped)?;
+        let len = usize::try_from(len).map_err(|_| DeviceError::TooLarge)?;
+        let end = start.checked_add(len).ok_or(DeviceError::Unmapped)?;
+        bytes
+            .get(start..end)
+            .map(<[u8]>::to_vec)
+            .ok_or(DeviceError::Unmapped)
+    });
+    if let Ok(chain) = split_ring_chain(bytes, head, queue_size, MAX_CHAIN) {
+        let _ = tx_payload(&chain);
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use terra_device_transport::{GuestRange, SPLIT_RING_DESC_F_NEXT};
     use terra_protocol::vsock::MAX_PACKET_DATA_BYTES;
     use terra_protocol::vsock::{AGENT_PORT, AGENT_UPSTREAM_BYTES, GUEST_CID, HOST_CID};
+
+    pub(crate) fn set_test_pending_reply(reply: Option<Reply>) {
+        *STATE.lock().unwrap() = reply.map(|reply| State {
+            mmio: MmioTransport::new(4096, 19, VIRTIO_F_VERSION_1, Vec::new()),
+            next: [0; 2],
+            pending_rx: Some(reply),
+            pending: [false; 2],
+            held_tx_completions: 0,
+        });
+    }
 
     fn header(len: u32) -> VsockHeader {
         VsockHeader {
@@ -753,48 +603,49 @@ mod tests {
         }
     }
 
-    fn descriptors(len: u32) -> Vec<SplitRingDescriptor> {
-        vec![
-            SplitRingDescriptor {
-                addr: 100,
-                len: u32::try_from(VSOCK_HEADER_BYTES).unwrap(),
-                flags: SPLIT_RING_DESC_F_NEXT,
-                next: 1,
-            },
-            SplitRingDescriptor {
-                addr: 200,
-                len,
-                flags: 0,
-                next: 0,
-            },
-        ]
-    }
-
-    fn queue_snapshot(size: u16, available: u16, used: u16) -> QueueSnapshot {
-        QueueSnapshot::WithDescriptors(queue_snapshot_bytes(size, available, used))
-    }
-
-    fn queue_snapshot_bytes(size: u16, available: u16, used: u16) -> Vec<u8> {
-        let available_bytes = 4 + usize::from(size) * 2;
-        let used_offset = available_bytes + usize::from(size) * SPLIT_RING_DESCRIPTOR_BYTES;
-        let mut bytes = vec![0; used_offset + 2];
-        bytes[2..4].copy_from_slice(&available.to_le_bytes());
-        bytes[used_offset..].copy_from_slice(&used.to_le_bytes());
-        for index in 0..size {
-            let offset = 4 + usize::from(index) * 2;
-            bytes[offset..offset + 2].copy_from_slice(&index.to_le_bytes());
-            let offset = available_bytes + usize::from(index) * SPLIT_RING_DESCRIPTOR_BYTES;
-            bytes[offset..offset + 8].copy_from_slice(&(100 + u64::from(index)).to_le_bytes());
-            bytes[offset + 8..offset + 12]
-                .copy_from_slice(&u32::try_from(VSOCK_HEADER_BYTES).unwrap().to_le_bytes());
-            bytes[offset + 12..offset + 14].copy_from_slice(&SPLIT_RING_DESC_F_WRITE.to_le_bytes());
-        }
+    /// Guest memory of an 8-entry queue whose head `i` is one writable header-sized buffer at
+    /// `100 + i`.
+    fn read_queue_memory(address: u64, len: u64) -> Vec<u8> {
+        let bytes: Vec<u8> = match address {
+            0x1000 | 0x4000 => (0..8_u64)
+                .flat_map(|index| {
+                    let mut descriptor = [0; SPLIT_RING_DESCRIPTOR_BYTES];
+                    descriptor[..8].copy_from_slice(&(100 + index).to_le_bytes());
+                    descriptor[8..12]
+                        .copy_from_slice(&u32::try_from(VSOCK_HEADER_BYTES).unwrap().to_le_bytes());
+                    descriptor[12..14].copy_from_slice(&SPLIT_RING_DESC_F_WRITE.to_le_bytes());
+                    descriptor
+                })
+                .collect(),
+            0x2004 | 0x5004 => (0..8_u16).flat_map(u16::to_le_bytes).collect(),
+            0x3002 | 0x6002 => vec![0; 2],
+            _ => panic!("unexpected read at {address:#x}"),
+        };
+        assert_eq!(bytes.len() as u64, len);
         bytes
     }
 
+    fn capture(
+        queue: usize,
+        next: &mut u16,
+        available: u16,
+        max_steps: usize,
+    ) -> Option<QueueBatch> {
+        let mmio = notification_state().mmio;
+        capture_queue_batch(
+            &mmio,
+            queue,
+            next,
+            max_steps,
+            |_| Ok(available),
+            |address, len| Ok(read_queue_memory(address, len)),
+        )
+        .unwrap()
+    }
+
     fn queue_mmio(size: u16) -> MmioTransport {
-        let mut mmio = MmioTransport::new(65536, 19, VIRTIO_F_VERSION_1, QUEUE_SIZE, Vec::new())
-            .with_queue_count(3);
+        let mut mmio =
+            MmioTransport::new(65536, 19, VIRTIO_F_VERSION_1, Vec::new()).with_queue_count(3);
         for (offset, value) in [
             (0x38, u32::from(size)),
             (0x80, 0x1000),
@@ -829,25 +680,9 @@ mod tests {
     }
 
     fn completed_batch(queue: usize) -> QueueBatch {
-        let used_ring = if queue == RX { 0x3000 } else { 0x6000 };
-        let mut batch =
-            decode_queue_batch(&mut 0, 1, 8, 32, used_ring, queue_snapshot(8, 1, 0)).unwrap();
+        let mut batch = capture(queue, &mut 0, 1, 32).unwrap();
         batch.completions.push((0, 44));
         batch
-    }
-
-    /// Publishes like `process_pending` and raises the interrupt the guest asked for at once.
-    fn publish_and_signal(
-        state: &mut State,
-        queue: usize,
-        batch: &QueueBatch,
-        write_memory: impl FnOnce(&[memory::WriteRange]) -> Result<(), DeviceError>,
-        read_flags: impl FnOnce(u64, u64) -> Result<Vec<u8>, DeviceError>,
-    ) -> Result<(), DeviceError> {
-        if publish_batch(state, queue, batch, write_memory, read_flags)? {
-            state.mmio.signal(INT_USED_BUFFER);
-        }
-        Ok(())
     }
 
     /// Header-only TX completions wait for an RX interrupt to carry them; a TX packet with payload
@@ -856,28 +691,22 @@ mod tests {
     #[test]
     fn header_only_tx_interrupts_ride_on_rx_and_payload_signals() {
         let mut state = notification_state();
-        request_used_interrupt(&mut state, false, false, 1);
-        assert!(!used_interrupt_status(&mut state));
+        assert!(!needs_interrupt_now(&mut state, false, false, 1));
         assert_eq!(state.held_tx_completions, 1);
-        request_used_interrupt(&mut state, true, false, 0);
-        assert!(used_interrupt_status(&mut state));
+        assert!(needs_interrupt_now(&mut state, true, false, 0));
         assert_eq!(state.held_tx_completions, 0);
 
-        let mut state = notification_state();
-        request_used_interrupt(&mut state, false, true, 1);
-        assert!(used_interrupt_status(&mut state));
+        assert!(needs_interrupt_now(&mut state, false, true, 1));
         assert_eq!(state.held_tx_completions, 0);
 
-        let mut state = notification_state();
-        request_used_interrupt(&mut state, false, false, MAX_HELD_TX_COMPLETIONS - 1);
-        assert!(!used_interrupt_status(&mut state));
-        request_used_interrupt(&mut state, false, false, 1);
-        assert!(used_interrupt_status(&mut state));
+        assert!(!needs_interrupt_now(
+            &mut state,
+            false,
+            false,
+            MAX_HELD_TX_COMPLETIONS - 1
+        ));
+        assert!(needs_interrupt_now(&mut state, false, false, 1));
         assert_eq!(state.held_tx_completions, 0);
-    }
-
-    fn used_interrupt_status(state: &mut State) -> bool {
-        state.mmio.interrupt_status() & INT_USED_BUFFER != 0
     }
 
     /// An arrival whose kick was suppressed remains visible when notifications are reenabled.
@@ -900,11 +729,11 @@ mod tests {
         assert!(
             rearm_tx_notifications(
                 &mut state,
-                |address, len| {
-                    assert_eq!((address, len), (0x5002, 2));
+                |address| {
+                    assert_eq!(address, 0x5002);
                     assert_eq!(flags.get(), 0);
                     order.borrow_mut().push("index");
-                    Ok(available.get().to_le_bytes().to_vec())
+                    Ok(available.get())
                 },
                 |address, bytes| {
                     assert_eq!((address, bytes), (0x6000, 0_u16.to_le_bytes().as_slice()));
@@ -941,23 +770,13 @@ mod tests {
             let batches = capture_pending_batches(
                 &mut state,
                 32,
-                |address, len| {
+                |address| {
                     indices.push(address);
-                    assert_eq!(len, 2);
-                    let index = if address == 0x5002 { available } else { 8_u16 };
-                    Ok(index.to_le_bytes().to_vec())
+                    Ok(if address == 0x5002 { available } else { 8 })
                 },
-                |ranges| {
-                    snapshots.push(ranges[0].offset);
-                    Ok(queue_snapshot_bytes(
-                        8,
-                        if ranges[0].offset == 0x5000 {
-                            available
-                        } else {
-                            8
-                        },
-                        0,
-                    ))
+                |address, len| {
+                    snapshots.push(address);
+                    Ok(read_queue_memory(address, len))
                 },
             )
             .unwrap();
@@ -968,9 +787,9 @@ mod tests {
                 assert!(
                     !rearm_tx_notifications(
                         &mut state,
-                        |address, len| {
-                            assert_eq!((address, len), (0x5002, 2));
-                            Ok(0_u16.to_le_bytes().to_vec())
+                        |address| {
+                            assert_eq!(address, 0x5002);
+                            Ok(0)
                         },
                         |address, bytes| {
                             assert_eq!((address, bytes), (0x6000, 0_u16.to_le_bytes().as_slice()));
@@ -982,7 +801,7 @@ mod tests {
                 assert!(!state.pending[TX]);
             } else {
                 assert_eq!(indices, [0x5002, 0x2002]);
-                assert_eq!(snapshots, [0x5000, 0x2000]);
+                assert_eq!(snapshots, [0x5004, 0x4000, 0x6002, 0x2004, 0x1000, 0x3002]);
                 assert_eq!(batches[TX].as_ref().unwrap().heads, [0]);
                 assert_eq!(batches[RX].as_ref().unwrap().heads.len(), 8);
             }
@@ -1002,9 +821,9 @@ mod tests {
             assert_eq!(
                 rearm_tx_notifications(
                     &mut state,
-                    |address, len| {
-                        assert_eq!((address, len), (0x5002, 2));
-                        Ok(available.to_le_bytes().to_vec())
+                    |address| {
+                        assert_eq!(address, 0x5002);
+                        Ok(available)
                     },
                     |address, bytes| {
                         assert_eq!((address, bytes), (0x6000, 0_u16.to_le_bytes().as_slice()));
@@ -1034,7 +853,7 @@ mod tests {
             assert!(
                 !rearm_tx_notifications(
                     &mut state,
-                    |_, _| panic!("inactive TX queue must not read"),
+                    |_| panic!("inactive TX queue must not read"),
                     |_, _| panic!("inactive TX queue must not write")
                 )
                 .unwrap()
@@ -1058,9 +877,9 @@ mod tests {
             assert!(
                 rearm_tx_notifications(
                     &mut state,
-                    |address, len| {
-                        assert_eq!((address, len), (0x8002, 2));
-                        Ok(1_u16.to_le_bytes().to_vec())
+                    |address| {
+                        assert_eq!(address, 0x8002);
+                        Ok(1)
                     },
                     |address, _| {
                         assert_eq!(address, 0x9000);
@@ -1078,17 +897,16 @@ mod tests {
         let mut state = notification_state();
         suppress_tx_notifications(&mut state, |_, _| Err(DeviceError::Unmapped));
         assert!(!state.pending[TX]);
-        for hint in [Err(DeviceError::Unmapped), Ok(0_u16.to_le_bytes().to_vec())] {
+        for hint in [Err(DeviceError::Unmapped), Ok(0)] {
             assert!(
                 rearm_tx_notifications(
                     &mut state,
-                    |address, len| {
-                        assert_eq!(len, 2);
+                    |address| {
                         if address == 0x6000 {
-                            hint.clone()
+                            hint
                         } else {
                             assert_eq!(address, 0x5002);
-                            Ok(1_u16.to_le_bytes().to_vec())
+                            Ok(1)
                         }
                     },
                     |_, _| Err(DeviceError::Unmapped)
@@ -1100,217 +918,167 @@ mod tests {
         assert_eq!(
             rearm_tx_notifications(
                 &mut state,
-                |address, len| {
-                    assert_eq!((address, len), (0x6000, 2));
-                    Ok(NO_NOTIFY.to_le_bytes().to_vec())
+                |address| {
+                    assert_eq!(address, 0x6000);
+                    Ok(NO_NOTIFY)
                 },
                 |_, _| Err(DeviceError::Unmapped)
             ),
             Err(DeviceError::Unmapped)
         );
-        for index in [Err(DeviceError::Unmapped), Ok(vec![0])] {
-            assert!(
-                rearm_tx_notifications(
-                    &mut state,
-                    |address, len| {
-                        assert_eq!((address, len), (0x5002, 2));
-                        index.clone()
-                    },
-                    |_, _| Ok(())
-                )
-                .is_err()
-            );
-        }
+        assert_eq!(
+            rearm_tx_notifications(
+                &mut state,
+                |address| {
+                    assert_eq!(address, 0x5002);
+                    Err(DeviceError::Unmapped)
+                },
+                |_, _| Ok(())
+            ),
+            Err(DeviceError::Unmapped)
+        );
     }
 
     /// Guest callback reenabling must be observed after publishing the final used index.
     #[test]
-    fn reenabling_during_publication_requests_an_interrupt_despite_the_old_snapshot() {
+    fn reenabling_during_publication_requests_an_interrupt() {
         let mut state = notification_state();
-        let mut batch = completed_batch(RX);
-        batch.snapshot[..2].copy_from_slice(&NO_INTERRUPT.to_le_bytes());
+        let batch = completed_batch(RX);
         let flags = std::cell::Cell::new(NO_INTERRUPT);
         let order = std::cell::RefCell::new(Vec::new());
-        publish_and_signal(
+        let is_interrupt_requested = publish_batch(
             &mut state,
             RX,
             &batch,
-            |ranges| {
-                assert_eq!(ranges.last().unwrap().offset, 0x3002);
-                assert_eq!(ranges.last().unwrap().data, 1_u16.to_le_bytes());
-                order.borrow_mut().push("used");
-                flags.set(0);
+            |address, bytes| {
+                if address == 0x3002 {
+                    assert_eq!(bytes, 1_u16.to_le_bytes());
+                    flags.set(0);
+                }
+                order.borrow_mut().push(address);
                 Ok(())
             },
-            |address, len| {
-                assert_eq!((address, len), (0x2000, 2));
-                order.borrow_mut().push("flags");
-                Ok(flags.get().to_le_bytes().to_vec())
+            |address| {
+                assert_eq!(address, 0x2000);
+                order.borrow_mut().push(address);
+                Ok(flags.get())
             },
         )
         .unwrap();
-        assert_eq!(*order.borrow(), ["used", "flags"]);
+        assert_eq!(*order.borrow(), [0x3004, 0x3002, 0x2000]);
         assert_eq!(state.next[RX], 1);
-        assert!(used_interrupt_status(&mut state));
+        assert!(is_interrupt_requested);
     }
 
     #[test]
-    fn suppressed_completions_advance_the_queue_and_preserve_sticky_interrupts() {
-        for has_prior_interrupt in [false, true] {
-            let mut state = notification_state();
-            if has_prior_interrupt {
-                state.mmio.signal(INT_USED_BUFFER);
-            }
-            publish_and_signal(
+    fn suppressed_completions_advance_the_queue_without_an_interrupt() {
+        let mut state = notification_state();
+        assert_eq!(
+            publish_batch(
                 &mut state,
                 RX,
                 &completed_batch(RX),
-                |_| Ok(()),
-                |_, _| Ok(NO_INTERRUPT.to_le_bytes().to_vec()),
-            )
-            .unwrap();
-            assert_eq!(state.next[RX], 1);
-            assert_eq!(used_interrupt_status(&mut state), has_prior_interrupt);
-        }
+                |_, _| Ok(()),
+                |_| Ok(NO_INTERRUPT),
+            ),
+            Ok(false)
+        );
+        assert_eq!(state.next[RX], 1);
     }
 
     #[test]
     fn each_queue_reads_its_own_hint_and_either_queue_can_request_notification() {
         let mut state = notification_state();
         for (queue, available_ring, flags) in [(TX, 0x5000, NO_INTERRUPT), (RX, 0x2000, 0)] {
-            publish_and_signal(
+            let is_interrupt_requested = publish_batch(
                 &mut state,
                 queue,
                 &completed_batch(queue),
-                |_| Ok(()),
-                |address, len| {
-                    assert_eq!((address, len), (available_ring, 2));
-                    Ok(flags.to_le_bytes().to_vec())
+                |_, _| Ok(()),
+                |address| {
+                    assert_eq!(address, available_ring);
+                    Ok(flags)
                 },
             )
             .unwrap();
-            assert_eq!(used_interrupt_status(&mut state), queue == RX);
+            assert_eq!(is_interrupt_requested, queue == RX);
         }
         assert_eq!(state.next, [1; 2]);
     }
 
     #[test]
-    fn sticky_completions_do_not_repeat_irq_levels_and_ack_allows_reassertion() {
-        let mut state = notification_state();
-        for status in [1_u8, 3, 11, 15] {
-            state.mmio.write(0x70, 1, u64::from(status)).unwrap();
-        }
-        for (queue, transition) in [(RX, Some(true)), (TX, None)] {
-            publish_and_signal(
-                &mut state,
-                queue,
-                &completed_batch(queue),
-                |_| Ok(()),
-                |_, _| Ok(0_u16.to_le_bytes().to_vec()),
-            )
-            .unwrap();
-            assert!(used_interrupt_status(&mut state));
-            assert_eq!(state.mmio.take_irq(), transition);
-        }
-        state.mmio.write(0x64, 4, 3).unwrap();
-        assert!(!used_interrupt_status(&mut state));
-        assert_eq!(state.mmio.take_irq(), Some(false));
-        let mut batch = completed_batch(RX);
-        batch.used_index = 1;
-        publish_and_signal(
-            &mut state,
-            RX,
-            &batch,
-            |_| Ok(()),
-            |_, _| Ok(0_u16.to_le_bytes().to_vec()),
-        )
-        .unwrap();
-        assert!(used_interrupt_status(&mut state));
-        assert_eq!(state.mmio.take_irq(), Some(true));
-        assert_eq!(state.next, [2, 1]);
-    }
-
-    #[test]
     fn unreadable_interrupt_hints_notify_conservatively() {
-        for result in [Err(DeviceError::Unmapped), Ok(Vec::new()), Ok(vec![1])] {
-            let mut state = notification_state();
-            publish_and_signal(
+        let mut state = notification_state();
+        assert_eq!(
+            publish_batch(
                 &mut state,
                 RX,
                 &completed_batch(RX),
-                |_| Ok(()),
-                |_, _| result,
-            )
-            .unwrap();
-            assert!(used_interrupt_status(&mut state));
-        }
+                |_, _| Ok(()),
+                |_| Err(DeviceError::Unmapped),
+            ),
+            Ok(true)
+        );
     }
 
     #[test]
     fn failed_or_empty_completion_does_not_read_the_interrupt_hint() {
         let mut state = notification_state();
         assert_eq!(
-            publish_and_signal(
+            publish_batch(
                 &mut state,
                 RX,
                 &completed_batch(RX),
-                |_| Err(DeviceError::Unmapped),
-                |_, _| panic!("failed publication must not read flags"),
+                |_, _| Err(DeviceError::Unmapped),
+                |_| panic!("failed publication must not read flags"),
             ),
             Err(DeviceError::Unmapped)
         );
-        let batch = decode_queue_batch(&mut 0, 0, 8, 32, 0x3000, queue_snapshot(8, 0, 0)).unwrap();
-        publish_and_signal(
-            &mut state,
-            RX,
-            &batch,
-            |_| panic!("empty batch must not write"),
-            |_, _| panic!("empty batch must not read flags"),
-        )
-        .unwrap();
+        let batch = capture(RX, &mut 0, 1, 32).unwrap();
+        assert_eq!(
+            publish_batch(
+                &mut state,
+                RX,
+                &batch,
+                |_, _| panic!("empty batch must not write"),
+                |_| panic!("empty batch must not read flags"),
+            ),
+            Ok(false)
+        );
         assert_eq!(state.next, [0; 2]);
-        assert!(!used_interrupt_status(&mut state));
     }
 
-    /// One index read precedes one snapshot import, and later publication cannot extend that batch.
+    /// Queue memory read before the index could predate the entries that the index publishes.
     #[test]
-    fn queue_batch_observes_publication_before_metadata_and_excludes_late_heads() {
-        let mut next = 0;
+    fn queue_batch_reads_the_available_index_before_the_queue_memory() {
         let order = std::cell::RefCell::new(Vec::new());
-        let mut guest = queue_snapshot_bytes(8, 4, 7);
         let batch = capture_queue_batch(
             &queue_mmio(8),
             RX,
-            &mut next,
+            &mut 0,
             32,
-            |address, len| {
-                order.borrow_mut().push("index");
-                assert_eq!((address, len), (0x2002, 2));
-                Ok(2_u16.to_le_bytes().to_vec())
+            |address| {
+                order.borrow_mut().push(address);
+                Ok(2)
             },
-            |ranges| {
-                order.borrow_mut().push("snapshot");
-                assert_eq!(
-                    ranges
-                        .iter()
-                        .map(|range| (range.offset, range.len))
-                        .collect::<Vec<_>>(),
-                    [(0x2000, 20), (0x1000, 128), (0x3002, 2)]
-                );
-                Ok(guest.clone())
+            |address, len| {
+                order.borrow_mut().push(address);
+                if address == 0x3002 {
+                    return Ok(7_u16.to_le_bytes().to_vec());
+                }
+                Ok(read_queue_memory(address, len))
             },
         )
         .unwrap()
         .unwrap();
-        assert_eq!(*order.borrow(), ["index", "snapshot"]);
+        assert_eq!(*order.borrow(), [0x2002, 0x2004, 0x1000, 0x3002]);
         assert_eq!(batch.heads, [0, 1]);
         assert!(!batch.has_more);
         assert_eq!(batch.used_index, 7);
-        guest[4..6].copy_from_slice(&7_u16.to_le_bytes());
-        guest[20..28].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert_eq!(batch.next_head(), Some(0));
         assert_eq!(
-            chain(batch.descriptor_table().unwrap(), 0, 8).unwrap()[0].addr,
+            split_ring_chain(batch.descriptor_table.as_deref().unwrap(), 0, 8, MAX_CHAIN).unwrap()
+                [0]
+            .addr,
             100
         );
     }
@@ -1318,8 +1086,7 @@ mod tests {
     #[test]
     fn queue_batch_wraps_indices_and_keeps_the_step_limit() {
         let mut next = u16::MAX - 1;
-        let mut batch =
-            decode_queue_batch(&mut next, 2, 8, 3, 0x3000, queue_snapshot(8, 2, 0)).unwrap();
+        let mut batch = capture(RX, &mut next, 2, 3).unwrap();
         assert_eq!(batch.heads, [6, 7, 0]);
         assert!(batch.has_more);
         for head in [6, 7, 0] {
@@ -1332,75 +1099,42 @@ mod tests {
     }
 
     #[test]
-    fn queue_batch_rejects_invalid_sizes_and_resynchronizes_impossible_publication() {
-        for size in [0, 3, QUEUE_SIZE * 2] {
-            assert!(
-                decode_queue_batch(&mut 0, 1, size, 32, 0, queue_snapshot(size, 1, 0)).is_err()
-            );
-        }
-        assert!(decode_queue_batch(&mut 0, 1, 8, 0, 0, queue_snapshot(8, 1, 0)).is_err());
-        assert!(
-            decode_queue_batch(
-                &mut 0,
-                1,
-                8,
-                32,
-                0,
-                QueueSnapshot::WithDescriptors(vec![0; 8])
-            )
-            .is_err()
-        );
+    fn queue_batch_resynchronizes_impossible_publication_without_reading_the_queue() {
         let mut next = 0;
-        let batch = decode_queue_batch(&mut next, 9, 8, 32, 0, queue_snapshot(8, 9, 0)).unwrap();
-        assert_eq!(next, 9);
-        assert_eq!(batch.heads, [] as [u16; 0]);
-        assert!(!batch.has_remaining());
-        assert!(
-            capture_queue_batch(
+        for _ in 0..2 {
+            let batch = capture_queue_batch(
                 &queue_mmio(8),
                 RX,
                 &mut next,
                 32,
-                |_, _| Ok(9_u16.to_le_bytes().to_vec()),
-                |_| panic!("empty queue must not copy descriptor metadata"),
-            )
-            .unwrap()
-            .is_none()
-        );
+                |_| Ok(9),
+                |_, _| panic!("empty queue must not copy descriptor metadata"),
+            );
+            assert!(batch.unwrap().is_none());
+            assert_eq!(next, 9);
+        }
     }
 
     /// An unmapped descriptor table completes captured heads with zero bytes and retains replies.
     #[test]
     fn unmapped_descriptor_table_keeps_valid_queue_metadata_recoverable() {
-        let mut calls = 0;
-        let snapshot = queue_snapshot_bytes(8, 2, 6);
         let mut batch = capture_queue_batch(
             &queue_mmio(8),
             RX,
             &mut 0,
             32,
-            |_, _| Ok(2_u16.to_le_bytes().to_vec()),
-            |ranges| {
-                calls += 1;
-                if calls == 1 {
-                    assert_eq!(ranges.len(), 3);
-                    Err(DeviceError::Unmapped)
-                } else {
-                    assert_eq!(ranges.len(), 2);
-                    assert_eq!(ranges[0].offset, 0x2000);
-                    assert_eq!(ranges[1].offset, 0x3002);
-                    let mut metadata = snapshot[..20].to_vec();
-                    metadata.extend_from_slice(&6_u16.to_le_bytes());
-                    Ok(metadata)
-                }
+            |_| Ok(2),
+            |address, len| match address {
+                0x1000 => Err(DeviceError::Unmapped),
+                0x3002 => Ok(6_u16.to_le_bytes().to_vec()),
+                _ => Ok(read_queue_memory(address, len)),
             },
         )
         .unwrap()
         .unwrap();
-        assert_eq!(calls, 2);
         assert_eq!(batch.heads, [0, 1]);
         assert_eq!(batch.used_index, 6);
-        assert!(batch.descriptor_table().is_none());
+        assert!(batch.descriptor_table.is_none());
         let mut state = State {
             mmio: queue_mmio(8),
             next: [0; 2],
@@ -1413,57 +1147,62 @@ mod tests {
             held_tx_completions: 0,
         };
         for head in [0, 1] {
-            assert!(matches!(
+            assert_eq!(
                 process_rx(&mut state, &batch, head, |_, _| panic!(
                     "unmapped table must not write"
                 )),
-                RxStep::Completed(0)
-            ));
+                Some(0)
+            );
             batch.completions.push((head, 0));
         }
         assert!(state.pending_rx.is_some());
         assert!(!batch.has_remaining());
-        let ranges = completion_ranges(
-            batch.used_ring,
-            batch.size,
-            batch.used_index,
-            &batch.completions,
+        let mut last_write = Vec::new();
+        publish_batch(
+            &mut state,
+            RX,
+            &batch,
+            |_, bytes| {
+                last_write = bytes.to_vec();
+                Ok(())
+            },
+            |_| Ok(0),
         )
         .unwrap();
-        assert_eq!(ranges.last().unwrap().data, 8_u16.to_le_bytes());
+        assert_eq!(last_write, 8_u16.to_le_bytes());
     }
 
-    /// Used entries cross the ring boundary in at most two ranges; the wrapped index is last.
+    /// Used entries cross the ring boundary in at most two writes; the wrapped index is last.
     #[test]
-    fn wrapped_completions_publish_entries_before_the_index_within_range_limits() {
-        let completions = [(3, 44), (4, 48), (5, 52)];
-        let ranges = completion_ranges(0x3000, 8, u16::MAX, &completions).unwrap();
-        assert_eq!(ranges.len(), 3);
-        assert_eq!(ranges[0].offset, 0x3000 + 4 + 7 * 8);
+    fn wrapped_completions_publish_entries_before_the_index() {
+        let mut batch = completed_batch(RX);
+        batch.used_index = u16::MAX;
+        batch.completions = vec![(3, 44), (4, 48), (5, 52)];
+        let mut writes = Vec::new();
+        publish_batch(
+            &mut notification_state(),
+            RX,
+            &batch,
+            |address, bytes| {
+                writes.push((address, bytes.to_vec()));
+                Ok(())
+            },
+            |_| Ok(0),
+        )
+        .unwrap();
+        let used_entry = |head: u32, len: u32| [head.to_le_bytes(), len.to_le_bytes()].concat();
+        let entry_address = |slot| batch.used_ring + 4 + slot * 8_u64;
         assert_eq!(
-            ranges[0].data,
-            [3_u32.to_le_bytes(), 44_u32.to_le_bytes()].concat()
-        );
-        assert_eq!(ranges[1].offset, 0x3004);
-        assert_eq!(
-            ranges[1].data,
+            writes,
             [
-                4_u32.to_le_bytes(),
-                48_u32.to_le_bytes(),
-                5_u32.to_le_bytes(),
-                52_u32.to_le_bytes()
+                (entry_address(7), used_entry(3, 44)),
+                (
+                    entry_address(0),
+                    [used_entry(4, 48), used_entry(5, 52)].concat()
+                ),
+                (batch.used_ring + 2, 2_u16.to_le_bytes().to_vec()),
             ]
-            .concat()
         );
-        assert_eq!(ranges[2].offset, 0x3002);
-        assert_eq!(ranges[2].data, 2_u16.to_le_bytes());
-        let full =
-            completion_ranges(0x3000, QUEUE_SIZE, QUEUE_SIZE - 1, &vec![(0, 0); 32]).unwrap();
-        assert_eq!(full.len(), 3);
-        assert!(full.len() <= terra_limits::MAX_BATCH_GUEST_COPY_RANGES);
-        assert_eq!(full.last().unwrap().offset, 0x3002);
-        assert_eq!(full.last().unwrap().data, (QUEUE_SIZE + 31).to_le_bytes());
-        assert!(completion_ranges(u64::MAX, 8, 0, &completions).is_err());
     }
 
     #[test]
@@ -1486,27 +1225,27 @@ mod tests {
             pending: [true; 2],
             held_tx_completions: 0,
         };
-        let batch = decode_queue_batch(&mut 0, 1, 8, 32, 0x3000, queue_snapshot(8, 1, 0)).unwrap();
-        assert!(matches!(
+        let batch = capture(RX, &mut 0, 1, 32).unwrap();
+        assert_eq!(
             process_rx(&mut state, &batch, 8, |_, _| panic!(
                 "invalid head must not write"
             )),
-            RxStep::Completed(0)
-        ));
+            Some(0)
+        );
         assert_eq!(state.pending_rx.as_ref().unwrap().header, pending.header);
-        assert!(matches!(
+        assert_eq!(
             process_rx(&mut state, &batch, 0, |_, _| Err(DeviceError::Unmapped)),
-            RxStep::Completed(0)
-        ));
+            Some(0)
+        );
         assert_eq!(state.pending_rx.as_ref().unwrap().header, pending.header);
         let mut written = Vec::new();
-        assert!(matches!(
+        assert_eq!(
             process_rx(&mut state, &batch, 0, |_, bytes| {
                 written.extend_from_slice(bytes);
                 Ok(())
             }),
-            RxStep::Completed(44)
-        ));
+            Some(44)
+        );
         assert_eq!(written, pending.header.encode());
         assert!(state.pending_rx.is_none());
     }
@@ -1533,19 +1272,15 @@ mod tests {
             },
         ];
         assert!(
-            write_rx_packet(&mut reply, &descriptors, 46, |address, _| {
-                if address == 100 {
-                    Err(DeviceError::Unmapped)
-                } else {
-                    Ok(())
-                }
+            write_rx_packet(&mut reply, GuestBytes::new(&descriptors), |_, _| {
+                Err(DeviceError::Unmapped)
             })
             .is_err()
         );
         assert_eq!(reply.payload, b"abcde");
         let mut written = Vec::new();
         assert_eq!(
-            write_rx_packet(&mut reply, &descriptors, 46, |_, bytes| {
+            write_rx_packet(&mut reply, GuestBytes::new(&descriptors), |_, bytes| {
                 written.extend_from_slice(bytes);
                 Ok(())
             })
@@ -1557,134 +1292,158 @@ mod tests {
         assert_eq!(reply.payload, b"cde");
     }
 
-    #[test]
-    fn full_payload_is_distinct_from_header_and_packet_capacity() {
-        let descriptors = descriptors(MAX_PACKET_DATA_BYTES);
-        let (parsed, bytes) = read_tx_packet(&descriptors, |address, len| {
-            if address == 100 {
-                Ok(header(MAX_PACKET_DATA_BYTES).encode().to_vec())
-            } else {
-                Ok(vec![0; usize::try_from(len).unwrap()])
-            }
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(parsed.len, MAX_PACKET_DATA_BYTES);
-        assert_eq!(bytes.len() + VSOCK_HEADER_BYTES, MAX_PACKET);
-    }
+    #[derive(Default)]
+    struct ReceivedRanges(Mutex<Vec<GuestRange>>);
 
-    #[test]
-    fn invalid_tx_header_descriptors_are_rejected_before_reading_memory() {
-        let mut invalid_chains = vec![Vec::new()];
-        let mut short_header = descriptors(5);
-        short_header[0].len -= 1;
-        invalid_chains.push(short_header);
-        let mut writable_header = descriptors(5);
-        writable_header[0].flags |= SPLIT_RING_DESC_F_WRITE;
-        invalid_chains.push(writable_header);
-        for descriptors in invalid_chains {
-            assert!(
-                read_tx_packet(&descriptors, |_, _| panic!("invalid header descriptor"))
-                    .unwrap()
-                    .is_none()
-            );
+    impl relay::Endpoint for std::sync::Arc<ReceivedRanges> {
+        fn write_from_guest(&self, sources: GuestBytes<'_>) -> Result<(), ()> {
+            self.0.lock().unwrap().extend(sources.ranges());
+            Ok(())
+        }
+
+        fn read_into_guest(&self, _: GuestBytes<'_>) -> Result<u64, ()> {
+            panic!("a sent packet reads no output")
         }
     }
 
-    #[test]
-    fn malformed_tx_headers_do_not_read_payload() {
-        for claimed_len in [0, 4, 6, u32::MAX] {
-            let mut reads = 0;
-            assert!(
-                read_tx_packet(&descriptors(5), |address, _| {
-                    reads += 1;
-                    assert_eq!(address, 100);
-                    Ok(header(claimed_len).encode().to_vec())
-                })
-                .unwrap()
-                .is_none()
-            );
-            assert_eq!(reads, 1);
+    /// A queue whose only packet is a header at `100` followed by `payload` descriptors, given as
+    /// lengths and extra flags, at multiples of `0x1_0000`.
+    fn tx_batch(payload: &[(u32, u16)]) -> QueueBatch {
+        let header = (100, u32::try_from(VSOCK_HEADER_BYTES).unwrap(), 0);
+        let pieces = (1_u64..).zip(payload);
+        let pieces = pieces.map(|(index, &(len, flags))| (index << 16, len, flags));
+        let mut table = Vec::new();
+        for (index, (address, len, flags)) in (0_u16..).zip(std::iter::once(header).chain(pieces)) {
+            let has_next = usize::from(index) < payload.len();
+            let next_flag = if has_next { SPLIT_RING_DESC_F_NEXT } else { 0 };
+            table.extend(address.to_le_bytes());
+            table.extend(len.to_le_bytes());
+            table.extend((flags | next_flag).to_le_bytes());
+            table.extend((index + 1).to_le_bytes());
         }
-        assert!(
-            read_tx_packet(&descriptors(5), |address, _| {
-                assert_eq!(address, 100);
-                Ok(vec![0; VSOCK_HEADER_BYTES - 1])
-            })
-            .unwrap()
-            .is_none()
+        QueueBatch {
+            size: u16::try_from(payload.len() + 1).unwrap(),
+            used_ring: 0,
+            used_index: 0,
+            descriptor_table: Some(table),
+            heads: vec![0],
+            completions: Vec::new(),
+            has_more: false,
+        }
+    }
+
+    /// Sends `batch`'s packet with a header that claims `claimed_len` bytes on a new agent
+    /// connection. Returns whether it carried payload, the ranges its endpoint got, and whether the
+    /// connection survived without a reset for the guest.
+    fn send_packet(batch: &QueueBatch, claimed_len: u32) -> (bool, Vec<GuestRange>, bool) {
+        const OP_RST: u16 = 3;
+        *crate::switch() = terra_vsock_device::VsockSwitch::new();
+        let request = VsockHeader { op: 1, ..header(0) };
+        let connection = crate::switch().rx(&request, &[]).unwrap();
+        let received = std::sync::Arc::new(ReceivedRanges::default());
+        let attached = relay::Attached::new(connection, received.clone()).unwrap();
+        let has_payload = process_tx(
+            batch,
+            0,
+            |address, len| {
+                assert_eq!((address, len), (100, VSOCK_HEADER_BYTES as u64));
+                Ok(header(claimed_len).encode().to_vec())
+            },
+            read_guest_bytes,
         );
+        drop(attached);
+        let is_reset = crate::switch()
+            .take_replies()
+            .iter()
+            .any(|reply| reply.header.op == OP_RST);
+        let is_current = crate::switch().is_current(connection);
+        assert_ne!(
+            is_current, is_reset,
+            "the guest learns that its connection ended"
+        );
+        let ranges = std::mem::take(&mut *received.0.lock().unwrap());
+        (has_payload, ranges, is_current)
     }
 
+    /// Linux sends 64 KiB from fragmented memory as 16 single pages behind the header.
     #[test]
-    fn tx_payload_reads_preserve_errors_and_reject_short_reads() {
-        for payload in [
-            Ok(b"agent".to_vec()),
-            Ok(b"abcd".to_vec()),
-            Err(DeviceError::Unmapped),
+    fn a_full_packet_in_scattered_pages_reaches_its_endpoint() {
+        let _guard = crate::SWITCH_TEST.lock().unwrap();
+        for pieces in [1, 16, MAX_GUEST_TRANSFER_RANGES] {
+            let len = MAX_PACKET_DATA_BYTES / u32::try_from(pieces).unwrap();
+            let expected: Vec<_> = (1..=pieces as u64)
+                .map(|index| GuestRange {
+                    offset: index << 16,
+                    len: len.into(),
+                })
+                .collect();
+            let sent = send_packet(&tx_batch(&vec![(len, 0); pieces]), MAX_PACKET_DATA_BYTES);
+            assert_eq!(sent, (true, expected, true));
+        }
+    }
+
+    /// The guest is told that every packet was sent, so a dropped one would leave a silent hole in
+    /// its stream.
+    #[test]
+    fn a_packet_that_cannot_be_taken_resets_its_connection() {
+        let _guard = crate::SWITCH_TEST.lock().unwrap();
+        let too_many = vec![(1, 0); MAX_GUEST_TRANSFER_RANGES + 1];
+        for (payload, claimed_len) in [
+            (too_many.as_slice(), u32::try_from(too_many.len()).unwrap()),
+            (&[(5, SPLIT_RING_DESC_F_WRITE)], 5),
+            (&[(5, 0)], 0),
+            (&[(5, 0)], 4),
+            (&[(5, 0)], 6),
+            (&[], 5),
+            (&[(MAX_PACKET_DATA_BYTES + 1, 0)], MAX_PACKET_DATA_BYTES + 1),
         ] {
-            let mut reads = Vec::new();
-            let result = read_tx_packet(&descriptors(5), |address, len| {
-                reads.push((address, len));
-                if address == 100 {
-                    Ok(header(5).encode().to_vec())
-                } else {
-                    payload.clone()
-                }
-            });
-            assert_eq!(reads, [(100, 44), (200, 5)]);
-            match payload {
-                Ok(payload) => {
-                    if payload.len() == 5 {
-                        let (parsed, bytes) = result.unwrap().unwrap();
-                        assert_eq!(parsed, header(5));
-                        assert_eq!(bytes, payload);
-                    } else {
-                        assert_eq!(result.unwrap_err(), DeviceError::BadLen);
-                    }
-                }
-                Err(error) => assert_eq!(result.unwrap_err(), error),
-            }
+            let (_, ranges, is_current) = send_packet(&tx_batch(payload), claimed_len);
+            assert!(ranges.is_empty(), "{claimed_len} bytes in {payload:?}");
+            assert!(!is_current, "{claimed_len} bytes in {payload:?}");
         }
+        let mut long_header = tx_batch(&[(5, 0)]);
+        let table = long_header.descriptor_table.as_mut().unwrap();
+        let len = u32::try_from(VSOCK_HEADER_BYTES).unwrap() + 1;
+        table[8..12].copy_from_slice(&len.to_le_bytes());
+        assert!(!send_packet(&long_header, 5).2);
     }
 
     #[test]
-    fn malformed_descriptor_metadata_is_rejected_before_reading_payload() {
-        for (payload_len, flags) in [(MAX_PACKET_DATA_BYTES + 1, 0), (5, SPLIT_RING_DESC_F_WRITE)] {
-            let mut descriptors = descriptors(payload_len);
-            descriptors[1].flags = flags;
-            let mut reads = 0;
-            let result = read_tx_packet(&descriptors, |address, _| {
-                reads += 1;
-                assert_eq!(address, 100);
-                Ok(header(payload_len).encode().to_vec())
-            });
-            assert!(result.unwrap().is_none());
-            assert_eq!(reads, 1);
-        }
+    fn an_unreadable_buffered_payload_resets_its_connection() {
+        let _guard = crate::SWITCH_TEST.lock().unwrap();
+        *crate::switch() = terra_vsock_device::VsockSwitch::new();
+        let request = VsockHeader { op: 1, ..header(0) };
+        let connection = crate::switch().rx(&request, &[]).unwrap();
+        process_tx(
+            &tx_batch(&[(5, 0)]),
+            0,
+            |_, _| Ok(header(5).encode().to_vec()),
+            |_| Err(DeviceError::Unmapped),
+        );
+        assert!(!crate::switch().is_current(connection));
     }
 
     #[test]
-    fn mutated_guest_header_cannot_change_the_captured_endpoint_or_length() {
-        let mut guest_header = header(5);
-        let (parsed, bytes) = read_tx_packet(&descriptors(5), |address, len| {
-            if address == 100 {
-                Ok(guest_header.encode().to_vec())
-            } else {
-                guest_header.src_port = 6001;
-                guest_header.dst_port = 6001;
-                guest_header.len = u32::MAX;
-                assert_eq!(address, 200);
-                assert_eq!(len, 5);
-                Ok(b"agent".to_vec())
-            }
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(parsed.src_port, AGENT_PORT);
-        assert_eq!(parsed.dst_port, AGENT_PORT);
-        assert_eq!(parsed.len, 5);
-        assert_eq!(bytes, b"agent");
+    fn a_packet_without_a_readable_header_is_dropped() {
+        let short = u32::try_from(VSOCK_HEADER_BYTES).unwrap() - 1;
+        for (len, flags) in [(short, 0), (short + 1, SPLIT_RING_DESC_F_WRITE)] {
+            let mut batch = tx_batch(&[]);
+            let table = batch.descriptor_table.as_mut().unwrap();
+            table[8..12].copy_from_slice(&len.to_le_bytes());
+            table[12..14].copy_from_slice(&flags.to_le_bytes());
+            assert!(!process_tx(
+                &batch,
+                0,
+                |_, _| panic!("invalid header"),
+                |_| panic!("no packet")
+            ));
+        }
+        assert!(!process_tx(
+            &tx_batch(&[]),
+            0,
+            |_, _| Err(DeviceError::Unmapped),
+            |_| panic!("no packet")
+        ));
     }
 
     #[test]
@@ -1717,7 +1476,6 @@ mod tests {
                     4096,
                     19,
                     VIRTIO_F_VERSION_1,
-                    QUEUE_SIZE,
                     u64::from(GUEST_CID).to_le_bytes().to_vec(),
                 )
                 .with_queue_count(3),
@@ -1726,14 +1484,14 @@ mod tests {
                 pending: [true, true],
                 held_tx_completions: 0,
             };
-            super::super::WORK.clear();
+            let _ = super::super::WORK.take();
             write_transport(&mut state, 0x70, u8::try_from(bytes.len()).unwrap(), 0).unwrap();
             assert_ne!(super::super::WORK.take(), 0);
             assert_eq!(state.next, [0, 0]);
             assert_eq!(state.pending, [false, false]);
             assert!(super::super::switch().connection(Role::Agent).is_none());
             assert!(super::super::switch().connection(Role::Control).is_none());
-            assert_eq!(super::super::switch().retirements().count(), 2);
+            assert_eq!(super::super::switch().finished_retirements().count(), 2);
         }
     }
 }

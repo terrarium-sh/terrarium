@@ -11,7 +11,7 @@ pub(crate) mod virtualization;
 pub use boot::BootEntry;
 pub use native_task::VcpuReaper;
 pub use vcpu::{NativeVcpu, Vcpu};
-pub use virtualization::{MachineHandle, PreparedMachine, RamGrant, StartedVcpus, VirtualMachine};
+pub use virtualization::{MachineHandle, PreparedMachine, StartedVcpus, VirtualMachine};
 
 use std::sync::{Arc, Mutex};
 use wasmtime::component::Component;

@@ -68,8 +68,6 @@ fuzz_target!(|bytes: &[u8]| {
     round_trip::<Result<terra_protocol::network::Resolved, terra_protocol::socket::Error>>(bytes);
     round_trip::<Result<(), terra_protocol::socket::Error>>(bytes);
     round_trip::<terra_protocol::network::TcpEvent>(bytes);
-    round_trip::<terra_protocol::network::UdpRequest>(bytes);
-    round_trip::<terra_protocol::network::UdpReply>(bytes);
     round_trip::<terra_protocol::network_control::DnsQuery>(bytes);
     round_trip::<terra_protocol::network_control::FrontendControl>(bytes);
     round_trip::<terra_protocol::network_control::Publication>(bytes);

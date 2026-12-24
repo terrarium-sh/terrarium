@@ -80,16 +80,6 @@ impl MachineConfig {
     }
 
     #[must_use]
-    pub fn irq_routes(&self) -> Vec<u32> {
-        self.devices.iter().map(|device| device.irq).collect()
-    }
-
-    pub(crate) fn device_slot(&self, kind: DeviceKind, ordinal: usize) -> wasmtime::Result<u8> {
-        let (slot, _) = find_device(&self.devices, kind, ordinal)?;
-        Ok(u8::try_from(slot)?)
-    }
-
-    #[must_use]
     pub(crate) fn to_native_config(&self) -> terra_hypervisor::vm::VmConfig {
         use terra_hypervisor::vm::{GicConfig, InterruptControllerConfig, VmConfig};
 
@@ -109,23 +99,21 @@ impl MachineConfig {
                     redistributor_size: terra_limits::ARM_GIC_REDIST_SIZE,
                 }),
             },
-            irq_routes: self.irq_routes(),
         }
     }
 }
 
-/// The `ordinal`-th device of `kind` and its slot in `devices`.
+/// The `ordinal`-th device of `kind`.
 pub(crate) fn find_device(
     devices: &[Device],
     kind: DeviceKind,
     ordinal: usize,
-) -> wasmtime::Result<(usize, &Device)> {
+) -> wasmtime::Result<&Device> {
     devices
         .iter()
-        .enumerate()
-        .filter(|(_, device)| device.kind == kind)
+        .filter(|device| device.kind == kind)
         .nth(ordinal)
-        .ok_or_else(|| wasmtime::Error::msg("interrupt device outside VM grant"))
+        .ok_or_else(|| wasmtime::Error::msg("device outside VM grant"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,7 +155,6 @@ pub enum LayoutError {
     ZeroSized,
     RamOverflow,
     TooManyDevices,
-    Overlap,
 }
 
 pub const MAX_VCPUS: usize = if cfg!(target_arch = "aarch64") {
@@ -176,12 +163,13 @@ pub const MAX_VCPUS: usize = if cfg!(target_arch = "aarch64") {
     terra_limits::X86_MAX_VCPUS as usize
 };
 
-#[cfg(target_arch = "x86_64")]
-pub const MAX_GUEST_STORAGE_DEVICES: usize = terra_limits::X86_MAX_DEVICES - 5;
-#[cfg(target_arch = "aarch64")]
-pub const MAX_GUEST_STORAGE_DEVICES: usize = terra_limits::ARM_MAX_DEVICES - 5;
+/// The boot disk, the root disk, vsock and memory.
+const FIXED_DEVICES: usize = 4;
 
-const PAGE_SIZE: u64 = 4096;
+pub const MAX_GUEST_STORAGE_DEVICES: usize = match host_architecture() {
+    Architecture::X86 => terra_limits::X86_MAX_DEVICES,
+    Architecture::Arm => terra_limits::ARM_MAX_DEVICES,
+} - FIXED_DEVICES;
 
 pub fn build_machine_layout(
     ram_size: u64,
@@ -207,7 +195,7 @@ pub(crate) fn build_machine_layout_for(
     if ram_size == 0 {
         return Err(LayoutError::ZeroSized);
     }
-    if !ram_size.is_multiple_of(PAGE_SIZE) {
+    if !ram_size.is_multiple_of(terra_limits::RAM_PAGE_SIZE) {
         return Err(LayoutError::Unaligned);
     }
     match architecture {
@@ -317,25 +305,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_slots_preserve_interrupt_routes() {
-        for architecture in [Architecture::X86, Architecture::Arm] {
-            let layout = build_machine_layout_for(architecture, 8 << 20, 2, 1).unwrap();
-            let config = layout.to_machine_config(2).unwrap();
-            for (index, device) in config.devices().iter().enumerate() {
-                let ordinal = config.devices()[..index]
-                    .iter()
-                    .filter(|earlier| earlier.kind == device.kind)
-                    .count();
-                let slot = config.device_slot(device.kind, ordinal).unwrap();
-                assert_eq!(
-                    config.to_native_config().irq_routes[usize::from(slot)],
-                    device.irq
-                );
-            }
-        }
-    }
-
-    #[test]
     fn native_configuration_preserves_the_machine_layout() {
         use terra_hypervisor::vm::{GicConfig, InterruptControllerConfig, VmConfig};
 
@@ -358,7 +327,6 @@ mod tests {
                         redistributor_size: terra_limits::ARM_GIC_REDIST_SIZE,
                     }),
                 },
-                irq_routes: layout.devices().iter().map(|device| device.irq).collect(),
             };
             assert_eq!(config.to_native_config(), expected);
             assert_eq!(config.architecture(), architecture);
@@ -424,21 +392,27 @@ mod tests {
                 DeviceKind::Memory,
             ]
         );
-        assert_eq!(layout.devices()[0].mmio_base, terra_limits::X86_MMIO_BASE);
-        assert_eq!(layout.devices()[4].irq, 15);
+        for (slot, device) in (0..).zip(layout.devices()) {
+            assert_eq!(
+                device.mmio_base,
+                terra_limits::X86_MMIO_BASE + slot * terra_limits::X86_MMIO_STRIDE
+            );
+        }
+        let irqs: Vec<_> = layout.devices().iter().map(|device| device.irq).collect();
+        assert_eq!(irqs, [11, 12, 13, 17, 15]);
     }
 
     #[test]
     fn fixed_layout_preserves_volume_and_share_capacity() {
         let volumes = build_machine_layout_for(Architecture::X86, 512 << 20, 34, 0).unwrap();
-        assert_eq!(volumes.devices().len(), terra_limits::X86_MAX_DEVICES - 1);
+        assert_eq!(volumes.devices().len(), terra_limits::X86_MAX_DEVICES);
         assert_eq!(volumes.devices()[2].irq, 20);
         assert_eq!(volumes.devices()[33].irq, 21);
         assert_eq!(volumes.devices()[34].kind, DeviceKind::Vsock);
         assert_eq!(volumes.devices()[35].kind, DeviceKind::Memory);
 
         let shares = build_machine_layout_for(Architecture::X86, 512 << 20, 2, 32).unwrap();
-        assert_eq!(shares.devices().len(), terra_limits::X86_MAX_DEVICES - 1);
+        assert_eq!(shares.devices().len(), terra_limits::X86_MAX_DEVICES);
         assert_eq!(shares.devices()[3].irq, 17);
         assert_eq!(shares.devices()[34].irq, 18);
         assert_eq!(shares.devices()[35].kind, DeviceKind::Memory);
@@ -457,13 +431,15 @@ mod tests {
         assert_eq!(
             build_machine_layout_for(
                 Architecture::X86,
-                terra_limits::X86_RAM_LOW_END - terra_limits::X86_RAM_BASE + PAGE_SIZE,
+                terra_limits::X86_RAM_LOW_END - terra_limits::X86_RAM_BASE
+                    + terra_limits::RAM_PAGE_SIZE,
                 1,
                 0,
             )
             .unwrap()
             .ram_size(),
-            terra_limits::X86_RAM_LOW_END - terra_limits::X86_RAM_BASE + PAGE_SIZE
+            terra_limits::X86_RAM_LOW_END - terra_limits::X86_RAM_BASE
+                + terra_limits::RAM_PAGE_SIZE
         );
         assert_eq!(
             build_machine_layout_for(Architecture::X86, 512 << 20, usize::MAX, 0),

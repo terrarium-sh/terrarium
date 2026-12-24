@@ -176,7 +176,7 @@ fn start_network_broker(policy: Network, port_mappings: &[PortMapping]) -> Netwo
             });
         }
     }
-    crate::component::network::start_test_broker(Config { policy, listeners })
+    crate::test_support::start_test_broker(Config { policy, listeners })
         .expect("network broker starts")
 }
 

@@ -4,8 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-futures = "0.3"
 terra-limits = { path = "../../crates/terra-limits" }
+futures = "0.3"
+wit-bindgen = { workspace = true }
 
 [lints]
 workspace = true

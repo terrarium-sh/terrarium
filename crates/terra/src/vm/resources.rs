@@ -137,7 +137,7 @@ mod tests {
             root: false,
             mode: terra_protocol::PlanMode::Run,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         // A box-lifetime image is setup's to make; a boot without one is refused.
         let missing = prepare_volumes(&spec, &bx).unwrap_err().to_string();

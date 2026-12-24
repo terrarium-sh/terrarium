@@ -1856,7 +1856,6 @@ version = "0.0.1"
 dependencies = [
  "serde_json",
  "syscalls",
- "tempfile",
 ]
 
 [[package]]
@@ -1889,7 +1888,6 @@ dependencies = [
  "quinn-udp",
  "serde",
  "socket2",
- "terra-limits",
  "terra-policy",
  "terra-protocol",
  "tokio",
@@ -1904,6 +1902,7 @@ version = "0.0.1"
 dependencies = [
  "async-io",
  "libc",
+ "log",
  "rustix",
  "serde_json",
  "tempfile",
@@ -1943,13 +1942,10 @@ dependencies = [
 name = "terra-runtime"
 version = "0.0.1"
 dependencies = [
- "bytes",
  "flate2",
  "futures-util",
- "libc",
  "log",
  "object 0.41.1",
- "rustix",
  "target-lexicon",
  "tempfile",
  "terra-hypervisor",

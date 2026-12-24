@@ -6,15 +6,13 @@ use std::ffi::c_void;
 use std::fmt;
 
 use crate::memory::GuestMemory;
-use crate::vm::{GicConfig as NativeGicConfig, VmConfig};
+use crate::vm::{GicConfig as NativeGicConfig, VmConfig, gic_interrupt_id};
 use applevisor::prelude::{
     ExitReason, GicConfig as HvGicConfig, GicEnabled, HypervisorError, MemPerms, PAGE_SIZE, Reg,
     SysReg, Vcpu, VcpuExit, VcpuHandle, VirtualMachine, VirtualMachineConfig,
     VirtualMachineInstance,
 };
 use applevisor_sys::{hv_vm_map, hv_vm_unmap};
-
-const GIC_SPI_OFFSET: u32 = 32;
 
 #[derive(Debug)]
 pub enum HvError {
@@ -118,20 +116,13 @@ impl Machine {
         self.ram.clone()
     }
 
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    pub fn clear_interrupts(&self) -> Result<(), String> {
-        Ok(())
-    }
-
     #[allow(clippy::unused_self)]
     pub fn request_x86_interrupt(&self, _: u8, _: u8) -> Result<(), String> {
         Err("x86 interrupt injection is unavailable on ARM".to_owned())
     }
 
-    pub fn inject_interrupt(&self, irq: u32, level: bool) -> Result<(), String> {
-        let intid = GIC_SPI_OFFSET
-            .checked_add(irq)
-            .ok_or_else(|| HvError::GicLayout.to_string())?;
+    pub fn set_interrupt_line(&self, irq: u32, level: bool) -> Result<(), String> {
+        let intid = gic_interrupt_id(irq)?;
         self.vm
             .gic_set_spi(intid, level)
             .map_err(|error| HvError::from(error).to_string())
@@ -329,7 +320,6 @@ mod tests {
                 redistributor_base: terra_limits::ARM_GIC_REDIST_BASE,
                 redistributor_size: terra_limits::ARM_GIC_REDIST_SIZE,
             }),
-            irq_routes: Vec::new(),
         })?;
         let cpu = machine.create_secondary(0, 0, 0)?;
         cpu.vcpu

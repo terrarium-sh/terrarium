@@ -1,15 +1,12 @@
 use vm_fdt::FdtWriter;
 
-use crate::exports::terra::boot::boot::{
-    Device, DeviceKind, Error, GuestWrite, KernelSegment, Plan,
-};
+use crate::exports::terra::boot::boot::{Device, Error, GuestWrite, KernelSegment, Plan};
 
 use terra_limits::{
     ARM_GIC_DIST_BASE, ARM_GIC_DIST_SIZE, ARM_GIC_REDIST_BASE, ARM_GIC_REDIST_SIZE,
-    ARM_MAX_DEVICES, ARM_RAM_BASE, ARM_VIRTIO_IRQ_BASE, ARM_VIRTIO_MMIO_BASE,
-    ARM_VIRTIO_MMIO_STRIDE, MAX_BOOT_COMMAND_LINE_BYTES, MAX_BOOT_KERNEL_BYTES,
-    MAX_BOOT_KERNEL_PREFIX_BYTES, MAX_BOOT_WRITE_BYTES, RAM_PAGE_SIZE, X86_GDT_ADDR,
-    X86_MAX_DEVICES, X86_MAX_VCPUS, X86_MMIO_BASE, X86_MMIO_STRIDE, X86_PML4_ADDR, X86_ZERO_PAGE,
+    ARM_MAX_DEVICES, ARM_RAM_BASE, ARM_VIRTIO_MMIO_BASE, ARM_VIRTIO_MMIO_STRIDE,
+    MAX_BOOT_COMMAND_LINE_BYTES, MAX_BOOT_KERNEL_BYTES, MAX_BOOT_KERNEL_PREFIX_BYTES,
+    MAX_BOOT_WRITE_BYTES, RAM_PAGE_SIZE, X86_GDT_ADDR, X86_MAX_VCPUS, X86_PML4_ADDR, X86_ZERO_PAGE,
 };
 
 const X86_HIMEM_START: u64 = 0x10_0000;
@@ -18,9 +15,9 @@ const X86_MP_TABLE: u64 = 0x9fc00;
 const X86_PDPT: u64 = terra_limits::X86_RAM_BASE + 0xa000;
 const X86_PAGE_DIRECTORY: u64 = terra_limits::X86_RAM_BASE + 0xb000;
 const X86_MMIO_SIZE: u64 = 0x200;
-const X86_IRQ_BASE: u8 = 11;
-const X86_VOLUME_IRQS: [u32; 3] = [20, 21, 22];
-const X86_MOUNT_IRQS: [u32; 3] = [17, 18, 19];
+/// The host pulses its devices' interrupt lines, so the guest must not wait for a level.
+const MP_EDGE_ACTIVE_HIGH: u8 = 0b0101;
+const FDT_EDGE_RISING: u32 = 1;
 const X86_PAGE_2M: u64 = 2 * 1024 * 1024;
 const X86_ENTRIES_PER_TABLE: u64 = 512;
 const X86_PAGE_TABLE_ENTRY: u64 = 0x03;
@@ -117,57 +114,6 @@ fn command_line(kernel_command_line: &str, devices: &[Device]) -> Result<String,
         return Err(Error::CommandLineTooLong);
     }
     Ok(command_line)
-}
-
-fn x86_irq(kind: DeviceKind, ordinal: usize) -> u32 {
-    match kind {
-        DeviceKind::Block => match ordinal {
-            0 => u32::from(X86_IRQ_BASE),
-            1 => u32::from(X86_IRQ_BASE) + 1,
-            _ => X86_VOLUME_IRQS[(ordinal - 2) % X86_VOLUME_IRQS.len()],
-        },
-        DeviceKind::Vsock => 13,
-        DeviceKind::Fs => X86_MOUNT_IRQS[ordinal % X86_MOUNT_IRQS.len()],
-        DeviceKind::Memory => 15,
-    }
-}
-
-fn validate_device_order(devices: &[Device], rank: fn(DeviceKind) -> u8) -> Result<(), Error> {
-    let count_of = |kind| devices.iter().filter(|device| device.kind == kind).count();
-    let is_ordered = devices
-        .windows(2)
-        .all(|pair| rank(pair[0].kind) <= rank(pair[1].kind));
-    (is_ordered && count_of(DeviceKind::Vsock) == 1 && count_of(DeviceKind::Memory) == 1)
-        .ok_or(Error::InvalidDevice)
-}
-
-fn x86_rank(kind: DeviceKind) -> u8 {
-    match kind {
-        DeviceKind::Block => 0,
-        DeviceKind::Vsock => 1,
-        DeviceKind::Fs => 2,
-        DeviceKind::Memory => 3,
-    }
-}
-
-fn validate_x86_devices(devices: &[Device]) -> Result<(), Error> {
-    if devices.len() > X86_MAX_DEVICES {
-        return Err(Error::InvalidDevice);
-    }
-    validate_device_order(devices, x86_rank)?;
-    for (slot, device) in devices.iter().enumerate() {
-        let ordinal = devices[..slot]
-            .iter()
-            .filter(|earlier| earlier.kind == device.kind)
-            .count();
-        let expected_base = X86_MMIO_BASE
-            .checked_add(u64::try_from(slot).map_err(|_| Error::InvalidDevice)? * X86_MMIO_STRIDE)
-            .ok_or(Error::InvalidDevice)?;
-        if device.mmio_base != expected_base || device.irq != x86_irq(device.kind, ordinal) {
-            return Err(Error::InvalidDevice);
-        }
-    }
-    Ok(())
 }
 
 fn x86_zero_page(regions: &[(u64, u64)], command_line_len: usize) -> Result<Vec<u8>, Error> {
@@ -296,12 +242,8 @@ fn mp_table(vcpus: u8) -> Result<Vec<u8>, Error> {
     bytes.extend_from_slice(b"ISA   ");
     bytes.extend_from_slice(&[2, vcpus, 0x11, 1]);
     bytes.extend_from_slice(&0xfec0_0000_u32.to_le_bytes());
-    for irq in 0..X86_IRQ_BASE {
-        bytes.extend_from_slice(&[3, 0, 0, 0, 0, irq, 0xff, irq]);
-    }
-    for irq in u32::from(X86_IRQ_BASE)..24 {
-        let irq = u8::try_from(irq).map_err(|_| Error::BootDataTooLarge)?;
-        bytes.extend_from_slice(&[3, 0, 0x0d, 0, 0, irq, 0xff, irq]);
+    for irq in (0..).take(terra_limits::X86_IOAPIC_PINS as usize) {
+        bytes.extend_from_slice(&[3, 0, MP_EDGE_ACTIVE_HIGH, 0, 0, irq, 0xff, irq]);
     }
     for (kind, irq) in [(3, 0), (1, 1)] {
         bytes.extend_from_slice(&[4, kind, 0, 0, 0, irq, 0xff, irq]);
@@ -323,7 +265,6 @@ pub(crate) fn plan_x86(
 ) -> Result<Plan, Error> {
     let ram_regions = x86_ram_regions(ram_bytes)?;
     validate_kernel_prefix(kernel_prefix, kernel_bytes)?;
-    validate_x86_devices(devices)?;
     if kernel_prefix.len() < 64
         || kernel_prefix[..4] != [0x7f, b'E', b'L', b'F']
         || kernel_prefix[4] != 2
@@ -410,36 +351,6 @@ pub(crate) fn plan_x86(
     })
 }
 
-fn arm_rank(kind: DeviceKind) -> u8 {
-    match kind {
-        DeviceKind::Block => 0,
-        DeviceKind::Fs => 1,
-        DeviceKind::Memory => 2,
-        DeviceKind::Vsock => 3,
-    }
-}
-
-fn validate_arm_devices(devices: &[Device]) -> Result<(), Error> {
-    if devices.len() > ARM_MAX_DEVICES {
-        return Err(Error::InvalidDevice);
-    }
-    validate_device_order(devices, arm_rank)?;
-    for (slot, device) in devices.iter().enumerate() {
-        let expected_base = ARM_VIRTIO_MMIO_BASE
-            .checked_add(
-                u64::try_from(slot).map_err(|_| Error::InvalidDevice)? * ARM_VIRTIO_MMIO_STRIDE,
-            )
-            .ok_or(Error::InvalidDevice)?;
-        let expected_irq = ARM_VIRTIO_IRQ_BASE
-            .checked_add(u32::try_from(slot).map_err(|_| Error::InvalidDevice)?)
-            .ok_or(Error::InvalidDevice)?;
-        if device.mmio_base != expected_base || device.irq != expected_irq {
-            return Err(Error::InvalidDevice);
-        }
-    }
-    Ok(())
-}
-
 fn arm_fdt(
     ram_bytes: u64,
     vcpus: u8,
@@ -501,7 +412,7 @@ fn arm_fdt(
         let node = fdt.begin_node(&format!("virtio_mmio@{:x}", device.mmio_base))?;
         fdt.property_string("compatible", "virtio,mmio")?;
         fdt.property_array_u64("reg", &[device.mmio_base, ARM_VIRTIO_MMIO_STRIDE])?;
-        fdt.property_array_u32("interrupts", &[0, device.irq, 4])?;
+        fdt.property_array_u32("interrupts", &[0, device.irq, FDT_EDGE_RISING])?;
         fdt.end_node(node)?;
     }
     fdt.end_node(root)?;
@@ -525,7 +436,6 @@ pub(crate) fn plan_arm(
         return Err(Error::InvalidVcpus);
     }
     validate_kernel_prefix(kernel_prefix, kernel_bytes)?;
-    validate_arm_devices(devices)?;
     if kernel_prefix.len() < 64 || kernel_prefix[56..60] != *b"ARMd" {
         return Err(Error::InvalidKernel);
     }
@@ -573,6 +483,7 @@ pub(crate) fn plan_arm(
 mod tests {
     use super::*;
     use std::assert_matches;
+    use terra_limits::{ARM_VIRTIO_IRQ_BASE, X86_MMIO_BASE, X86_MMIO_STRIDE};
 
     const GUEST_MEMORY_FLAGS: &[u8] = b"init_on_alloc=1 init_on_free=0 \
         page_reporting.page_reporting_order=9 sysctl.vm.compaction_proactiveness=0";
@@ -597,17 +508,14 @@ mod tests {
     fn x86_devices() -> [Device; 3] {
         [
             Device {
-                kind: DeviceKind::Block,
                 mmio_base: X86_MMIO_BASE,
                 irq: 11,
             },
             Device {
-                kind: DeviceKind::Vsock,
                 mmio_base: X86_MMIO_BASE + X86_MMIO_STRIDE,
                 irq: 13,
             },
             Device {
-                kind: DeviceKind::Memory,
                 mmio_base: X86_MMIO_BASE + 2 * X86_MMIO_STRIDE,
                 irq: 15,
             },
@@ -615,40 +523,10 @@ mod tests {
     }
 
     fn arm_devices() -> [Device; 3] {
-        let kinds = [DeviceKind::Block, DeviceKind::Memory, DeviceKind::Vsock];
         core::array::from_fn(|slot| Device {
-            kind: kinds[slot],
             mmio_base: ARM_VIRTIO_MMIO_BASE + u64::try_from(slot).unwrap() * ARM_VIRTIO_MMIO_STRIDE,
             irq: ARM_VIRTIO_IRQ_BASE + u32::try_from(slot).unwrap(),
         })
-    }
-
-    #[test]
-    fn arm_devices_require_ordered_storage_memory_and_one_vsock() {
-        use DeviceKind::{Block, Fs, Memory, Vsock};
-        for kinds in [
-            &[][..],
-            &[Block][..],
-            &[Block, Vsock][..],
-            &[Block, Memory][..],
-            &[Block, Vsock, Memory][..],
-            &[Block, Memory, Memory, Vsock][..],
-            &[Block, Memory, Vsock, Vsock][..],
-            &[Fs, Block, Memory, Vsock][..],
-        ] {
-            let devices = kinds
-                .iter()
-                .enumerate()
-                .map(|(slot, &kind)| Device {
-                    kind,
-                    mmio_base: ARM_VIRTIO_MMIO_BASE
-                        + u64::try_from(slot).unwrap() * ARM_VIRTIO_MMIO_STRIDE,
-                    irq: ARM_VIRTIO_IRQ_BASE + u32::try_from(slot).unwrap(),
-                })
-                .collect::<Vec<_>>();
-            assert!(validate_arm_devices(&devices).is_err());
-        }
-        assert!(validate_arm_devices(&arm_devices()).is_ok());
     }
 
     #[test]
@@ -782,100 +660,6 @@ mod tests {
     }
 
     #[test]
-    fn x86_devices_match_the_native_layout() {
-        let mut devices = vec![
-            Device {
-                kind: DeviceKind::Block,
-                mmio_base: X86_MMIO_BASE,
-                irq: 11,
-            },
-            Device {
-                kind: DeviceKind::Block,
-                mmio_base: X86_MMIO_BASE + X86_MMIO_STRIDE,
-                irq: 12,
-            },
-            Device {
-                kind: DeviceKind::Vsock,
-                mmio_base: X86_MMIO_BASE + 2 * X86_MMIO_STRIDE,
-                irq: 13,
-            },
-            Device {
-                kind: DeviceKind::Fs,
-                mmio_base: X86_MMIO_BASE + 3 * X86_MMIO_STRIDE,
-                irq: 17,
-            },
-            Device {
-                kind: DeviceKind::Memory,
-                mmio_base: X86_MMIO_BASE + 4 * X86_MMIO_STRIDE,
-                irq: 15,
-            },
-        ];
-        assert!(validate_x86_devices(&devices).is_ok());
-        devices[3].irq = 18;
-        assert_matches!(validate_x86_devices(&devices), Err(Error::InvalidDevice));
-        devices[3].irq = 17;
-        devices[3].mmio_base += X86_MMIO_STRIDE;
-        assert_matches!(validate_x86_devices(&devices), Err(Error::InvalidDevice));
-    }
-
-    #[test]
-    fn x86_devices_require_ordered_storage_one_vsock_and_one_memory() {
-        use DeviceKind::{Block, Fs, Memory, Vsock};
-        let build = |kinds: &[DeviceKind]| {
-            let mut counts = [0; 4];
-            kinds
-                .iter()
-                .enumerate()
-                .map(|(slot, &kind)| {
-                    let ordinal = &mut counts[usize::from(x86_rank(kind))];
-                    let irq = x86_irq(kind, *ordinal);
-                    *ordinal += 1;
-                    Device {
-                        kind,
-                        mmio_base: X86_MMIO_BASE + u64::try_from(slot).unwrap() * X86_MMIO_STRIDE,
-                        irq,
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-        for kinds in [
-            &[][..],
-            &[Block][..],
-            &[Block, Vsock][..],
-            &[Block, Memory][..],
-            &[Memory, Vsock][..],
-            &[Block, Memory, Vsock][..],
-            &[Block, Vsock, Vsock, Memory][..],
-            &[Block, Vsock, Memory, Memory][..],
-            &[Block, Vsock, Memory, Fs][..],
-            &[Vsock, Block, Memory][..],
-        ] {
-            assert!(validate_x86_devices(&build(kinds)).is_err(), "{kinds:?}");
-        }
-        assert!(validate_x86_devices(&build(&[Block, Vsock, Fs, Fs, Memory])).is_ok());
-    }
-
-    #[test]
-    fn x86_irq_assignment_preserves_native_cycles() {
-        assert_eq!(x86_irq(DeviceKind::Block, 2), 20);
-        assert_eq!(x86_irq(DeviceKind::Block, 5), 20);
-        assert_eq!(x86_irq(DeviceKind::Fs, 0), 17);
-        assert_eq!(x86_irq(DeviceKind::Fs, 3), 17);
-    }
-
-    #[test]
-    fn vsock_requires_the_contiguous_fixed_device_slot() {
-        let mut x86 = x86_devices();
-        assert!(validate_x86_devices(&x86).is_ok());
-        x86[1].mmio_base += X86_MMIO_STRIDE;
-        assert!(validate_x86_devices(&x86).is_err());
-        let mut arm = arm_devices();
-        assert!(validate_arm_devices(&arm).is_ok());
-        arm[2].irq += 1;
-        assert!(validate_arm_devices(&arm).is_err());
-    }
-
-    #[test]
     fn malformed_x86_kernel_is_rejected() {
         assert_matches!(
             plan_x86(&[0; 64], 64, 64 << 20, 1, "", &x86_devices()),
@@ -941,7 +725,7 @@ mod tests {
         }
         assert!(fdt.windows(12).any(|bytes| {
             bytes
-                == [0_u32, ARM_VIRTIO_IRQ_BASE, 4]
+                == [0_u32, ARM_VIRTIO_IRQ_BASE, 1]
                     .into_iter()
                     .flat_map(u32::to_be_bytes)
                     .collect::<Vec<_>>()

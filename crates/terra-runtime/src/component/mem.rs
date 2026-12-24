@@ -5,75 +5,19 @@ mod host;
 
 use crate::machine::DeviceKind;
 
-#[cfg(test)]
-use std::sync::Arc;
-#[cfg(test)]
-use std::time::Duration;
-
 use crate::component::context::DeviceContext;
-use wasmtime::Store;
 use wasmtime::component::Component;
 
-use bindings::{MemComponent, MemDeviceError};
+use bindings::MemComponent;
 pub use host::mem_component_linker;
 
-use crate::component::InterruptCallback;
 use crate::component::MmioDevice;
-use crate::component::device_loop::DeviceLoop;
-
-fn transport_error(operation: &str, error: MemDeviceError) -> wasmtime::Error {
-    wasmtime::Error::msg(format!("memory {operation}: {error:?}"))
-}
-
-async fn configure_device<T: Send + 'static>(
-    store: &mut Store<T>,
-    component: &Component,
-    linker: &wasmtime::component::Linker<T>,
-    interrupt: InterruptCallback,
-) -> wasmtime::Result<(MemComponent, DeviceLoop<MemDeviceError>)> {
-    let instance = MemComponent::instantiate_async(&mut *store, component, linker).await?;
-    let api = instance.terra_host_device_api();
-    let configure = api.func_configure();
-    let (configured,) = configure.call_async(&mut *store, (false,)).await?;
-    configured.map_err(|error| transport_error("configure", error))?;
-    let device_loop = DeviceLoop {
-        run: api.func_run(),
-        interrupt,
-    };
-    Ok((instance, device_loop))
-}
-
-#[cfg(test)]
-pub(crate) async fn instantiate(
-    engine: &wasmtime::Engine,
-    host: DeviceContext,
-    component: &Component,
-    interrupt: InterruptCallback,
-) -> wasmtime::Result<crate::component::StandaloneDevice> {
-    let mut runtime =
-        crate::box_runtime::BoxRuntime::new(engine, crate::box_runtime::store::BoxHost::new())?;
-    crate::component::mmio::initialize_test_mmio(&mut runtime)?;
-    let channel = register_device(&mut runtime, host, component, interrupt)?;
-    Ok(crate::component::StandaloneDevice {
-        _runtime: Arc::new(runtime.prepare().await?.start()),
-        device: channel,
-    })
-}
+use crate::component::device_loop;
 
 pub fn register_device(
     runtime: &mut crate::box_runtime::BoxRuntime,
     host: DeviceContext,
     component: &Component,
-    interrupt: InterruptCallback,
-) -> wasmtime::Result<MmioDevice> {
-    register_device_with_host_factory(runtime, move || Ok(host), component, interrupt)
-}
-
-pub fn register_device_with_host_factory(
-    runtime: &mut crate::box_runtime::BoxRuntime,
-    create_host: impl FnOnce() -> wasmtime::Result<DeviceContext> + Send + 'static,
-    component: &Component,
-    interrupt: InterruptCallback,
 ) -> wasmtime::Result<MmioDevice> {
     if runtime.has_component(DeviceKind::Memory) {
         return Err(wasmtime::Error::msg("box already has a memory component"));
@@ -81,25 +25,31 @@ pub fn register_device_with_host_factory(
     let child = runtime.child_factory();
     let component = component.clone();
     runtime.grant_device_worker(DeviceKind::Memory, async move {
-        create_worker(child(create_host()?), &component, interrupt).await
+        create_worker(child(host), &component).await
     })
 }
 
 async fn create_worker(
     mut child: crate::box_runtime::DeviceWorker<DeviceContext>,
     component: &Component,
-    interrupt: InterruptCallback,
 ) -> wasmtime::Result<(
     crate::box_runtime::DeviceWorker<DeviceContext>,
     crate::component::mmio::Serve,
 )> {
-    let wake = child.store.data().interrupt_notification();
     let linker = mem_component_linker(child.store.engine())?;
-    let (instance, device_loop) = configure_device(&mut child.store, component, &linker, interrupt)
-        .await
-        .map_err(|error| error.context("memory component setup"))?;
+    let instance = async {
+        let instance =
+            MemComponent::instantiate_async(&mut child.store, component, &linker).await?;
+        let configure = instance.terra_host_device_api().func_configure();
+        let (configured,) = configure.call_async(&mut child.store, (false,)).await?;
+        configured.map_err(|error| wasmtime::Error::msg(format!("memory configure: {error:?}")))?;
+        Ok::<_, wasmtime::Error>(instance)
+    }
+    .await
+    .map_err(|error| error.context("memory component setup"))?;
     let serve = instance.terra_mmio_device().func_serve();
-    device_loop.register(&mut child, wake, DeviceKind::Memory)?;
+    let run = instance.terra_host_device_api().func_run();
+    device_loop::register(&mut child, run, DeviceKind::Memory)?;
     Ok((child, serve))
 }
 
@@ -109,6 +59,22 @@ mod tests {
     use crate::component::context::DeviceContext;
     use crate::engine::device_engine;
     use crate::memory::GuestRam;
+    use std::sync::Arc;
+
+    async fn instantiate(
+        engine: &wasmtime::Engine,
+        host: DeviceContext,
+        component: &Component,
+    ) -> wasmtime::Result<crate::component::StandaloneDevice> {
+        let mut runtime =
+            crate::box_runtime::BoxRuntime::new(engine, crate::box_runtime::store::BoxHost::new())?;
+        crate::component::mmio::tests::initialize_test_mmio(&mut runtime)?;
+        let channel = register_device(&mut runtime, host, component)?;
+        Ok(crate::component::StandaloneDevice {
+            _runtime: Arc::new(runtime.prepare().await?.start()),
+            device: channel,
+        })
+    }
 
     async fn channel() -> crate::component::StandaloneDevice {
         let engine = device_engine().expect("engine builds");
@@ -116,7 +82,7 @@ mod tests {
             Component::new(&engine, crate::test_fixtures::wasm::MEM).expect("component compiles");
         let ram = GuestRam::new(64 * 1024).expect("RAM");
         let host = DeviceContext::with_ram(ram.clone());
-        crate::component::mem::instantiate(&engine, host, &component, Arc::new(|_| Ok(())))
+        instantiate(&engine, host, &component)
             .await
             .expect("actor instantiates")
     }
@@ -130,9 +96,7 @@ mod tests {
             0x7472_6976_u32.to_le_bytes()
         );
         assert!(channel.read(0, 3).is_err());
-        assert_eq!(channel.request_counts(), (1, 0));
         channel.close().expect("actor closes");
-        assert_eq!(channel.request_counts(), (2, 0));
         assert!(channel.read(0, 4).is_err());
     }
 
@@ -145,17 +109,14 @@ mod tests {
         let mut runtime =
             crate::box_runtime::BoxRuntime::new(&engine, crate::box_runtime::store::BoxHost::new())
                 .expect("box runtime");
-        crate::component::mmio::initialize_test_mmio(&mut runtime).expect("MMIO service");
-        let interrupts = Arc::new(tokio::sync::Notify::new());
-        let notification = Arc::clone(&interrupts);
+        runtime.initialize_mmio().expect("MMIO service");
+        runtime
+            .connect_interrupts(|_| panic!("register reads must not interrupt the guest"))
+            .expect("interrupts");
         let channel = crate::component::mem::register_device(
             &mut runtime,
             DeviceContext::with_ram(ram),
             &component,
-            Arc::new(move |_| {
-                notification.notify_one();
-                Ok(())
-            }),
         )
         .expect("shared worker instantiates");
         let runtime = runtime.prepare().await.unwrap().start();
@@ -165,13 +126,6 @@ mod tests {
                 0x7472_6976_u32.to_le_bytes()
             );
         }
-        assert_eq!(channel.request_counts(), (32, 0));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), interrupts.notified())
-                .await
-                .is_err(),
-            "register reads must not invoke the IRQ capability"
-        );
         channel.close().expect("worker closes");
         runtime.join().await.expect("box stops cleanly");
     }
@@ -181,21 +135,9 @@ mod tests {
         let engine = device_engine().unwrap();
         let component = Component::new(&engine, crate::test_fixtures::wasm::MEM).unwrap();
         let ram = GuestRam::new(64 * 1024).unwrap();
-        let memory = crate::memory::BoundedMemory::new(&ram);
+        let memory = ram.memory();
         let host = DeviceContext::with_ram(ram.clone());
-        let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let interrupt = Arc::clone(&interrupted);
-        let channel = crate::component::mem::instantiate(
-            &engine,
-            host,
-            &component,
-            Arc::new(move |level| {
-                interrupt.store(level, std::sync::atomic::Ordering::Release);
-                Ok(())
-            }),
-        )
-        .await
-        .unwrap();
+        let channel = instantiate(&engine, host, &component).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         let mut descriptor = [0; 16];
         descriptor[..8].copy_from_slice(&0x4000u64.to_le_bytes());
@@ -224,14 +166,17 @@ mod tests {
             )
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while memory.read(0x3002, 2).unwrap() != 1u16.to_le_bytes()
-                || !interrupted.load(std::sync::atomic::Ordering::Acquire)
+            while channel
+                .read(crate::test_support::virtio::INTERRUPT_STATUS, 4)
+                .unwrap()
+                != 1_u32.to_le_bytes()
             {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("worker completes and interrupts");
+        assert_eq!(ram.read_u16(0x3002).unwrap(), 1);
         #[cfg(target_os = "linux")]
         assert_eq!(memory.read(0x4000, 4096).unwrap(), vec![0; 4096]);
         channel.write(0x10c, &[0xaa; 4]).unwrap();
@@ -251,21 +196,22 @@ mod tests {
             )
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while memory.read(0x3002, 2).unwrap() != 2u16.to_le_bytes() {
+            while ram.read_u16(0x3002).unwrap() != 2 {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("worker completes poisoned report");
         assert_eq!(memory.read(0x5000, 4096).unwrap(), vec![0x5a; 4096]);
-        channel.write(0x64, &1u32.to_le_bytes()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while interrupted.load(std::sync::atomic::Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("acknowledging the used buffer deasserts the published interrupt");
+        channel
+            .write(crate::test_support::virtio::STATUS, &[0; 4])
+            .unwrap();
+        assert_eq!(
+            channel
+                .read(crate::test_support::virtio::INTERRUPT_STATUS, 4)
+                .unwrap(),
+            [0; 4]
+        );
         channel.close().unwrap();
     }
 }

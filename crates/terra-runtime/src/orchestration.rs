@@ -1,5 +1,7 @@
 //! VM component orchestration and guest device assembly.
 
+use crate::component::interrupt_controller::IoApicHandle;
+use crate::component::mmio::RegisterAccess;
 use crate::component::network::{NetworkBackend, PortMapping};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -46,18 +48,21 @@ pub struct VmOutcome {
 
 pub struct PreparedVm {
     runtime: crate::box_runtime::PreparedBoxRuntime,
+    ram: terra_hypervisor::memory::GuestMemory,
     observation: observation::VmObservation,
 }
 
 impl PreparedVm {
     pub async fn run(self, agent_ready: impl FnOnce() + Send) -> Result<VmOutcome, String> {
         self.observation
-            .observe(self.runtime.start(), agent_ready)
+            .observe(self.runtime.start(), move || {
+                agent_ready();
+                self.ram.choose_page_size_for_growth();
+            })
             .await
     }
 }
 
-#[allow(clippy::needless_return, clippy::too_many_lines)]
 pub async fn prepare(mut input: VmInput) -> Result<PreparedVm, String> {
     let disks = devices::box_disks(&input);
     let layout =
@@ -74,6 +79,7 @@ pub async fn prepare(mut input: VmInput) -> Result<PreparedVm, String> {
         .map_err(|error| format!("reading native VM capabilities: {error}"))?;
     let native = vm::PreparedVm::create(&native_config, input.hard_stop)?;
     let handle = native.handle();
+    let ram = handle.memory();
     let runtime = create_runtime(&input).map_err(|error| error.to_string())?;
     let prepared = crate::component::vmm::PreparedMachine::new(config, handle);
     let (mut runtime, machine) = boot_prepared(
@@ -85,129 +91,77 @@ pub async fn prepare(mut input: VmInput) -> Result<PreparedVm, String> {
     .await
     .map_err(|error| error.to_string())?;
 
-    let native_handle = machine.machine();
     let lifecycle = runtime.lifecycle_notifier();
     let mmio = runtime
         .mmio
         .as_ref()
         .map(crate::component::mmio::MmioInstance::client)
         .ok_or("MMIO service missing")?;
-    match capabilities.interrupt_mode {
-        InterruptMode::SoftwareIoapic => {
-            let controller = input
-                .artifacts
-                .interrupt_controller
-                .deserialize(runtime.store.engine())
-                .map_err(|error| error.to_string())?;
-            let inject = Arc::clone(&native_handle);
-            let interrupts = runtime
-                .grant_ioapic(&controller, move |interrupt| {
-                    inject
-                        .request_x86_interrupt(interrupt.vector, interrupt.destination)
-                        .map_err(wasmtime::Error::msg)
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-            devices::assemble_devices(
-                &mut runtime,
-                &mut input,
-                machine.ram(),
-                &disks,
-                |kind, index| {
-                    interrupts
-                        .bind_interrupt(kind, index)
-                        .map_err(|error| error.to_string())
-                },
-            )?;
-            let ioapic = interrupts.clone();
-            runtime
-                .grant_interrupt_shutdown(async move {
-                    interrupts.close().await.map_err(|error| error.to_string())
-                })
-                .map_err(|error| error.to_string())?;
-            return finish_preparation(runtime, input.deadline, move |controls, boot| {
-                let handlers = controls
-                    .into_iter()
-                    .map(|vcpu| {
-                        Box::new(RuntimeVcpu::with_ioapic(
-                            vcpu,
-                            mmio.clone(),
-                            ioapic.clone(),
-                            lifecycle.clone(),
-                        )) as Box<dyn vm::VcpuHandler>
-                    })
-                    .collect();
-                start_native_vcpus(native, boot, handlers)
-            })
-            .await
-            .map_err(|error| error.to_string());
-        }
-        InterruptMode::X86IrqLines => {
-            let controller = input
-                .artifacts
-                .interrupt_controller
-                .deserialize(runtime.store.engine())
-                .map_err(|error| error.to_string())?;
-            let inject = Arc::clone(&native_handle);
-            let interrupts = runtime
-                .grant_irq_lines(&controller, move |irq, level| {
-                    inject
-                        .inject_interrupt(irq, level)
-                        .map_err(wasmtime::Error::msg)
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-            devices::assemble_devices(
-                &mut runtime,
-                &mut input,
-                machine.ram(),
-                &disks,
-                |kind, index| {
-                    interrupts
-                        .bind_interrupt(kind, index)
-                        .map_err(|error| error.to_string())
-                },
-            )?;
-            runtime
-                .grant_interrupt_shutdown(async move {
-                    interrupts.close().await.map_err(|error| error.to_string())
-                })
-                .map_err(|error| error.to_string())?;
-        }
-        InterruptMode::ArmIrqLines => {
-            devices::assemble_devices(
-                &mut runtime,
-                &mut input,
-                machine.ram(),
-                &disks,
-                |kind, index| {
-                    machine
-                        .bind_interrupt(kind, index, |vm, irq, level| {
-                            vm.inject_interrupt(irq, level)
-                                .map_err(wasmtime::Error::msg)
-                        })
-                        .map_err(|error| error.to_string())
-                },
-            )?;
-            let native_handle = Arc::clone(&native_handle);
-            runtime
-                .grant_interrupt_shutdown(async move { native_handle.clear_interrupts() })
-                .map_err(|error| error.to_string())?;
-        }
-    }
+    let ioapic = connect_interrupts(
+        &mut runtime,
+        &input,
+        machine.machine(),
+        capabilities.interrupt_mode,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let guest_ram = machine.ram();
+    devices::assemble_devices(&mut runtime, &mut input, guest_ram, &disks)?;
 
-    finish_preparation(runtime, input.deadline, move |controls, boot| {
+    finish_preparation(runtime, ram, input.deadline, move |controls, boot| {
         let handlers = controls
             .into_iter()
-            .map(|vcpu| {
-                Box::new(RuntimeVcpu::plain(vcpu, mmio.clone(), lifecycle.clone()))
-                    as Box<dyn vm::VcpuHandler>
+            .map(|native| {
+                Box::new(RuntimeVcpu {
+                    native,
+                    mmio: mmio.clone(),
+                    posted_write: None,
+                    ioapic: ioapic.clone(),
+                    lifecycle: lifecycle.clone(),
+                }) as Box<dyn vm::VcpuHandler>
             })
             .collect();
         start_native_vcpus(native, boot, handlers)
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+/// Gives the devices their interrupt lines and returns the IOAPIC when the host emulates it.
+async fn connect_interrupts(
+    runtime: &mut crate::box_runtime::BoxRuntime,
+    input: &VmInput,
+    machine: Arc<vm::VmHandle>,
+    mode: InterruptMode,
+) -> wasmtime::Result<Option<IoApicHandle>> {
+    match mode {
+        InterruptMode::NativeLines => {
+            runtime.connect_interrupts(move |irq| {
+                machine.pulse_interrupt(irq).map_err(wasmtime::Error::msg)
+            })?;
+            Ok(None)
+        }
+        InterruptMode::SoftwareIoapic => {
+            let controller = input
+                .artifacts
+                .interrupt_controller
+                .deserialize(runtime.store.engine())?;
+            let ioapic = runtime
+                .grant_ioapic(&controller, move |interrupt| {
+                    machine
+                        .request_x86_interrupt(interrupt.vector, interrupt.destination)
+                        .map_err(wasmtime::Error::msg)
+                })
+                .await?;
+            let lines = ioapic.clone();
+            runtime.connect_interrupts(move |irq| lines.pulse(irq))?;
+            let closing = ioapic.clone();
+            runtime.grant_interrupt_shutdown(async move {
+                closing.close().await.map_err(|error| error.to_string())
+            })?;
+            Ok(Some(ioapic))
+        }
+    }
 }
 
 fn start_native_vcpus(
@@ -251,68 +205,43 @@ fn start_native_vcpus(
     ))
 }
 
-/// Device register exits go straight to the MMIO bridge, which owns address routing; the VMM
-/// component only forwarded them.
+/// Answers device and IOAPIC register exits itself and passes every other exit to the VMM
+/// component.
 struct RuntimeVcpu {
     native: crate::component::vmm::NativeVcpu,
     mmio: crate::component::mmio::Client,
-    /// At most one kick in flight per vCPU, settled before the vCPU's next device access.
+    /// At most one kick in flight per vCPU, settled before its next access that the device itself
+    /// answers.
     posted_write: Option<crate::component::mmio::PostedWrite>,
-    ioapic: Option<crate::component::interrupt_controller::IoApicHandle>,
+    ioapic: Option<IoApicHandle>,
     lifecycle: crate::component::vmm::lifecycle::LifecycleNotifier,
 }
 
 impl RuntimeVcpu {
-    fn plain(
-        native: crate::component::vmm::NativeVcpu,
-        mmio: crate::component::mmio::Client,
-        lifecycle: crate::component::vmm::lifecycle::LifecycleNotifier,
-    ) -> Self {
-        Self {
-            native,
-            mmio,
-            posted_write: None,
-            ioapic: None,
-            lifecycle,
-        }
-    }
-
-    fn with_ioapic(
-        native: crate::component::vmm::NativeVcpu,
-        mmio: crate::component::mmio::Client,
-        ioapic: crate::component::interrupt_controller::IoApicHandle,
-        lifecycle: crate::component::vmm::lifecycle::LifecycleNotifier,
-    ) -> Self {
-        Self {
-            native,
-            mmio,
-            posted_write: None,
-            ioapic: Some(ioapic),
-            lifecycle,
-        }
-    }
-
-    fn settle_posted_write(&mut self) -> Result<(), String> {
+    fn settle_posted_write(&mut self) -> wasmtime::Result<()> {
         match self.posted_write.take() {
-            Some(posted) => self.mmio.settle(&posted).map_err(|error| error.to_string()),
+            Some(posted) => self.mmio.settle(&posted),
             None => Ok(()),
         }
     }
 
-    fn write_device(&mut self, address: u64, width: u8, value: u64) -> Result<(), String> {
-        self.settle_posted_write()?;
-        match self.mmio.post_queue_notify(address, width, value) {
-            Ok(Some(posted)) => {
-                self.posted_write = Some(posted);
-                Ok(())
-            }
-            Ok(None) => self
-                .mmio
-                .access_from_vcpu(address, width, value, true)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-            Err(error) => Err(error.to_string()),
+    fn access_device(
+        &mut self,
+        address: u64,
+        width: u8,
+        access: RegisterAccess,
+    ) -> wasmtime::Result<u64> {
+        if let Some(value) = self.mmio.access_interrupt(address, width, access)? {
+            return Ok(value);
         }
+        self.settle_posted_write()?;
+        if let RegisterAccess::Write(value) = access {
+            self.posted_write = self.mmio.post_queue_notify(address, width, value)?;
+            if self.posted_write.is_some() {
+                return Ok(0);
+            }
+        }
+        self.mmio.access_from_vcpu(address, width, access)
     }
 }
 
@@ -326,29 +255,24 @@ impl vm::VcpuHandler for RuntimeVcpu {
                 .access(access.offset, access.width, access.write, access.value)
                 .map(vm::VcpuAction::IoApicValue)
                 .map_err(|error| error.to_string()),
-            vm::VcpuExit::IoApicEoi(vector) => {
-                self.ioapic
-                    .as_ref()
-                    .ok_or("IOAPIC EOI on a non-x86 VM")?
-                    .eoi(vector)
-                    .map_err(|error| error.to_string())?;
-                Ok(vm::VcpuAction::Reenter)
-            }
-            vm::VcpuExit::MmioRead(vm::MmioRead { address, width }) => {
-                self.settle_posted_write()?;
-                self.mmio
-                    .access_from_vcpu(address, width, 0, false)
-                    .map(vm::VcpuAction::MmioRead)
-                    .map_err(|error| error.to_string())
-            }
+            vm::VcpuExit::MmioRead(vm::MmioRead { address, width }) => self
+                .access_device(address, width, RegisterAccess::Read)
+                .map(vm::VcpuAction::MmioRead)
+                .map_err(|error| error.to_string()),
             vm::VcpuExit::MmioWrite(vm::MmioWrite {
                 address,
                 width,
                 value,
             }) => self
-                .write_device(address, width, value)
-                .map(|()| vm::VcpuAction::Reenter),
-            exit => vm::VcpuHandler::exchange(&mut self.native, exit),
+                .access_device(address, width, RegisterAccess::Write(value))
+                .map(|_| vm::VcpuAction::Reenter)
+                .map_err(|error| error.to_string()),
+            exit @ (vm::VcpuExit::Halt
+            | vm::VcpuExit::Shutdown
+            | vm::VcpuExit::Interrupted
+            | vm::VcpuExit::PioRead(_)
+            | vm::VcpuExit::PioWrite(_)
+            | vm::VcpuExit::Stopped) => vm::VcpuHandler::exchange(&mut self.native, exit),
         }
     }
 
@@ -382,7 +306,7 @@ async fn boot_prepared<M: crate::component::vmm::VirtualMachine>(
         .boot_prepared_machine(
             &boot,
             prepared.config(),
-            prepared.ram()?,
+            prepared.ram(),
             input.kernel.clone(),
             &kernel_cmdline,
         )
@@ -411,6 +335,7 @@ fn kernel_cmdline_for(frequency: Option<u64>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::component::interrupts::DeviceInterrupt;
     use crate::component::mmio::{DeviceError, Operation, Reply, Request};
     use crate::component::relay;
     use terra_hypervisor::vm::VcpuHandler;
@@ -420,21 +345,29 @@ mod tests {
         relay::Stream<Request>,
         relay::Sink<Reply>,
         tokio::task::JoinHandle<wasmtime::Result<()>>,
+        DeviceInterrupt,
     ) {
         let engine = crate::engine::device_engine().unwrap();
         let mut runtime =
             crate::box_runtime::BoxRuntime::new(&engine, crate::box_runtime::BoxHost::new())
                 .unwrap();
-        runtime.initialize_mmio().unwrap();
+        crate::component::mmio::tests::initialize_test_mmio(&mut runtime).unwrap();
         crate::component::mmio::MmioDevice::grant_worker(
             &mut runtime,
             crate::machine::DeviceKind::Block,
-            Box::new(|_| Box::pin(async { unreachable!() })),
+            Box::new(|_, _| Box::pin(async { unreachable!() })),
         )
         .unwrap();
         let (native, _) = runtime.store.data_mut().platform.add_test_vcpu();
         let instance = runtime.mmio.take().unwrap();
-        let handler = RuntimeVcpu::plain(native, instance.client(), runtime.lifecycle_notifier());
+        let interrupt = instance.device_plan[0].device.interrupt.clone();
+        let handler = RuntimeVcpu {
+            native,
+            mmio: instance.client(),
+            posted_write: None,
+            ioapic: None,
+            lifecycle: runtime.lifecycle_notifier(),
+        };
         assert!(
             instance
                 .devices
@@ -469,7 +402,7 @@ mod tests {
                 .await
                 .unwrap()
         });
-        (handler, requests, replies, bridge)
+        (handler, requests, replies, bridge, interrupt)
     }
 
     fn device_accesses() -> [(vm::VcpuExit, Operation, u64, u64, vm::VcpuAction); 3] {
@@ -512,7 +445,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn next_device_access_settles_the_posted_queue_kick() {
         for (exit, operation, offset, value, expected) in device_accesses() {
-            let (mut handler, mut requests, mut replies, bridge) = create_device_handler();
+            let (mut handler, mut requests, mut replies, bridge, _) = create_device_handler();
             assert_eq!(
                 handler.exchange(vm::VcpuExit::MmioWrite(vm::MmioWrite {
                     address: 0x50,
@@ -569,7 +502,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn next_device_access_reports_the_posted_queue_kick_failure() {
         for (exit, ..) in device_accesses() {
-            let (mut handler, mut requests, mut replies, bridge) = create_device_handler();
+            let (mut handler, mut requests, mut replies, bridge, _) = create_device_handler();
             assert_eq!(
                 handler.exchange(vm::VcpuExit::MmioWrite(vm::MmioWrite {
                     address: 0x50,
@@ -608,6 +541,45 @@ mod tests {
             );
             assert!(requests.next().await.is_none());
         }
+    }
+
+    /// The device may be busy with the vCPU's own kick when it interrupts, so the guest's handler
+    /// must not wait for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupt_registers_are_answered_while_a_queue_kick_is_in_flight() {
+        let (mut handler, mut requests, _replies, bridge, interrupt) = create_device_handler();
+        let read_status = vm::VcpuExit::MmioRead(vm::MmioRead {
+            address: 0x60,
+            width: 4,
+        });
+        let write = |address, value| {
+            vm::VcpuExit::MmioWrite(vm::MmioWrite {
+                address,
+                width: 4,
+                value,
+            })
+        };
+        assert_eq!(
+            handler.exchange(write(0x50, 0)),
+            Ok(vm::VcpuAction::Reenter)
+        );
+        assert_eq!(requests.next().await.unwrap().offset, 0x50);
+        interrupt.raise();
+        assert_eq!(
+            handler.exchange(read_status),
+            Ok(vm::VcpuAction::MmioRead(1))
+        );
+        assert_eq!(
+            handler.exchange(write(0x64, 1)),
+            Ok(vm::VcpuAction::Reenter)
+        );
+        assert_eq!(
+            handler.exchange(read_status),
+            Ok(vm::VcpuAction::MmioRead(0))
+        );
+        assert!(handler.posted_write.is_some());
+        bridge.abort();
+        assert!(bridge.await.unwrap_err().is_cancelled());
     }
 
     #[test]

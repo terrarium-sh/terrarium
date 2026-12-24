@@ -14,7 +14,7 @@ use crate::vm::{
     BootState, InterruptControllerConfig, InterruptMode, VcpuHandler, VmCapabilities, VmConfig,
     VmHandle, report_vcpu_failure,
 };
-use boot::{setup_bsp_planned, setup_irqchip};
+use boot::setup_bsp_planned;
 use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES};
 use machine::{open_kvm, park_ap, run_kernel_vcpu};
 use std::sync::Arc;
@@ -109,7 +109,10 @@ impl Vm {
             Machine::new(&kvm, config.ram_base, config.ram_bytes, vcpu_count)
                 .map_err(|error| format!("creating KVM VM: {error}"))?,
         );
-        setup_irqchip(machine.vm_fd(), &config.irq_routes)
+        // KVM installs the legacy PIC and IOAPIC routes; routing only the devices would drop IRQ 0.
+        machine
+            .vm_fd()
+            .create_irq_chip()
             .map_err(|error| format!("creating KVM irqchip: {error}"))?;
         let kicks = PthreadKicks::new(vcpu_count)
             .map_err(|error| KvmError::KickHandler(error).to_string())?;
@@ -137,7 +140,7 @@ impl Vm {
     #[allow(clippy::unnecessary_wraps)]
     pub const fn capabilities() -> Result<VmCapabilities, String> {
         Ok(VmCapabilities {
-            interrupt_mode: InterruptMode::X86IrqLines,
+            interrupt_mode: InterruptMode::NativeLines,
             tsc_frequency: None,
         })
     }

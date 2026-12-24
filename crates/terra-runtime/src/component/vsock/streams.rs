@@ -1,37 +1,44 @@
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
+use terra_platform::guest_runs::total_len;
 use tokio::sync::watch;
 use wasmtime::AsContextMut;
-use wasmtime::component::{Access, Accessor, Linker, StreamReader};
+use wasmtime::component::{Accessor, StreamReader};
 
+use crate::component::agent::bindings::wit::vsock::role_stream;
 use crate::component::relay::{DirectBuffer, DirectSink, DirectSource, TryRead, TryWrite};
+use crate::memory::{append_runs, write_runs};
 
-mod bindings {
-    wasmtime::component::bindgen!({
-        world: "stream-hosts",
-        path: "../../components/wit/vsock",
-        imports: {
-            default: trappable,
-            "terra:vsock/frontend-stream.connect": store | trappable,
-        },
-    });
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamError {
+    /// This direction ended.
+    Closed,
+    /// The connection ended or was replaced.
+    Stale,
+    /// The peer's buffer has no room for the bytes.
+    Full,
 }
 
-pub use bindings::terra::vsock::{frontend_stream, role_stream, stream_types};
-use stream_types::StreamError;
+/// What a stream queues for its peer, so the guest may send this much before the host takes any.
+pub const STREAM_BUFFER_BYTES: usize = terra_protocol::vsock::AGENT_UPSTREAM_BYTES as usize;
 
-pub const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+/// Bytes of the `offered` ones that a queue already holding `queued` may take.
+pub(crate) fn admitted_bytes(queued: usize, offered: usize) -> usize {
+    offered.min(STREAM_BUFFER_BYTES.saturating_sub(queued))
+}
 
 struct Pipe {
     connection_number: Option<u64>,
-    retired_connection_number: u64,
+    last_connection_number: u64,
     is_retired: bool,
     write_open: [bool; 2],
-    frontend_ends: u8,
     queues: [VecDeque<u8>; 2],
+    /// Bytes that left each side's queue since that side last asked.
+    taken: [usize; 2],
     changes: watch::Sender<()>,
 }
 
@@ -44,12 +51,40 @@ impl Pipe {
         self.connection_number == Some(connection_number)
     }
 
+    /// Bytes of the `offered` ones that `side` may queue; `Err(Closed)` once it closed.
+    fn admit(&self, side: usize, offered: usize) -> Result<usize, StreamError> {
+        if !self.write_open[side] {
+            return Err(StreamError::Closed);
+        }
+        Ok(admitted_bytes(self.queues[side].len(), offered))
+    }
+
+    /// Bytes `side` queued that its peer has not read; `Err(Closed)` once none can follow.
+    fn unread(&self, side: usize) -> Result<usize, StreamError> {
+        let count = self.queues[side].len();
+        if count == 0 && !self.write_open[side] {
+            return Err(StreamError::Closed);
+        }
+        Ok(count)
+    }
+
+    /// Removes the `count` bytes of `side`'s queue that its peer has copied.
+    fn discard_copied(&mut self, side: usize, count: usize) {
+        self.queues[side].drain(..count);
+        if self.queues[side].is_empty() {
+            self.queues[side] = VecDeque::new();
+        }
+        self.taken[side] += count;
+        if count != 0 {
+            self.notify();
+        }
+    }
+
     fn end_connection(&mut self) {
         self.connection_number = None;
         self.write_open = [false; 2];
-        for queue in &mut self.queues {
-            queue.clear();
-        }
+        self.queues = Default::default();
+        self.taken = [0; 2];
     }
 }
 
@@ -62,20 +97,15 @@ pub struct StreamEndpoint {
 
 impl StreamEndpoint {
     #[must_use]
-    pub fn new() -> Self {
-        Self::pair().1
-    }
-
-    #[must_use]
     pub fn pair() -> (Self, Self) {
         let (changes, observed) = watch::channel(());
         let pipe = Arc::new(Mutex::new(Pipe {
             connection_number: None,
-            retired_connection_number: 0,
+            last_connection_number: 0,
             is_retired: false,
             write_open: [false; 2],
-            frontend_ends: 0,
-            queues: std::array::from_fn(|_| VecDeque::new()),
+            queues: Default::default(),
+            taken: [0; 2],
             changes,
         }));
         let frontend = Self {
@@ -94,26 +124,29 @@ impl StreamEndpoint {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub fn connect(&mut self, connection_number: u64) -> Result<(), StreamError> {
+    fn lock_current(&self, connection_number: u64) -> Result<MutexGuard<'_, Pipe>, StreamError> {
+        let pipe = self.lock();
+        if pipe.is_current(connection_number) {
+            Ok(pipe)
+        } else {
+            Err(StreamError::Stale)
+        }
+    }
+
+    /// Returns the new connection's number; refused while another connection is current.
+    pub fn connect(&mut self) -> Result<u64, StreamError> {
         let mut pipe = self.lock();
         if pipe.is_retired {
             return Err(StreamError::Closed);
         }
-        if connection_number == 0
-            || connection_number <= pipe.retired_connection_number
-            || pipe.connection_number.is_some()
-        {
+        if pipe.connection_number.is_some() {
             return Err(StreamError::Stale);
         }
-        pipe.connection_number = Some(connection_number);
-        pipe.retired_connection_number = connection_number;
+        pipe.last_connection_number += 1;
+        pipe.connection_number = Some(pipe.last_connection_number);
         pipe.write_open = [true; 2];
-        pipe.frontend_ends = 2;
-        for queue in &mut pipe.queues {
-            queue.clear();
-        }
         pipe.notify();
-        Ok(())
+        Ok(pipe.last_connection_number)
     }
 
     #[must_use]
@@ -127,32 +160,15 @@ impl StreamEndpoint {
         connection_number: u64,
         buffer: &mut [u8],
     ) -> Result<usize, StreamError> {
-        let mut pipe = self.lock();
-        if !pipe.is_current(connection_number) {
-            return Err(StreamError::Stale);
-        }
+        let mut pipe = self.lock_current(connection_number)?;
         let peer = 1 - self.side;
-        if pipe.queues[peer].is_empty() && !pipe.write_open[peer] {
-            return Err(StreamError::Closed);
-        }
-        let count = buffer.len().min(pipe.queues[peer].len());
+        let count = buffer.len().min(pipe.unread(peer)?);
         let (front, back) = pipe.queues[peer].as_slices();
         let from_front = count.min(front.len());
         buffer[..from_front].copy_from_slice(&front[..from_front]);
         buffer[from_front..count].copy_from_slice(&back[..count - from_front]);
-        pipe.queues[peer].drain(..count);
-        if count != 0 {
-            pipe.notify();
-        }
+        pipe.discard_copied(peer, count);
         Ok(count)
-    }
-
-    /// Takes up to `max` bytes the peer wrote; empty when none are queued yet.
-    pub fn try_read(&mut self, connection_number: u64, max: usize) -> Result<Vec<u8>, StreamError> {
-        let mut bytes = vec![0; max.min(STREAM_BUFFER_BYTES)];
-        let count = self.read_into(connection_number, &mut bytes)?;
-        bytes.truncate(count);
-        Ok(bytes)
     }
 
     /// Queues what fits in the peer's buffer and returns how many bytes that was.
@@ -161,23 +177,16 @@ impl StreamEndpoint {
         connection_number: u64,
         bytes: &[u8],
     ) -> Result<usize, StreamError> {
-        let mut pipe = self.lock();
-        if !pipe.is_current(connection_number) {
-            return Err(StreamError::Stale);
-        }
-        if !pipe.write_open[self.side] {
-            return Err(StreamError::Closed);
-        }
-        let queue = &mut pipe.queues[self.side];
-        let count = bytes.len().min(STREAM_BUFFER_BYTES - queue.len());
-        queue.extend(&bytes[..count]);
+        let mut pipe = self.lock_current(connection_number)?;
+        let count = pipe.admit(self.side, bytes.len())?;
+        pipe.queues[self.side].extend(&bytes[..count]);
         if count != 0 {
             pipe.notify();
         }
         Ok(count)
     }
 
-    pub fn close(&mut self, connection_number: u64) {
+    pub fn close(&self, connection_number: u64) {
         let mut pipe = self.lock();
         if pipe.is_current(connection_number) {
             pipe.write_open[self.side] = false;
@@ -185,27 +194,12 @@ impl StreamEndpoint {
         }
     }
 
-    pub fn disconnect(&mut self, connection_number: u64) {
+    pub fn disconnect(&self, connection_number: u64) {
         let mut pipe = self.lock();
         if pipe.is_current(connection_number) {
             pipe.end_connection();
             pipe.notify();
         }
-    }
-
-    fn release_frontend_end(&mut self, connection_number: u64) {
-        if self.side != 0 {
-            return;
-        }
-        let mut pipe = self.lock();
-        if !pipe.is_current(connection_number) {
-            return;
-        }
-        pipe.frontend_ends -= 1;
-        if pipe.frontend_ends == 0 {
-            pipe.end_connection();
-        }
-        pipe.notify();
     }
 
     fn is_retired(&self) -> bool {
@@ -219,7 +213,8 @@ impl StreamEndpoint {
         pipe.notify();
     }
 
-    fn stop_input(&mut self, connection_number: u64) {
+    /// Discards what the peer wrote and refuses more.
+    pub(crate) fn stop_input(&self, connection_number: u64) {
         let mut pipe = self.lock();
         if pipe.is_current(connection_number) {
             let peer = 1 - self.side;
@@ -244,61 +239,63 @@ impl StreamEndpoint {
         .boxed()
     }
 
-    /// Waits for at least one byte; `Err(Closed)` once the peer closed and every byte was read.
-    pub async fn read(
-        &mut self,
+    /// Queues all of the guest bytes for the peer; refused when they would not fit.
+    pub(crate) fn write_from_guest(
+        &self,
         connection_number: u64,
-        max: usize,
-    ) -> Result<Vec<u8>, StreamError> {
-        loop {
-            let bytes = self.try_read(connection_number, max)?;
-            if !bytes.is_empty() || max == 0 {
-                return Ok(bytes);
-            }
-            self.wait().await;
-        }
-    }
-
-    pub async fn write_all(
-        &mut self,
-        connection_number: u64,
-        mut bytes: &[u8],
+        sources: &[&[AtomicU8]],
     ) -> Result<(), StreamError> {
-        while !bytes.is_empty() {
-            let count = self.try_write(connection_number, bytes)?;
-            if count == 0 {
-                self.wait().await;
-            }
-            bytes = &bytes[count..];
+        let mut pipe = self.lock_current(connection_number)?;
+        let offered = total_len(sources);
+        if pipe.admit(self.side, offered)? < offered {
+            return Err(StreamError::Full);
         }
+        let mut bytes = Vec::from(std::mem::take(&mut pipe.queues[self.side]));
+        append_runs(sources, &mut bytes);
+        pipe.queues[self.side] = bytes.into();
+        pipe.notify();
         Ok(())
     }
-}
 
-impl Default for StreamEndpoint {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-pub struct FrontendStreams {
-    agent: StreamEndpoint,
-}
-
-impl FrontendStreams {
-    #[must_use]
-    pub fn new() -> (Self, StreamEndpoint) {
-        let (agent_frontend, agent) = StreamEndpoint::pair();
-        (
-            Self {
-                agent: agent_frontend,
-            },
-            agent,
-        )
+    /// Copies bytes the peer wrote into the guest and returns how many; 0 when none are queued.
+    pub(crate) fn read_into_guest(
+        &self,
+        connection_number: u64,
+        targets: &[&[AtomicU8]],
+    ) -> Result<usize, StreamError> {
+        let mut pipe = self.lock_current(connection_number)?;
+        let peer = 1 - self.side;
+        let (front, back) = pipe.queues[peer].as_slices();
+        let mut count = write_runs(targets, 0, front);
+        count += write_runs(targets, count, back);
+        pipe.discard_copied(peer, count);
+        Ok(count)
     }
 
-    pub(crate) fn retire(&mut self) {
-        self.agent.retire();
+    /// Resolves with true once the peer wrote bytes, or with false at the end of its output.
+    pub(crate) async fn wait_readable(&self, connection_number: u64) -> Result<bool, StreamError> {
+        let peer = 1 - self.side;
+        let mut changes = self.changes.clone();
+        loop {
+            match self.lock_current(connection_number)?.unread(peer) {
+                Ok(0) => {}
+                unread => return Ok(unread.is_ok()),
+            }
+            let _ = changes.changed().await;
+        }
+    }
+
+    /// Resolves with how many bytes the peer read since the last call, once it read any. A peer
+    /// that stopped reading may still write, so the wait goes on until the connection ends.
+    pub(crate) async fn wait_written(&self, connection_number: u64) -> Result<u64, StreamError> {
+        let mut changes = self.changes.clone();
+        loop {
+            let taken = std::mem::take(&mut self.lock_current(connection_number)?.taken[self.side]);
+            if taken != 0 {
+                return Ok(taken as u64);
+            }
+            let _ = changes.changed().await;
+        }
     }
 }
 
@@ -326,7 +323,7 @@ impl<T: Send + 'static> role_stream::HostWithStore<T>
     }
 }
 
-/// Stops the peer's writes and releases the frontend's claim when the component drops its input.
+/// Stops the peer's writes when the component drops its input.
 struct InputEnd {
     endpoint: StreamEndpoint,
     connection_number: u64,
@@ -335,11 +332,10 @@ struct InputEnd {
 impl Drop for InputEnd {
     fn drop(&mut self) {
         self.endpoint.stop_input(self.connection_number);
-        self.endpoint.release_frontend_end(self.connection_number);
     }
 }
 
-/// Half-closes the component's direction and releases the frontend's claim once its output ends.
+/// Half-closes the component's direction once its output ends.
 struct OutputEnd {
     endpoint: StreamEndpoint,
     connection_number: u64,
@@ -348,7 +344,6 @@ struct OutputEnd {
 impl Drop for OutputEnd {
     fn drop(&mut self) {
         self.endpoint.close(self.connection_number);
-        self.endpoint.release_frontend_end(self.connection_number);
     }
 }
 
@@ -395,50 +390,21 @@ impl TryWrite for OutputEnd {
     }
 }
 
-impl frontend_stream::Host for FrontendStreams {}
-
-impl<T: Send + 'static> frontend_stream::HostWithStore<T>
-    for wasmtime::component::HasSelf<FrontendStreams>
-{
-    fn connect(
-        mut access: Access<'_, T, Self>,
-        connection_number: u64,
-        mut input: StreamReader<u8>,
-    ) -> wasmtime::Result<Result<StreamReader<u8>, StreamError>> {
-        let endpoint = &mut access.get().agent;
-        if let Err(error) = endpoint.connect(connection_number) {
-            input.close(&mut access)?;
-            return Ok(Err(error));
-        }
-        let endpoint = endpoint.clone();
-        attach(&mut access, endpoint, connection_number, input).map(Ok)
-    }
-}
-
-pub fn add_role_stream_to_linker<T: Send + 'static>(
-    linker: &mut Linker<T>,
-    get: fn(&mut T) -> &mut StreamEndpoint,
-) -> wasmtime::Result<()> {
-    role_stream::add_to_linker::<T, wasmtime::component::HasSelf<StreamEndpoint>>(linker, get)
-}
-
-pub fn add_frontend_stream_to_linker<T: Send + 'static>(
-    linker: &mut Linker<T>,
-    get: fn(&mut T) -> &mut FrontendStreams,
-) -> wasmtime::Result<()> {
-    frontend_stream::add_to_linker::<T, wasmtime::component::HasSelf<FrontendStreams>>(linker, get)
-}
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::component::bindings::memory::GuestRange;
+    use crate::memory::GuestRam;
     use std::assert_matches;
 
     #[test]
     fn bounded_streams_preserve_partial_io_half_close_and_connection_numbers() {
         let (mut frontend, mut role) = StreamEndpoint::pair();
-        frontend.connect(1).unwrap();
-        assert!(frontend.connect(2).is_err());
+        assert_eq!(frontend.connect(), Ok(1));
+        assert_eq!(frontend.connect(), Err(StreamError::Stale));
         assert_eq!(
             role.try_write(1, &vec![9; STREAM_BUFFER_BYTES]).unwrap(),
             65536
@@ -454,91 +420,97 @@ mod tests {
         frontend.try_write(1, &[4]).unwrap();
         assert_eq!(role.try_read(1, 1).unwrap(), [4]);
         frontend.disconnect(1);
-        frontend.connect(2).unwrap();
+        assert_eq!(frontend.connect(), Ok(2));
         assert_matches!(role.try_write(1, &[5]), Err(StreamError::Stale));
         role.close(1);
         assert_eq!(role.try_write(2, &[6]).unwrap(), 1);
     }
 
-    /// The frontend stream pair transfers bounded chunks, drains before EOF, and retires on drop.
-    #[tokio::test]
-    async fn frontend_stream_pair_preserves_backpressure_eof_and_retirement() {
-        let engine = crate::engine::device_engine().unwrap();
-        let (streams, mut role) = FrontendStreams::new();
-        let mut store = crate::engine::device_store(&engine, streams);
-        let payload = vec![37; STREAM_BUFFER_BYTES * 2];
-        let input = StreamReader::new(&mut store, payload.clone()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), store.run_concurrent(async |accessor| {
-            let mut output = accessor.with(|access| {
-                <wasmtime::component::HasSelf<FrontendStreams> as frontend_stream::HostWithStore<FrontendStreams>>::connect(
-                    access, 1, input,
-                )
-            }).unwrap().unwrap();
-            let mut received = Vec::new();
-            loop {
-                match role.try_read(1, 8192) {
-                    Ok(bytes) if bytes.is_empty() => role.wait().await,
-                    Ok(bytes) => received.extend(bytes),
-                    Err(StreamError::Closed) => break,
-                    Err(StreamError::Stale | StreamError::Io) => panic!("stream connection number remains live"),
-                }
-            }
-            assert_eq!(received, payload);
-            assert_eq!(role.current(), Some(1));
-            assert_eq!(role.try_write(1, &[8]).unwrap(), 1);
-            accessor.with(|mut access| output.close(&mut access)).unwrap();
-            while role.current().is_some() {
-                role.wait().await;
-            }
-        })).await.unwrap().unwrap();
+    fn range(offset: u64, len: u64) -> GuestRange {
+        GuestRange { offset, len }
     }
 
-    /// Closing either frontend stream preserves the other direction; both retire the connection number.
+    /// Guest bytes cross the pipe in both directions, are refused past its buffer size, and drain
+    /// before the end of the stream.
     #[test]
-    fn frontend_stream_drops_half_close_and_retire_without_affecting_replacements() {
+    fn guest_transfers_preserve_backpressure_and_drain_before_eof() {
+        const HALF: u64 = STREAM_BUFFER_BYTES as u64 / 2;
+        let ram = GuestRam::new(4 * HALF).unwrap();
+        let memory = ram.memory();
+        memory.write(0, b"head").unwrap();
+        memory.write(2 * HALF - 4, b"tail").unwrap();
         let (mut frontend, mut role) = StreamEndpoint::pair();
-        frontend.connect(1).unwrap();
-        let input = OutputEnd {
-            endpoint: frontend.clone(),
-            connection_number: 1,
+        frontend.connect().unwrap();
+        let write = |offset, len| {
+            let sources = ram.resolve_runs(&[range(offset, len)]).unwrap();
+            frontend.write_from_guest(1, &sources)
         };
-        let output = InputEnd {
-            endpoint: frontend.clone(),
-            connection_number: 1,
-        };
-        frontend.try_write(1, &[7]).unwrap();
-        drop(input);
-        assert_eq!(role.try_read(1, 1).unwrap(), [7]);
+        assert_eq!(write(0, HALF), Ok(()));
+        assert_eq!(role.try_read(1, 4).unwrap(), b"head");
+        assert_eq!(write(0, HALF + 5), Err(StreamError::Full));
+        assert_eq!(write(0, HALF + 4), Ok(()));
+        assert_eq!(write(0, 1), Err(StreamError::Full));
+        frontend.close(1);
+        assert_eq!(write(0, 1), Err(StreamError::Closed));
+        let received = role.try_read(1, STREAM_BUFFER_BYTES).unwrap();
+        assert_eq!(received.len(), STREAM_BUFFER_BYTES);
+        assert_eq!(received[STREAM_BUFFER_BYTES / 2 - 4..][..4], *b"head");
         assert_matches!(role.try_read(1, 1), Err(StreamError::Closed));
-        assert_eq!(role.try_write(1, &[8]).unwrap(), 1);
-        assert_eq!(frontend.current(), Some(1));
-        drop(output);
-        assert_eq!(frontend.current(), None);
-        frontend.connect(2).unwrap();
-        let input = OutputEnd {
-            endpoint: frontend.clone(),
-            connection_number: 2,
+
+        role.try_write(1, b"reply").unwrap();
+        role.close(1);
+        let read = || {
+            let targets = [range(3 * HALF, 2), range(3 * HALF + 8, 2)];
+            frontend.read_into_guest(1, &ram.resolve_runs(&targets).unwrap())
         };
-        let output = InputEnd {
-            endpoint: frontend.clone(),
-            connection_number: 2,
-        };
-        drop(output);
-        assert_matches!(role.try_write(2, &[8]), Err(StreamError::Closed));
-        assert_eq!(frontend.try_write(2, &[9]).unwrap(), 1);
-        assert_eq!(role.try_read(2, 1).unwrap(), [9]);
-        frontend.disconnect(2);
-        frontend.connect(3).unwrap();
-        drop(input);
-        assert_eq!(frontend.current(), Some(3));
-        assert_eq!(frontend.try_write(3, &[10]).unwrap(), 1);
+        assert_eq!(read(), Ok(4));
+        assert_eq!(memory.read(3 * HALF, 2).unwrap(), b"re");
+        assert_eq!(memory.read(3 * HALF + 8, 2).unwrap(), b"pl");
+        assert_eq!(read(), Ok(1));
+        assert_eq!(read(), Ok(0));
+    }
+
+    /// The host polls a wait while the peer's side changes the pipe, so a change that lands
+    /// between two polls must resolve the wait.
+    #[tokio::test]
+    async fn waits_resolve_on_data_progress_and_close() {
+        let (mut frontend, mut role) = StreamEndpoint::pair();
+        frontend.connect().unwrap();
+        role.try_write(1, &vec![7; STREAM_BUFFER_BYTES]).unwrap();
+        let waiting = role.clone();
+        let mut written = std::pin::pin!(waiting.wait_written(1));
+        assert!(futures_util::poll!(&mut written).is_pending());
+        frontend.try_read(1, 3).unwrap();
+        frontend.try_read(1, 2).unwrap();
+        assert_eq!(written.await, Ok(5));
+
+        let waiting = role.clone();
+        let mut readable = std::pin::pin!(waiting.wait_readable(1));
+        assert!(futures_util::poll!(&mut readable).is_pending());
+        frontend.try_write(1, &[8]).unwrap();
+        assert_eq!(readable.await, Ok(true));
+        role.try_read(1, 1).unwrap();
+
+        let waiting = role.clone();
+        let mut readable = std::pin::pin!(waiting.wait_readable(1));
+        assert!(futures_util::poll!(&mut readable).is_pending());
+        frontend.close(1);
+        assert_eq!(readable.await, Ok(false));
+
+        frontend.stop_input(1);
+        let waiting = role.clone();
+        let mut written = std::pin::pin!(waiting.wait_written(1));
+        assert!(futures_util::poll!(&mut written).is_pending());
+        frontend.disconnect(1);
+        assert_eq!(written.await, Err(StreamError::Stale));
+        assert_eq!(role.wait_readable(1).await, Err(StreamError::Stale));
     }
 
     /// Dropping a role reader closes only that direction.
     #[test]
     fn dropping_role_input_stops_frontend_input_but_preserves_output() {
         let (mut frontend, mut role) = StreamEndpoint::pair();
-        frontend.connect(1).unwrap();
+        frontend.connect().unwrap();
         frontend.try_write(1, &[7]).unwrap();
         drop(InputEnd {
             endpoint: role.clone(),
@@ -553,7 +525,7 @@ mod tests {
     #[tokio::test]
     async fn notification_between_blocked_io_and_wait_is_retained() {
         let (mut frontend, mut role) = StreamEndpoint::pair();
-        frontend.connect(1).unwrap();
+        frontend.connect().unwrap();
         role.wait().await;
         assert_eq!(role.try_read(1, 1).unwrap(), [] as [u8; 0]);
         frontend.try_write(1, &[8]).unwrap();
@@ -565,10 +537,10 @@ mod tests {
 
     #[test]
     fn retiring_the_agent_rejects_reconnection() {
-        let (mut streams, mut agent) = FrontendStreams::new();
-        streams.agent.connect(1).unwrap();
-        streams.retire();
+        let (mut frontend, mut agent) = StreamEndpoint::pair();
+        frontend.connect().unwrap();
+        frontend.retire();
         assert_matches!(agent.try_read(1, 1), Err(StreamError::Stale));
-        assert_matches!(streams.agent.connect(2), Err(StreamError::Closed));
+        assert_eq!(frontend.connect(), Err(StreamError::Closed));
     }
 }

@@ -1,37 +1,26 @@
 use super::VmInput;
 use crate::component::AccessMode;
-use crate::machine::DeviceKind;
+use crate::memory::GuestRam;
 use std::path::PathBuf;
 
 pub(crate) fn assemble_devices(
     runtime: &mut crate::box_runtime::BoxRuntime,
     input: &mut VmInput,
-    ram: crate::component::vmm::RamGrant,
+    ram: GuestRam,
     disks: &[(PathBuf, AccessMode)],
-    bind_interrupt: impl Fn(DeviceKind, usize) -> Result<crate::component::InterruptCallback, String>,
 ) -> Result<(), String> {
-    blocks(runtime, ram.clone(), input, disks, |index| {
-        bind_interrupt(DeviceKind::Block, index)
-    })?;
-    filesystems(runtime, ram.clone(), input, |index| {
-        bind_interrupt(DeviceKind::Fs, index)
-    })?;
-    memory(
-        runtime,
-        ram.clone(),
-        input,
-        bind_interrupt(DeviceKind::Memory, 0)?,
-    )?;
-    let (streams, agent_endpoint) = crate::component::vsock::streams::FrontendStreams::new();
+    blocks(runtime, &ram, input, disks)?;
+    filesystems(runtime, &ram, input)?;
+    memory(runtime, ram.clone(), input)?;
+    let (agent_frontend, agent_endpoint) = crate::component::vsock::streams::StreamEndpoint::pair();
     agent(runtime, input, agent_endpoint)?;
     crate::component::vsock::register_device(
         runtime,
         ram,
         input.artifacts.vsock_frontend,
-        streams,
+        agent_frontend,
         input.network_backend.take(),
         input.port_mappings.clone(),
-        bind_interrupt(DeviceKind::Vsock, 0)?,
     )
     .map_err(|error| error.to_string())?;
     Ok(())
@@ -50,13 +39,12 @@ pub(crate) fn box_disks(input: &VmInput) -> Vec<(PathBuf, AccessMode)> {
 
 fn blocks(
     runtime: &mut crate::box_runtime::BoxRuntime,
-    ram: impl Into<crate::component::vmm::RamGrant> + Send,
+    ram: &GuestRam,
     input: &mut VmInput,
     disks: &[(PathBuf, AccessMode)],
-    interrupt: impl Fn(usize) -> Result<crate::component::InterruptCallback, String>,
 ) -> Result<(), String> {
     use crate::component::block::BlockHost;
-    use crate::component::block::backing::{DiskGrant, FileDisk, PackedDisk};
+    use crate::component::block::backing::{DiskGrant, DiskHandle, PackedDisk};
     let component = input
         .artifacts
         .block
@@ -65,20 +53,17 @@ fn blocks(
     let disks = disks
         .iter()
         .map(|(path, access)| {
-            FileDisk::open(path, *access)
+            DiskHandle::open(path, *access)
                 .map(DiskGrant::File)
                 .map_err(|error| format!("opening block backing {}: {error}", path.display()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let boot_disk = DiskGrant::Packed(PackedDisk::new(input.boot_disk.clone()));
-    let ram = ram.into();
-    for (index, disk) in std::iter::once(boot_disk).chain(disks).enumerate() {
-        let ram = ram.clone();
-        crate::component::block::register_device_with_host_factory(
+    for disk in std::iter::once(boot_disk).chain(disks) {
+        crate::component::block::register_device(
             runtime,
-            move || Ok(BlockHost::new(ram.resolve()?, disk)),
+            BlockHost::new(ram.clone(), disk),
             &component,
-            interrupt(index)?,
         )
         .map_err(|error| error.to_string())?;
     }
@@ -87,9 +72,8 @@ fn blocks(
 
 fn filesystems(
     runtime: &mut crate::box_runtime::BoxRuntime,
-    ram: impl Into<crate::component::vmm::RamGrant> + Send,
+    ram: &GuestRam,
     input: &VmInput,
-    interrupt: impl Fn(usize) -> Result<crate::component::InterruptCallback, String>,
 ) -> Result<(), String> {
     use crate::component::context::DeviceContext;
     use std::sync::Arc;
@@ -106,23 +90,17 @@ fn filesystems(
     let pool = crate::component::share::SharePool::new(crate::component::share::root_handles(
         &input.shares,
     ))?;
-    let ram = ram.into();
     for index in 0..count {
-        let ram = ram.clone();
-        let pool = Arc::clone(&pool);
-        crate::component::share::register_device_with_host_factory(
+        crate::component::share::register_device(
             runtime,
-            move || {
-                Ok(crate::component::share::ShareHost::new(
-                    DeviceContext::with_ram(ram.resolve()?),
-                    pool,
-                    index,
-                ))
-            },
+            crate::component::share::ShareHost::new(
+                DeviceContext::with_ram(ram.clone()),
+                Arc::clone(&pool),
+                index,
+            ),
             &component,
             &crate::component::share::share_tag(index),
             max_nodes,
-            interrupt(index)?,
         )
         .map_err(|error| error.to_string())?;
     }
@@ -131,9 +109,8 @@ fn filesystems(
 
 fn memory(
     runtime: &mut crate::box_runtime::BoxRuntime,
-    ram: impl Into<crate::component::vmm::RamGrant> + Send,
+    ram: GuestRam,
     input: &VmInput,
-    interrupt: crate::component::InterruptCallback,
 ) -> Result<(), String> {
     use crate::component::context::DeviceContext;
     let component = input
@@ -141,14 +118,8 @@ fn memory(
         .mem
         .deserialize(runtime.store.engine())
         .map_err(|error| error.to_string())?;
-    let ram = ram.into();
-    crate::component::mem::register_device_with_host_factory(
-        runtime,
-        move || Ok(DeviceContext::with_ram(ram.resolve()?)),
-        &component,
-        interrupt,
-    )
-    .map_err(|error| error.to_string())?;
+    crate::component::mem::register_device(runtime, DeviceContext::with_ram(ram), &component)
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -237,9 +208,8 @@ mod tests {
                 .unwrap();
         super::filesystems(
             &mut runtime,
-            crate::memory::GuestRam::new(4096).unwrap(),
+            &crate::memory::GuestRam::new(4096).unwrap(),
             &input,
-            |_| Ok(std::sync::Arc::new(|_| Ok(()))),
         )
         .unwrap();
     }

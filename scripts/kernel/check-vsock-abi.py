@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the fixed vsock device, the kernel endpoint set, and reviewed kernel-only buffer limits."""
+"""Check the kernel vsock configuration, the kernel endpoint set, and reviewed kernel-only buffer limits."""
 
 from pathlib import Path
 import re
@@ -19,15 +19,6 @@ def parse_constant(source, expression, description):
     if declaration is None:
         raise ValueError(f'Cannot verify {description}; rebuild matching vsock artifacts.')
     return int(declaration[1].replace('_', ''))
-
-
-def validate_device_id(source):
-    device_id = parse_constant(
-        source, r'MmioTransport::new\(\s*[^,]+,\s*([0-9_]+),',
-        'the frontend virtio device ID',
-    )
-    if device_id != 19:
-        raise ValueError('Vsock frontend must use stock virtio device ID 19.')
 
 
 def validate_kernel_config(source):
@@ -89,7 +80,6 @@ def check(root=ROOT):
     common_config = (root / 'kernel/terra.config').read_text()
     for architecture in ('x86_64', 'aarch64'):
         validate_kernel_config(common_config + '\n' + (root / f'kernel/{architecture}.config').read_text())
-    validate_device_id((root / 'components/vsock-frontend/src/transport.rs').read_text())
     validate_endpoints(kernel_source)
 
 

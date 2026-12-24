@@ -6,12 +6,12 @@ pub(crate) use machine::Machine;
 
 use std::sync::Arc;
 
-use super::KvmError;
 use super::kick::PthreadKicks;
+use super::{KvmError, exchange_and_reenter, read_mmio, write_mmio};
 use crate::vcpus::{Startup, Stop, Vcpus};
 use crate::vm::{
-    BootState, InterruptControllerConfig, InterruptMode, VcpuAction, VcpuExit as NativeExit,
-    VcpuHandler, VcpuOutcome, VmCapabilities, VmConfig, VmHandle, report_vcpu_failure,
+    BootState, InterruptControllerConfig, InterruptMode, VcpuExit as NativeExit, VcpuHandler,
+    VcpuOutcome, VmCapabilities, VmConfig, VmHandle, report_vcpu_failure,
 };
 use kvm_bindings::{
     KVM_REG_ARM_CORE, KVM_REG_ARM64, KVM_REG_SIZE_U64, KVM_SYSTEM_EVENT_RESET,
@@ -88,7 +88,7 @@ impl Vm {
     #[allow(clippy::unnecessary_wraps)]
     pub const fn capabilities() -> Result<VmCapabilities, String> {
         Ok(VmCapabilities {
-            interrupt_mode: InterruptMode::ArmIrqLines,
+            interrupt_mode: InterruptMode::NativeLines,
             tsc_frequency: None,
         })
     }
@@ -140,41 +140,14 @@ fn run_vcpu(
             return Ok(VcpuOutcome::Stopped);
         }
         match vcpu.run() {
-            Ok(VcpuExit::MmioRead(address, data)) => {
-                let width = width(data.len())?;
-                let VcpuAction::MmioRead(value) = handler
-                    .exchange(NativeExit::MmioRead(crate::vm::MmioRead { address, width }))
-                    .map_err(KvmError::Handler)?
-                else {
-                    return Err(KvmError::UnexpectedExit("mmio-read-completion"));
-                };
-                data.copy_from_slice(&value.to_le_bytes()[..usize::from(width)]);
-            }
-            Ok(VcpuExit::MmioWrite(address, data)) => {
-                reenter(
-                    handler
-                        .exchange(NativeExit::MmioWrite(crate::vm::MmioWrite {
-                            address,
-                            width: width(data.len())?,
-                            value: value(data)?,
-                        }))
-                        .map_err(KvmError::Handler)?,
-                )?;
-            }
-            Ok(VcpuExit::Hlt) => reenter(
-                handler
-                    .exchange(NativeExit::Halt)
-                    .map_err(KvmError::Handler)?,
-            )?,
+            Ok(VcpuExit::MmioRead(address, data)) => read_mmio(handler, address, data)?,
+            Ok(VcpuExit::MmioWrite(address, data)) => write_mmio(handler, address, data)?,
+            Ok(VcpuExit::Hlt) => exchange_and_reenter(handler, NativeExit::Halt)?,
             Ok(VcpuExit::Intr) => {
                 if stop.is_requested() {
                     return Ok(VcpuOutcome::Stopped);
                 }
-                reenter(
-                    handler
-                        .exchange(NativeExit::Interrupted)
-                        .map_err(KvmError::Handler)?,
-                )?;
+                exchange_and_reenter(handler, NativeExit::Interrupted)?;
             }
             Ok(
                 VcpuExit::Shutdown
@@ -188,30 +161,6 @@ fn run_vcpu(
             Err(error) if matches!(error.errno(), libc::EINTR | libc::EAGAIN) => {}
             Err(error) => return Err(KvmError::Operation("KVM_RUN", error)),
         }
-    }
-}
-
-fn width(length: usize) -> Result<u8, KvmError> {
-    match length {
-        1 | 2 | 4 | 8 => u8::try_from(length).map_err(|_| KvmError::UnexpectedExit("mmio-width")),
-        _ => Err(KvmError::UnexpectedExit("mmio-width")),
-    }
-}
-
-fn value(data: &[u8]) -> Result<u64, KvmError> {
-    if data.len() > 8 {
-        return Err(KvmError::UnexpectedExit("mmio-width"));
-    }
-    let mut bytes = [0; 8];
-    bytes[..data.len()].copy_from_slice(data);
-    Ok(u64::from_le_bytes(bytes))
-}
-
-fn reenter(action: VcpuAction) -> Result<(), KvmError> {
-    if matches!(action, VcpuAction::Reenter) {
-        Ok(())
-    } else {
-        Err(KvmError::UnexpectedExit("completion"))
     }
 }
 

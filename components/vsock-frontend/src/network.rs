@@ -1,68 +1,33 @@
 use crate::bindings::wasi::clocks::monotonic_clock;
-use crate::{switch, terra, transport, wake_worker};
+use crate::{relay::Attached, switch, terra, transport, wake_worker};
 use futures_util::{
-    FutureExt as _, StreamExt as _,
+    FutureExt as _,
     future::{AbortHandle, Abortable, Either, poll_fn, select},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU16,
-    sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{LazyLock, Mutex},
     task::{Poll, Waker},
 };
 use terra::network::broker::{self, IpAddress as HostIpAddress, SocketAddress};
+use terra::network::byte_stream::GuestStream;
+use terra::network::types::PublishedPort;
+use terra_device_transport::DeviceError;
 use terra_protocol::Message;
 use terra_protocol::application::{HostFrame, OPEN_TIMEOUT_SECS};
-use terra_protocol::network::MAX_NETWORK_CHUNK_BYTES;
 use terra_protocol::socket::Error as SocketError;
-use terra_vsock_device::{ConnectionId, Role};
+use terra_vsock_device::{ConnectionId, Role, VsockSwitch};
 
 mod control;
 mod publish;
 mod tcp;
-mod udp;
 
-pub(crate) struct Flow {
-    pub(crate) connection: ConnectionId,
-    pub(crate) task: Option<Task>,
-    finished: Arc<AtomicBool>,
-}
-
-struct Completion(Arc<AtomicBool>);
-
-impl Drop for Completion {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-        wake_worker();
-    }
-}
-
-pub(crate) fn spawn_flow(
-    connection: ConnectionId,
-    future: impl std::future::Future<Output = ()> + 'static,
-) -> Flow {
-    let finished = Arc::new(AtomicBool::new(false));
-    let completion = Completion(finished.clone());
-    let task = spawn_task(async move {
-        let _completion = completion;
-        future.await;
-    });
-    Flow {
-        connection,
-        task: Some(task),
-        finished,
-    }
-}
-
-pub(crate) fn is_flow_drained(flow: &Flow) -> bool {
-    flow.finished.load(Ordering::Acquire)
-        && (!switch().is_current(flow.connection)
-            || (!switch().has_pending_replies_for(flow.connection)
-                && !transport::has_pending_reply_for(flow.connection)))
+pub(crate) fn has_unsent_reply(connection: ConnectionId) -> bool {
+    // The transport locks its state before the switch, so the switch is released first.
+    let is_queued = switch().has_pending_replies_for(connection);
+    is_queued || transport::has_pending_reply_for(connection)
 }
 
 pub(crate) struct Task(AbortHandle);
@@ -73,18 +38,11 @@ impl Drop for Task {
     }
 }
 
-/// The network configuration `configure` admitted.
-#[derive(Clone)]
-struct NetworkConfig {
-    host_service_ports: Vec<Option<u16>>,
-    published_ports: Vec<publish::PublishedPort>,
-}
-
 #[derive(Default)]
 struct State {
-    config: Option<NetworkConfig>,
+    /// `None` without a network.
+    published_ports: Option<Vec<publish::PublishedPort>>,
     control: Option<(ConnectionId, Task)>,
-    is_control_ready: bool,
     flow_tasks: BTreeMap<ConnectionId, Task>,
     draining: BTreeSet<ConnectionId>,
     listeners: Vec<Task>,
@@ -147,76 +105,39 @@ fn spawn_abortable(
     });
 }
 
-pub fn configure(
-    config: crate::terra::network::types::Config,
-) -> Result<(), crate::terra::network::types::Error> {
-    use crate::terra::network::types::Error;
-    if crate::WORK.is_closed() || crate::CONFIGURED.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(Error::NotReady);
-    }
-    let config = parse_config(config)?;
+pub fn configure(ports: Vec<PublishedPort>) -> Result<(), DeviceError> {
+    let published_ports = parse_published_ports(ports)?;
     reset();
-    lock_network().config = Some(config);
+    lock_network().published_ports = Some(published_ports);
     wake_worker();
     Ok(())
 }
 
-fn parse_config(
-    config: crate::terra::network::types::Config,
-) -> Result<NetworkConfig, crate::terra::network::types::Error> {
-    use crate::terra::network::types::{Error, Transport};
-    if config.flow_capacity == 0
-        || config.flow_capacity as usize > terra_protocol::vsock::MAX_NETWORK_SOCKETS
-        || config.host_service_ports.len() > terra_policy::MAX_EXPANDED_RULES
-        || config.host_service_ports.contains(&Some(0))
-        || config.published_ports.len() > terra_protocol::MAX_PUBLISHED_PORTS
-    {
-        return Err(Error::Malformed);
-    }
-    let mut published_ports = Vec::<publish::PublishedPort>::new();
-    for port in config.published_ports {
-        let (Some(host_port), Some(guest_port)) = (
-            NonZeroU16::new(port.host_port),
-            NonZeroU16::new(port.guest_port),
-        ) else {
-            return Err(Error::Malformed);
-        };
-        if published_ports
-            .iter()
-            .any(|other| other.host_port == host_port && other.transport == port.transport)
-        {
-            return Err(Error::Malformed);
-        }
-        published_ports.push(publish::PublishedPort {
-            host_port,
-            guest_port,
-            transport: port.transport,
-        });
-    }
-    let udp_stream_count = published_ports
-        .iter()
-        .filter(|port| port.transport == Transport::Udp)
-        .count()
-        * 2;
-    if udp_stream_count > config.flow_capacity as usize {
-        return Err(Error::Backpressure);
-    }
-    Ok(NetworkConfig {
-        host_service_ports: config.host_service_ports,
-        published_ports,
-    })
+fn parse_published_ports(
+    ports: Vec<PublishedPort>,
+) -> Result<Vec<publish::PublishedPort>, DeviceError> {
+    ports
+        .into_iter()
+        .map(|port| {
+            Ok(publish::PublishedPort {
+                host_port: port.host_port,
+                guest_port: NonZeroU16::new(port.guest_port).ok_or(DeviceError::BadLen)?,
+                transport: port.transport,
+            })
+        })
+        .collect()
 }
 
 pub fn reset() {
     let mut state = lock_network();
-    let config = state.config.take();
+    let published_ports = state.published_ports.take();
     let broker_watcher = state.broker_watcher.take();
     let waiters = std::mem::take(&mut state.waiters);
     let publication_waiters = std::mem::take(&mut state.publication_waiters);
     let retired = std::mem::replace(
         &mut *state,
         State {
-            config,
+            published_ports,
             broker_watcher,
             ..State::default()
         },
@@ -231,7 +152,7 @@ pub fn reset() {
 pub fn close() {
     reset();
     let mut state = lock_network();
-    let retired = (state.config.take(), state.broker_watcher.take());
+    let retired = (state.published_ports.take(), state.broker_watcher.take());
     drop(state);
     drop(retired);
 }
@@ -268,19 +189,12 @@ pub(crate) async fn wait_upstream(
     minimum_bytes: usize,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ()> {
-    poll_fn(|context| {
-        let mut state = lock_network();
-        let device = switch();
+    wait_until(connection, |device| {
         if !device.is_current(connection) {
-            return Poll::Ready(Err(()));
+            return Some(Err(()));
         }
         let bytes = device.peek_upstream(connection, max_bytes);
-        if bytes.len() >= minimum_bytes || device.guest_send_closed(connection) {
-            Poll::Ready(Ok(bytes))
-        } else {
-            wait(&mut state, connection, context.waker());
-            Poll::Pending
-        }
+        (bytes.len() >= minimum_bytes || device.guest_send_closed(connection)).then_some(Ok(bytes))
     })
     .await
 }
@@ -296,7 +210,6 @@ pub(crate) fn consume_upstream(connection: ConnectionId, count: usize) -> Result
 pub(crate) async fn wait_capacity(
     connection: ConnectionId,
     minimum_bytes: usize,
-    maximum_bytes: usize,
 ) -> Result<usize, ()> {
     poll_fn(|context| {
         let mut state = lock_network();
@@ -307,7 +220,7 @@ pub(crate) async fn wait_capacity(
         if device.guest_receive_closed(connection) {
             return Poll::Ready(Ok(0));
         }
-        let capacity = device.send_capacity(connection).min(maximum_bytes);
+        let capacity = device.send_capacity(connection);
         if capacity >= minimum_bytes {
             return Poll::Ready(Ok(capacity));
         }
@@ -323,18 +236,37 @@ pub(crate) async fn wait_capacity(
     .await
 }
 
-pub(crate) async fn wait_receive_closed(connection: ConnectionId) {
+/// Resolves with the first value `outcome` returns; it runs again whenever `connection` changed.
+pub(crate) async fn wait_until<T>(
+    connection: ConnectionId,
+    mut outcome: impl FnMut(&VsockSwitch) -> Option<T>,
+) -> T {
     poll_fn(|context| {
         let mut state = lock_network();
-        let device = switch();
-        if !device.is_current(connection) || device.guest_receive_closed(connection) {
-            Poll::Ready(())
-        } else {
-            wait(&mut state, connection, context.waker());
-            Poll::Pending
+        if let Some(outcome) = outcome(&switch()) {
+            return Poll::Ready(outcome);
         }
+        wait(&mut state, connection, context.waker());
+        Poll::Pending
+    })
+    .await
+}
+
+pub(crate) async fn wait_receive_closed(connection: ConnectionId) {
+    wait_until(connection, |device| {
+        (!device.is_current(connection) || device.guest_receive_closed(connection)).then_some(())
     })
     .await;
+}
+
+pub(crate) async fn wait_send_closed(connection: ConnectionId) -> Result<(), ()> {
+    wait_until(connection, |device| {
+        if !device.is_current(connection) {
+            return Some(Err(()));
+        }
+        device.guest_send_closed(connection).then_some(Ok(()))
+    })
+    .await
 }
 
 fn deliver_chunk(connection: ConnectionId, bytes: Vec<u8>) -> Result<(), SocketError> {
@@ -350,7 +282,7 @@ pub(crate) async fn deliver_bytes(
     mut bytes: Vec<u8>,
 ) -> Result<(), SocketError> {
     while !bytes.is_empty() {
-        let capacity = wait_capacity(connection, 1, MAX_NETWORK_CHUNK_BYTES)
+        let capacity = wait_capacity(connection, 1)
             .await
             .map_err(|()| SocketError::Cancelled)?;
         if capacity == 0 {
@@ -368,7 +300,7 @@ fn message_bytes<T: Message>(message: &T) -> Result<Vec<u8>, SocketError> {
 }
 
 async fn deliver_opening(connection: ConnectionId, bytes: Vec<u8>) -> Result<(), SocketError> {
-    if wait_capacity(connection, bytes.len(), MAX_NETWORK_CHUNK_BYTES)
+    if wait_capacity(connection, bytes.len())
         .await
         .map_err(|()| SocketError::Cancelled)?
         == 0
@@ -378,12 +310,12 @@ async fn deliver_opening(connection: ConnectionId, bytes: Vec<u8>) -> Result<(),
     deliver_chunk(connection, bytes)
 }
 
-/// Open the flow's socket before the opening deadline and reply with the outcome; `None` means the
-/// flow was shut down or rejected instead.
-async fn open_socket<T>(
+/// Opens the flow's socket before the opening deadline, replies with the outcome, and relays it
+/// unless the flow was shut down or rejected instead.
+async fn serve_socket(
     connection: ConnectionId,
-    open: impl std::future::Future<Output = Result<T, SocketError>>,
-) -> Option<T> {
+    open: impl std::future::Future<Output = Result<GuestStream, SocketError>>,
+) {
     let opening = async {
         let outcome = open.await;
         let reply = HostFrame::Opened(outcome.as_ref().map(|_| ()).map_err(|error| *error));
@@ -392,15 +324,17 @@ async fn open_socket<T>(
         outcome
     };
     match run_before_deadline(OPEN_TIMEOUT_SECS, opening).await {
-        Ok(Ok(socket)) => Some(socket),
-        Ok(Err(_)) => {
-            shutdown_flow(connection);
-            None
-        }
-        Err(error) => {
-            reject_opening(connection, &HostFrame::Opened(Err(error)));
-            None
-        }
+        Ok(Ok(socket)) => relay_flow(connection, socket).await,
+        Ok(Err(_)) => shutdown_flow(connection),
+        Err(error) => reject_opening(connection, &HostFrame::Opened(Err(error))),
+    }
+    finish_flow(connection);
+}
+
+async fn relay_flow(connection: ConnectionId, socket: GuestStream) {
+    match Attached::new(connection, socket) {
+        Ok(attached) => attached.relay().await,
+        Err(()) => reset_flow(connection),
     }
 }
 
@@ -450,18 +384,15 @@ async fn run_before_deadline<T>(
     }
 }
 
+/// The broker refuses IPv4-mapped addresses, so a guest's mapped destination goes as IPv4.
 fn host_socket_address(peer: SocketAddr) -> SocketAddress {
     SocketAddress {
-        address: match peer.ip() {
+        address: match peer.ip().to_canonical() {
             IpAddr::V4(address) => HostIpAddress::Ipv4(address.octets().into()),
             IpAddr::V6(address) => HostIpAddress::Ipv6(address.segments().into()),
         },
         port: peer.port(),
     }
-}
-
-fn native_socket_address(address: SocketAddress) -> SocketAddr {
-    SocketAddr::new(host_ip_address(address.address), address.port)
 }
 
 fn host_ip_address(address: HostIpAddress) -> IpAddr {
@@ -475,52 +406,15 @@ fn broker_error(error: broker::Error) -> SocketError {
     match error {
         broker::Error::AccessDenied => SocketError::AccessDenied,
         broker::Error::InvalidArgument => SocketError::InvalidArgument,
-        broker::Error::InvalidState => SocketError::InvalidState,
         broker::Error::LimitExceeded => SocketError::LimitExceeded,
-        broker::Error::Cancelled => SocketError::Cancelled,
         broker::Error::ConnectionRefused => SocketError::ConnectionRefused,
         broker::Error::ConnectionReset => SocketError::ConnectionReset,
         broker::Error::TimedOut => SocketError::TimedOut,
         broker::Error::NameUnresolvable => SocketError::NameUnresolvable,
         broker::Error::ResolverBusy => SocketError::ResolverBusy,
-        broker::Error::DatagramTooLarge => SocketError::DatagramTooLarge,
         broker::Error::Closed => SocketError::Closed,
         broker::Error::Io => SocketError::Io,
     }
-}
-
-/// Map a guest destination to the host address the broker connects; synthetic host-service
-/// addresses select only granted host loopback ports.
-fn resolve_destination(peer: SocketAddr) -> Result<SocketAddr, SocketError> {
-    let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
-    if peer.ip() == IpAddr::V4(terra_protocol::socket::HOST_SERVICE_IPV4)
-        || peer.ip() == IpAddr::V6(terra_protocol::socket::HOST_SERVICE_IPV6)
-    {
-        host_service_peer(peer.port(), peer.is_ipv6())
-    } else {
-        Ok(peer)
-    }
-}
-
-fn host_service_peer(port: u16, ipv6: bool) -> Result<SocketAddr, SocketError> {
-    let state = lock_network();
-    let config = state.config.as_ref().ok_or(SocketError::NotReady)?;
-    if port == 0
-        || !config
-            .host_service_ports
-            .iter()
-            .any(|grant| grant.is_none_or(|granted| granted == port))
-    {
-        return Err(SocketError::AccessDenied);
-    }
-    Ok(SocketAddr::new(
-        if ipv6 {
-            IpAddr::V6(Ipv6Addr::LOCALHOST)
-        } else {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        },
-        port,
-    ))
 }
 
 fn synchronize_control() -> bool {
@@ -537,7 +431,7 @@ fn synchronize_control() -> bool {
         return true;
     }
     if let Some(connection) = current
-        && lock_network().config.is_some()
+        && lock_network().published_ports.is_some()
     {
         let task = spawn_task(control::serve(connection));
         lock_network().control = Some((connection, task));
@@ -545,24 +439,18 @@ fn synchronize_control() -> bool {
     true
 }
 
-fn mark_control_ready() {
-    let mut state = lock_network();
-    if state.is_control_ready {
-        return;
-    }
-    state.is_control_ready = true;
-    let Some(config) = state.config.clone() else {
+fn publish_ports() {
+    let Some(published_ports) = lock_network().published_ports.clone() else {
         return;
     };
-    drop(state);
-    let listeners = publish::start_listeners(&config.published_ports);
+    let listeners = publish::start_listeners(&published_ports);
     lock_network().listeners = listeners;
 }
 
 pub fn service() -> bool {
     {
         let mut state = lock_network();
-        if state.config.is_some() && state.broker_watcher.is_none() {
+        if state.published_ports.is_some() && state.broker_watcher.is_none() {
             state.broker_watcher = Some(spawn_task(async {
                 broker::closed().await;
                 disable_networking();
@@ -591,8 +479,15 @@ fn synchronize_flow_tasks() -> bool {
     let mut progressed = !retired.is_empty();
     for connection in connections {
         let task = match connection.role {
-            Role::Tcp if state.config.is_some() => spawn_task(tcp::serve(connection)),
-            Role::Udp if state.config.is_some() => spawn_task(udp::serve(connection)),
+            Role::Tcp if state.published_ports.is_some() => {
+                spawn_task(serve_socket(connection, tcp::open(connection)))
+            }
+            // One guest UDP socket per vsock stream; the broker reads and writes its datagrams.
+            Role::Udp if state.published_ports.is_some() => {
+                spawn_task(serve_socket(connection, async {
+                    broker::open_udp().await.map_err(broker_error)
+                }))
+            }
             Role::Tcp | Role::Udp => {
                 refused.push(connection);
                 continue;
@@ -616,8 +511,7 @@ fn drain_flow_tasks() -> bool {
     let draining: Vec<_> = lock_network().draining.iter().copied().collect();
     let mut progressed = false;
     for connection in draining {
-        let has_queued_reply = switch().has_pending_replies_for(connection);
-        if has_queued_reply || transport::has_pending_reply_for(connection) {
+        if has_unsent_reply(connection) {
             continue;
         }
         let task = {
@@ -633,73 +527,10 @@ fn drain_flow_tasks() -> bool {
     progressed
 }
 
-pub(crate) async fn pump_upstream(
-    connection: ConnectionId,
-    mut writer: wit_bindgen::StreamWriter<u8>,
-) -> Result<(), broker::Error> {
-    loop {
-        let bytes = wait_upstream(connection, 1, MAX_NETWORK_CHUNK_BYTES)
-            .await
-            .map_err(|()| broker::Error::Cancelled)?;
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let count = bytes.len();
-        if !writer.write_all(bytes).await.is_empty() {
-            return Err(broker::Error::Closed);
-        }
-        consume_upstream(connection, count).map_err(|()| broker::Error::Cancelled)?;
-    }
-}
-
-/// Reads the stream in batches of up to `capacity` items; it ends after a batch that is empty or
-/// not `Complete`.
-fn batches<T: 'static>(
-    reader: wit_bindgen::StreamReader<T>,
-    capacity: usize,
-) -> impl futures_util::Stream<Item = Vec<T>> {
-    futures_util::stream::unfold(Some(reader), move |reader| async move {
-        let mut reader = reader?;
-        let (result, items) = reader.read(Vec::with_capacity(capacity)).await;
-        if items.is_empty() {
-            return None;
-        }
-        let is_complete = matches!(result, wit_bindgen::StreamResult::Complete(_));
-        Some((items, is_complete.then_some(reader)))
-    })
-}
-
-pub(crate) async fn pump_downstream(
-    connection: ConnectionId,
-    output: wit_bindgen::StreamReader<u8>,
-    completion: Option<wit_bindgen::FutureReader<Result<(), broker::Error>>>,
-) -> Result<(), broker::Error> {
-    let mut chunks = std::pin::pin!(batches(output, MAX_NETWORK_CHUNK_BYTES));
-    loop {
-        let closed = std::pin::pin!(wait_receive_closed(connection));
-        let chunk = match select(chunks.next(), closed).await {
-            Either::Left((Some(chunk), _)) => chunk,
-            Either::Left((None, _)) => break,
-            Either::Right(_) => return Ok(()),
-        };
-        if let Err(error) = deliver_bytes(connection, chunk).await {
-            return if error == SocketError::Closed {
-                Ok(())
-            } else {
-                Err(broker::Error::Cancelled)
-            };
-        }
-    }
-    if let Some(completion) = completion {
-        completion.await?;
-    }
-    shutdown_flow(connection);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn notifying_one_connection_preserves_other_connections_and_publication_waiters() {
@@ -740,71 +571,35 @@ mod tests {
         assert_eq!(wakes[2].0.load(Ordering::Relaxed), 1);
     }
 
-    /// Both UDP listener families need admission; TCP and UDP may publish the same host port.
+    /// Resetting while the relay still runs, or before its replies left, would cut the agent's
+    /// output short.
     #[test]
-    fn publication_configuration_reserves_udp_capacity_and_distinguishes_transports() {
-        use crate::terra::network::types::{Config, Error, PublishedPort, Transport};
-        let mut config = Config {
-            host_service_ports: Vec::new(),
-            published_ports: vec![PublishedPort {
-                host_port: 5353,
-                guest_port: 53,
-                transport: Transport::Udp,
-            }],
-            flow_capacity: 1,
-        };
-        let parse = |config: &Config| parse_config(config.clone()).map(|_| ());
-        assert_eq!(parse(&config), Err(Error::Backpressure));
-        config.flow_capacity = 2;
-        assert_eq!(parse(&config), Ok(()));
-        config.published_ports.push(PublishedPort {
-            host_port: 5353,
-            guest_port: 53,
-            transport: Transport::Tcp,
-        });
-        assert_eq!(parse(&config), Ok(()));
-        for zero_port in [
-            PublishedPort {
-                host_port: 0,
-                guest_port: 53,
-                transport: Transport::Tcp,
-            },
-            PublishedPort {
-                host_port: 5354,
-                guest_port: 0,
-                transport: Transport::Tcp,
-            },
-        ] {
-            let mut zeroed = config.clone();
-            zeroed.published_ports.push(zero_port);
-            assert_eq!(parse(&zeroed), Err(Error::Malformed));
-        }
-        config.published_ports.push(config.published_ports[0]);
-        assert_eq!(parse(&config), Err(Error::Malformed));
+    fn agent_connection_is_reset_only_after_its_relay_and_replies_are_gone() {
+        use crate::relay::tests::{attach, connect};
+        use terra_protocol::vsock::AGENT_PORT;
+
+        let _guard = crate::SWITCH_TEST.lock().unwrap();
+        *switch() = VsockSwitch::new();
+        let connection = connect(AGENT_PORT, AGENT_PORT);
+        let attached = attach(connection, 0);
+        let mut flow = Some((connection, Task(AbortHandle::new_pair().0)));
+        assert!(!crate::agent::service(&mut flow));
+        drop(attached);
+        switch().shutdown(connection).unwrap();
+        assert!(!crate::agent::service(&mut flow));
+        assert!(switch().is_current(connection));
+        switch().take_replies();
+        assert!(crate::agent::service(&mut flow));
+        assert!(flow.is_none() && !switch().is_current(connection));
     }
 
     #[test]
-    fn mapped_ipv6_destinations_are_canonical_before_broker_calls() {
-        let mapped: SocketAddr = "[::ffff:203.0.113.1]:443".parse().unwrap();
-        assert_eq!(
-            resolve_destination(mapped).unwrap(),
-            "203.0.113.1:443".parse().unwrap()
-        );
-    }
-
-    #[test]
-    fn host_service_destinations_require_a_granted_port() {
-        lock_network().config = Some(NetworkConfig {
-            host_service_ports: vec![Some(8080)],
-            published_ports: Vec::new(),
-        });
-        let granted = SocketAddr::new(IpAddr::V4(terra_protocol::socket::HOST_SERVICE_IPV4), 8080);
-        assert_eq!(
-            resolve_destination(granted),
-            Ok("127.0.0.1:8080".parse().unwrap())
-        );
-        let denied = SocketAddr::new(IpAddr::V6(terra_protocol::socket::HOST_SERVICE_IPV6), 22);
-        assert_eq!(resolve_destination(denied), Err(SocketError::AccessDenied));
-        lock_network().config = None;
+    fn mapped_destinations_reach_the_broker_as_ipv4() {
+        let address = host_socket_address("[::ffff:203.0.113.1]:443".parse().unwrap());
+        assert!(matches!(
+            address.address,
+            HostIpAddress::Ipv4((203, 0, 113, 1))
+        ));
+        assert_eq!(address.port, 443);
     }
 }

@@ -1,12 +1,8 @@
 //! Guest RAM held as one host allocation per region, with every copy confined to one allocation.
 
-use core::mem::MaybeUninit;
-use core::ops::Range;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
-use super::{MemoryError, MemoryRange};
-
-const WORD_BYTES: usize = size_of::<u64>();
+use super::MemoryRange;
 
 pub(super) struct Backing {
     pub(super) allocations: Vec<Allocation>,
@@ -25,7 +21,7 @@ pub(super) struct Allocation {
 #[allow(unsafe_code)]
 unsafe impl Send for Backing {}
 
-// SAFETY: Backing exposes no Rust references into the allocations.
+// SAFETY: Backing lends its allocations only as atomics.
 #[allow(unsafe_code)]
 unsafe impl Sync for Backing {}
 
@@ -54,111 +50,94 @@ impl Backing {
     }
 
     #[allow(unsafe_code)]
-    pub(super) fn read_resolved_append(
-        &self,
-        allocation_index: usize,
-        offset: usize,
-        len: usize,
-        bytes: &mut Vec<u8>,
-    ) -> Result<(), MemoryError> {
-        let guest = self.resolved_bytes(allocation_index, offset, len)?;
-        bytes.reserve(len);
-        // SAFETY: `resolved_bytes` confines `0..len` to one allocation.
-        unsafe { read_from(guest, &mut bytes.spare_capacity_mut()[..len]) };
-        // SAFETY: `read_from` initialized all `len` bytes past the old length.
-        unsafe { bytes.set_len(bytes.len() + len) };
-        Ok(())
+    pub(super) fn resolve(&self, addr: u64, len: u64) -> Option<&[AtomicU8]> {
+        let host = self.host_address_within_region(addr, len)?;
+        // One allocation holds the range, and its size is a usize, so the cast is lossless.
+        #[allow(clippy::cast_possible_truncation)]
+        let len = len as usize;
+        // SAFETY: the allocation holds `len` bytes at `host` and lives as long as `self`, and
+        // guest RAM is only accessed atomically.
+        Some(unsafe { core::slice::from_raw_parts(host.cast::<AtomicU8>(), len) })
     }
 
-    /// Stores `bytes` with relaxed atomic stores, since vCPUs may access guest RAM concurrently.
     #[allow(unsafe_code)]
-    pub(super) fn write_resolved(
-        &self,
-        allocation_index: usize,
-        offset: usize,
-        bytes: &[u8],
-    ) -> Result<(), MemoryError> {
-        let guest = self.resolved_bytes(allocation_index, offset, bytes.len())?;
-        let (head, words) = split_at_words(guest, bytes.len());
-        let tail = head + words * WORD_BYTES;
-        for (index, width) in fields(guest, 0..head).chain(fields(guest, tail..bytes.len())) {
-            // SAFETY: `resolved_bytes` confines `index..index + width` to the allocation, and
-            // `access_width` aligns the field.
-            unsafe { store_field(guest.add(index), &bytes[index..index + width]) };
+    pub(super) fn resolve_u16(&self, addr: u64) -> Option<&AtomicU16> {
+        // SAFETY: any two bytes are a valid `AtomicU16`.
+        match unsafe { self.resolve(addr, 2)?.align_to() } {
+            ([], [field], []) => Some(field),
+            _ => None,
         }
-        let (whole_words, _) = bytes[head..tail].as_chunks::<WORD_BYTES>();
-        for (word, value) in whole_words.iter().enumerate() {
-            // SAFETY: as above, and `split_at_words` aligns the guest word.
-            let guest_word =
-                unsafe { AtomicU64::from_ptr(guest.add(head + word * WORD_BYTES).cast()) };
-            guest_word.store(u64::from_ne_bytes(*value), Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
-    fn resolved_bytes(
-        &self,
-        allocation_index: usize,
-        offset: usize,
-        len: usize,
-    ) -> Result<*mut u8, MemoryError> {
-        let allocation = self
-            .allocations
-            .get(allocation_index)
-            .ok_or(MemoryError::Unmapped)?;
-        let end = offset.checked_add(len).ok_or(MemoryError::Unmapped)?;
-        if end > allocation.size {
-            return Err(MemoryError::Unmapped);
-        }
-        Ok(allocation.address.as_ptr().wrapping_add(offset))
     }
 
     pub(super) fn host_address_within_region(&self, addr: u64, len: u64) -> Option<*mut u8> {
-        let (allocation_index, offset) = self.resolve_region(addr, len)?;
-        Some(
-            self.allocations[allocation_index]
-                .address
-                .as_ptr()
-                .wrapping_add(offset),
-        )
-    }
-
-    pub(super) fn resolve_region(&self, addr: u64, len: u64) -> Option<(usize, usize)> {
-        self.allocations
-            .iter()
-            .enumerate()
-            .find_map(|(index, allocation)| {
-                let offset = offset_in_region(allocation.guest_base, allocation.size, addr, len)?;
-                Some((index, offset))
-            })
+        self.allocations.iter().find_map(|allocation| {
+            let offset = offset_in_region(allocation.guest_base, allocation.size, addr, len)?;
+            Some(allocation.address.as_ptr().wrapping_add(offset))
+        })
     }
 }
 
-/// Fills `target` with relaxed atomic loads, since vCPUs may write guest RAM concurrently.
-///
-/// # Safety
-///
-/// `guest..guest + target.len()` must lie in one allocation.
-#[allow(unsafe_code)]
-unsafe fn read_from(guest: *mut u8, target: &mut [MaybeUninit<u8>]) {
-    let (head, words) = split_at_words(guest, target.len());
-    let tail = head + words * WORD_BYTES;
-    for (index, width) in fields(guest, 0..head).chain(fields(guest, tail..target.len())) {
-        // SAFETY: the caller confines `index..index + width` to the allocation, and
-        // `access_width` aligns the field.
-        let field = unsafe { load_field(guest.add(index), width) };
-        for (slot, byte) in target[index..index + width].iter_mut().zip(field) {
-            slot.write(byte);
+pub fn append_from_guest(guest: &[AtomicU8], target: &mut Vec<u8>) {
+    let old_len = target.len();
+    target.resize(old_len + guest.len(), 0);
+    load_u64s(guest, &mut target[old_len..]);
+}
+
+/// Copies `bytes` over guest bytes up to the shorter length, and returns that length.
+pub fn copy_to_guest(guest: &[AtomicU8], bytes: &[u8]) -> usize {
+    let len = guest.len().min(bytes.len());
+    store_u64s(&guest[..len], &bytes[..len]);
+    len
+}
+
+/// Defines a load and a store between equally long guest and host bytes. Each aligned `$field`
+/// moves in one relaxed atomic access, since vCPUs may use guest RAM concurrently, and the bytes
+/// before and after them move in narrower fields.
+macro_rules! copies_by_field {
+    ($field:ty as $integer:ty: $load:ident, $store:ident; rest: $load_rest:ident, $store_rest:ident) => {
+        #[allow(unsafe_code)]
+        fn $load(guest: &[AtomicU8], host: &mut [u8]) {
+            // SAFETY: any bytes are a valid `$field`. Another host thread touching the same bytes
+            // with a different width is undefined in Rust's model; it is accepted because x86 and
+            // aarch64 define it.
+            let (head, fields, tail) = unsafe { guest.align_to::<$field>() };
+            let (host_head, host) = host.split_at_mut(head.len());
+            let (host_fields, host_tail) = host.as_chunks_mut();
+            $load_rest(head, host_head);
+            for (field, host) in fields.iter().zip(host_fields) {
+                *host = field.load(Ordering::Relaxed).to_ne_bytes();
+            }
+            $load_rest(tail, host_tail);
         }
+
+        #[allow(unsafe_code)]
+        fn $store(guest: &[AtomicU8], host: &[u8]) {
+            // SAFETY: as for the load.
+            let (head, fields, tail) = unsafe { guest.align_to::<$field>() };
+            let (host_head, host) = host.split_at(head.len());
+            let (host_fields, host_tail) = host.as_chunks();
+            $store_rest(head, host_head);
+            for (field, host) in fields.iter().zip(host_fields) {
+                field.store(<$integer>::from_ne_bytes(*host), Ordering::Relaxed);
+            }
+            $store_rest(tail, host_tail);
+        }
+    };
+}
+
+copies_by_field!(AtomicU64 as u64: load_u64s, store_u64s; rest: load_u32s, store_u32s);
+copies_by_field!(AtomicU32 as u32: load_u32s, store_u32s; rest: load_u16s, store_u16s);
+copies_by_field!(AtomicU16 as u16: load_u16s, store_u16s; rest: load_bytes, store_bytes);
+
+fn load_bytes(guest: &[AtomicU8], host: &mut [u8]) {
+    for (guest, host) in guest.iter().zip(host) {
+        *host = guest.load(Ordering::Relaxed);
     }
-    let (whole_words, _) = target[head..tail].as_chunks_mut::<WORD_BYTES>();
-    for (word, value) in whole_words.iter_mut().enumerate() {
-        // SAFETY: as above, and `split_at_words` aligns the guest word.
-        let guest_word = unsafe { AtomicU64::from_ptr(guest.add(head + word * WORD_BYTES).cast()) };
-        *value = guest_word
-            .load(Ordering::Relaxed)
-            .to_ne_bytes()
-            .map(MaybeUninit::new);
+}
+
+fn store_bytes(guest: &[AtomicU8], host: &[u8]) {
+    for (guest, host) in guest.iter().zip(host) {
+        guest.store(*host, Ordering::Relaxed);
     }
 }
 
@@ -168,91 +147,6 @@ pub(super) fn offset_in_region(base: u64, size: usize, addr: u64, len: u64) -> O
         return None;
     }
     usize::try_from(offset).ok()
-}
-
-/// The bytes before `guest`'s first aligned word, and the whole aligned words after them, in a
-/// copy of `len` bytes.
-fn split_at_words(guest: *const u8, len: usize) -> (usize, usize) {
-    let head = guest.addr().wrapping_neg() % WORD_BYTES;
-    if head >= len {
-        return (len, 0);
-    }
-    (head, (len - head) / WORD_BYTES)
-}
-
-/// The fields that cover `range` of a copy at `guest`, as `(index, width)`, each the widest
-/// naturally aligned access that fits, so a guest's aligned 2-, 4- or 8-byte field never tears.
-fn fields(guest: *const u8, range: Range<usize>) -> impl Iterator<Item = (usize, usize)> {
-    let mut index = range.start;
-    core::iter::from_fn(move || {
-        (index < range.end).then(|| {
-            let width = access_width(guest.addr().wrapping_add(index), range.end - index);
-            index += width;
-            (index - width, width)
-        })
-    })
-}
-
-/// The largest power of two up to a word that divides `address` and fits `remaining`, else 1.
-fn access_width(address: usize, remaining: usize) -> usize {
-    let mut width = WORD_BYTES;
-    while width > 1 && (!address.is_multiple_of(width) || width > remaining) {
-        width /= 2;
-    }
-    width
-}
-
-/// Loads the `width`-byte field at `guest` in one access; the bytes past `width` are zero.
-///
-/// # Safety
-///
-/// `guest..guest + width` must lie in one allocation, with `guest` aligned to `width`. Another
-/// host thread touching the same bytes with a different width is undefined in Rust's model; it
-/// is accepted because x86 and aarch64 define it.
-#[allow(unsafe_code)]
-unsafe fn load_field(guest: *mut u8, width: usize) -> [u8; WORD_BYTES] {
-    let mut field = [0; WORD_BYTES];
-    // SAFETY: the caller's contract.
-    unsafe {
-        match width {
-            1 => field[0] = AtomicU8::from_ptr(guest).load(Ordering::Relaxed),
-            2 => field[..2].copy_from_slice(
-                &AtomicU16::from_ptr(guest.cast())
-                    .load(Ordering::Relaxed)
-                    .to_ne_bytes(),
-            ),
-            4 => field[..4].copy_from_slice(
-                &AtomicU32::from_ptr(guest.cast())
-                    .load(Ordering::Relaxed)
-                    .to_ne_bytes(),
-            ),
-            _ => unreachable!("a head or tail field is narrower than a word"),
-        }
-    }
-    field
-}
-
-/// Stores `field` at `guest` in one access of its width.
-///
-/// # Safety
-///
-/// As for [`load_field`], with `field.len()` as the width.
-#[allow(unsafe_code)]
-unsafe fn store_field(guest: *mut u8, field: &[u8]) {
-    let mut word = [0; WORD_BYTES];
-    word[..field.len()].copy_from_slice(field);
-    let [b0, b1, b2, b3, ..] = word;
-    // SAFETY: the caller's contract.
-    unsafe {
-        match field.len() {
-            1 => AtomicU8::from_ptr(guest).store(b0, Ordering::Relaxed),
-            2 => AtomicU16::from_ptr(guest.cast())
-                .store(u16::from_ne_bytes([b0, b1]), Ordering::Relaxed),
-            4 => AtomicU32::from_ptr(guest.cast())
-                .store(u32::from_ne_bytes([b0, b1, b2, b3]), Ordering::Relaxed),
-            _ => unreachable!("a head or tail field is narrower than a word"),
-        }
-    }
 }
 
 #[cfg(kani)]

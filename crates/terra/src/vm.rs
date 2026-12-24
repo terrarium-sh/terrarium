@@ -318,7 +318,7 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         }
     }
 
@@ -352,7 +352,7 @@ mod tests {
                     root: false,
                     mode,
                     foreground: false,
-                    network_broker: None,
+                    broker_listeners: None,
                 },
                 "dev",
             )
@@ -446,7 +446,7 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         let mut spec = spec;
         spec.recipe.workload.mounts = vec![Mount {
@@ -507,7 +507,7 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         let plan = build_plan(&spec, "dev").unwrap();
         assert_eq!(plan.shares.len(), 1);
@@ -556,7 +556,7 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         let plan = build_plan(&spec, "dev").unwrap();
         assert_eq!(plan.published_ports, [] as [u16; 0]);
@@ -576,7 +576,7 @@ mod tests {
                 root: false,
                 mode,
                 foreground: false,
-                network_broker: None,
+                broker_listeners: None,
             }
         };
         for (mode, rootfs_readonly, expected) in [
@@ -609,7 +609,7 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         assert!(build_plan(&spec, "dev").unwrap().await_initial_session);
     }
@@ -626,7 +626,7 @@ mod tests {
             root,
             mode,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         let plan = |root, mode| build_plan(&spec(root, mode), "dev").unwrap().as_root;
 
@@ -673,7 +673,7 @@ mod tests {
             root: false,
             mode,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         }
     }
 

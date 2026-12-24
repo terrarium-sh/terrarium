@@ -1,4 +1,4 @@
-//! Emulates the x86 interrupt controller without host authority.
+//! Emulates the x86 IOAPIC without host authority.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
@@ -7,10 +7,8 @@ mod bindings {
     wit_bindgen::generate!({ world: "interrupt-controller", path: "wit", generate_all, additional_derives: [PartialEq, Eq] });
 }
 
-use bindings::exports::terra::interrupt_controller::controller::{
-    Config, Error, Guest, IoapicReply, IrqLevel, Mode, X86Interrupt,
-};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use bindings::exports::terra::interrupt_controller::controller::{Guest, X86Interrupt};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const PINS: usize = terra_limits::X86_IOAPIC_PINS as usize;
 const REGISTER_SELECT: u8 = 0;
@@ -19,94 +17,34 @@ const VERSION_REGISTER: u8 = 1;
 const VERSION: u32 = ((terra_limits::X86_IOAPIC_PINS - 1) << 16) | 0x11;
 const REDIRECTION_BASE: u8 = 0x10;
 const MASKED: u32 = 1 << 16;
-const LEVEL_TRIGGERED: u32 = 1 << 15;
 
-struct Controller {
-    mode: Mode,
-    routes: Vec<u8>,
-    levels: Vec<bool>,
+struct IoApic {
     register: u8,
     /// Low and high register halves of each redirection entry.
     redirection: [[u32; 2]; PINS],
-    asserted: [bool; PINS],
 }
 
-impl Controller {
-    fn new(config: Config) -> Result<Self, Error> {
-        if config.routes.len() > terra_limits::MAX_DEVICES {
-            return Err(Error::InvalidSlot);
-        }
-        let routes = config
-            .routes
-            .into_iter()
-            .map(|route| {
-                u8::try_from(route)
-                    .ok()
-                    .filter(|route| usize::from(*route) < PINS)
-                    .ok_or(Error::InvalidSlot)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            mode: config.mode,
-            levels: vec![false; routes.len()],
-            routes,
+impl IoApic {
+    const fn new() -> Self {
+        Self {
             register: 0,
             redirection: [[MASKED, 0]; PINS],
-            asserted: [false; PINS],
-        })
+        }
     }
 
-    fn access(&mut self, offset: u8, width: u8, write: bool, value: u32) -> IoapicReply {
-        let mut reply = IoapicReply {
-            value: 0,
-            interrupts: Vec::new(),
-        };
+    fn access(&mut self, offset: u8, width: u8, write: bool, value: u32) -> u32 {
         match (offset, width, write) {
-            (REGISTER_SELECT, 4, false) => reply.value = u32::from(self.register),
+            (REGISTER_SELECT, 4, false) => return u32::from(self.register),
             (REGISTER_SELECT, 4, true) => self.register = value.to_le_bytes()[0],
-            (WINDOW, 4, false) => reply.value = self.read_register(),
-            (WINDOW, 4, true) => reply.interrupts.extend(
-                self.write_register(value)
-                    .filter(|pin| self.asserted[*pin])
-                    .and_then(|pin| self.deliver(pin)),
-            ),
+            (WINDOW, 4, false) => return self.read_register(),
+            (WINDOW, 4, true) => {
+                if let Some((pin, half)) = self.redirection_half() {
+                    self.redirection[pin][half] = value;
+                }
+            }
             _ => {}
         }
-        reply
-    }
-
-    /// Returns the GSI whose aggregate level changed.
-    fn line(&mut self, slot: u8, level: bool) -> Result<Option<u8>, Error> {
-        let slot = usize::from(slot);
-        let gsi = *self.routes.get(slot).ok_or(Error::InvalidSlot)?;
-        self.levels[slot] = level;
-        let aggregated = self
-            .routes
-            .iter()
-            .zip(&self.levels)
-            .any(|(route, level)| *route == gsi && *level);
-        let asserted = &mut self.asserted[usize::from(gsi)];
-        if *asserted == aggregated {
-            return Ok(None);
-        }
-        *asserted = aggregated;
-        Ok(Some(gsi))
-    }
-
-    fn ioapic_line(&mut self, slot: u8, level: bool) -> Result<Option<X86Interrupt>, Error> {
-        Ok(self
-            .line(slot, level)?
-            .map(usize::from)
-            .filter(|pin| self.asserted[*pin])
-            .and_then(|pin| self.deliver(pin)))
-    }
-
-    fn eoi(&self, vector: u8) -> Vec<X86Interrupt> {
-        (0..PINS)
-            .filter(|pin| self.asserted[*pin])
-            .filter_map(|pin| self.deliver(pin))
-            .filter(|interrupt| interrupt.level_triggered && interrupt.vector == vector)
-            .collect()
+        0
     }
 
     fn redirection_half(&self) -> Option<(usize, usize)> {
@@ -122,39 +60,19 @@ impl Controller {
             .map_or(0, |(pin, half)| self.redirection[pin][half])
     }
 
-    /// Returns the pin whose redirection entry was written.
-    fn write_register(&mut self, value: u32) -> Option<usize> {
-        let (pin, half) = self.redirection_half()?;
-        self.redirection[pin][half] = value;
-        Some(pin)
-    }
-
-    fn deliver(&self, pin: usize) -> Option<X86Interrupt> {
-        let [low, high] = self.redirection[pin];
+    fn pulse(&self, pin: u8) -> Option<X86Interrupt> {
+        let [low, high] = *self.redirection.get(usize::from(pin))?;
         (low & MASKED == 0).then_some(X86Interrupt {
             vector: low.to_le_bytes()[0],
             destination: high.to_le_bytes()[3],
-            level_triggered: low & LEVEL_TRIGGERED != 0,
         })
     }
 }
 
-static CONTROLLER: LazyLock<Mutex<Option<Controller>>> = LazyLock::new(|| Mutex::new(None));
+static IOAPIC: Mutex<IoApic> = Mutex::new(IoApic::new());
 
-fn controller() -> MutexGuard<'static, Option<Controller>> {
-    CONTROLLER.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn with_controller<T>(
-    mode: Mode,
-    operate: impl FnOnce(&mut Controller) -> Result<T, Error>,
-) -> Result<T, Error> {
-    let mut state = controller();
-    let controller = state
-        .as_mut()
-        .filter(|controller| controller.mode == mode)
-        .ok_or(Error::InvalidState)?;
-    operate(controller)
+fn ioapic() -> MutexGuard<'static, IoApic> {
+    IOAPIC.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct Component;
@@ -166,41 +84,12 @@ mod component_exports {
 }
 
 impl Guest for Component {
-    fn configure(config: Config) -> Result<(), Error> {
-        let mut controller = controller();
-        if controller.is_some() {
-            return Err(Error::InvalidState);
-        }
-        *controller = Some(Controller::new(config)?);
-        Ok(())
+    fn pulse(pin: u8) -> Option<X86Interrupt> {
+        ioapic().pulse(pin)
     }
 
-    fn irq_line(slot: u8, asserted: bool) -> Result<Option<IrqLevel>, Error> {
-        with_controller(Mode::IrqLines, |controller| {
-            Ok(controller.line(slot, asserted)?.map(|gsi| IrqLevel {
-                gsi: u32::from(gsi),
-                asserted: controller.asserted[usize::from(gsi)],
-            }))
-        })
-    }
-
-    fn ioapic_line(slot: u8, asserted: bool) -> Result<Vec<X86Interrupt>, Error> {
-        with_controller(Mode::Ioapic, |controller| {
-            Ok(controller
-                .ioapic_line(slot, asserted)?
-                .into_iter()
-                .collect())
-        })
-    }
-
-    fn access(offset: u8, width: u8, write: bool, value: u32) -> Result<IoapicReply, Error> {
-        with_controller(Mode::Ioapic, |controller| {
-            Ok(controller.access(offset, width, write, value))
-        })
-    }
-
-    fn eoi(vector: u8) -> Result<Vec<X86Interrupt>, Error> {
-        with_controller(Mode::Ioapic, |controller| Ok(controller.eoi(vector)))
+    fn access(offset: u8, width: u8, write: bool, value: u32) -> u32 {
+        ioapic().access(offset, width, write, value)
     }
 }
 
@@ -208,150 +97,64 @@ impl Guest for Component {
 mod tests {
     use super::*;
 
-    fn controller(mode: Mode, routes: Vec<u32>) -> Controller {
-        Controller::new(Config { mode, routes }).unwrap()
+    fn write_register(ioapic: &mut IoApic, register: u8, value: u32) {
+        ioapic.access(REGISTER_SELECT, 4, true, u32::from(register));
+        ioapic.access(WINDOW, 4, true, value);
     }
 
-    fn access(controller: &mut Controller, offset: u8, write: bool, value: u32) -> IoapicReply {
-        controller.access(offset, 4, write, value)
-    }
-
-    fn redirection(controller: &mut Controller, pin: u8, low: u32, high: u32) {
-        access(
-            controller,
-            REGISTER_SELECT,
-            true,
-            u32::from(REDIRECTION_BASE + pin * 2),
-        );
-        access(controller, WINDOW, true, low);
-        access(
-            controller,
-            REGISTER_SELECT,
-            true,
-            u32::from(REDIRECTION_BASE + pin * 2 + 1),
-        );
-        access(controller, WINDOW, true, high);
-    }
-
-    #[test]
-    fn shared_routes_only_transition_with_the_aggregate_level() {
-        let mut controller = controller(Mode::Ioapic, vec![5, 5]);
-        redirection(&mut controller, 5, 0x31, 2 << 24);
-        assert_eq!(
-            controller.ioapic_line(0, true).unwrap(),
-            Some(X86Interrupt {
-                vector: 0x31,
-                destination: 2,
-                level_triggered: false,
-            })
-        );
-        assert_eq!(controller.ioapic_line(1, true).unwrap(), None);
-        assert_eq!(controller.line(0, false).unwrap(), None);
-        assert_eq!(controller.line(1, false).unwrap(), Some(5));
-        assert!(!controller.asserted[5]);
+    fn read_register(ioapic: &mut IoApic, register: u8) -> u32 {
+        ioapic.access(REGISTER_SELECT, 4, true, u32::from(register));
+        ioapic.access(WINDOW, 4, false, 0)
     }
 
     #[test]
     fn version_register_advertises_the_available_pins() {
-        let mut controller = controller(Mode::Ioapic, vec![]);
-        access(&mut controller, REGISTER_SELECT, true, 1);
-        let version = access(&mut controller, WINDOW, false, 0).value;
+        let version = read_register(&mut IoApic::new(), VERSION_REGISTER);
         assert_eq!(((version >> 16) & 0xff) + 1, u32::try_from(PINS).unwrap());
         assert_eq!(version & 0xff, 0x11);
     }
 
     #[test]
     fn redirection_entries_start_masked_and_keep_both_halves() {
-        let mut controller = controller(Mode::Ioapic, vec![]);
-        access(
-            &mut controller,
-            REGISTER_SELECT,
-            true,
-            u32::from(REDIRECTION_BASE),
-        );
-        assert_eq!(access(&mut controller, WINDOW, false, 0).value, 1 << 16);
-        access(&mut controller, WINDOW, true, 0x31);
-        access(
-            &mut controller,
-            REGISTER_SELECT,
-            true,
-            u32::from(REDIRECTION_BASE + 1),
-        );
-        access(&mut controller, WINDOW, true, 2);
-        access(
-            &mut controller,
-            REGISTER_SELECT,
-            true,
-            u32::from(REDIRECTION_BASE),
-        );
-        assert_eq!(access(&mut controller, WINDOW, false, 0).value, 0x31);
-        access(
-            &mut controller,
-            REGISTER_SELECT,
-            true,
-            u32::from(REDIRECTION_BASE + 1),
-        );
-        assert_eq!(access(&mut controller, WINDOW, false, 0).value, 2);
+        let mut ioapic = IoApic::new();
+        assert_eq!(read_register(&mut ioapic, REDIRECTION_BASE), 1 << 16);
+        write_register(&mut ioapic, REDIRECTION_BASE, 0x31);
+        write_register(&mut ioapic, REDIRECTION_BASE + 1, 2);
+        assert_eq!(read_register(&mut ioapic, REDIRECTION_BASE), 0x31);
+        assert_eq!(read_register(&mut ioapic, REDIRECTION_BASE + 1), 2);
     }
 
     #[test]
-    fn eoi_redelivers_an_asserted_level_interrupt() {
-        let mut controller = controller(Mode::Ioapic, vec![5]);
-        redirection(&mut controller, 5, 0x31 | LEVEL_TRIGGERED, 0);
-        let delivered = controller.ioapic_line(0, true).unwrap();
-        assert!(delivered.is_some());
-        assert_eq!(controller.eoi(0x31), Vec::from_iter(delivered));
-        assert_eq!(controller.eoi(0x32), []);
-    }
-
-    #[test]
-    fn writing_an_asserted_redirection_entry_redelivers_it() {
-        let mut controller = controller(Mode::Ioapic, vec![5]);
-        redirection(&mut controller, 5, 0x31, 0);
-        assert!(controller.ioapic_line(0, true).unwrap().is_some());
-        access(
-            &mut controller,
-            REGISTER_SELECT,
-            true,
-            u32::from(REDIRECTION_BASE + 5 * 2),
-        );
-        assert_eq!(
-            access(&mut controller, WINDOW, true, 0x32).interrupts[0].vector,
-            0x32
-        );
-    }
-
-    #[test]
-    fn accepts_every_device_slot_and_rejects_invalid_configuration() {
-        let mut controller = controller(Mode::Ioapic, vec![5; terra_limits::MAX_DEVICES]);
-        assert!(
-            controller
-                .line(u8::try_from(terra_limits::MAX_DEVICES - 1).unwrap(), true)
-                .is_ok()
-        );
-        assert!(matches!(
-            Controller::new(Config {
-                mode: Mode::Ioapic,
-                routes: vec![24],
-            }),
-            Err(Error::InvalidSlot)
-        ));
-        assert!(matches!(
-            Controller::new(Config {
-                mode: Mode::Ioapic,
-                routes: vec![5; terra_limits::MAX_DEVICES + 1],
-            }),
-            Err(Error::InvalidSlot)
-        ));
-        assert_eq!(controller.line(u8::MAX, true), Err(Error::InvalidSlot));
-        for (offset, width) in [(4, 4), (0, 1)] {
+    fn a_pulse_follows_the_route_of_an_unmasked_pin() {
+        let mut ioapic = IoApic::new();
+        let last = u8::try_from(PINS - 1).unwrap();
+        for pin in [5, last] {
+            assert_eq!(ioapic.pulse(pin), None);
+            write_register(&mut ioapic, REDIRECTION_BASE + pin * 2 + 1, 2 << 24);
+            write_register(&mut ioapic, REDIRECTION_BASE + pin * 2, 0x31);
             assert_eq!(
-                controller.access(offset, width, false, 0),
-                IoapicReply {
-                    value: 0,
-                    interrupts: Vec::new(),
-                }
+                ioapic.pulse(pin),
+                Some(X86Interrupt {
+                    vector: 0x31,
+                    destination: 2,
+                })
             );
+            write_register(&mut ioapic, REDIRECTION_BASE + pin * 2, 0x31 | MASKED);
+            assert_eq!(ioapic.pulse(pin), None);
         }
+        assert_eq!(ioapic.pulse(last + 1), None);
+        assert_eq!(ioapic.pulse(u8::MAX), None);
+    }
+
+    #[test]
+    fn registers_outside_the_model_read_zero_and_drop_writes() {
+        let mut ioapic = IoApic::new();
+        for (offset, width) in [(4, 4), (REGISTER_SELECT, 1), (WINDOW, 1)] {
+            ioapic.access(offset, width, true, u32::MAX);
+            assert_eq!(ioapic.access(offset, width, false, 0), 0);
+        }
+        assert_eq!(ioapic.access(REGISTER_SELECT, 4, false, 0), 0);
+        write_register(&mut ioapic, u8::MAX, 7);
+        assert_eq!(read_register(&mut ioapic, u8::MAX), 0);
     }
 }

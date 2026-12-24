@@ -568,7 +568,7 @@ fn ensure_boot_plan_fits(bx: &BoxRef, recipe: &Recipe) -> Result<()> {
                 root: false,
                 mode,
                 foreground: false,
-                network_broker: None,
+                broker_listeners: None,
             },
             bx.get_name(),
         )?;

@@ -1,6 +1,7 @@
 //! The WHP `aarch64` partition: exits, `GICv3`, and interrupt lines.
 
 use super::boot::{WHV_ARM64_REGISTER_GICR_BASE_GPA, WHV_ARM64_REGISTER_INTERNAL_ACTIVITY_STATE};
+use crate::vm::gic_interrupt_id;
 use crate::whp::{
     AlignedRegisterValue, AvailabilityError, Machine, MachineError, RunExit, WhpError, result,
 };
@@ -141,20 +142,13 @@ impl Machine {
         Ok(RunExit::from_arm64(&context))
     }
 
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    pub fn clear_interrupts(&self) -> Result<(), String> {
-        Ok(())
-    }
-
     #[allow(clippy::unused_self)]
     pub fn request_x86_interrupt(&self, _: u8, _: u8) -> Result<(), String> {
         Err("x86 interrupt injection is unavailable on ARM".to_owned())
     }
 
-    pub fn inject_interrupt(&self, irq: u32, asserted: bool) -> Result<(), String> {
-        let intid = irq
-            .checked_add(32)
-            .ok_or_else(|| MachineError::InvalidVcpu.to_string())?;
+    pub fn set_interrupt_line(&self, irq: u32, asserted: bool) -> Result<(), String> {
+        let intid = gic_interrupt_id(irq)?;
         let interrupt = Arm64InterruptControl {
             target_partition: 0,
             interrupt_control: u64::from(asserted) * ARM64_INTERRUPT_ASSERTED,

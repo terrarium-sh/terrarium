@@ -1,6 +1,6 @@
 //! Agent sessions over the fixed vsock endpoint.
 
-mod bindings;
+pub(crate) mod bindings;
 mod host;
 
 use crate::component::relay;
@@ -434,7 +434,7 @@ mod tests {
             .unwrap();
             let agent = Agent::from_trusted_artifact(
                 &mut runtime,
-                StreamEndpoint::new(),
+                StreamEndpoint::pair().1,
                 crate::test_fixtures::trusted_artifacts().agent,
                 boot_plan(),
                 None,

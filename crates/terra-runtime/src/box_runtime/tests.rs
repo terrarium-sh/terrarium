@@ -66,12 +66,7 @@ fn empty_child_stores_cannot_bypass_box_capacity() {
     let engine = device_engine().expect("engine");
     let mut root = BoxRuntime::new(&engine, BoxHost::new()).expect("root");
     for _ in 0..MAX_BOX_COMPONENTS {
-        let child = root.new_child(crate::component::block::BlockHost::new(
-            crate::memory::GuestRam::new(4096).unwrap(),
-            crate::component::block::backing::DiskGrant::Mem(
-                crate::component::block::backing::BoundedDisk::new(0, AccessMode::ReadWrite),
-            ),
-        ));
+        let child = root.new_child(crate::box_runtime::store::RootHost::new());
         root.attach_child(child).expect("available slot");
     }
     let child = root.new_child(crate::box_runtime::store::RootHost::new());
@@ -165,12 +160,12 @@ async fn mmio_service_does_not_reduce_device_admission() {
     let controller = runtime.new_child(crate::box_runtime::store::RootHost::new());
     runtime.attach_child(controller).expect("controller worker");
     runtime.interrupt_controller_configured = true;
-    runtime.initialize_mmio().expect("MMIO service");
+    crate::component::mmio::tests::initialize_test_mmio(&mut runtime).expect("MMIO service");
     for _ in 0..MAX_BOX_COMPONENTS {
         crate::component::mmio::MmioDevice::grant_worker(
             &mut runtime,
             crate::machine::DeviceKind::Block,
-            Box::new(|_| Box::pin(async { unreachable!() })),
+            Box::new(|_, _| Box::pin(async { unreachable!() })),
         )
         .expect("device admission");
     }
@@ -178,7 +173,7 @@ async fn mmio_service_does_not_reduce_device_admission() {
         crate::component::mmio::MmioDevice::grant_worker(
             &mut runtime,
             crate::machine::DeviceKind::Block,
-            Box::new(|_| Box::pin(async { unreachable!() })),
+            Box::new(|_, _| Box::pin(async { unreachable!() })),
         )
         .is_err()
     );

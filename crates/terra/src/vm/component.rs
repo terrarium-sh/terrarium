@@ -197,13 +197,13 @@ fn prepare_network_backend(
 ) -> Result<Option<terra_runtime::component::network::NetworkBackend>> {
     if !spec.active_network().enabled {
         anyhow::ensure!(
-            spec.network_broker.is_none(),
+            spec.broker_listeners.is_none(),
             "local-only VM received network broker metadata"
         );
         return Ok(None);
     }
-    let metadata = spec
-        .network_broker
+    let listeners = spec
+        .broker_listeners
         .as_ref()
         .context("missing VM network broker metadata")?;
     let endpoint = sys::claim_ipc(super::supervisor::NETWORK_FD)?;
@@ -212,8 +212,7 @@ fn prepare_network_backend(
         client: terra_network::Client::new(
             terra_platform::local_socket::AsyncLocalStream::from_std(endpoint)?,
         ),
-        ready: metadata.ready.clone(),
-        listeners: metadata.listeners.clone(),
+        listeners: listeners.clone(),
     }))
 }
 
@@ -244,7 +243,7 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         assert_eq!(
             volume_disk_paths(&spec, &bx),
@@ -348,7 +347,7 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         let error = prepare_network_backend(&spec).err().unwrap();
         assert!(
@@ -359,12 +358,7 @@ mod tests {
         spec.recipe.workload.network.enabled = false;
         assert!(prepare_network_backend(&spec).unwrap().is_none());
         assert!(super::super::supervisor::build_broker_config(&spec).is_err());
-        spec.network_broker = Some(super::super::boot::BrokerMetadata {
-            ready: terra_network::config::Ready {
-                host_service_ports: Vec::new(),
-            },
-            listeners: Vec::new(),
-        });
+        spec.broker_listeners = Some(Vec::new());
         assert!(prepare_network_backend(&spec).is_err());
     }
 
@@ -406,7 +400,7 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         let grants = open_shares(&spec).unwrap();
         let plan = super::super::build_plan(&spec, "dev").unwrap().shares;
@@ -443,7 +437,7 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         assert!(open_shares(&spec).is_ok());
         std::fs::remove_dir(&share).unwrap();
@@ -498,7 +492,7 @@ mod tests {
             root: false,
             mode: PlanMode::Setup,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         let grants = open_shares(&spec).unwrap();
         assert_eq!(grants.len(), 2);
@@ -542,7 +536,7 @@ mod tests {
             root: false,
             mode: PlanMode::Run,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         let grants = open_shares(&spec).unwrap();
         assert_eq!(grants.len(), 1);

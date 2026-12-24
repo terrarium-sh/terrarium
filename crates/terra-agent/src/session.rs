@@ -1,6 +1,9 @@
 //! Terminal-multiplexer core: broadcast output to attached clients and forward input.
 
+mod repaint;
+
 use crate::AsyncFile;
+use repaint::{UnmodeledModes, format_repaint};
 use std::num::NonZeroU16;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Weak};
@@ -115,7 +118,7 @@ pub(crate) struct Session {
 }
 
 struct Inner {
-    parser: vt100::Parser,
+    parser: vt100::Parser<UnmodeledModes>,
     clients: Vec<Client>,
     next_id: u64,
     /// Set once the session has ended; a client attaching later gets it straight away.
@@ -142,7 +145,7 @@ impl Session {
             inner: Mutex::new(Inner {
                 parser: {
                     let (rows, cols) = to_screen_size(DEFAULT_ROWS, DEFAULT_COLS);
-                    vt100::Parser::new(rows, cols, 0)
+                    vt100::Parser::new_with_callbacks(rows, cols, 0, UnmodeledModes::default())
                 },
                 clients: Vec::new(),
                 next_id: 0,
@@ -217,9 +220,7 @@ impl Session {
             let mut inner = self.inner.lock().await;
             let id = inner.next_id;
             inner.next_id += 1;
-            let output = inner
-                .saw_output
-                .then(|| inner.parser.screen().contents_formatted());
+            let output = inner.saw_output.then(|| format_repaint(&inner.parser));
             if let Some(code) = inner.exit_code {
                 (id, output, Some(code))
             } else {
@@ -535,6 +536,47 @@ pub(crate) mod tests {
         assert_eq!(frame(&mut reader).await, AgentOutput::Exit { code: 0 });
     }
 
+    /// A reconnecting terminal starts with every mode off, but the program switched its modes on
+    /// long ago and will not do so again. Without the paste mode, each pasted line arrives as if
+    /// it had been typed and confirmed; without the extended keys, Shift+Enter arrives as Enter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_client_gets_the_modes_the_program_left_on() {
+        const SWITCHED_ON: [&str; 9] = [
+            "\x1b[?1049h",
+            "\x1b[?1h",
+            "\x1b=",
+            "\x1b[?2004h",
+            "\x1b[?1002h",
+            "\x1b[?1006h",
+            "\x1b[?1004h",
+            "\x1b[>4;2m",
+            "\x1b[>5u",
+        ];
+        const SWITCHED_OFF: &str =
+            "\x1b[<u\x1b[>4m\x1b[?1004l\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b>\x1b[?1l\x1b[?1049l";
+        let (session, _) = session();
+        session.feed_output(SWITCHED_ON.concat().as_bytes()).await;
+        let repaint = read_repaint_as_a_late_client(&session).await;
+        for mode in SWITCHED_ON {
+            assert!(repaint.contains(mode), "{mode:?} missing from {repaint:?}");
+        }
+        session.feed_output(SWITCHED_OFF.as_bytes()).await;
+        let repaint = read_repaint_as_a_late_client(&session).await;
+        for mode in SWITCHED_ON {
+            assert!(!repaint.contains(mode), "{mode:?} left in {repaint:?}");
+        }
+    }
+
+    async fn read_repaint_as_a_late_client(session: &Session) -> String {
+        let (client, mut reader) = client();
+        let id = session.attach_client(&client).await.unwrap();
+        let AgentOutput::Out(repaint) = frame(&mut reader).await else {
+            panic!("late client did not receive a repaint");
+        };
+        session.detach_client(id).await;
+        String::from_utf8(repaint).unwrap()
+    }
+
     /// A supported 512×1024 attributed screen repaints to more than one
     /// frame's limit, so the repaint goes out as consecutive frames no larger
     /// than `MAX_TERMINAL_CHUNK_BYTES` - as one frame the protocol refused it and
@@ -549,13 +591,7 @@ pub(crate) mod tests {
         let cells = usize::from(MAX_ROWS) * usize::from(MAX_COLS);
         let bytes = "\x1b[38;2;0;0;0mX\x1b[38;2;255;255;255mX".repeat(cells / 2);
         session.feed_output(bytes.as_bytes()).await;
-        let expected = session
-            .inner
-            .lock()
-            .await
-            .parser
-            .screen()
-            .contents_formatted();
+        let expected = format_repaint(&session.inner.lock().await.parser);
         assert!(
             expected.len() > (8 << 20),
             "the screen must overflow the frame limit: {}",
@@ -600,13 +636,7 @@ pub(crate) mod tests {
             .set_size(NonZeroU16::new(100).unwrap(), NonZeroU16::new(200).unwrap());
         let bytes = "\x1b[38;2;0;0;0mX\x1b[38;2;255;255;255mX".repeat(10_000);
         session.feed_output(bytes.as_bytes()).await;
-        let expected = session
-            .inner
-            .lock()
-            .await
-            .parser
-            .screen()
-            .contents_formatted();
+        let expected = format_repaint(&session.inner.lock().await.parser);
         assert!(expected.len() > terra_protocol::MAX_TERMINAL_CHUNK_BYTES);
         let (client, mut reader) = client();
         let attach = tokio::spawn({

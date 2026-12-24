@@ -14,9 +14,8 @@ fuzzing = []
 
 [dependencies]
 terra-device-transport = { path = "../device-transport" }
-terra-vsock-device = { path = "../vsock-device" }
 terra-limits = { path = "../../crates/terra-limits" }
+terra-vsock-device = { path = "../vsock-device" }
 wit-bindgen = { workspace = true, features = ["async-spawn", "inter-task-wakeup"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 terra-protocol = { path = "../../crates/terra-protocol" }
-terra-policy = { path = "../../crates/terra-policy" }

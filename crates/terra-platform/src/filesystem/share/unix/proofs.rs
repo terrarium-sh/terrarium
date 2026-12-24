@@ -35,7 +35,6 @@ static UNLINK_FLAGS: AtomicU32 = AtomicU32::new(0);
 static STATTED_BY_NAME: AtomicBool = AtomicBool::new(false);
 static STATTED_LEAF_MODE: AtomicU32 = AtomicU32::new(0);
 static CHMODDED_BY_NAME: AtomicBool = AtomicBool::new(false);
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 fn validate_leaf_model(name: &str, rules: LeafRules) -> Result<(), FileError> {
     assert!(
@@ -478,18 +477,6 @@ fn assert_handle(file: &File) {
     );
 }
 
-fn read_at_model(file: &File, buffer: &mut [u8], _offset: u64) -> io::Result<usize> {
-    assert_handle(file);
-    if !INTERRUPTED.swap(true, Ordering::Relaxed) && kani::any() {
-        return Err(io::Error::from(io::ErrorKind::Interrupted));
-    }
-    if kani::any() {
-        Ok(kani::any_where(|count: &usize| *count <= buffer.len()))
-    } else {
-        Err(io::Error::from_raw_os_error(5))
-    }
-}
-
 fn sync_model(file: &File) -> io::Result<()> {
     assert_handle(file);
     if kani::any() {
@@ -884,17 +871,6 @@ syscall_proof! {
 }
 
 syscall_proof! {
-    /// `read_at` reads only the handle it was given.
-    #[kani::stub(<std::fs::File as std::os::unix::fs::FileExt>::read_at, read_at_model)]
-    #[kani::unwind(5)]
-    fn read_at_touches_only_its_handle() {
-        let mut buffer = [0_u8; 2];
-        let result = read_at(&directory(DIRECTORY), kani::any(), &mut buffer);
-        kani::cover!(result.is_ok(), "a handle reads");
-    }
-}
-
-syscall_proof! {
     /// `sync_data` syncs only the handle it was given.
     #[kani::stub(std::fs::File::sync_data, sync_model)]
     #[kani::unwind(5)]
@@ -1014,7 +990,6 @@ fn expected_error(code: i32) -> FileError {
         31 => FileError::TooManyLinks,
         9 => FileError::BadDescriptor,
         75 => FileError::Overflow,
-        90 => FileError::MessageSize,
         23 | 24 => FileError::DescriptorBudget,
         12 => FileError::OutOfMemory,
         27 => FileError::FileTooLarge,

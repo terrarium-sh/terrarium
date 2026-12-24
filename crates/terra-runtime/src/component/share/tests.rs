@@ -27,11 +27,10 @@ fn confined_files_open_no_host_file_themselves() {
         "PathBuf",
         "nix",
     ];
-    const AMBIENT_FRAGMENTS: [&str; 11] = [
+    const AMBIENT_FRAGMENTS: [&str; 10] = [
         "share_root",
         "ShareGrant::new",
         "DiskHandle",
-        "FileDisk",
         "LocalStream",
         "from_raw",
         "open_regular_file",

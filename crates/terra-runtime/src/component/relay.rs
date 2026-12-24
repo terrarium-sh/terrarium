@@ -6,19 +6,15 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use bytes::{Bytes, BytesMut};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream, Peekable, StreamExt};
 use tokio::sync::mpsc;
-use tokio_util::sync::{CancellationToken, PollSender};
+use tokio_util::sync::PollSender;
 use wasmtime::StoreContextMut;
 use wasmtime::component::{
     Destination, Lift, Lower, Resource, Source, StreamConsumer, StreamProducer, StreamResult,
     VecBuffer,
 };
-
-/// Bytes a [`ByteSink`] buffers ahead of the host task draining it, whatever its chunk size.
-pub const BYTE_QUEUE_BYTES: usize = 128 * 1024;
 
 /// Takes the component's items into a channel; a cancelled write leaves the channel open.
 pub struct Sink<T> {
@@ -41,7 +37,7 @@ pub fn channel<T: Send + 'static>(capacity: NonZeroUsize) -> (Sink<T>, Stream<T>
     )
 }
 
-pub(crate) fn receive_all<T: Send + 'static>(
+fn receive_all<T: Send + 'static>(
     receiver: mpsc::Receiver<T>,
 ) -> impl futures_util::Stream<Item = T> {
     stream::unfold(receiver, |mut receiver| async move {
@@ -135,168 +131,6 @@ impl<D, T: Lift + Lower + Send + Sync + 'static> StreamProducer<D> for Stream<T>
     }
 }
 
-/// Takes the component's bytes into a channel in chunks of at most `max_chunk` bytes.
-pub struct ByteSink {
-    sender: PollSender<Bytes>,
-    max_chunk: usize,
-    cancelled: CancellationToken,
-}
-
-/// The host end of a [`ByteSink`].
-pub struct ByteReceiver {
-    receiver: mpsc::Receiver<Bytes>,
-    cancelled: CancellationToken,
-    max_chunk: usize,
-    carried: Option<Bytes>,
-}
-
-/// The component cancelled a write, which it only does when it abandons the stream, so bytes may be missing.
-#[derive(Debug, PartialEq, Eq)]
-pub struct WriteCancelled;
-
-/// # Panics
-///
-/// If `max_chunk` is 0, which would leave every write taking nothing.
-#[must_use]
-pub fn byte_channel(max_chunk: usize) -> (ByteSink, ByteReceiver) {
-    assert!(
-        max_chunk > 0,
-        "a byte channel chunk holds at least one byte"
-    );
-    let queued_chunks = (BYTE_QUEUE_BYTES / max_chunk).max(1);
-    let (sender, receiver) = mpsc::channel(queued_chunks);
-    let cancelled = CancellationToken::new();
-    let sink = ByteSink {
-        sender: PollSender::new(sender),
-        max_chunk,
-        cancelled: cancelled.clone(),
-    };
-    (
-        sink,
-        ByteReceiver {
-            receiver,
-            cancelled,
-            max_chunk,
-            carried: None,
-        },
-    )
-}
-
-impl ByteReceiver {
-    /// Cancelled once the component cancels a write, so a task blocked elsewhere can stop too.
-    #[must_use]
-    pub fn cancellation(&self) -> CancellationToken {
-        self.cancelled.clone()
-    }
-
-    /// `None` is a clean end: the component dropped the stream with every write complete.
-    pub async fn next(&mut self) -> Option<Result<Bytes, WriteCancelled>> {
-        let first = if let Some(chunk) = self.carried.take() {
-            chunk
-        } else {
-            tokio::select! {
-                biased;
-                () = self.cancelled.cancelled() => return Some(Err(WriteCancelled)),
-                chunk = self.receiver.recv() => chunk?,
-            }
-        };
-        Some(Ok(self.merge_queued(first)))
-    }
-
-    /// Appends the chunks already queued while they fit in `max_chunk`, so a consumer that fell
-    /// behind catches up in fewer writes; the first chunk that does not fit waits for the next call.
-    fn merge_queued(&mut self, first: Bytes) -> Bytes {
-        let mut merged: Option<BytesMut> = None;
-        while let Ok(chunk) = self.receiver.try_recv() {
-            let length = merged.as_ref().map_or(first.len(), BytesMut::len);
-            if length + chunk.len() > self.max_chunk {
-                self.carried = Some(chunk);
-                break;
-            }
-            merged
-                .get_or_insert_with(|| BytesMut::from(&first[..]))
-                .extend_from_slice(&chunk);
-        }
-        merged.map_or(first, BytesMut::freeze)
-    }
-}
-
-impl<D> StreamConsumer<D> for ByteSink {
-    type Item = u8;
-
-    fn poll_consume(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        store: StoreContextMut<D>,
-        source: Source<'_, u8>,
-        finish: bool,
-    ) -> Poll<wasmtime::Result<StreamResult>> {
-        if finish {
-            self.sender.abort_send();
-            self.cancelled.cancel();
-            return Poll::Ready(Ok(StreamResult::Cancelled));
-        }
-        if ready!(self.sender.poll_reserve(context)).is_err() {
-            return Poll::Ready(Ok(StreamResult::Dropped));
-        }
-        let mut source = source.as_direct(store);
-        let count = source.remaining()?.len().min(self.max_chunk);
-        if count == 0 {
-            self.sender.abort_send();
-            return Poll::Ready(Ok(StreamResult::Completed));
-        }
-        let chunk = Bytes::copy_from_slice(&source.remaining()?[..count]);
-        source.mark_read(count);
-        Poll::Ready(Ok(if self.sender.send_item(chunk).is_ok() {
-            StreamResult::Completed
-        } else {
-            StreamResult::Dropped
-        }))
-    }
-}
-
-/// Hands the component each chunk of a host byte stream; the host stream's end ends the component stream.
-pub struct ByteStream {
-    chunks: Peekable<BoxStream<'static, Bytes>>,
-}
-
-impl ByteStream {
-    pub fn new(chunks: impl futures_util::Stream<Item = Bytes> + Send + 'static) -> Self {
-        Self {
-            chunks: chunks.boxed().peekable(),
-        }
-    }
-}
-
-/// An empty stream: the component sees it end at once.
-impl Default for ByteStream {
-    fn default() -> Self {
-        Self::new(stream::empty())
-    }
-}
-
-impl<D> StreamProducer<D> for ByteStream {
-    type Item = u8;
-    type Buffer = Bytes;
-
-    fn poll_produce<'a>(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        store: StoreContextMut<'a, D>,
-        destination: Destination<'a, u8, Bytes>,
-        finish: bool,
-    ) -> Poll<wasmtime::Result<StreamResult>> {
-        produce(
-            &mut self.chunks,
-            context,
-            store,
-            destination,
-            finish,
-            |_, chunk| Ok(Some(chunk)),
-        )
-    }
-}
-
 /// Hands the component a resource for each host value, which `push` moves into the store's table.
 /// `push` returning `Ok(None)` ends the stream.
 pub struct ResourceStream<V, F, R> {
@@ -347,8 +181,7 @@ where
 }
 
 /// A byte buffer in host memory, or a non-blocking socket, that the component reads or writes
-/// directly, with no task or copy in between. A writer that does more than a non-blocking write,
-/// such as framing, uses [`byte_channel`] instead, so that work runs beside the store.
+/// directly, with no task or copy in between.
 pub trait DirectBuffer: Send + Unpin + 'static {
     /// Resolves after the buffer next changes, so an attempt that moved nothing can retry.
     fn changed(&mut self) -> BoxFuture<'static, ()>;
@@ -701,46 +534,6 @@ mod tests {
             .expect("cancellation");
     }
 
-    #[tokio::test]
-    async fn queued_chunks_merge_in_order_up_to_the_chunk_limit() {
-        let (sink, mut chunks) = byte_channel(4);
-        for chunk in [&b"ab"[..], b"cd", b"e"] {
-            let sender = sink.sender.get_ref().unwrap();
-            sender.send(Bytes::copy_from_slice(chunk)).await.unwrap();
-        }
-        drop(sink);
-        assert_eq!(chunks.next().await, Some(Ok(Bytes::from_static(b"abcd"))));
-        assert_eq!(chunks.next().await, Some(Ok(Bytes::from_static(b"e"))));
-        assert_eq!(chunks.next().await, None);
-    }
-
-    #[tokio::test]
-    async fn bytes_cross_the_component_boundary_in_bounded_chunks_and_end_cleanly() {
-        let engine = crate::engine::device_engine().unwrap();
-        let mut store = crate::engine::device_store(&engine, ());
-        let source = ByteStream::new(stream::iter([
-            Bytes::from_static(b"abcde"),
-            Bytes::from_static(b"f"),
-        ]));
-        let (sink, mut chunks) = byte_channel(2);
-        StreamReader::new(&mut store, source)
-            .unwrap()
-            .pipe(&mut store, sink)
-            .unwrap();
-        let received = store
-            .run_concurrent(async |_| {
-                let mut received = Vec::new();
-                while let Some(chunk) = chunks.next().await {
-                    received.push(chunk.unwrap());
-                }
-                received
-            })
-            .await
-            .unwrap();
-        assert!(received.iter().all(|chunk| chunk.len() <= 2));
-        assert_eq!(received.concat(), b"abcdef");
-    }
-
     /// A zero-length read reports readiness without taking the item, so the next read still gets it.
     #[test]
     fn readiness_probe_leaves_the_item_queued() {
@@ -773,14 +566,5 @@ mod tests {
             poll_next(&mut items, &mut context, false, true),
             Poll::Ready(Next::Cancelled)
         ));
-    }
-
-    /// A cancelled write must not look like a clean end, or a truncated stream would pass as complete.
-    #[tokio::test]
-    async fn cancelled_write_is_reported_instead_of_a_clean_end() {
-        let (sink, mut chunks) = byte_channel(2);
-        sink.cancelled.cancel();
-        drop(sink);
-        assert_eq!(chunks.next().await, Some(Err(WriteCancelled)));
     }
 }

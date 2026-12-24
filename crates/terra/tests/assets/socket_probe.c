@@ -616,6 +616,21 @@ static void exercise_udp_error_budget(const char *ip, unsigned short port) {
     puts("SOCKET_ERROR_QUEUE_BUDGET_OK");
 }
 
+/// Unread replies fill the receive budget, and sending goes on past the send credit all the same.
+static void exercise_udp_send_before_receive(const char *ip, unsigned short port) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    require(fd >= 0, "send-first UDP socket");
+    struct timeval timeout = {.tv_sec = 5};
+    require(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0, "send-first UDP deadline");
+    int receive_bytes = 1024;
+    require(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receive_bytes, sizeof(receive_bytes)) == 0, "send-first UDP receive budget");
+    struct sockaddr_in peer = ipv4_address(ip, port);
+    char datagram[1200] = {0};
+    for (unsigned int index = 0; index < 512; index++)
+        require(sendto(fd, datagram, sizeof(datagram), 0, (struct sockaddr *)&peer, sizeof(peer)) == (ssize_t)sizeof(datagram), "UDP send behind unread replies");
+    close(fd);
+}
+
 static void exercise_udp_native_first(const char *ip, unsigned short port) {
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     int sender = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -2024,6 +2039,7 @@ int main(int argc, char **argv) {
     exercise_udp(argv[2], parse_port(argv[4]), parse_port(argv[5]));
     exercise_udp_native_first(argv[2], parse_port(argv[4]));
     exercise_udp_receive_budget(argv[2], parse_port(argv[4]));
+    exercise_udp_send_before_receive(argv[2], parse_port(argv[4]));
     exercise_ipv6_udp_disconnect(argv[2], parse_port(argv[4]), 1);
     exercise_ipv6_udp_disconnect("fd53:4d00::1", parse_port(argv[4]), 0);
     exercise_connected_udp_route(argv[2], parse_port(argv[4]));

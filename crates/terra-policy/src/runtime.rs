@@ -271,7 +271,9 @@ impl BoxPolicy {
 
     fn allowed_until(&self, ip: IpAddr, port: Port) -> Option<u64> {
         let ip = ip.to_canonical();
-        if self.gateway_addresses.contains(&ip) {
+        // Checked before the address rules: `0.0.0.0/0` would otherwise open every service on the
+        // host's loopback.
+        if ip.is_loopback() || self.gateway_addresses.contains(&ip) {
             return None;
         }
         if self
@@ -304,10 +306,6 @@ impl BoxPolicy {
                     .max()
             }
         }
-    }
-
-    pub fn host_service_ports(&self) -> &[Port] {
-        &self.host_grants
     }
 
     fn blocks_direct_dns(&self) -> bool {

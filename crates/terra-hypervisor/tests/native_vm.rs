@@ -42,7 +42,6 @@ mod supported_host {
             } else {
                 InterruptControllerConfig::X86
             },
-            irq_routes: Vec::new(),
         }
     }
 

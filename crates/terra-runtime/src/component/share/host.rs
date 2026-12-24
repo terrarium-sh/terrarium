@@ -1,29 +1,21 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, atomic::AtomicU8};
 
 use terra_platform::filesystem::share::{self as platform, FileError, FileId, Kind, Stat, Time};
 use terra_platform::filesystem::share_pool::{Descriptor, Opened, SharePool};
-use tokio::sync::{mpsc, oneshot};
-use wasmtime::component::{
-    Access, Accessor, FutureReader, HasSelf, Resource, ResourceTable, StreamReader,
-};
+use tokio_util::task::AbortOnDropHandle;
+use wasmtime::component::{Accessor, HasSelf, Resource, ResourceTable};
 use wasmtime_wasi::{WasiCtxView, WasiView};
 
 use super::bindings::wit::share::host::{self as wit, Error};
+use crate::component::bindings::memory::GuestRange;
 use crate::component::context::DeviceContext;
-use crate::component::relay;
 
 const RESOURCE_TABLE_CAPACITY: usize = 16_384;
-const DIRECTORY_STREAM_BUFFER: usize = 8;
-const MAX_CONCURRENT_DIRECTORY_READS: usize = 32;
 
 pub struct ShareHost {
     pub device: DeviceContext,
     root: Arc<Descriptor>,
     pub(super) resources: ResourceTable,
-    active_directory_reads: Arc<AtomicUsize>,
 }
 
 impl crate::box_runtime::store::StoreHost for ShareHost {
@@ -53,7 +45,6 @@ impl ShareHost {
             device,
             root: pool.root(share),
             resources,
-            active_directory_reads: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -156,10 +147,11 @@ impl AsMut<ShareHost> for ShareHost {
     }
 }
 
+/// Runs `operation` on a blocking thread, unless its request is dropped before it starts.
 async fn run_blocking<R: Send + 'static>(
     operation: impl FnOnce() -> Result<R, FileError> + Send + 'static,
 ) -> Result<R, Error> {
-    tokio::task::spawn_blocking(operation)
+    AbortOnDropHandle::new(tokio::task::spawn_blocking(operation))
         .await
         .unwrap_or(Err(FileError::Io))
         .map_err(share_error)
@@ -173,6 +165,21 @@ async fn run_on<T: Send + 'static, E: Send + Sync + 'static, R: Send + 'static>(
 ) -> Result<R, Error> {
     let entry = accessor.with(|mut access| access.get().resource(&resource))?;
     run_blocking(move || operation(entry)).await
+}
+
+/// Runs `operation` on a blocking thread with an open file and the guest bytes it moves.
+async fn run_transfer<T: Send + 'static, R: Send + 'static>(
+    accessor: &Accessor<T, HasSelf<ShareHost>>,
+    opened: Resource<Arc<Opened>>,
+    ranges: Vec<GuestRange>,
+    operation: impl FnOnce(&Opened, &[&[AtomicU8]]) -> Result<R, FileError> + Send + 'static,
+) -> Result<R, Error> {
+    let ram = accessor.with(|mut access| access.get().device.guest_ram().clone());
+    run_on(accessor, opened, move |opened| {
+        let guest = ram.resolve_runs(&ranges).ok_or(FileError::Invalid)?;
+        operation(&opened, &guest)
+    })
+    .await
 }
 
 fn share_error(error: FileError) -> Error {
@@ -196,7 +203,6 @@ fn share_error(error: FileError) -> Error {
         FileError::TooManyLinks => Error::TooManyLinks,
         FileError::BadDescriptor => Error::BadDescriptor,
         FileError::Overflow => Error::Overflow,
-        FileError::MessageSize => Error::MessageSize,
         FileError::DescriptorBudget => Error::DescriptorBudget,
         FileError::LogicalCapacity => Error::LogicalCapacity,
         FileError::OutOfMemory => Error::OutOfMemory,
@@ -225,29 +231,6 @@ impl<T: Send + 'static> Drop for Offloaded<T> {
         }
     }
 }
-
-struct ActiveDirectoryRead(Arc<AtomicUsize>);
-
-impl ActiveDirectoryRead {
-    fn acquire(active: &Arc<AtomicUsize>) -> Result<Self, Error> {
-        active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current
-                    .checked_add(1)
-                    .filter(|next| *next <= MAX_CONCURRENT_DIRECTORY_READS)
-            })
-            .map(|_| Self(Arc::clone(active)))
-            .map_err(|_| Error::LogicalCapacity)
-    }
-}
-
-impl Drop for ActiveDirectoryRead {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
-type Completion = FutureReader<Result<(), Error>>;
 
 async fn push_entry_from<T: Send + 'static>(
     accessor: &Accessor<T, HasSelf<ShareHost>>,
@@ -312,13 +295,23 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
         Ok(file_stat(&stat))
     }
 
-    async fn identity_at(
+    async fn identities_at(
         accessor: &Accessor<T, Self>,
         parent: Resource<Arc<Descriptor>>,
-        name: String,
-    ) -> Result<wit::Identity, Error> {
-        let identity = run_on(accessor, parent, move |parent| parent.identity_at(&name)).await?;
-        Ok(wit_identity(identity))
+        names: Vec<String>,
+    ) -> Result<Vec<Result<wit::Identity, Error>>, Error> {
+        run_on(accessor, parent, move |parent| {
+            Ok(names
+                .iter()
+                .map(|name| {
+                    parent
+                        .identity_at(name)
+                        .map(wit_identity)
+                        .map_err(share_error)
+                })
+                .collect())
+        })
+        .await
     }
 
     async fn open(
@@ -492,72 +485,44 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
         })
     }
 
-    async fn read(
+    async fn read_into_guest(
         accessor: &Accessor<T, Self>,
         opened: Resource<Arc<Opened>>,
         offset: u64,
-        length: u64,
-    ) -> Result<Vec<u8>, Error> {
-        run_on(accessor, opened, move |opened| {
-            opened.read_at(offset, length)
+        targets: Vec<GuestRange>,
+    ) -> Result<u64, Error> {
+        run_transfer(accessor, opened, targets, move |opened, guest| {
+            opened.read_at(offset, guest).map(|read| read as u64)
         })
         .await
     }
 
-    async fn write(
+    async fn write_from_guest(
         accessor: &Accessor<T, Self>,
         opened: Resource<Arc<Opened>>,
         offset: u64,
-        data: Vec<u8>,
+        sources: Vec<GuestRange>,
     ) -> Result<(), Error> {
-        run_on(accessor, opened, move |opened| {
-            opened.write_at(offset, &data)
+        run_transfer(accessor, opened, sources, move |opened, guest| {
+            opened.write_at(offset, guest)
         })
         .await
     }
 
-    fn read_directory(
-        mut store: Access<'_, T, Self>,
+    async fn read_directory(
+        accessor: &Accessor<T, Self>,
         opened: Resource<Arc<Opened>>,
-    ) -> wasmtime::Result<Result<(StreamReader<wit::DirectoryEntry>, Completion), Error>> {
-        let (opened, active_read) = {
-            let host = store.get();
-            let opened = match host.resource(&opened) {
-                Ok(opened) => opened,
-                Err(error) => return Ok(Err(error)),
+    ) -> Result<Vec<wit::DirectoryEntry>, Error> {
+        run_on(accessor, opened, |opened| {
+            let entries = opened.read_directory()?;
+            let entry = |entry: platform::DirectoryEntry| wit::DirectoryEntry {
+                name: entry.name,
+                kind: file_kind(entry.kind),
             };
-            let active_read = match ActiveDirectoryRead::acquire(&host.active_directory_reads) {
-                Ok(active_read) => active_read,
-                Err(error) => return Ok(Err(error)),
-            };
-            (opened, active_read)
-        };
-        let (entries, receiver) = mpsc::channel(DIRECTORY_STREAM_BUFFER);
-        let (done, completion) = oneshot::channel();
-        drop(tokio::task::spawn_blocking(move || {
-            let _active_read = active_read;
-            let result = opened.read_directory(|entry| {
-                let entry = wit::DirectoryEntry {
-                    name: entry.name,
-                    kind: file_kind(entry.kind),
-                };
-                entries.blocking_send(entry).is_ok()
-            });
-            let _ = done.send(result.map_err(share_error));
-        }));
-        let stream =
-            StreamReader::new(&mut store, relay::Stream::new(relay::receive_all(receiver)))?;
-        Ok(Ok((stream, completion_reader(&mut store, completion)?)))
+            Ok(entries.into_iter().map(entry).collect())
+        })
+        .await
     }
-}
-
-fn completion_reader<T: Send + 'static>(
-    store: &mut Access<'_, T, HasSelf<ShareHost>>,
-    done: oneshot::Receiver<Result<(), Error>>,
-) -> wasmtime::Result<Completion> {
-    FutureReader::new(store, async move {
-        Ok::<_, wasmtime::Error>(done.await.unwrap_or(Err(Error::Io)))
-    })
 }
 
 fn file_stat(stat: &Stat) -> wit::FileStat {

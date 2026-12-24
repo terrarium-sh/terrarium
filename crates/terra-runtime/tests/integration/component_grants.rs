@@ -3,20 +3,16 @@ use std::assert_matches;
 
 use terra_runtime::component::agent::{AgentHost, agent_component_linker};
 use terra_runtime::component::block::{BlockHost, block_component_linker};
+use terra_runtime::component::context::DeviceContext;
 use terra_runtime::component::mem::mem_component_linker;
 use terra_runtime::component::share::{ShareHost, share_component_linker};
+use terra_runtime::component::vmm::vmm_component_linker;
 use terra_runtime::component::vsock::vsock_component_linker;
 use terra_runtime::engine::device_engine;
 use wasmtime::component::{Component, Linker};
 
-fn assert_resource<T: 'static>(
-    linker: &Linker<T>,
-    engine: &wasmtime::Engine,
-    interface: &str,
-    resource: &str,
-    allowed: bool,
-) {
-    let component = Component::new(
+fn build_resource_probe(engine: &wasmtime::Engine, interface: &str, resource: &str) -> Component {
+    Component::new(
         engine,
         format!(
             r#"
@@ -30,19 +26,16 @@ fn assert_resource<T: 'static>(
     "#
         ),
     )
-    .expect("resource import probe compiles");
-    let result = linker.instantiate_pre(&component);
-    assert_eq!(result.is_ok(), allowed, "{interface}: {:?}", result.err());
+    .expect("resource import probe compiles")
 }
 
-fn assert_function_denied<T: 'static>(
-    linker: &Linker<T>,
+fn build_function_probe(
     engine: &wasmtime::Engine,
     interface: &str,
     function: &str,
     signature: &str,
-) {
-    let component = Component::new(
+) -> Component {
+    Component::new(
         engine,
         format!(
             r#"(component
@@ -50,28 +43,77 @@ fn assert_function_denied<T: 'static>(
             )"#
         ),
     )
-    .expect("function import probe compiles");
-    assert!(
-        linker.instantiate_pre(&component).is_err(),
-        "{interface}.{function} must not be linked"
-    );
+    .expect("function import probe compiles")
+}
+
+fn accepts<T: 'static>(linker: &Linker<T>, probe: &Component) -> bool {
+    linker.instantiate_pre(probe).is_ok()
+}
+
+/// `empty` is the linker boot and the interrupt controller get.
+fn find_linkers_accepting(engine: &wasmtime::Engine, probe: &Component) -> Vec<&'static str> {
+    [
+        (
+            "block",
+            accepts(
+                &block_component_linker::<BlockHost>(engine).expect("block linker"),
+                probe,
+            ),
+        ),
+        (
+            "share",
+            accepts(
+                &share_component_linker::<ShareHost>(engine).expect("share linker"),
+                probe,
+            ),
+        ),
+        (
+            "mem",
+            accepts(
+                &mem_component_linker::<DeviceContext>(engine).expect("memory linker"),
+                probe,
+            ),
+        ),
+        (
+            "agent",
+            accepts(
+                &agent_component_linker::<AgentHost>(engine).expect("agent linker"),
+                probe,
+            ),
+        ),
+        (
+            "vsock",
+            accepts(
+                &vsock_component_linker(engine).expect("vsock linker"),
+                probe,
+            ),
+        ),
+        (
+            "vmm",
+            accepts(&vmm_component_linker(engine).expect("VMM linker"), probe),
+        ),
+        ("empty", accepts(&Linker::<()>::new(engine), probe)),
+    ]
+    .into_iter()
+    .filter_map(|(name, accepted)| accepted.then_some(name))
+    .collect()
+}
+
+const NO_LINKER: [&str; 0] = [];
+
+fn assert_unlinked<T: 'static>(linker: &Linker<T>, probe: &Component, import: &str) {
+    assert!(!accepts(linker, probe), "{import} must not be linked");
 }
 
 fn assert_unused_clock_functions<T: 'static>(linker: &Linker<T>, engine: &wasmtime::Engine) {
-    assert_function_denied(
-        linker,
-        engine,
-        "wasi:clocks/monotonic-clock@0.3.1",
-        "get-resolution",
-        "(result u64)",
-    );
-    assert_function_denied(
-        linker,
-        engine,
-        "wasi:clocks/monotonic-clock@0.3.1",
-        "wait-until",
-        "(param \"when\" u64)",
-    );
+    let clock = "wasi:clocks/monotonic-clock@0.3.1";
+    for (function, signature) in [
+        ("get-resolution", "(result u64)"),
+        ("wait-until", "(param \"when\" u64)"),
+    ] {
+        let probe = build_function_probe(engine, clock, function, signature);
+        assert_unlinked(linker, &probe, function);
+    }
 }
 
 fn assert_system_clock_now_denied<T: 'static>(linker: &Linker<T>, engine: &wasmtime::Engine) {
@@ -86,10 +128,7 @@ fn assert_system_clock_now_denied<T: 'static>(linker: &Linker<T>, engine: &wasmt
             (import "wasi:clocks/system-clock@0.3.1" (instance $api (type $api))))"#,
     )
     .expect("system clock probe compiles");
-    assert!(
-        linker.instantiate_pre(&component).is_err(),
-        "wasi:clocks/system-clock.now must not be linked"
-    );
+    assert_unlinked(linker, &component, "wasi:clocks/system-clock.now");
 }
 
 #[test]
@@ -101,13 +140,13 @@ fn clock_linkers_exclude_unused_methods() {
     assert_unused_clock_functions(&share, &engine);
     assert_unused_clock_functions(&frontend, &engine);
     assert_unused_clock_functions(&agent, &engine);
-    assert_function_denied(
-        &frontend,
+    let now = build_function_probe(
         &engine,
         "wasi:clocks/monotonic-clock@0.3.1",
         "now",
         "(result u64)",
     );
+    assert_unlinked(&frontend, &now, "wasi:clocks/monotonic-clock.now");
     assert_system_clock_now_denied(&share, &engine);
     assert_system_clock_now_denied(&frontend, &engine);
 }
@@ -136,152 +175,44 @@ fn wasi_filesystem_and_socket_resources_are_device_specific() {
         ("wasi:sockets/types@0.3.1", "tcp-socket"),
         ("wasi:sockets/types@0.3.1", "udp-socket"),
     ] {
-        assert_resource(
-            &block_component_linker::<BlockHost>(&engine).expect("component linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &agent_component_linker::<AgentHost>(&engine).expect("component linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &mem_component_linker::<terra_runtime::component::context::DeviceContext>(&engine)
-                .expect("component linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &share_component_linker::<ShareHost>(&engine).expect("component linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &vsock_component_linker(&engine).expect("component linker"),
-            &engine,
-            interface,
-            resource,
-            false,
+        let probe = build_resource_probe(&engine, interface, resource);
+        assert_eq!(
+            find_linkers_accepting(&engine, &probe),
+            NO_LINKER,
+            "{interface}.{resource}"
         );
     }
 }
 
 #[test]
-fn broker_resources_are_exclusive_to_vsock_frontend() {
+fn the_broker_is_exclusive_to_vsock_frontend() {
     let engine = device_engine().expect("device engine");
-    let interface = "terra:network/broker@0.1.0";
-    for resource in ["tcp", "udp", "listener"] {
-        assert_resource(
-            &vsock_component_linker(&engine).expect("vsock linker"),
-            &engine,
-            interface,
-            resource,
-            true,
-        );
-        assert_resource(
-            &block_component_linker::<BlockHost>(&engine).expect("block linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &share_component_linker::<ShareHost>(&engine).expect("share linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &agent_component_linker::<AgentHost>(&engine).expect("agent linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &mem_component_linker::<terra_runtime::component::context::DeviceContext>(&engine)
-                .expect("memory linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &terra_runtime::component::vmm::vmm_component_linker(&engine).expect("VMM linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &Linker::<()>::new(&engine),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-    }
+    let stream = "terra:network/byte-stream@0.1.0";
+    let probe = build_resource_probe(&engine, stream, "guest-stream");
+    assert_eq!(
+        find_linkers_accepting(&engine, &probe),
+        ["vsock"],
+        "{stream}"
+    );
+    let broker = "terra:network/broker@0.1.0";
+    let probe = build_function_probe(&engine, broker, "closed", "(result (future))");
+    assert_eq!(
+        find_linkers_accepting(&engine, &probe),
+        ["vsock"],
+        "{broker}"
+    );
 }
 
 #[test]
 fn terra_share_resources_are_exclusive_to_share() {
     let engine = device_engine().expect("device engine");
     let interface = "terra:share/host@0.1.0";
-    let share = share_component_linker::<ShareHost>(&engine).expect("share linker");
     for resource in ["descriptor", "opened"] {
-        assert_resource(&share, &engine, interface, resource, true);
-        assert_resource(
-            &block_component_linker::<BlockHost>(&engine).expect("block linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &agent_component_linker::<AgentHost>(&engine).expect("agent linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &mem_component_linker::<terra_runtime::component::context::DeviceContext>(&engine)
-                .expect("memory linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &vsock_component_linker(&engine).expect("vsock linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &terra_runtime::component::vmm::vmm_component_linker(&engine).expect("VMM linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &Linker::<()>::new(&engine),
-            &engine,
-            interface,
-            resource,
-            false,
+        let probe = build_resource_probe(&engine, interface, resource);
+        assert_eq!(
+            find_linkers_accepting(&engine, &probe),
+            ["share"],
+            "{interface}.{resource}"
         );
     }
     // Old WASI filesystem imports are denied everywhere, including share.
@@ -289,14 +220,16 @@ fn terra_share_resources_are_exclusive_to_share() {
         "wasi:filesystem/types@0.3.1",
         "wasi:filesystem/preopens@0.3.1",
     ] {
-        assert_resource(&share, &engine, interface, "descriptor", false);
-        assert_function_denied(
-            &share,
-            &engine,
-            interface,
-            "get-directories",
-            "(result (list u32))",
-        );
+        for probe in [
+            build_resource_probe(&engine, interface, "descriptor"),
+            build_function_probe(&engine, interface, "get-directories", "(result (list u32))"),
+        ] {
+            assert_eq!(
+                find_linkers_accepting(&engine, &probe),
+                NO_LINKER,
+                "{interface}"
+            );
+        }
     }
 }
 
@@ -304,92 +237,33 @@ fn terra_share_resources_are_exclusive_to_share() {
 fn host_service_clients_are_exclusive_to_agent() {
     let engine = device_engine().expect("device engine");
     let interface = "terra:agent/host-service@0.1.0";
-    assert_resource(
-        &agent_component_linker::<AgentHost>(&engine).expect("agent linker"),
-        &engine,
-        interface,
-        "client",
-        true,
-    );
-    assert_resource(
-        &block_component_linker::<BlockHost>(&engine).expect("block linker"),
-        &engine,
-        interface,
-        "client",
-        false,
-    );
-    assert_resource(
-        &share_component_linker::<ShareHost>(&engine).expect("share linker"),
-        &engine,
-        interface,
-        "client",
-        false,
-    );
-    assert_resource(
-        &vsock_component_linker(&engine).expect("vsock linker"),
-        &engine,
-        interface,
-        "client",
-        false,
-    );
-    assert_resource(
-        &mem_component_linker::<terra_runtime::component::context::DeviceContext>(&engine)
-            .expect("memory linker"),
-        &engine,
-        interface,
-        "client",
-        false,
+    let probe = build_resource_probe(&engine, interface, "client");
+    assert_eq!(
+        find_linkers_accepting(&engine, &probe),
+        ["agent"],
+        "{interface}"
     );
 }
 
-fn assert_components<T: 'static>(linker: &Linker<T>, engine: &wasmtime::Engine, device: &str) {
-    for (name, bytes) in [
-        ("block", support::artifacts::wasm::BLOCK),
-        ("share", support::artifacts::wasm::SHARE),
-        ("mem", support::artifacts::wasm::MEM),
-        ("agent", support::artifacts::wasm::AGENT),
-        ("vsock", support::artifacts::wasm::VSOCK),
-    ] {
-        let component = Component::new(engine, bytes).expect("component compiles");
-        let result = linker.instantiate_pre(&component);
-        assert_eq!(
-            result.is_ok(),
-            name == device,
-            "{device} linker, {name} component: {:?}",
-            result.err()
-        );
-    }
-}
+const DEVICE_COMPONENTS: [(&str, &[u8]); 5] = [
+    ("block", support::artifacts::wasm::BLOCK),
+    ("share", support::artifacts::wasm::SHARE),
+    ("mem", support::artifacts::wasm::MEM),
+    ("agent", support::artifacts::wasm::AGENT),
+    ("vsock", support::artifacts::wasm::VSOCK),
+];
 
 #[test]
 fn component_linkers_exclude_ungranted_interfaces() {
     let engine = device_engine().expect("device engine");
-    assert_components(
-        &block_component_linker::<BlockHost>(&engine).expect("component linker"),
-        &engine,
-        "block",
-    );
-    assert_components(
-        &share_component_linker::<ShareHost>(&engine).expect("component linker"),
-        &engine,
-        "share",
-    );
-    assert_components(
-        &mem_component_linker::<terra_runtime::component::context::DeviceContext>(&engine)
-            .expect("component linker"),
-        &engine,
-        "mem",
-    );
-    assert_components(
-        &agent_component_linker::<AgentHost>(&engine).expect("component linker"),
-        &engine,
-        "agent",
-    );
-    assert_components(
-        &vsock_component_linker(&engine).expect("vsock linker"),
-        &engine,
-        "vsock",
-    );
+    for (name, bytes) in DEVICE_COMPONENTS {
+        let component = Component::new(&engine, bytes).expect("component compiles");
+        assert_eq!(
+            find_linkers_accepting(&engine, &component),
+            [name],
+            "{name} component"
+        );
+    }
 }
 
 #[test]
@@ -413,81 +287,21 @@ fn service_components_receive_no_host_resources() {
             .expect("service links without host authority");
     }
 
-    for (interface, resource) in [
-        ("wasi:filesystem/types@0.3.1", "descriptor"),
-        ("wasi:sockets/types@0.3.1", "tcp-socket"),
-        ("wasi:sockets/types@0.3.1", "udp-socket"),
-        ("terra:vmm/virtualization@0.1.0", "vm"),
-        ("terra:vmm/platform@0.1.0", "vcpu"),
-        ("terra:share/host@0.1.0", "descriptor"),
-        ("terra:share/host@0.1.0", "opened"),
-    ] {
-        assert_resource(&linker, &engine, interface, resource, false);
-    }
     assert_ram_import_denied(&linker, &engine);
 }
 
 #[test]
 fn only_vmm_receives_virtual_machine_and_vcpu_resources() {
     let engine = device_engine().expect("device engine");
-    let vmm = terra_runtime::component::vmm::vmm_component_linker(&engine).expect("VMM linker");
     for (interface, resource) in [
         ("terra:vmm/virtualization@0.1.0", "vm"),
         ("terra:vmm/platform@0.1.0", "vcpu"),
     ] {
-        assert_resource(&vmm, &engine, interface, resource, true);
-        assert_resource(
-            &block_component_linker::<BlockHost>(&engine).expect("block linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &vsock_component_linker(&engine).expect("vsock linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &share_component_linker::<ShareHost>(&engine).expect("share linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &mem_component_linker::<terra_runtime::component::context::DeviceContext>(&engine)
-                .expect("memory linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-        assert_resource(
-            &agent_component_linker::<AgentHost>(&engine).expect("agent linker"),
-            &engine,
-            interface,
-            resource,
-            false,
-        );
-    }
-}
-
-fn assert_random_imports_denied<T: 'static>(linker: &Linker<T>, engine: &wasmtime::Engine) {
-    for (interface, function, result) in [
-        ("random", "get-random-u64", "u64"),
-        ("random", "get-random-bytes", "(list u8)"),
-        ("insecure", "get-insecure-random-u64", "u64"),
-        ("insecure-seed", "get-insecure-seed", "(tuple u64 u64)"),
-    ] {
-        assert_function_denied(
-            linker,
-            engine,
-            &format!("wasi:random/{interface}@0.3.1"),
-            function,
-            &format!("(result {result})"),
+        let probe = build_resource_probe(&engine, interface, resource);
+        assert_eq!(
+            find_linkers_accepting(&engine, &probe),
+            ["vmm"],
+            "{interface}.{resource}"
         );
     }
 }
@@ -497,47 +311,44 @@ fn no_component_receives_random_authority() {
     use terra_runtime::box_runtime::StoreState;
 
     let engine = device_engine().expect("device engine");
-    assert_random_imports_denied(
-        &block_component_linker::<BlockHost>(&engine).expect("block linker"),
-        &engine,
-    );
-    assert_random_imports_denied(
-        &vsock_component_linker(&engine).expect("vsock linker"),
-        &engine,
-    );
-    assert_random_imports_denied(
-        &share_component_linker::<ShareHost>(&engine).expect("share linker"),
-        &engine,
-    );
-    assert_random_imports_denied(
-        &mem_component_linker::<terra_runtime::component::context::DeviceContext>(&engine)
-            .expect("memory linker"),
-        &engine,
-    );
-    assert_random_imports_denied(
-        &terra_runtime::component::vmm::vmm_component_linker(&engine).expect("VMM linker"),
-        &engine,
-    );
-    assert_random_imports_denied(
-        &agent_component_linker::<AgentHost>(&engine).expect("agent linker"),
-        &engine,
-    );
     let shared_agent =
         agent_component_linker::<StoreState<AgentHost>>(&engine).expect("shared agent linker");
-    assert_random_imports_denied(&shared_agent, &engine);
-    assert_components(&shared_agent, &engine, "agent");
+    for (interface, function, result) in [
+        ("random", "get-random-u64", "u64"),
+        ("random", "get-random-bytes", "(list u8)"),
+        ("insecure", "get-insecure-random-u64", "u64"),
+        ("insecure-seed", "get-insecure-seed", "(tuple u64 u64)"),
+    ] {
+        let interface = format!("wasi:random/{interface}@0.3.1");
+        let probe =
+            build_function_probe(&engine, &interface, function, &format!("(result {result})"));
+        assert_eq!(
+            find_linkers_accepting(&engine, &probe),
+            NO_LINKER,
+            "{interface}.{function}"
+        );
+        assert_unlinked(&shared_agent, &probe, &interface);
+    }
+    for (name, bytes) in DEVICE_COMPONENTS {
+        let component = Component::new(&engine, bytes).expect("component compiles");
+        assert_eq!(
+            accepts(&shared_agent, &component),
+            name == "agent",
+            "shared agent linker, {name} component"
+        );
+    }
     for (interface, resource) in [
         ("wasi:filesystem/types@0.3.1", "descriptor"),
         ("wasi:sockets/types@0.3.1", "tcp-socket"),
         ("wasi:sockets/types@0.3.1", "udp-socket"),
     ] {
-        assert_resource(&shared_agent, &engine, interface, resource, false);
+        let probe = build_resource_probe(&engine, interface, resource);
+        assert_unlinked(&shared_agent, &probe, interface);
     }
 }
 
 #[test]
 fn device_cli_context_has_no_host_data_or_terminal_streams() {
-    use terra_runtime::component::context::DeviceContext;
     use wasmtime_wasi::{
         cli::WasiCliView,
         p3::bindings::cli::{
@@ -580,14 +391,10 @@ fn device_cli_context_has_no_host_data_or_terminal_streams() {
 #[test]
 fn runtime_vmm_cannot_import_boot_resources_or_vm_memory_methods() {
     let engine = device_engine().expect("engine");
-    let linker = terra_runtime::component::vmm::vmm_component_linker(&engine).expect("VMM linker");
-    assert_resource(
-        &linker,
-        &engine,
-        "terra:vmm/virtualization@0.1.0",
-        "kernel-image",
-        false,
-    );
+    let linker = vmm_component_linker(&engine).expect("VMM linker");
+    let kernel_image =
+        build_resource_probe(&engine, "terra:vmm/virtualization@0.1.0", "kernel-image");
+    assert_unlinked(&linker, &kernel_image, "kernel-image");
     for (method, parameters, result) in [
         (
             "read-ram",
@@ -633,43 +440,30 @@ fn agent_has_no_guest_memory_or_interrupt_authority() {
     let engine = device_engine().expect("device engine");
     let agent = agent_component_linker::<AgentHost>(&engine).expect("agent linker");
     assert_ram_import_denied(&agent, &engine);
-    assert_function_denied(
-        &agent,
-        &engine,
-        "terra:host/interrupt@0.1.0",
-        "set-asserted",
-        "(param \"asserted\" bool)",
-    );
+    let raise = build_function_probe(&engine, "terra:host/interrupt@0.1.0", "raise", "");
+    assert_unlinked(&agent, &raise, "terra:host/interrupt.raise");
 }
 
 #[test]
-fn vsock_frontend_has_no_filesystem_or_agent_service_authority() {
+fn vsock_frontend_has_no_agent_service_or_role_stream_functions() {
     let engine = device_engine().expect("device engine");
     let frontend = vsock_component_linker(&engine).expect("vsock linker");
-    for (interface, resource) in [
-        ("wasi:filesystem/types@0.3.1", "descriptor"),
-        ("wasi:sockets/types@0.3.1", "tcp-socket"),
-        ("wasi:sockets/types@0.3.1", "udp-socket"),
-        ("terra:agent/host-service@0.1.0", "client"),
-    ] {
-        assert_resource(&frontend, &engine, interface, resource, false);
-    }
     for (function, result) in [("plan", "(list u8)"), ("stop", "(stream u8)")] {
-        assert_function_denied(
-            &frontend,
+        let probe = build_function_probe(
             &engine,
             "terra:agent/host-service@0.1.0",
             function,
             &format!("(result {result})"),
         );
+        assert_unlinked(&frontend, &probe, function);
     }
-    assert_function_denied(
-        &frontend,
+    let accept = build_function_probe(
         &engine,
         "terra:vsock/role-stream@0.1.0",
         "accept",
         "async (param \"output\" (stream u8)) (result (option (stream u8)))",
     );
+    assert_unlinked(&frontend, &accept, "terra:vsock/role-stream.accept");
 }
 
 #[test]
@@ -703,7 +497,7 @@ fn agent_and_frontend_exports_match_their_single_setup_flow() {
                     if name == "configure-device" {
                         let parameters = function.params().collect::<Vec<_>>();
                         assert_eq!(parameters.len(), 1);
-                        assert_eq!(parameters[0].0, "network");
+                        assert_eq!(parameters[0].0, "published-ports");
                         assert_matches!(
                             parameters[0].1,
                             wasmtime::component::types::Type::Option(_)

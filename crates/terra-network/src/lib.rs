@@ -8,9 +8,9 @@ mod mux;
 mod server;
 mod sockets;
 
-pub use client::{Client, TcpDownload, TcpFlow, TcpUpload, UdpFlow};
+pub use client::{Client, TcpFlow, UdpFlow};
 pub use mux::broker_yamux_config;
-pub use server::{Broker, bind_listeners, embeds_ipv4};
+pub use server::{Broker, bind_listeners};
 pub use sockets::{OutboundSockets, SocketSource};
 
 pub use terra_protocol::socket::Error;
@@ -27,9 +27,6 @@ const MAX_STREAMS: usize = MAX_RESOURCES
     + MAX_LISTENERS
     + terra_protocol::network_control::MAX_DNS_QUERIES
     + MAX_REJECTED_OPEN_STREAMS;
-const _: () = assert!(
-    terra_protocol::network::MAX_NETWORK_CHUNK_BYTES <= terra_limits::NETWORK_TCP_READ_BUFFER_BYTES
-);
 const _: () =
     assert!(terra_policy::MAX_RESOLVED_ADDRESSES <= terra_protocol::network::MAX_NETWORK_ADDRESSES);
 

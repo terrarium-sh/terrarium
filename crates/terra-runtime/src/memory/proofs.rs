@@ -1,326 +1,246 @@
-//! The batch limits and mapping checks of the guest-memory imports.
-use super::{
-    BoundedMemory, GuestRam, MemoryError, ReadRange, ReclaimError, WriteRange, validate_ranges,
-};
+//! The limits and mapping checks of the guest-memory imports and of host DMA.
+use super::{GuestRam, write_runs};
+use crate::component::bindings::memory::GuestRange;
 use std::sync::Mutex;
-use terra_hypervisor::memory::proofs::{stub_resolved_range, stub_resolved_token};
-use terra_hypervisor::memory::{
-    GuestMemory, MemoryError as PlatformMemoryError, MemoryRange, ResolvedRange,
-};
-use terra_limits::{
-    MAX_BATCH_GUEST_COPY_BYTES, MAX_BATCH_GUEST_COPY_RANGES, MAX_RECLAIM_REPORT_RANGES,
-    MAX_SINGLE_GUEST_COPY_BYTES, RAM_PAGE_SIZE,
-};
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+use terra_hypervisor::memory::GuestMemory;
+use terra_limits::MAX_GUEST_TRANSFER_RANGES;
 
-/// Four full single copies fill the batch limit, so five ranges can exceed it.
-const LIMIT_RANGES: usize = 5;
-const MAPPED_RANGES: usize = 2;
+/// Every range the mapping check was asked about and whether it accepted it, in call order.
+static RESOLVED: Mutex<[Option<(u64, u64, bool)>; 2]> = Mutex::new([None; 2]);
+/// Guest bytes behind every range the stubbed mapping check accepts.
+static MAPPED: [AtomicU8; 2] = [AtomicU8::new(0x34), AtomicU8::new(0x12)];
 
-/// Every guest range a native copy reached, in call order.
-static COPIED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-/// Where the bytes of each native write came from, in call order.
-static WRITTEN_FROM: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-/// Every range the mapping check was asked about and the answer it gave, in call order.
-static VALIDATED: Mutex<Vec<(u64, u64, Result<(), PlatformMemoryError>)>> = Mutex::new(Vec::new());
-
-/// The batched native copies succeed: a batch reaches them only for a range the mapping check
-/// just accepted, and RAM mappings never change.
-fn record_read(
-    _: &GuestMemory,
-    range: ResolvedRange<'_>,
-    _: &mut Vec<u8>,
-) -> Result<(), PlatformMemoryError> {
-    let (token, len) = stub_resolved_token(range);
-    let (addr, validated_len, answer) = VALIDATED.lock().unwrap()[token];
-    assert!(answer.is_ok() && len as u64 == validated_len);
-    COPIED.lock().unwrap().push((addr, len as u64));
-    Ok(())
-}
-
-fn record_write(
-    _: &GuestMemory,
-    range: ResolvedRange<'_>,
-    bytes: &[u8],
-) -> Result<(), PlatformMemoryError> {
-    let (token, len) = stub_resolved_token(range);
-    let (addr, validated_len, answer) = VALIDATED.lock().unwrap()[token];
-    assert!(answer.is_ok() && len == bytes.len() && len as u64 == validated_len);
-    COPIED.lock().unwrap().push((addr, bytes.len() as u64));
-    WRITTEN_FROM.lock().unwrap().push(bytes.as_ptr().addr());
-    Ok(())
-}
-
-/// The mapping check accepts or refuses arbitrarily, with either refusal, so the limit proofs
-/// cover every mapping outcome; `resolve_range` is pinned by terra-hypervisor's containment
-/// proof.
-fn any_validation(
-    _: &GuestMemory,
-    addr: u64,
-    len: u64,
-) -> Result<ResolvedRange<'_>, PlatformMemoryError> {
-    let answer = if kani::any() {
-        Ok(())
-    } else if kani::any() {
-        Err(PlatformMemoryError::OutOfRange)
-    } else {
-        Err(PlatformMemoryError::Unmapped)
-    };
-    let mut validated = VALIDATED.lock().unwrap();
-    let token = validated.len();
-    validated.push((addr, len, answer));
-    answer.map(|()| stub_resolved_range(token, len as usize))
+/// The mapping check accepts or refuses arbitrarily; terra-hypervisor proves what it accepts and
+/// that the bytes it returns are that range.
+fn any_resolution(_: &GuestMemory, addr: u64, len: u64) -> Option<&[AtomicU8]> {
+    let is_mapped = kani::any();
+    let mut asked = RESOLVED.lock().unwrap();
+    let next = usize::from(asked[0].is_some());
+    assert!(asked[next].replace((addr, len, is_mapped)).is_none());
+    is_mapped.then(|| &MAPPED[..len.min(MAPPED.len() as u64) as usize])
 }
 
 /// Where the proofs' one RAM region starts. The mapping check itself is stubbed, because the
-/// real one runs the solver out of memory here; terra-hypervisor's containment proof pins it.
+/// real one runs the solver out of memory here; terra-hypervisor proves it.
 const REGION_BASE: u64 = 4096;
 
 pub(crate) fn any_guest_ram() -> GuestRam {
-    // Every copy this module reaches is stubbed and the mapping check is stubbed or never
-    // asked, so one byte stands behind the region.
+    // No copy reaches this region, so one byte stands behind it.
     let host: &'static mut u8 = Box::leak(Box::new(0));
     // SAFETY: `host` is a leaked allocation of 1 byte.
     #[allow(unsafe_code)]
     GuestRam::from_memory(unsafe { GuestMemory::over_buffer(REGION_BASE, host, 1) })
 }
 
-fn any_ranges<const N: usize>() -> [MemoryRange; N] {
-    std::array::from_fn(|_| MemoryRange {
-        addr: kani::any(),
+/// For all ranges and any byte limit, a copy or transfer resolves exactly when its total fits the
+/// limit and the mapping check accepts every range. Past the limit no range reaches the mapping
+/// check.
+#[kani::proof]
+#[kani::stub(GuestMemory::resolve, any_resolution)]
+#[kani::unwind(4)]
+fn dma_resolves_only_mapped_ranges_within_the_byte_limit() {
+    let ram = any_guest_ram();
+    let ranges: [GuestRange; 2] = core::array::from_fn(|_| GuestRange {
+        offset: kani::any(),
         len: kani::any(),
+    });
+    let max_bytes: u64 = kani::any();
+    let runs = ram.resolve_within(max_bytes, &ranges);
+    if let Some(runs) = &runs {
+        assert!(runs.len() == ranges.len());
+        for (run, range) in runs.iter().zip(&ranges) {
+            assert!(run.len() as u64 == range.len.min(MAPPED.len() as u64));
+        }
+    }
+    let total: u128 = ranges.iter().map(|range| u128::from(range.len)).sum();
+    let asked = *RESOLVED.lock().unwrap();
+    let mut is_accepted = total <= u128::from(max_bytes);
+    if is_accepted {
+        for (range, asked) in ranges.iter().zip(asked) {
+            if is_accepted {
+                let (addr, len, is_mapped) = asked.unwrap();
+                assert!((addr, len) == (range.offset, range.len));
+                is_accepted = is_mapped;
+            }
+        }
+    } else {
+        assert!(asked[0].is_none());
+    }
+    assert!(runs.is_some() == is_accepted);
+    kani::cover!(runs.is_some() && total == u128::from(max_bytes));
+    kani::cover!(total > u128::from(max_bytes), "too large");
+    kani::cover!(
+        asked[1].is_some_and(|(_, _, is_mapped)| !is_mapped),
+        "unmapped"
+    );
+}
+
+fn resolution_never_asked(_: &GuestMemory, _: u64, _: u64) -> Option<&[AtomicU8]> {
+    panic!("a refused transfer reached the mapping check")
+}
+
+#[kani::proof]
+#[kani::stub(GuestMemory::resolve, resolution_never_asked)]
+#[kani::unwind(2)]
+fn dma_with_too_many_ranges_is_refused_whole() {
+    let ranges = [GuestRange { offset: 0, len: 1 }; MAX_GUEST_TRANSFER_RANGES + 1];
+    let is_refused = any_guest_ram().resolve_runs(&ranges).is_none();
+    assert!(is_refused);
+    kani::cover!(is_refused);
+}
+
+const RUN_BYTES: usize = 2;
+
+/// Two runs of guest bytes, each of any length up to `RUN_BYTES`.
+struct GuestRuns {
+    bytes: [[AtomicU8; RUN_BYTES]; 2],
+    lengths: [usize; 2],
+}
+
+impl GuestRuns {
+    fn any() -> Self {
+        Self {
+            bytes: core::array::from_fn(|_| core::array::from_fn(|_| AtomicU8::new(kani::any()))),
+            lengths: core::array::from_fn(|_| kani::any_where(|len| *len <= RUN_BYTES)),
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.lengths[0] + self.lengths[1]
+    }
+
+    fn runs(&self) -> [&[AtomicU8]; 2] {
+        [
+            &self.bytes[0][..self.lengths[0]],
+            &self.bytes[1][..self.lengths[1]],
+        ]
+    }
+
+    /// Guest byte `index` in transfer order.
+    fn byte(&self, index: usize) -> u8 {
+        let byte = if index < self.lengths[0] {
+            &self.bytes[0][index]
+        } else {
+            &self.bytes[1][index - self.lengths[0]]
+        };
+        byte.load(Ordering::Relaxed)
+    }
+}
+
+/// Copies byte by byte: the solver cannot afford the real copy's wide accesses here, and
+/// terra-hypervisor proves that they move the same bytes.
+fn copy_bytewise(guest: &[AtomicU8], bytes: &[u8]) -> usize {
+    let len = guest.len().min(bytes.len());
+    for index in 0..len {
+        guest[index].store(bytes[index], Ordering::Relaxed);
+    }
+    len
+}
+
+/// Host bytes fill the guest runs in order from the start byte on, stop where either side ends,
+/// and leave every other guest byte alone.
+#[kani::proof]
+#[kani::stub(terra_hypervisor::memory::copy_to_guest, copy_bytewise)]
+#[kani::unwind(6)]
+fn writes_fill_the_runs_in_order() {
+    let guest = GuestRuns::any();
+    let source: [u8; 5] = kani::any();
+    let len = kani::any_where(|len: &usize| *len <= source.len());
+    let start: usize = kani::any();
+    let index = kani::any_where(|index: &usize| *index < guest.total());
+    let before = guest.byte(index);
+    let written = write_runs(&guest.runs(), start, &source[..len]);
+    assert!(written == len.min(guest.total().saturating_sub(start)));
+    let expected = if index >= start && index - start < written {
+        source[index - start]
+    } else {
+        before
+    };
+    assert!(guest.byte(index) == expected);
+    kani::cover!(written == 4 && len == 5, "the guest runs end first");
+    kani::cover!(
+        written == 3 && guest.total() == 4,
+        "the host bytes end first"
+    );
+    kani::cover!(start == 3 && written == 1, "a write inside the second run");
+}
+
+/// Guest RAM of two ranges, whose offsets name their run.
+static GUEST: [[AtomicU8; RUN_BYTES]; 2] = [const { [const { AtomicU8::new(0) }; RUN_BYTES] }; 2];
+
+fn resolve_run(_: &GuestMemory, addr: u64, len: u64) -> Option<&[AtomicU8]> {
+    Some(&GUEST[addr as usize][..len as usize])
+}
+
+fn guest_ranges(lengths: [u64; 2]) -> [GuestRange; 2] {
+    [0, 1].map(|run| GuestRange {
+        offset: run as u64,
+        len: lengths[run],
     })
 }
 
-/// A guest's write of `len` zero bytes, each in its own allocation, so a write's source shows
-/// which range it came from.
-fn write_of(offset: u64, len: usize) -> WriteRange {
-    let mut data = vec![0; MAX_SINGLE_GUEST_COPY_BYTES as usize + 1];
-    data.truncate(len);
-    WriteRange { offset, data }
-}
-
-/// Every native write took its bytes from its own range's data, in range order.
-fn check_write_sources(requests: &[WriteRange]) {
-    let sources = WRITTEN_FROM.lock().unwrap();
-    for (source, request) in sources.iter().zip(requests) {
-        assert!(*source == request.data.as_ptr().addr());
-    }
-}
-
-/// What a copy batch must return: its checks replayed in range order against the answers the
-/// stubbed mapping check gave. A range over the single-copy limit, or taking the batch over
-/// its limit, is `TooLarge` before the mapping check is asked about it, and a range that
-/// check refused is that refusal, `OutOfRange` or `Unmapped`. Fails when the batch asked
-/// about other ranges than these.
-fn expected_copy_result(ranges: &[MemoryRange]) -> Result<(), MemoryError> {
-    let validated = VALIDATED.lock().unwrap();
-    let mut total = 0_u128;
-    let mut asked = 0;
-    let mut expected = Ok(());
-    for range in ranges {
-        total += u128::from(range.len);
-        if range.len > MAX_SINGLE_GUEST_COPY_BYTES || total > u128::from(MAX_BATCH_GUEST_COPY_BYTES)
-        {
-            expected = Err(MemoryError::TooLarge);
-            break;
-        }
-        assert!(asked < validated.len());
-        let (addr, len, answer) = validated[asked];
-        assert!((addr, len) == (range.addr, range.len));
-        asked += 1;
-        if let Err(refusal) = answer {
-            expected = Err(match refusal {
-                PlatformMemoryError::OutOfRange => MemoryError::OutOfRange,
-                PlatformMemoryError::Unmapped => MemoryError::Unmapped,
-            });
-            break;
-        }
-    }
-    assert!(asked == validated.len());
-    expected
-}
-
-/// Checks a batch's outcome: success exactly when it is permitted, every range copied in
-/// order on success, nothing copied otherwise.
-fn check_copy_batch_outcome(is_ok: bool, is_permitted: bool, ranges: &[MemoryRange]) {
-    assert!(is_ok == is_permitted);
-    let copied = COPIED.lock().unwrap();
-    assert!(copied.len() == if is_permitted { ranges.len() } else { 0 });
-    for (copy, range) in copied.iter().zip(ranges) {
-        assert!(*copy == (range.addr, range.len));
-    }
-}
-
-fn total_bytes(ranges: &[MemoryRange]) -> u128 {
-    ranges.iter().map(|range| u128::from(range.len)).sum()
-}
-
-/// For five guest-chosen ranges, the fewest that can exceed the batch limit, and every
-/// mapping outcome, a batched read copies exactly when each range fits the single-copy
-/// limit, the batch fits the batch limit and every range is mapped, and then copies every
-/// range in order; otherwise it copies nothing and reports its first refusal in range order,
-/// `TooLarge` for a limit and the mapping check's own refusal, `OutOfRange` or `Unmapped`,
-/// for a range that check refused.
+/// A write that the ranges cannot take whole is refused and moves no byte; any other one fills
+/// them in order.
 #[kani::proof]
-#[kani::stub(GuestMemory::read_resolved_append, record_read)]
-#[kani::stub(GuestMemory::resolve_range, any_validation)]
-#[kani::unwind(7)]
-fn batched_reads_copy_only_within_the_copy_limits() {
-    let ram = any_guest_ram();
-    let ranges: [MemoryRange; LIMIT_RANGES] = any_ranges();
-    let requests = ranges.map(|range| ReadRange {
-        offset: range.addr,
-        len: range.len,
-    });
-    let result = BoundedMemory::new(&ram).read_ranges(&requests);
-    let expected = expected_copy_result(&ranges);
-    assert!(result.as_ref().err().copied() == expected.err());
-    check_copy_batch_outcome(result.is_ok(), expected.is_ok(), &ranges);
-    kani::cover!(result.is_ok() && total_bytes(&ranges) == u128::from(MAX_BATCH_GUEST_COPY_BYTES));
-    kani::cover!(matches!(result, Err(MemoryError::OutOfRange)));
-    kani::cover!(matches!(result, Err(MemoryError::Unmapped)));
-    kani::cover!(
-        matches!(result, Err(MemoryError::TooLarge))
-            && ranges
-                .iter()
-                .all(|range| range.len <= MAX_SINGLE_GUEST_COPY_BYTES)
-    );
+#[kani::stub(GuestMemory::resolve, resolve_run)]
+#[kani::stub(terra_hypervisor::memory::copy_to_guest, copy_bytewise)]
+#[kani::unwind(5)]
+fn a_write_moves_whole_or_not_at_all() {
+    let source: [u8; 4] = kani::any();
+    let len = kani::any_where(|len: &usize| *len <= source.len());
+    let result = any_guest_ram().write(&guest_ranges([1, 2]), &source[..len]);
+    assert!(result.is_some() == (len <= 3));
+    let written = if result.is_some() { len } else { 0 };
+    let after = [&GUEST[0][0], &GUEST[1][0], &GUEST[1][1]].map(|byte| byte.load(Ordering::Relaxed));
+    for (index, byte) in after.into_iter().enumerate() {
+        assert!(byte == if index < written { source[index] } else { 0 });
+    }
+    assert!(GUEST[0][1].load(Ordering::Relaxed) == 0);
+    kani::cover!(written == 3, "the ranges are full");
+    kani::cover!(result.is_none(), "too many bytes");
 }
 
-/// For two guest-chosen writes of up to one byte past the single-copy limit and every mapping
-/// outcome, a batched write writes exactly when each write fits the single-copy limit and
-/// every range is mapped, and then writes every range in order from that range's own bytes;
-/// otherwise it writes nothing and reports its first refusal in range order, `TooLarge` for a
-/// limit and the mapping check's own refusal, `OutOfRange` or `Unmapped`, for a range that
-/// check refused.
+/// A read returns the bytes of its ranges in order. The lengths are concrete because the solver
+/// cannot afford a vector that grows by a symbolic one.
 #[kani::proof]
-#[kani::stub(GuestMemory::write_resolved, record_write)]
-#[kani::stub(GuestMemory::resolve_range, any_validation)]
+#[kani::stub(GuestMemory::resolve, resolve_run)]
+#[kani::unwind(5)]
+fn a_read_returns_its_ranges_in_order() {
+    let guest: [u8; 3] = kani::any();
+    GUEST[0][0].store(guest[0], Ordering::Relaxed);
+    GUEST[1][0].store(guest[1], Ordering::Relaxed);
+    GUEST[1][1].store(guest[2], Ordering::Relaxed);
+    let bytes = any_guest_ram().read(&guest_ranges([1, 2])).unwrap();
+    assert!(bytes.len() == 3);
+    for (index, byte) in bytes.iter().enumerate() {
+        assert!(*byte == guest[index]);
+    }
+    kani::cover!(bytes[0] != bytes[1] && bytes[1] != bytes[2]);
+}
+
+/// The offset the stubbed field check was asked about.
+static FIELD_ASKED: Mutex<Option<u64>> = Mutex::new(None);
+static FIELD: AtomicU16 = AtomicU16::new(0);
+
+fn any_field(_: &GuestMemory, addr: u64) -> Option<&AtomicU16> {
+    assert!(FIELD_ASKED.lock().unwrap().replace(addr).is_none());
+    kani::any::<bool>().then_some(&FIELD)
+}
+
+/// For every guest offset, a ring index read returns the little-endian field that
+/// terra-hypervisor resolves at exactly that offset, or nothing.
+#[kani::proof]
+#[kani::stub(GuestMemory::resolve_u16, any_field)]
 #[kani::unwind(4)]
-fn batched_writes_write_only_within_the_copy_limits() {
-    let ram = any_guest_ram();
-    let ranges: [MemoryRange; MAPPED_RANGES] = std::array::from_fn(|_| MemoryRange {
-        addr: kani::any(),
-        len: kani::any_where(|len: &u64| *len <= MAX_SINGLE_GUEST_COPY_BYTES + 1),
-    });
-    let requests = ranges.map(|range| write_of(range.addr, range.len as usize));
-    let result = BoundedMemory::new(&ram).write_ranges(&requests);
-    let expected = expected_copy_result(&ranges);
-    assert!(result == expected);
-    check_copy_batch_outcome(result.is_ok(), expected.is_ok(), &ranges);
-    check_write_sources(&requests);
-    kani::cover!(result.is_ok());
-    kani::cover!(result == Err(MemoryError::OutOfRange));
-    kani::cover!(result == Err(MemoryError::Unmapped));
-    kani::cover!(
-        ranges
-            .iter()
-            .any(|range| range.len > MAX_SINGLE_GUEST_COPY_BYTES)
-    );
-}
-
-fn always_mapped(
-    _: &GuestMemory,
-    addr: u64,
-    len: u64,
-) -> Result<ResolvedRange<'_>, PlatformMemoryError> {
-    let mut validated = VALIDATED.lock().unwrap();
-    let token = validated.len();
-    validated.push((addr, len, Ok(())));
-    Ok(stub_resolved_range(token, len as usize))
-}
-
-/// Four full single-copy writes fill the batch limit, so with every range mapped a fifth write
-/// of any length up to the single-copy limit is accepted exactly when it is empty, and an
-/// over-limit batch writes nothing.
-#[kani::proof]
-#[kani::stub(GuestMemory::write_resolved, record_write)]
-#[kani::stub(GuestMemory::resolve_range, always_mapped)]
-#[kani::unwind(7)]
-fn batched_writes_stop_at_the_batch_limit() {
-    let ram = any_guest_ram();
-    let full = MAX_SINGLE_GUEST_COPY_BYTES as usize;
-    let last_len = kani::any_where(|len: &usize| *len <= full);
-    let requests: [WriteRange; LIMIT_RANGES] = std::array::from_fn(|index| {
-        let len = if index + 1 == LIMIT_RANGES {
-            last_len
-        } else {
-            full
-        };
-        write_of(kani::any(), len)
-    });
-    let result = BoundedMemory::new(&ram).write_ranges(&requests);
-    assert!(result.is_ok() == (last_len == 0));
-    assert!(COPIED.lock().unwrap().len() == if last_len == 0 { LIMIT_RANGES } else { 0 });
-    assert!(result.is_ok() || result == Err(MemoryError::TooLarge));
-    kani::cover!(result.is_ok());
-    kani::cover!(result.is_err());
-}
-
-fn validation_never_asked(
-    _: &GuestMemory,
-    _: u64,
-    _: u64,
-) -> Result<ResolvedRange<'_>, PlatformMemoryError> {
-    panic!("a refused batch reached the mapping check")
-}
-
-fn native_copy_never_reached(
-    _: &GuestMemory,
-    _: ResolvedRange<'_>,
-    _: &mut Vec<u8>,
-) -> Result<(), PlatformMemoryError> {
-    panic!("a refused batch reached the native read")
-}
-
-fn native_write_never_reached(
-    _: &GuestMemory,
-    _: ResolvedRange<'_>,
-    _: &[u8],
-) -> Result<(), PlatformMemoryError> {
-    panic!("a refused batch reached the native write")
-}
-
-/// Every batch length past the range limit is refused by `check_batch_count`, and a batched read
-/// one past the limit is refused as too large before the mapping check or any copy is reached.
-#[kani::proof]
-#[kani::stub(GuestMemory::resolve_range, validation_never_asked)]
-#[kani::stub(GuestMemory::read_resolved_append, native_copy_never_reached)]
-#[kani::unwind(2)]
-fn oversized_read_batches_of_any_length_are_refused_whole() {
-    let count: usize = kani::any();
-    assert_eq!(
-        BoundedMemory::check_batch_count(count).is_err(),
-        count > MAX_BATCH_GUEST_COPY_RANGES
-    );
-    let ram = any_guest_ram();
-    let reads = [ReadRange { offset: 0, len: 0 }; MAX_BATCH_GUEST_COPY_RANGES + 1];
-    assert!(BoundedMemory::new(&ram).read_ranges(&reads) == Err(MemoryError::TooLarge));
-    kani::cover!(count == MAX_BATCH_GUEST_COPY_RANGES + 1);
-    kani::cover!(count > 1 << 20);
-}
-
-/// Every batch length past the range limit is refused by `check_batch_count`, and a batched write
-/// one past the limit is refused as too large before the mapping check or any write is reached.
-#[kani::proof]
-#[kani::stub(GuestMemory::resolve_range, validation_never_asked)]
-#[kani::stub(GuestMemory::write_resolved, native_write_never_reached)]
-#[kani::unwind(35)]
-fn oversized_write_batches_of_any_length_are_refused_whole() {
-    let count: usize = kani::any();
-    assert_eq!(
-        BoundedMemory::check_batch_count(count).is_err(),
-        count > MAX_BATCH_GUEST_COPY_RANGES
-    );
-    let ram = any_guest_ram();
-    let writes: [WriteRange; MAX_BATCH_GUEST_COPY_RANGES + 1] =
-        std::array::from_fn(|_| WriteRange {
-            offset: 0,
-            data: Vec::new(),
-        });
-    assert!(BoundedMemory::new(&ram).write_ranges(&writes) == Err(MemoryError::TooLarge));
-    kani::cover!(count == MAX_BATCH_GUEST_COPY_RANGES + 1);
-    kani::cover!(count > 1 << 20);
+fn ring_index_reads_stay_inside_mapped_ram() {
+    let (offset, index): (u64, u16) = kani::any();
+    FIELD.store(index.to_le(), Ordering::Relaxed);
+    let result = any_guest_ram().read_u16(offset);
+    assert!(*FIELD_ASKED.lock().unwrap() == Some(offset));
+    assert!(result.is_none_or(|result| result == index));
+    kani::cover!(result.is_some());
+    kani::cover!(result.is_none());
 }
 
 /// What the stubbed guest memory reports as its limit; the harness chooses it.
@@ -331,8 +251,7 @@ fn chosen_limit(_: &GuestMemory) -> u64 {
 }
 
 /// The address-limit import reports exactly the bound the guest memory gives, whatever it is, so
-/// the devices check descriptor addresses against the memory's own limit. That every range the
-/// memory accepts ends at or below that limit is terra-hypervisor's containment proof.
+/// the devices check ring addresses against the memory's own limit.
 #[kani::proof]
 #[kani::stub(GuestMemory::limit, chosen_limit)]
 #[kani::unwind(4)]
@@ -343,130 +262,4 @@ fn the_address_limit_is_the_memory_limit() {
     assert!(ram.address_limit() == limit);
     kani::cover!(limit == 0, "an empty bound");
     kani::cover!(limit == u64::MAX, "the largest bound");
-}
-
-/// What the stubbed native single copy answers; the harness chooses it before the copy.
-static NATIVE_ANSWER: Mutex<Result<(), PlatformMemoryError>> = Mutex::new(Ok(()));
-const NATIVE_READ_BYTE: u8 = 0xa5;
-
-fn answer_single_read(
-    _: &GuestMemory,
-    addr: u64,
-    len: usize,
-) -> Result<Vec<u8>, PlatformMemoryError> {
-    COPIED.lock().unwrap().push((addr, len as u64));
-    (*NATIVE_ANSWER.lock().unwrap()).map(|()| vec![NATIVE_READ_BYTE])
-}
-
-fn answer_single_write(
-    _: &GuestMemory,
-    addr: u64,
-    bytes: &[u8],
-) -> Result<(), PlatformMemoryError> {
-    COPIED.lock().unwrap().push((addr, bytes.len() as u64));
-    *NATIVE_ANSWER.lock().unwrap()
-}
-
-/// Chooses any answer the native copy can give and makes the single-copy stubs give it.
-fn any_native_answer() -> Result<(), PlatformMemoryError> {
-    let answer = if kani::any() {
-        Ok(())
-    } else if kani::any() {
-        Err(PlatformMemoryError::OutOfRange)
-    } else {
-        Err(PlatformMemoryError::Unmapped)
-    };
-    *NATIVE_ANSWER.lock().unwrap() = answer;
-    answer
-}
-
-/// Checks a single copy against the single-copy limit: within it, the native copy is reached
-/// once for exactly the requested range and its answer is reported; past it, the copy is
-/// `TooLarge` and reaches nothing.
-fn check_single_copy_outcome(
-    result: Result<(), MemoryError>,
-    native_answer: Result<(), PlatformMemoryError>,
-    offset: u64,
-    len: u64,
-) {
-    let is_within_limit = len <= MAX_SINGLE_GUEST_COPY_BYTES;
-    let expected = if is_within_limit {
-        native_answer.map_err(|refusal| match refusal {
-            PlatformMemoryError::OutOfRange => MemoryError::OutOfRange,
-            PlatformMemoryError::Unmapped => MemoryError::Unmapped,
-        })
-    } else {
-        Err(MemoryError::TooLarge)
-    };
-    assert!(result == expected);
-    let copied = COPIED.lock().unwrap();
-    assert!(copied.len() == usize::from(is_within_limit));
-    assert!(!is_within_limit || copied[0] == (offset, len));
-    kani::cover!(result.is_ok() && len == MAX_SINGLE_GUEST_COPY_BYTES);
-    kani::cover!(result == Err(MemoryError::TooLarge));
-    kani::cover!(result == Err(MemoryError::OutOfRange));
-    kani::cover!(result == Err(MemoryError::Unmapped));
-}
-
-/// For every guest-chosen offset and length and every answer of the native read, a single
-/// read reaches guest RAM exactly when its length fits the single-copy limit, once and for
-/// exactly that range, and then reports the native answer and returns the native bytes; a
-/// longer read is `TooLarge` and reaches nothing.
-#[kani::proof]
-#[kani::stub(GuestMemory::read, answer_single_read)]
-#[kani::unwind(3)]
-fn single_reads_copy_only_within_the_single_copy_limit() {
-    let ram = any_guest_ram();
-    let (offset, len): (u64, u64) = kani::any();
-    let native_answer = any_native_answer();
-    let result = BoundedMemory::new(&ram).read(offset, len);
-    if let Ok(bytes) = &result {
-        assert!(bytes.len() == 1 && bytes[0] == NATIVE_READ_BYTE);
-    }
-    check_single_copy_outcome(result.map(|_| ()), native_answer, offset, len);
-}
-
-/// For every guest-chosen offset, every write of up to one byte past the single-copy limit
-/// and every answer of the native write, a single write reaches guest RAM exactly when its
-/// length fits the single-copy limit, once and for exactly that range, and then reports the
-/// native answer; a longer write is `TooLarge` and reaches nothing.
-#[kani::proof]
-#[kani::stub(GuestMemory::write, answer_single_write)]
-#[kani::unwind(3)]
-fn single_writes_copy_only_within_the_single_copy_limit() {
-    let ram = any_guest_ram();
-    let data = vec![0_u8; MAX_SINGLE_GUEST_COPY_BYTES as usize + 1];
-    let offset: u64 = kani::any();
-    let len = kani::any_where(|len: &usize| *len <= data.len());
-    let native_answer = any_native_answer();
-    let result = BoundedMemory::new(&ram).write(offset, &data[..len]);
-    check_single_copy_outcome(result, native_answer, offset, len as u64);
-}
-
-fn containment_never_asked(_: &GuestMemory, _: u64, _: u64) -> bool {
-    panic!("a refused discard batch reached the mapping check")
-}
-
-/// Every batch length past `MAX_RECLAIM_REPORT_RANGES` is refused by `check_discard_count`, and
-/// `validate_ranges` refuses a batch one past the limit without asking containment.
-#[kani::proof]
-#[kani::stub(GuestMemory::contains_range, containment_never_asked)]
-#[kani::unwind(2)]
-fn oversized_discard_batches_of_any_length_are_refused_whole() {
-    let count: usize = kani::any();
-    let expected = if count > MAX_RECLAIM_REPORT_RANGES {
-        Err(ReclaimError::TooLarge)
-    } else {
-        Ok(())
-    };
-    assert!(GuestRam::check_discard_count(count) == expected);
-    let ram = any_guest_ram();
-    let ranges = [MemoryRange {
-        addr: 0,
-        len: RAM_PAGE_SIZE,
-    }; MAX_RECLAIM_REPORT_RANGES + 1];
-    assert!(validate_ranges(&ram, &ranges) == Err(ReclaimError::TooLarge));
-    kani::cover!(count == MAX_RECLAIM_REPORT_RANGES);
-    kani::cover!(count == MAX_RECLAIM_REPORT_RANGES + 1);
-    kani::cover!(count == usize::MAX);
 }

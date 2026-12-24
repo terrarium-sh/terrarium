@@ -1,5 +1,5 @@
-use super::codec::{create_flags, forget_batch, guest_inode, open_flags, prune_reply};
-use super::{DeviceError, SplitRingDescriptor, host, reply_ranges, wire};
+use super::codec::{create_flags, guest_inode, open_flags, prune_reply};
+use super::{GuestBytes, SplitRingDescriptor, host, wire};
 
 /// Every list of up to 32 node IDs encodes as the kernel's fixed 264-byte prune reply: the
 /// count, zero padding, each ID little endian in order, and every unused slot zero.
@@ -81,38 +81,9 @@ fn flags_map_exactly_onto_host_access() {
     );
 }
 
-/// Every `FORGET_MULTI` body of up to 56 bytes (three pairs) is accepted exactly when its
-/// declared count matches the pairs it holds, and then yields exactly those pairs in order;
-/// anything else is EINVAL.
-#[kani::proof]
-#[kani::unwind(10)]
-fn forget_batches_yield_exactly_their_declared_pairs() {
-    let bytes: [u8; 56] = kani::any();
-    let length = kani::any_where(|length: &usize| *length <= bytes.len());
-    let le64 = |at: usize| u64::from_le_bytes(core::array::from_fn(|index| bytes[at + index]));
-    let declared = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let pairs = length.saturating_sub(8) / 16;
-    let holds = length >= 8 && (length - 8) % 16 == 0 && declared as usize == pairs;
-    match forget_batch(&bytes[..length]) {
-        Ok(batch) => {
-            assert!(holds);
-            let mut yielded = 0;
-            for (index, (id, count)) in batch.enumerate() {
-                assert!(id == le64(8 + 16 * index) && count == le64(16 + 16 * index));
-                yielded += 1;
-            }
-            assert!(yielded == pairs);
-        }
-        Err(error) => assert!(error == wire::EINVAL && !holds),
-    }
-    kani::cover!(holds && pairs == 3, "three pairs are accepted");
-    kani::cover!(length == 56 && !holds, "a miscounted batch is refused");
-}
-
-/// Every reply of up to eight bytes, over up to three descriptors of any address and length,
-/// is split in order into pieces that each go to their own descriptor's address, fit its
-/// length, and together are exactly the reply. It is refused exactly when the descriptors
-/// cannot hold the whole reply, so no reply byte lands outside a descriptor.
+/// Any part of any chain of up to three descriptors of any address and length is split in order
+/// into ranges that each start where the previous one ended, stay inside their descriptor, and
+/// together hold as much as the chain can of the wanted length. A payload goes nowhere else.
 #[kani::proof]
 #[kani::unwind(5)]
 fn replies_fill_their_descriptors_in_order() {
@@ -123,39 +94,35 @@ fn replies_fill_their_descriptors_in_order() {
         next: 0,
     });
     let used = kani::any_where(|used: &usize| *used <= descriptors.len());
-    let output = &descriptors[..used];
-    let bytes: [u8; 8] = kani::any();
-    let length = kani::any_where(|length: &usize| *length <= bytes.len());
-    let payload = &bytes[..length];
-    let capacity: u64 = output
-        .iter()
-        .map(|descriptor| u64::from(descriptor.len))
-        .sum();
-    match reply_ranges(output, payload) {
-        Ok(ranges) => {
-            assert!(capacity >= length as u64 && ranges.len() <= used);
-            let mut offset = 0;
-            for (index, (address, piece)) in ranges.iter().enumerate() {
-                assert!(*address == output[index].addr);
-                assert!(piece.len() as u64 <= u64::from(output[index].len));
-                assert!(core::ptr::eq(
-                    piece.as_ptr(),
-                    payload.as_ptr().wrapping_add(offset)
-                ));
-                offset += piece.len();
-            }
-            assert!(offset == length);
+    let output = GuestBytes::new(&descriptors[..used]);
+    let start: u64 = kani::any();
+    let length: u64 = kani::any();
+    let ranges = output.split_at(start).1.split_at(length).0.ranges();
+    let mut skip = start.min(output.len());
+    let mut index = 0;
+    let mut held = 0;
+    for range in &ranges {
+        while skip >= u64::from(descriptors[index].len) {
+            skip -= u64::from(descriptors[index].len);
+            index += 1;
         }
-        Err(error) => {
-            assert!(matches!(error, DeviceError::TooLarge) && capacity < length as u64)
-        }
+        let descriptor = descriptors[index];
+        let available = u64::from(descriptor.len) - skip;
+        assert!(index < used && range.offset == descriptor.addr.saturating_add(skip));
+        assert!(range.len != 0 && range.len <= available);
+        assert!(held + range.len == length || range.len == available);
+        held += range.len;
+        skip = 0;
+        index += 1;
     }
+    assert!(held == length.min(output.len().saturating_sub(start)));
     kani::cover!(
-        used == 3 && length == 8 && capacity >= 8,
+        ranges.len() == 3 && held == length,
         "a reply spans descriptors"
     );
     kani::cover!(
-        capacity < length as u64,
-        "a reply that does not fit is refused"
+        start > u64::from(descriptors[0].len) && held == length && length > 0,
+        "a payload starts past the first descriptor"
     );
+    kani::cover!(held < length, "a chain that is too short is used up");
 }

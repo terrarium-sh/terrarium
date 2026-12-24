@@ -2,13 +2,36 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use futures::task::AtomicWaker;
-use terra_limits::{
-    MAX_BATCH_GUEST_COPY_BYTES, MAX_BATCH_GUEST_COPY_RANGES, MAX_SINGLE_GUEST_COPY_BYTES,
-};
+
+pub use bindings::terra::{host::interrupt, host::memory, mmio::types};
+pub use memory::GuestRange;
+pub use types::DeviceError;
+use types::{Operation, Reply, Request};
+
+mod requests;
+pub use requests::RequestDevice;
+
+/// The interfaces every device component imports.
+#[allow(unsafe_code, clippy::same_length_and_capacity)]
+mod bindings {
+    wit_bindgen::generate!({
+        inline: "
+            package terra:device-transport;
+            world device {
+                import terra:host/memory@0.1.0;
+                import terra:host/interrupt@0.1.0;
+                import terra:mmio/types@0.1.0;
+            }
+        ",
+        path: "../wit/terra",
+        generate_all,
+        additional_derives: [PartialEq, Eq],
+    });
+}
 
 /// Coalesced work bits and closure notification for one waiting task.
 #[derive(Default)]
@@ -33,11 +56,9 @@ impl Doorbell {
         self.waker.wake();
     }
 
-    /// Returns whether the doorbell was already closed.
-    pub fn close(&self) -> bool {
-        let was_closed = self.closed.swap(true, Ordering::AcqRel);
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         self.waker.wake();
-        was_closed
     }
 
     #[must_use]
@@ -45,26 +66,13 @@ impl Doorbell {
         self.closed.load(Ordering::Acquire)
     }
 
-    pub fn reset(&self) {
-        self.clear();
-        self.closed.store(false, Ordering::Release);
-    }
-
-    pub fn clear(&self) {
-        self.bits.store(0, Ordering::Release);
-    }
-
     #[must_use]
     pub fn take(&self) -> u32 {
         self.bits.swap(0, Ordering::AcqRel)
     }
 
-    pub fn register(&self, waker: &Waker) {
-        self.waker.register(waker);
-    }
-
-    pub fn poll_wait(&self, context: &mut Context<'_>) -> Poll<u32> {
-        self.register(context.waker());
+    fn poll_wait(&self, context: &mut Context<'_>) -> Poll<u32> {
+        self.waker.register(context.waker());
         let bits = self.take();
         if bits != 0 || self.is_closed() {
             Poll::Ready(bits)
@@ -78,106 +86,143 @@ impl Doorbell {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemoryCopyError {
-    BadLen,
-    Unmapped,
-    TooLarge,
+pub fn read(address: u64, len: u64) -> Result<Vec<u8>, DeviceError> {
+    let source = GuestRange {
+        offset: address,
+        len,
+    };
+    memory::read(&[source]).map_err(|()| DeviceError::Unmapped)
 }
 
-fn for_each_batch<P: Copy, E>(
-    pieces: impl IntoIterator<Item = (P, u64)>,
-    mut issue: impl FnMut(&[P], u64) -> Result<(), E>,
-) -> Result<(), E> {
-    let mut batch = Vec::new();
-    let mut batch_bytes = 0_u64;
-    for (piece, len) in pieces {
-        if !batch.is_empty()
-            && (batch.len() == MAX_BATCH_GUEST_COPY_RANGES
-                || batch_bytes + len > MAX_BATCH_GUEST_COPY_BYTES)
-        {
-            issue(&batch, batch_bytes)?;
-            batch.clear();
-            batch_bytes = 0;
+pub fn write(address: u64, bytes: &[u8]) -> Result<(), DeviceError> {
+    let target = GuestRange {
+        offset: address,
+        len: bytes.len() as u64,
+    };
+    memory::write(&[target], bytes).map_err(|()| DeviceError::Unmapped)
+}
+
+pub fn read_u16(address: u64) -> Result<u16, DeviceError> {
+    memory::read_u16(address).map_err(|()| DeviceError::Unmapped)
+}
+
+/// Bytes of a guest buffer that a descriptor chain scatters over guest RAM.
+#[derive(Clone, Copy)]
+pub struct GuestBytes<'a> {
+    descriptors: &'a [SplitRingDescriptor],
+    skip: u64,
+    len: u64,
+}
+
+impl<'a> GuestBytes<'a> {
+    #[must_use]
+    pub fn new(descriptors: &'a [SplitRingDescriptor]) -> Self {
+        Self {
+            descriptors,
+            skip: 0,
+            len: descriptors
+                .iter()
+                .map(|descriptor| u64::from(descriptor.len))
+                .sum(),
         }
-        batch.push(piece);
-        batch_bytes += len;
     }
-    if batch.is_empty() {
-        Ok(())
-    } else {
-        issue(&batch, batch_bytes)
-    }
-}
 
-pub fn read_guest_ranges<E: From<MemoryCopyError>>(
-    ranges: &[(u64, u64)],
-    read: impl Fn(u64, u64) -> Result<Vec<u8>, E>,
-    read_batch: impl Fn(&[(u64, u64)]) -> Result<Vec<u8>, E>,
-) -> Result<Vec<u8>, E> {
-    let mut total = 0_u64;
-    for &(address, len) in ranges {
-        address.checked_add(len).ok_or(MemoryCopyError::Unmapped)?;
-        total = total.checked_add(len).ok_or(MemoryCopyError::TooLarge)?;
+    #[must_use]
+    pub fn len(self) -> u64 {
+        self.len
     }
-    let capacity = usize::try_from(total).map_err(|_| MemoryCopyError::TooLarge)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|_| MemoryCopyError::TooLarge)?;
-    let chunk_bytes =
-        usize::try_from(MAX_SINGLE_GUEST_COPY_BYTES).map_err(|_| MemoryCopyError::TooLarge)?;
-    let pieces = ranges.iter().flat_map(|&(address, len)| {
-        (0..len).step_by(chunk_bytes).map(move |offset| {
-            let piece_len = (len - offset).min(MAX_SINGLE_GUEST_COPY_BYTES);
-            ((address + offset, piece_len), piece_len)
-        })
-    });
-    for_each_batch(pieces, |batch, batch_bytes| -> Result<(), E> {
-        let chunk = if let &[(address, len)] = batch {
-            read(address, len)?
-        } else {
-            read_batch(batch)?
+
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    /// The first `at` bytes, or all when there are fewer, and the rest.
+    #[must_use]
+    pub fn split_at(self, at: u64) -> (Self, Self) {
+        let at = at.min(self.len);
+        let first = Self { len: at, ..self };
+        let rest = Self {
+            skip: self.skip + at,
+            len: self.len - at,
+            ..self
         };
-        if u64::try_from(chunk.len()).map_err(|_| MemoryCopyError::TooLarge)? != batch_bytes {
-            return Err(MemoryCopyError::BadLen.into());
-        }
-        bytes.extend_from_slice(&chunk);
-        Ok(())
-    })?;
-    Ok(bytes)
-}
-
-pub fn write_guest_ranges<E: From<MemoryCopyError>>(
-    ranges: &[(u64, &[u8])],
-    write: impl Fn(u64, &[u8]) -> Result<(), E>,
-    write_batch: impl Fn(&[(u64, &[u8])]) -> Result<(), E>,
-) -> Result<(), E> {
-    for &(address, bytes) in ranges {
-        address
-            .checked_add(u64::try_from(bytes.len()).map_err(|_| MemoryCopyError::TooLarge)?)
-            .ok_or(MemoryCopyError::Unmapped)?;
+        (first, rest)
     }
-    let chunk_bytes =
-        usize::try_from(MAX_SINGLE_GUEST_COPY_BYTES).map_err(|_| MemoryCopyError::TooLarge)?;
-    let pieces = ranges.iter().flat_map(|&(address, bytes)| {
-        bytes
-            .chunks(chunk_bytes)
-            .zip((address..).step_by(chunk_bytes))
-            .map(|(chunk, address)| ((address, chunk), chunk.len() as u64))
-    });
-    for_each_batch(pieces, |batch, _| {
-        if let &[(address, bytes)] = batch {
-            write(address, bytes)
-        } else {
-            write_batch(batch)
-        }
-    })
+
+    /// Each contiguous piece, none of them empty.
+    #[must_use]
+    pub fn ranges(self) -> Vec<GuestRange> {
+        let (mut skip, mut left) = (self.skip, self.len);
+        let pieces = self.descriptors.iter().filter_map(|descriptor| {
+            let start = skip.min(descriptor.len.into());
+            let len = (u64::from(descriptor.len) - start).min(left);
+            skip -= start;
+            left -= len;
+            // An address past the end of guest RAM stays there, so the host refuses it.
+            let offset = descriptor.addr.saturating_add(start);
+            (len != 0).then_some(GuestRange { offset, len })
+        });
+        pieces.collect()
+    }
 }
 
-pub fn publish_interrupt_asserted(asserted: bool, publish: impl FnOnce(bool)) {
-    if cfg!(target_arch = "wasm32") {
-        publish(asserted);
+pub fn read_guest_bytes(source: GuestBytes<'_>) -> Result<Vec<u8>, DeviceError> {
+    if source.is_empty() {
+        return Ok(Vec::new());
+    }
+    memory::read(&source.ranges()).map_err(|()| DeviceError::Unmapped)
+}
+
+/// Writes all of `bytes` to the front of `target`; refused when they do not fit.
+pub fn write_guest_bytes(target: GuestBytes<'_>, bytes: &[u8]) -> Result<(), DeviceError> {
+    let (target, _) = target.split_at(bytes.len() as u64);
+    memory::write(&target.ranges(), bytes).map_err(|()| DeviceError::Unmapped)
+}
+
+/// Host copies between guest RAM and a file or disk that are still running. The guest reuses its
+/// buffers once a reset completes, so a reset waits for them.
+pub struct GuestCopies {
+    running: AtomicUsize,
+    waker: AtomicWaker,
+}
+
+pub static GUEST_COPIES: GuestCopies = GuestCopies::new();
+
+struct RunningCopy<'a>(&'a GuestCopies);
+
+impl Drop for RunningCopy<'_> {
+    fn drop(&mut self) {
+        if self.0.running.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.waker.wake();
+        }
+    }
+}
+
+impl GuestCopies {
+    const fn new() -> Self {
+        Self {
+            running: AtomicUsize::new(0),
+            waker: AtomicWaker::new(),
+        }
+    }
+
+    async fn track<T>(&self, copy: impl Future<Output = T>) -> T {
+        self.running.fetch_add(1, Ordering::AcqRel);
+        let _running = RunningCopy(self);
+        copy.await
+    }
+
+    pub async fn wait_finished(&self) {
+        std::future::poll_fn(|context| {
+            self.waker.register(context.waker());
+            if self.running.load(Ordering::Acquire) == 0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 }
 
@@ -194,138 +239,67 @@ mod status {
 const MAGIC: u32 = 0x7472_6976;
 const VERSION: u32 = 2;
 const VENDOR_ID: u32 = 0x5445_5252;
-pub const INT_USED_BUFFER: u32 = 1;
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 const REGION_BYTES: u64 = 0x200;
 
-#[macro_export]
-macro_rules! device_error {
-    ($output:ident) => {
-        impl From<$crate::MmioError> for $output {
-            fn from(error: $crate::MmioError) -> Self {
-                match error {
-                    $crate::MmioError::Unmapped => Self::Unmapped,
-                    $crate::MmioError::BadQueue => Self::BadQueue,
-                    $crate::MmioError::NotReady => Self::NotReady,
-                    $crate::MmioError::BadLen
-                    | $crate::MmioError::Unaligned
-                    | $crate::MmioError::BadFeatures
-                    | $crate::MmioError::BadStatus
-                    | $crate::MmioError::ReadOnly => Self::BadLen,
-                }
+/// Carries out one register access or the close, which ends the device's streams.
+pub async fn answer(
+    request: Request,
+    read: impl FnOnce(u64, u8) -> Result<u64, DeviceError>,
+    write: impl FnOnce(u64, u8, u64) -> Result<(), DeviceError>,
+    close: impl AsyncFnOnce() -> Result<(), DeviceError>,
+) -> (Reply, bool) {
+    let result = match request.operation {
+        Operation::Read => read(request.offset, request.width),
+        Operation::Write => {
+            let written = write(request.offset, request.width, request.value);
+            if request.offset == REG_STATUS {
+                GUEST_COPIES.wait_finished().await;
             }
+            written.map(|()| 0)
         }
-        impl From<$crate::SplitRingError> for $output {
-            fn from(error: $crate::SplitRingError) -> Self {
-                match error {
-                    $crate::SplitRingError::BadDescriptor => Self::BadLen,
-                    $crate::SplitRingError::ChainTooLong => Self::TooLarge,
-                }
-            }
-        }
-        impl From<$crate::MemoryCopyError> for $output {
-            fn from(error: $crate::MemoryCopyError) -> Self {
-                match error {
-                    $crate::MemoryCopyError::BadLen => Self::BadLen,
-                    $crate::MemoryCopyError::Unmapped => Self::Unmapped,
-                    $crate::MemoryCopyError::TooLarge => Self::TooLarge,
-                }
-            }
-        }
+        Operation::Close => close().await.map(|()| 0),
     };
+    let reply = Reply {
+        sequence: request.sequence,
+        value: result.unwrap_or(0),
+        error: result.err(),
+    };
+    (reply, request.operation == Operation::Close)
 }
 
-/// Defines `read_guest_memory` and `write_guest_memory` over the invoking
-/// component's `terra::host::memory` bindings.
-// WIT bindings belong to the invoking component.
-#[allow(clippy::crate_in_macro_def)]
-#[macro_export]
-macro_rules! guest_memory {
-    ($error:ident) => {
-        fn read_guest_memory(ranges: &[(u64, u64)]) -> Result<Vec<u8>, $error> {
-            use crate::terra::host::memory;
-            $crate::read_guest_ranges(
-                ranges,
-                |address, len| memory::read(address, len).map_err(|_| $error::Unmapped),
-                |ranges| {
-                    let ranges = ranges
-                        .iter()
-                        .map(|&(offset, len)| memory::ReadRange { offset, len })
-                        .collect::<Vec<_>>();
-                    memory::read_ranges(&ranges).map_err(|_| $error::Unmapped)
-                },
-            )
-        }
-
-        fn write_guest_memory(ranges: &[(u64, &[u8])]) -> Result<(), $error> {
-            use crate::terra::host::memory;
-            $crate::write_guest_ranges(
-                ranges,
-                |address, bytes| memory::write(address, bytes).map_err(|_| $error::Unmapped),
-                |ranges| {
-                    let ranges = ranges
-                        .iter()
-                        .map(|&(offset, data)| memory::WriteRange {
-                            offset,
-                            data: data.to_vec(),
-                        })
-                        .collect::<Vec<_>>();
-                    memory::write_ranges(&ranges).map_err(|_| $error::Unmapped)
-                },
-            )
-        }
-    };
-}
-
-/// Adapts a device's operations to its generated WIT request and reply types.
-// WIT bindings and stream constructors belong to the invoking component.
+/// Exports `$device` as the invoking component, serving MMIO through its operations.
+// The export trait and the stream constructors belong to the invoking component's bindings.
 #[allow(clippy::crate_in_macro_def)]
 #[macro_export]
 macro_rules! mmio_device {
-    ($error:ident, $read:path, $write:path, $reset:path, $close:path) => {
-        use crate::terra::mmio::types::{Operation, Reply, Request};
-
-        async fn handle(request: Request) -> (Reply, bool) {
-            let terminal = matches!(request.operation, Operation::Close);
-            let result: Result<u64, $error> = match request.operation {
-                Operation::Read => $read(request.offset, request.width),
-                Operation::Write => {
-                    $write(request.offset, request.width, request.value).map(|()| 0)
-                }
-                Operation::Reset => {
-                    $reset();
-                    Ok(0)
-                }
-                Operation::Close => $close().await.map(|_| 0),
-            };
-            let (value, error) = match result {
-                Ok(value) => (value, None),
-                Err(error) => (0, Some(error)),
-            };
-            (
-                Reply {
-                    sequence: request.sequence,
-                    value,
-                    error,
-                },
-                terminal,
-            )
+    ($device:ident, $read:expr, $write:expr, $close:expr) => {
+        impl crate::bindings::exports::terra::mmio::device::Guest for $device {
+            #[allow(clippy::unused_async_trait_impl)]
+            async fn serve(
+                requests: wit_bindgen::StreamReader<$crate::types::Request>,
+            ) -> wit_bindgen::StreamReader<$crate::types::Reply> {
+                let (mut writer, reader) = crate::wit_stream::new::<$crate::types::Reply>();
+                wit_bindgen::spawn_local(async move {
+                    let mut requests = requests;
+                    while let Some(request) = requests.next().await {
+                        let (reply, is_closed) =
+                            $crate::answer(request, $read, $write, $close).await;
+                        if writer.write_one(reply).await.is_some() || is_closed {
+                            break;
+                        }
+                    }
+                });
+                reader
+            }
         }
 
-        pub async fn serve(
-            requests: wit_bindgen::StreamReader<Request>,
-        ) -> wit_bindgen::StreamReader<Reply> {
-            let (mut writer, reader) = crate::wit_stream::new::<Reply>();
-            wit_bindgen::spawn_local(async move {
-                let mut requests = requests;
-                while let Some(request) = requests.next().await {
-                    let (reply, terminal) = handle(request).await;
-                    if writer.write_one(reply).await.is_some() || terminal {
-                        break;
-                    }
-                }
-            });
-            reader
+        #[cfg(target_arch = "wasm32")]
+        #[allow(unsafe_code)]
+        mod component_exports {
+            use super::{$device, bindings};
+
+            bindings::export!($device with_types_in bindings);
         }
     };
 }
@@ -340,37 +314,36 @@ pub fn resync_pending_queue_entries(next: &mut u16, available: u16, size: u16) -
     }
 }
 
-/// Returns the published available index and the next descriptor head.
-pub fn read_split_ring_available<E: From<MmioError>>(
+/// Returns the next descriptor head, or `None` when the guest published none.
+fn read_split_ring_available(
     available_ring: u64,
     size: u16,
     next: &mut u16,
-    read: impl Fn(u64, u64) -> Result<Vec<u8>, E>,
-) -> Result<(u16, Option<u16>), E> {
+    read: impl Fn(u64) -> Result<u16, DeviceError>,
+) -> Result<Option<u16>, DeviceError> {
     if size == 0 {
-        return Err(MmioError::BadQueue.into());
+        return Err(DeviceError::BadQueue);
     }
-    let available = read_ring_index(ring_address(available_ring, 2)?, &read)?;
+    let available = read(ring_address(available_ring, 2)?)?;
     if resync_pending_queue_entries(next, available, size) == 0 {
-        return Ok((available, None));
+        return Ok(None);
     }
     let offset = 4 + u64::from(*next % size) * 2;
-    read_ring_index(ring_address(available_ring, offset)?, &read)
-        .map(|head| (available, Some(head)))
+    read(ring_address(available_ring, offset)?).map(Some)
 }
 
-pub fn complete_split_ring_entry<E: From<MmioError>>(
+fn complete_split_ring_entry(
     used_ring: u64,
     size: u16,
     head: u16,
     len: u32,
-    read: impl Fn(u64, u64) -> Result<Vec<u8>, E>,
-    write: impl Fn(u64, &[u8]) -> Result<(), E>,
-) -> Result<(), E> {
+    read: impl Fn(u64) -> Result<u16, DeviceError>,
+    write: impl Fn(u64, &[u8]) -> Result<(), DeviceError>,
+) -> Result<(), DeviceError> {
     if size == 0 {
-        return Err(MmioError::BadQueue.into());
+        return Err(DeviceError::BadQueue);
     }
-    let index = read_ring_index(ring_address(used_ring, 2)?, &read)?;
+    let index = read(ring_address(used_ring, 2)?)?;
     let slot = ring_address(used_ring, 4 + u64::from(index % size) * 8)?;
     let mut entry = [0; 8];
     entry[..4].copy_from_slice(&u32::from(head).to_le_bytes());
@@ -382,10 +355,12 @@ pub fn complete_split_ring_entry<E: From<MmioError>>(
     )
 }
 
-fn ring_address(base: u64, offset: u64) -> Result<u64, MmioError> {
-    base.checked_add(offset).ok_or(MmioError::Unmapped)
+pub fn ring_address(base: u64, offset: u64) -> Result<u64, DeviceError> {
+    base.checked_add(offset).ok_or(DeviceError::Unmapped)
 }
 
+/// Most entries of a queue; each driver uses that many.
+pub const QUEUE_SIZE: u16 = 256;
 pub const SPLIT_RING_DESCRIPTOR_BYTES: usize = 16;
 pub const SPLIT_RING_DESC_F_NEXT: u16 = 1;
 pub const SPLIT_RING_DESC_F_WRITE: u16 = 2;
@@ -398,10 +373,47 @@ pub struct SplitRingDescriptor {
     pub next: u16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SplitRingError {
-    BadDescriptor,
-    ChainTooLong,
+pub fn parse_split_ring_descriptor(
+    table: &[u8],
+    index: u16,
+    size: u16,
+) -> Result<SplitRingDescriptor, DeviceError> {
+    if index >= size {
+        return Err(DeviceError::BadLen);
+    }
+    let offset = usize::from(index) * SPLIT_RING_DESCRIPTOR_BYTES;
+    let bytes: &[u8; SPLIT_RING_DESCRIPTOR_BYTES] = table
+        .get(offset..offset + SPLIT_RING_DESCRIPTOR_BYTES)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(DeviceError::BadLen)?;
+    let &[
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        l0,
+        l1,
+        l2,
+        l3,
+        f0,
+        f1,
+        n0,
+        n1,
+    ] = bytes;
+    let flags = u16::from_le_bytes([f0, f1]);
+    if flags & !(SPLIT_RING_DESC_F_NEXT | SPLIT_RING_DESC_F_WRITE) != 0 {
+        return Err(DeviceError::BadLen);
+    }
+    Ok(SplitRingDescriptor {
+        addr: u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
+        len: u32::from_le_bytes([l0, l1, l2, l3]),
+        flags,
+        next: u16::from_le_bytes([n0, n1]),
+    })
 }
 
 pub fn split_ring_chain(
@@ -409,62 +421,26 @@ pub fn split_ring_chain(
     mut index: u16,
     size: u16,
     max_descriptors: usize,
-    allowed_flags: u16,
-) -> Result<Vec<SplitRingDescriptor>, SplitRingError> {
+) -> Result<Vec<SplitRingDescriptor>, DeviceError> {
     if size == 0 || max_descriptors == 0 {
-        return Err(SplitRingError::BadDescriptor);
+        return Err(DeviceError::BadLen);
     }
     let mut chain = Vec::with_capacity(max_descriptors);
     let mut visited = vec![false; usize::from(size)];
     for _ in 0..max_descriptors {
-        if index >= size || visited[usize::from(index)] {
-            return Err(SplitRingError::BadDescriptor);
-        }
+        let descriptor = parse_split_ring_descriptor(table, index, size)?;
         visited[usize::from(index)] = true;
-        let offset = usize::from(index) * SPLIT_RING_DESCRIPTOR_BYTES;
-        let bytes: &[u8; SPLIT_RING_DESCRIPTOR_BYTES] = table
-            .get(offset..offset + SPLIT_RING_DESCRIPTOR_BYTES)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(SplitRingError::BadDescriptor)?;
-        let &[
-            a0,
-            a1,
-            a2,
-            a3,
-            a4,
-            a5,
-            a6,
-            a7,
-            l0,
-            l1,
-            l2,
-            l3,
-            f0,
-            f1,
-            n0,
-            n1,
-        ] = bytes;
-        let flags = u16::from_le_bytes([f0, f1]);
-        if flags & !allowed_flags != 0 {
-            return Err(SplitRingError::BadDescriptor);
-        }
-        let descriptor = SplitRingDescriptor {
-            addr: u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
-            len: u32::from_le_bytes([l0, l1, l2, l3]),
-            flags,
-            next: u16::from_le_bytes([n0, n1]),
-        };
         let has_next = descriptor.flags & SPLIT_RING_DESC_F_NEXT != 0;
         chain.push(descriptor);
         if !has_next {
             return Ok(chain);
         }
         if descriptor.next >= size || visited[usize::from(descriptor.next)] {
-            return Err(SplitRingError::BadDescriptor);
+            return Err(DeviceError::BadLen);
         }
         index = descriptor.next;
     }
-    Err(SplitRingError::ChainTooLong)
+    Err(DeviceError::TooLarge)
 }
 
 const MAGIC_VALUE: u64 = 0x000;
@@ -480,9 +456,7 @@ const QUEUE_NUM_MAX: u64 = 0x034;
 const QUEUE_NUM: u64 = 0x038;
 const QUEUE_READY: u64 = 0x044;
 const QUEUE_NOTIFY: u64 = 0x050;
-const INTERRUPT_STATUS: u64 = 0x060;
-const INTERRUPT_ACK: u64 = 0x064;
-const REG_STATUS: u64 = 0x070;
+pub const REG_STATUS: u64 = 0x070;
 const QUEUE_DESC_LOW: u64 = 0x080;
 const QUEUE_DESC_HIGH: u64 = 0x084;
 const QUEUE_AVAIL_LOW: u64 = 0x090;
@@ -490,26 +464,13 @@ const QUEUE_AVAIL_HIGH: u64 = 0x094;
 const QUEUE_USED_LOW: u64 = 0x0a0;
 const QUEUE_USED_HIGH: u64 = 0x0a4;
 const CONFIG_GENERATION: u64 = 0x0fc;
-const CONFIG_BASE: u64 = 0x100;
-const MAX_QUEUE_SIZE: u16 = 32_768;
+pub const CONFIG_BASE: u64 = 0x100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
     None,
     QueueNotify(u16),
     Reset,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MmioError {
-    Unmapped,
-    BadLen,
-    Unaligned,
-    BadFeatures,
-    BadStatus,
-    BadQueue,
-    NotReady,
-    ReadOnly,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -529,35 +490,14 @@ pub struct MmioTransport {
     guest_features: u64,
     feature_sel: u32,
     status: u8,
-    queue_max: u16,
     selected: usize,
     queues: Vec<QueueRegs>,
-    interrupt_status: u32,
-    irq_level: bool,
-    irq_dirty: bool,
     config: Vec<u8>,
-}
-
-pub fn read_ring_index<E: From<MmioError>>(
-    address: u64,
-    read: impl FnOnce(u64, u64) -> Result<Vec<u8>, E>,
-) -> Result<u16, E> {
-    Ok(u16::from_le_bytes(
-        read(address, 2)?
-            .try_into()
-            .map_err(|_| MmioError::BadLen)?,
-    ))
 }
 
 impl MmioTransport {
     #[must_use]
-    pub fn new(
-        ram_size: u64,
-        device_id: u32,
-        host_features: u64,
-        queue_max: u16,
-        config: Vec<u8>,
-    ) -> Self {
+    pub fn new(ram_size: u64, device_id: u32, host_features: u64, config: Vec<u8>) -> Self {
         Self {
             ram_size,
             device_id,
@@ -565,12 +505,8 @@ impl MmioTransport {
             guest_features: 0,
             feature_sel: 0,
             status: 0,
-            queue_max,
             selected: 0,
             queues: vec![QueueRegs::default()],
-            interrupt_status: 0,
-            irq_level: false,
-            irq_dirty: false,
             config,
         }
     }
@@ -579,14 +515,6 @@ impl MmioTransport {
     pub fn with_queue_count(mut self, count: u16) -> Self {
         self.queues = vec![QueueRegs::default(); usize::from(count.max(1))];
         self
-    }
-    #[must_use]
-    pub fn interrupt_status(&self) -> u32 {
-        self.interrupt_status
-    }
-    #[must_use]
-    pub fn negotiated(&self) -> u64 {
-        self.guest_features & self.host_features
     }
     /// Device config space; MMIO writes to it are refused, so writable fields go through here.
     pub fn config_mut(&mut self) -> &mut [u8] {
@@ -601,26 +529,26 @@ impl MmioTransport {
         let r = self.queues.get(queue)?;
         r.ready.then_some((r.desc, r.avail, r.used, r.num))
     }
-    fn check(offset: u64, width: u8) -> Result<(), MmioError> {
+    fn check(offset: u64, width: u8) -> Result<(), DeviceError> {
         if !matches!(width, 1 | 2 | 4 | 8) {
-            return Err(MmioError::BadLen);
+            return Err(DeviceError::BadLen);
         }
         let end = offset
             .checked_add(u64::from(width))
-            .ok_or(MmioError::Unmapped)?;
+            .ok_or(DeviceError::Unmapped)?;
         if offset >= REGION_BYTES || end > REGION_BYTES {
-            return Err(MmioError::Unmapped);
+            return Err(DeviceError::Unmapped);
         }
         if !offset.is_multiple_of(4) && offset < CONFIG_BASE {
-            return Err(MmioError::Unaligned);
+            return Err(DeviceError::BadLen);
         }
         Ok(())
     }
 
-    pub fn read(&self, offset: u64, width: u8) -> Result<u64, MmioError> {
+    pub fn read(&self, offset: u64, width: u8) -> Result<u64, DeviceError> {
         Self::check(offset, width)?;
         if offset < CONFIG_BASE && offset != REG_STATUS && width != 4 {
-            return Err(MmioError::BadLen);
+            return Err(DeviceError::BadLen);
         }
         let value = match offset {
             MAGIC_VALUE => MAGIC,
@@ -629,50 +557,54 @@ impl MmioTransport {
             VENDOR => VENDOR_ID,
             HOST_FEATURES => self.feature_word(self.host_features)?,
             GUEST_FEATURES => self.feature_word(self.guest_features)?,
-            QUEUE_NUM_MAX => u32::from(self.queue_max),
+            QUEUE_NUM_MAX => u32::from(QUEUE_SIZE),
             QUEUE_NUM => u32::from(self.selected_regs().num),
             QUEUE_READY => u32::from(self.selected_regs().ready),
-            INTERRUPT_STATUS => self.interrupt_status,
             REG_STATUS if width == 1 || width == 4 => u32::from(self.status),
             CONFIG_GENERATION => 0,
             _ if offset >= CONFIG_BASE => return self.config_read(offset - CONFIG_BASE, width),
-            _ => return Err(MmioError::Unmapped),
+            _ => return Err(DeviceError::Unmapped),
         };
         Ok(u64::from(value))
     }
 
-    fn feature_word(&self, features: u64) -> Result<u32, MmioError> {
+    fn feature_word(&self, features: u64) -> Result<u32, DeviceError> {
         match self.feature_sel {
-            0 => u32::try_from(features & u64::from(u32::MAX)).map_err(|_| MmioError::BadFeatures),
-            1 => u32::try_from(features >> 32).map_err(|_| MmioError::BadFeatures),
-            _ => Err(MmioError::BadFeatures),
+            0 => u32::try_from(features & u64::from(u32::MAX)).map_err(|_| DeviceError::BadLen),
+            1 => u32::try_from(features >> 32).map_err(|_| DeviceError::BadLen),
+            _ => Err(DeviceError::BadLen),
         }
     }
-    fn config_read(&self, offset: u64, width: u8) -> Result<u64, MmioError> {
+    fn config_read(&self, offset: u64, width: u8) -> Result<u64, DeviceError> {
         if !matches!(width, 1 | 2 | 4) {
-            return Err(MmioError::BadLen);
+            return Err(DeviceError::BadLen);
         }
-        let offset = usize::try_from(offset).map_err(|_| MmioError::Unmapped)?;
+        let offset = usize::try_from(offset).map_err(|_| DeviceError::Unmapped)?;
         let end = offset
             .checked_add(usize::from(width))
-            .ok_or(MmioError::Unmapped)?;
-        let bytes = self.config.get(offset..end).ok_or(MmioError::Unmapped)?;
+            .ok_or(DeviceError::Unmapped)?;
+        let bytes = self.config.get(offset..end).ok_or(DeviceError::Unmapped)?;
         let mut value = [0; 8];
         value[..bytes.len()].copy_from_slice(bytes);
         Ok(u64::from_le_bytes(value))
     }
 
-    pub fn write(&mut self, offset: u64, width: u8, value: u64) -> Result<WriteOutcome, MmioError> {
+    pub fn write(
+        &mut self,
+        offset: u64,
+        width: u8,
+        value: u64,
+    ) -> Result<WriteOutcome, DeviceError> {
         Self::check(offset, width)?;
         if offset < CONFIG_BASE && offset != REG_STATUS && width != 4 {
-            return Err(MmioError::Unmapped);
+            return Err(DeviceError::Unmapped);
         }
-        let word = u32::try_from(value & u64::from(u32::MAX)).map_err(|_| MmioError::BadLen)?;
+        let word = u32::try_from(value & u64::from(u32::MAX)).map_err(|_| DeviceError::BadLen)?;
         match offset {
             HOST_FEATURES_SEL | GUEST_FEATURES_SEL => {
                 let selected = word;
                 if selected > 1 {
-                    return Err(MmioError::BadFeatures);
+                    return Err(DeviceError::BadLen);
                 }
                 self.feature_sel = selected;
             }
@@ -681,41 +613,35 @@ impl MmioTransport {
                 let features = match self.feature_sel {
                     0 => self.guest_features & 0xffff_ffff_0000_0000 | value,
                     1 => self.guest_features & 0xffff_ffff | value << 32,
-                    _ => return Err(MmioError::BadFeatures),
+                    _ => return Err(DeviceError::BadLen),
                 };
                 if features & !self.host_features != 0 {
-                    return Err(MmioError::BadFeatures);
+                    return Err(DeviceError::BadLen);
                 }
                 self.guest_features = features;
             }
             QUEUE_SEL => {
-                let selected = usize::try_from(word).map_err(|_| MmioError::BadQueue)?;
+                let selected = usize::try_from(word).map_err(|_| DeviceError::BadQueue)?;
                 if selected >= self.queues.len() {
-                    return Err(MmioError::BadQueue);
+                    return Err(DeviceError::BadQueue);
                 }
                 self.selected = selected;
             }
             QUEUE_NUM => {
-                let num = u16::try_from(word).map_err(|_| MmioError::BadQueue)?;
-                if self.selected_regs().ready || !valid_queue_size(self.queue_max, num) {
-                    return Err(MmioError::BadQueue);
+                let num = u16::try_from(word).map_err(|_| DeviceError::BadQueue)?;
+                if self.selected_regs().ready || !(num.is_power_of_two() && num <= QUEUE_SIZE) {
+                    return Err(DeviceError::BadQueue);
                 }
                 self.selected_regs_mut()?.num = num;
             }
             QUEUE_READY => match word {
                 0 => self.selected_regs_mut()?.ready = false,
                 1 => self.arm_queue()?,
-                _ => return Err(MmioError::BadQueue),
+                _ => return Err(DeviceError::BadQueue),
             },
             QUEUE_NOTIFY => {
                 let bell = self.ring_bell(word)?;
                 return Ok(WriteOutcome::QueueNotify(bell));
-            }
-            INTERRUPT_ACK => {
-                self.interrupt_status &= !word;
-                if self.interrupt_status == 0 {
-                    self.set_irq_level(false);
-                }
             }
             REG_STATUS if width == 1 || width == 4 => {
                 self.status = drive_status(self.status, value.to_le_bytes()[0])?;
@@ -733,8 +659,8 @@ impl MmioTransport {
             QUEUE_USED_LOW | QUEUE_USED_HIGH => {
                 self.update_addr(|r| &mut r.used, word, offset == QUEUE_USED_HIGH)?;
             }
-            _ if offset >= CONFIG_BASE => return Err(MmioError::ReadOnly),
-            _ => return Err(MmioError::Unmapped),
+            _ if offset >= CONFIG_BASE => return Err(DeviceError::BadLen),
+            _ => return Err(DeviceError::Unmapped),
         }
         Ok(WriteOutcome::None)
     }
@@ -744,10 +670,10 @@ impl MmioTransport {
         field: impl FnOnce(&mut QueueRegs) -> &mut u64,
         value: u32,
         high: bool,
-    ) -> Result<(), MmioError> {
+    ) -> Result<(), DeviceError> {
         let regs = self.selected_regs_mut()?;
         if regs.ready {
-            return Err(MmioError::BadQueue);
+            return Err(DeviceError::BadQueue);
         }
         let addr = field(regs);
         *addr = if high {
@@ -760,37 +686,41 @@ impl MmioTransport {
     fn selected_regs(&self) -> QueueRegs {
         self.queues.get(self.selected).copied().unwrap_or_default()
     }
-    fn selected_regs_mut(&mut self) -> Result<&mut QueueRegs, MmioError> {
+    fn selected_regs_mut(&mut self) -> Result<&mut QueueRegs, DeviceError> {
         self.queues
             .get_mut(self.selected)
-            .ok_or(MmioError::BadQueue)
+            .ok_or(DeviceError::BadQueue)
     }
-    fn ring_bell(&self, value: u32) -> Result<u16, MmioError> {
-        let queue = u16::try_from(value).map_err(|_| MmioError::BadQueue)?;
+    fn ring_bell(&self, value: u32) -> Result<u16, DeviceError> {
+        let queue = u16::try_from(value).map_err(|_| DeviceError::BadQueue)?;
         let regs = self
             .queues
             .get(usize::from(queue))
-            .ok_or(MmioError::BadQueue)?;
+            .ok_or(DeviceError::BadQueue)?;
         if !regs.ready {
-            return Err(MmioError::NotReady);
+            return Err(DeviceError::NotReady);
         }
         Ok(queue)
     }
-    fn arm_queue(&mut self) -> Result<(), MmioError> {
+    fn arm_queue(&mut self) -> Result<(), DeviceError> {
         let ram_size = self.ram_size;
         let r = self.selected_regs_mut()?;
         let size = u64::from(r.num);
         let rings = [
-            (r.desc, size * SPLIT_RING_DESCRIPTOR_BYTES as u64),
-            (r.avail, 4 + size * 2),
-            (r.used, 4 + size * 8),
+            (r.desc, 16, size * SPLIT_RING_DESCRIPTOR_BYTES as u64),
+            (r.avail, 2, 4 + size * 2),
+            (r.used, 4, 4 + size * 8),
         ];
         if r.num == 0
-            || rings.into_iter().any(|(addr, len)| {
-                addr == 0 || addr.checked_add(len).is_none_or(|end| end > ram_size)
-            })
+            || rings
+                .into_iter()
+                .any(|(addr, alignment, len): (u64, u64, u64)| {
+                    addr == 0
+                        || !addr.is_multiple_of(alignment)
+                        || addr.checked_add(len).is_none_or(|end| end > ram_size)
+                })
         {
-            return Err(MmioError::BadQueue);
+            return Err(DeviceError::BadQueue);
         }
         r.ready = true;
         Ok(())
@@ -799,46 +729,29 @@ impl MmioTransport {
         self.queues.fill(QueueRegs::default());
         self.selected = 0;
         self.guest_features = 0;
-        self.interrupt_status = 0;
-        self.set_irq_level(false);
-    }
-    fn set_irq_level(&mut self, level: bool) {
-        if self.irq_level != level {
-            self.irq_level = level;
-            self.irq_dirty = true;
+        if cfg!(target_arch = "wasm32") {
+            interrupt::clear();
         }
     }
-    pub fn signal(&mut self, bit: u32) {
-        if self.status & status::FAILED == 0 {
-            self.interrupt_status |= bit;
-            if self.status & status::DRIVER_OK != 0 {
-                self.set_irq_level(true);
-            }
+
+    /// Interrupts the guest for used-ring entries the caller has already published.
+    pub fn signal_used(&self) {
+        if cfg!(target_arch = "wasm32") && self.is_driver_running() {
+            interrupt::raise();
         }
     }
-    pub fn take_irq(&mut self) -> Option<bool> {
-        self.irq_dirty.then(|| {
-            self.irq_dirty = false;
-            self.irq_level
-        })
+
+    fn is_driver_running(&self) -> bool {
+        self.status & (status::DRIVER_OK | status::FAILED) == status::DRIVER_OK
     }
 }
 
-fn valid_queue_size(max: u16, size: u16) -> bool {
-    max != 0
-        && max <= MAX_QUEUE_SIZE
-        && max.is_power_of_two()
-        && size != 0
-        && size <= max
-        && size.is_power_of_two()
-}
-
-fn drive_status(current: u8, written: u8) -> Result<u8, MmioError> {
+fn drive_status(current: u8, written: u8) -> Result<u8, DeviceError> {
     if written == status::RESET || written == current {
         return Ok(written);
     }
     if current & status::FAILED != 0 || written & status::DEVICE_NEEDS_RESET != 0 {
-        return Err(MmioError::BadStatus);
+        return Err(DeviceError::BadLen);
     }
     if written & status::FAILED != 0 {
         return Ok(current | status::FAILED);
@@ -850,42 +763,33 @@ fn drive_status(current: u8, written: u8) -> Result<u8, MmioError> {
         status::DRIVER_OK,
     ];
     let Some(next) = steps.into_iter().find(|bit| current & bit == 0) else {
-        return Err(MmioError::BadStatus);
+        return Err(DeviceError::BadLen);
     };
     (written == current | next)
         .then_some(written)
-        .ok_or(MmioError::BadStatus)
+        .ok_or(DeviceError::BadLen)
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn corrupt_available_index_resyncs_before_accepting_new_work() {
-        let mut next = 4;
-        assert_eq!(super::resync_pending_queue_entries(&mut next, 261, 256), 0);
-        assert_eq!(next, 261);
-        assert_eq!(super::resync_pending_queue_entries(&mut next, 262, 256), 1);
-        assert_eq!(next, 261);
-        assert_eq!(super::resync_pending_queue_entries(&mut next, 0, 256), 0);
-        assert_eq!(next, 0);
-    }
-
+    use std::task::Waker;
     #[test]
     fn split_ring_helpers_advance_available_and_used_entries() {
         let memory = std::cell::RefCell::new(vec![0; 64]);
         let writes = std::cell::RefCell::new(Vec::new());
         memory.borrow_mut()[2..4].copy_from_slice(&1_u16.to_le_bytes());
         memory.borrow_mut()[4..6].copy_from_slice(&7_u16.to_le_bytes());
-        let read = |address, len| {
+        let read = |address| {
             let address = usize::try_from(address).unwrap();
-            let len = usize::try_from(len).unwrap();
-            Ok::<_, MmioError>(memory.borrow()[address..address + len].to_vec())
+            Ok::<_, DeviceError>(u16::from_le_bytes(
+                memory.borrow()[address..address + 2].try_into().unwrap(),
+            ))
         };
         let mut next = 0;
         let size = 8;
         assert_eq!(
             read_split_ring_available(0, size, &mut next, read),
-            Ok((1, Some(7)))
+            Ok(Some(7))
         );
         complete_split_ring_entry(32, size, 7, 12, read, |address, bytes| {
             writes.borrow_mut().push((address, bytes.len()));
@@ -909,15 +813,12 @@ mod tests {
             (5, 5, None, 5),
         ] {
             let mut next = start;
-            let result = read_split_ring_available(0, 8, &mut next, |address, len| {
-                assert_eq!(len, 2);
-                match address {
-                    2 => Ok::<_, MmioError>(available.to_le_bytes().to_vec()),
-                    18 => Ok(7_u16.to_le_bytes().to_vec()),
-                    _ => panic!("unexpected available-ring read"),
-                }
+            let result = read_split_ring_available(0, 8, &mut next, |address| match address {
+                2 => Ok::<_, DeviceError>(available),
+                18 => Ok(7),
+                _ => panic!("unexpected available-ring read"),
             });
-            assert_eq!(result, Ok((available, head)));
+            assert_eq!(result, Ok(head));
             assert_eq!(next, expected_next);
         }
     }
@@ -931,46 +832,42 @@ mod tests {
                 8,
                 7,
                 12,
-                |_, _| Ok(vec![0; 2]),
+                |_| Ok(0_u16),
                 |address, bytes| {
                     if address == failed_address {
-                        return Err(MmioError::Unmapped);
+                        return Err(DeviceError::Unmapped);
                     }
                     let address = usize::try_from(address).unwrap();
                     memory.borrow_mut()[address..address + bytes.len()].copy_from_slice(bytes);
                     Ok(())
                 },
             );
-            assert_eq!(result, Err(MmioError::Unmapped));
+            assert_eq!(result, Err(DeviceError::Unmapped));
             assert_eq!(&memory.borrow()[34..36], &[0; 2]);
         }
         assert_eq!(
-            read_ring_index(0, |_, _| Ok::<_, MmioError>(vec![0])),
-            Err(MmioError::BadLen)
-        );
-        assert_eq!(
-            read_split_ring_available(u64::MAX, 8, &mut 0, |_, _| panic!(
+            read_split_ring_available(u64::MAX, 8, &mut 0, |_| panic!(
                 "overflow must fail before reading"
             )),
-            Err(MmioError::Unmapped)
+            Err(DeviceError::Unmapped)
         );
     }
 
     #[test]
     fn scalar_mmio_validates_width_and_bounds() {
-        let transport = MmioTransport::new(4096, 2, 1, 256, vec![0x11, 0x22, 0x33, 0x44]);
+        let transport = MmioTransport::new(4096, 2, 1, vec![0x11, 0x22, 0x33, 0x44]);
         for (width, value) in [(1, 0x11), (2, 0x2211), (4, 0x4433_2211)] {
             assert_eq!(transport.read(CONFIG_BASE, width), Ok(value));
         }
         for width in [0, 3, 5, 7, 9, 255] {
-            assert_eq!(transport.read(0, width), Err(MmioError::BadLen));
+            assert_eq!(transport.read(0, width), Err(DeviceError::BadLen));
         }
-        assert_eq!(transport.read(1, 4), Err(MmioError::Unaligned));
+        assert_eq!(transport.read(1, 4), Err(DeviceError::BadLen));
         assert_eq!(
             transport.read(REGION_BYTES - 1, 2),
-            Err(MmioError::Unmapped)
+            Err(DeviceError::Unmapped)
         );
-        assert_eq!(transport.read(u64::MAX, 4), Err(MmioError::Unmapped));
+        assert_eq!(transport.read(u64::MAX, 4), Err(DeviceError::Unmapped));
     }
 
     #[test]
@@ -992,130 +889,31 @@ mod tests {
         assert_eq!(bell.poll_wait(&mut context), Poll::Ready(5));
         assert_eq!(bell.poll_wait(&mut context), Poll::Pending);
         let before_close = count.0.load(Ordering::Relaxed);
-        assert!(!bell.close());
+        bell.close();
         assert!(count.0.load(Ordering::Relaxed) > before_close);
         assert_eq!(bell.poll_wait(&mut context), Poll::Ready(0));
-        assert!(bell.close());
-        bell.reset();
-        assert!(!bell.is_closed());
-        assert_eq!(bell.poll_wait(&mut context), Poll::Pending);
     }
 
+    /// A reset must not complete while a host copy may still touch the guest's old buffers.
     #[test]
-    fn guest_memory_batches_copies_and_rejects_short_reads() {
-        let calls = std::cell::RefCell::new(Vec::new());
-        let batch_read = |ranges: &[(u64, u64)]| {
-            assert!(ranges.len() <= MAX_BATCH_GUEST_COPY_RANGES);
-            let len = ranges.iter().map(|range| range.1).sum::<u64>();
-            assert!(len <= MAX_BATCH_GUEST_COPY_BYTES);
-            assert!(
-                ranges
-                    .iter()
-                    .all(|range| range.1 <= MAX_SINGLE_GUEST_COPY_BYTES)
-            );
-            calls.borrow_mut().push(ranges.to_vec());
-            Ok::<_, MemoryCopyError>(vec![7; usize::try_from(len).unwrap()])
-        };
-        let len = MAX_BATCH_GUEST_COPY_BYTES + MAX_SINGLE_GUEST_COPY_BYTES;
-        let bytes = read_guest_ranges(
-            &[(100, len)],
-            |address, len| batch_read(&[(address, len)]),
-            batch_read,
-        )
-        .unwrap();
-        assert_eq!(bytes, vec![7; usize::try_from(len).unwrap()]);
-        assert_eq!(calls.borrow().len(), 2);
-        assert_eq!(
-            calls.borrow()[1],
-            [(
-                100 + MAX_BATCH_GUEST_COPY_BYTES,
-                MAX_SINGLE_GUEST_COPY_BYTES
-            )]
-        );
-        for len in [1, MAX_BATCH_GUEST_COPY_BYTES] {
-            assert_eq!(
-                read_guest_ranges(&[(0, len)], |_, _| Ok(vec![]), |_| Ok(vec![])),
-                Err(MemoryCopyError::BadLen)
-            );
-        }
-        assert_eq!(
-            read_guest_ranges(
-                &[(u64::MAX, 1)],
-                |_, _| panic!("overflow must fail before reading"),
-                |_| panic!("overflow must fail before reading")
-            ),
-            Err(MemoryCopyError::Unmapped)
-        );
-        calls.borrow_mut().clear();
-        let ranges = (0..=MAX_BATCH_GUEST_COPY_RANGES)
-            .map(|address| (u64::try_from(address).unwrap(), 1))
-            .collect::<Vec<_>>();
-        read_guest_ranges(
-            &ranges,
-            |address, len| batch_read(&[(address, len)]),
-            batch_read,
-        )
-        .unwrap();
-        assert_eq!(
-            calls.borrow().iter().map(Vec::len).collect::<Vec<_>>(),
-            [MAX_BATCH_GUEST_COPY_RANGES, 1]
-        );
-        calls.borrow_mut().clear();
-        write_guest_ranges(
-            &[(100, &bytes)],
-            |address, chunk| {
-                calls
-                    .borrow_mut()
-                    .push(vec![(address, u64::try_from(chunk.len()).unwrap())]);
-                Ok::<_, MemoryCopyError>(())
-            },
-            |ranges| {
-                calls.borrow_mut().push(
-                    ranges
-                        .iter()
-                        .map(|&(address, chunk)| (address, u64::try_from(chunk.len()).unwrap()))
-                        .collect(),
-                );
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(calls.borrow().len(), 2);
-        let failure = write_guest_ranges(
-            &[(0, &bytes)],
-            |_, _| Err(MemoryCopyError::Unmapped),
-            |_| Err(MemoryCopyError::Unmapped),
-        );
-        assert_eq!(failure, Err(MemoryCopyError::Unmapped));
-    }
+    fn a_reset_waits_until_every_guest_copy_finished_or_was_dropped() {
+        let copies = GuestCopies::new();
+        let mut context = Context::from_waker(Waker::noop());
+        let mut finished = std::pin::pin!(copies.wait_finished());
+        assert!(finished.as_mut().poll(&mut context).is_ready());
 
-    #[test]
-    fn device_errors_preserve_size_limits() {
-        #[derive(Debug, PartialEq, Eq)]
-        enum DeviceError {
-            Unmapped,
-            BadLen,
-            BadQueue,
-            NotReady,
-            TooLarge,
-        }
-        device_error!(DeviceError);
-        assert_eq!(
-            DeviceError::from(SplitRingError::BadDescriptor),
-            DeviceError::BadLen
-        );
-        assert_eq!(
-            DeviceError::from(SplitRingError::ChainTooLong),
-            DeviceError::TooLarge
-        );
-        assert_eq!(
-            DeviceError::from(MemoryCopyError::TooLarge),
-            DeviceError::TooLarge
-        );
-        assert_eq!(
-            DeviceError::from(MmioError::NotReady),
-            DeviceError::NotReady
-        );
+        let (finish, copying) = futures::channel::oneshot::channel::<()>();
+        let mut first = std::pin::pin!(copies.track(copying));
+        let mut second = Box::pin(copies.track(std::future::pending::<()>()));
+        assert!(first.as_mut().poll(&mut context).is_pending());
+        assert!(second.as_mut().poll(&mut context).is_pending());
+        let mut finished = std::pin::pin!(copies.wait_finished());
+        assert!(finished.as_mut().poll(&mut context).is_pending());
+        finish.send(()).unwrap();
+        assert!(first.as_mut().poll(&mut context).is_ready());
+        assert!(finished.as_mut().poll(&mut context).is_pending());
+        drop(second);
+        assert!(finished.as_mut().poll(&mut context).is_ready());
     }
 
     #[test]
@@ -1143,15 +941,9 @@ mod tests {
         table[12..14].copy_from_slice(&SPLIT_RING_DESC_F_NEXT.to_le_bytes());
         table[14..16].copy_from_slice(&1_u16.to_le_bytes());
         table[28..30].copy_from_slice(&SPLIT_RING_DESC_F_NEXT.to_le_bytes());
-        assert_eq!(
-            split_ring_chain(&table, 0, 2, 2, SPLIT_RING_DESC_F_NEXT),
-            Err(SplitRingError::BadDescriptor)
-        );
+        assert_eq!(split_ring_chain(&table, 0, 2, 2), Err(DeviceError::BadLen));
         table[12..14].copy_from_slice(&4_u16.to_le_bytes());
-        assert_eq!(
-            split_ring_chain(&table, 0, 2, 2, SPLIT_RING_DESC_F_NEXT),
-            Err(SplitRingError::BadDescriptor)
-        );
+        assert_eq!(split_ring_chain(&table, 0, 2, 2), Err(DeviceError::BadLen));
     }
     use super::*;
 
@@ -1184,47 +976,55 @@ mod tests {
 
     #[test]
     fn queue_sizes_match_virtio_queue_rules() {
-        for (max, size, valid) in [
-            (0, 0, false),
-            (3, 1, false),
-            (MAX_QUEUE_SIZE + 1, 1, false),
-            (256, 0, false),
-            (256, 3, false),
-            (256, 512, false),
-            (256, 1, true),
-            (256, 256, true),
-            (MAX_QUEUE_SIZE, MAX_QUEUE_SIZE, true),
+        let mut transport = MmioTransport::new(4096, 2, 0, vec![]);
+        for (size, is_valid) in [
+            (0, false),
+            (3, false),
+            (512, false),
+            (u32::from(u16::MAX) + 1, false),
+            (1, true),
+            (256, true),
         ] {
-            assert_eq!(valid_queue_size(max, size), valid);
+            assert_eq!(transport.write(QUEUE_NUM, 4, size.into()).is_ok(), is_valid);
         }
     }
 
     #[test]
     fn rejected_features_preserve_the_last_valid_selection() {
-        let mut transport = MmioTransport::new(4096, 2, 1, 256, vec![]);
+        let mut transport = MmioTransport::new(4096, 2, 1, vec![]);
         transport
             .write(GUEST_FEATURES, 4, u64::from(1_u32))
             .unwrap();
         assert_eq!(
             transport.write(GUEST_FEATURES, 4, u64::from(2_u32)),
-            Err(MmioError::BadFeatures)
+            Err(DeviceError::BadLen)
         );
         assert_eq!(transport.read(GUEST_FEATURES, 4).unwrap(), 1);
         assert_eq!(
             transport.write(GUEST_FEATURES_SEL, 4, u64::from(2_u32)),
-            Err(MmioError::BadFeatures)
+            Err(DeviceError::BadLen)
         );
         assert_eq!(transport.read(GUEST_FEATURES, 4).unwrap(), 1);
     }
 
     #[test]
-    fn arm_queue_rejects_rings_that_cross_ram_end() {
-        let mut transport = MmioTransport::new(10_000, 2, 0, 256, vec![]);
+    fn arm_queue_takes_only_aligned_rings_inside_ram() {
+        const RAM_BYTES: u64 = 0x4000;
+        let mut transport = MmioTransport::new(RAM_BYTES, 2, 0, vec![]);
         let size = 128_u16;
-        for (desc, avail, used) in [
-            (10_000 - u64::from(size) * 16 + 1, 100, 100),
-            (100, 10_000 - (4 + u64::from(size) * 2) + 1, 100),
-            (100, 100, 10_000 - (4 + u64::from(size) * 8) + 1),
+        let last_desc = RAM_BYTES - u64::from(size) * 16;
+        let last_avail = RAM_BYTES - (4 + u64::from(size) * 2);
+        let last_used = RAM_BYTES - (4 + u64::from(size) * 8);
+        for (desc, avail, used, expected) in [
+            (last_desc, 0x100, 0x100, Ok(())),
+            (0x100, last_avail, 0x100, Ok(())),
+            (0x100, 0x100, last_used, Ok(())),
+            (last_desc + 16, 0x100, 0x100, Err(DeviceError::BadQueue)),
+            (0x100, last_avail + 2, 0x100, Err(DeviceError::BadQueue)),
+            (0x100, 0x100, last_used + 4, Err(DeviceError::BadQueue)),
+            (0x108, 0x100, 0x100, Err(DeviceError::BadQueue)),
+            (0x100, 0x101, 0x100, Err(DeviceError::BadQueue)),
+            (0x100, 0x100, 0x102, Err(DeviceError::BadQueue)),
         ] {
             transport.queues[0] = QueueRegs {
                 desc,
@@ -1233,14 +1033,19 @@ mod tests {
                 num: size,
                 ready: false,
             };
-            assert_eq!(transport.arm_queue(), Err(MmioError::BadQueue));
+            assert_eq!(
+                transport.arm_queue(),
+                expected,
+                "{desc:#x} {avail:#x} {used:#x}"
+            );
         }
     }
 
     #[test]
-    fn arms_notifies_acks_and_resets() {
-        let mut transport = MmioTransport::new(0x10_000, 2, VIRTIO_F_VERSION_1, 256, vec![]);
+    fn arms_notifies_and_resets() {
+        let mut transport = MmioTransport::new(0x10_000, 2, VIRTIO_F_VERSION_1, vec![]);
         for status in [1u8, 3, 11, 15] {
+            assert!(!transport.is_driver_running());
             transport.write(0x70, 1, u64::from(status)).unwrap();
         }
         transport.write(0x38, 4, u64::from(128u32)).unwrap();
@@ -1252,13 +1057,9 @@ mod tests {
             transport.write(0x50, 4, u64::from(0u32)),
             Ok(WriteOutcome::QueueNotify(0))
         );
-        transport.signal(INT_USED_BUFFER);
-        assert_eq!(transport.take_irq(), Some(true));
-        transport
-            .write(0x64, 4, u64::from(INT_USED_BUFFER))
-            .unwrap();
-        assert_eq!(transport.take_irq(), Some(false));
+        assert!(transport.is_driver_running());
         assert_eq!(transport.write(0x70, 1, 0), Ok(WriteOutcome::Reset));
+        assert!(!transport.is_driver_running());
         assert_eq!(transport.queue_addrs_for(0), None);
     }
 
@@ -1266,18 +1067,18 @@ mod tests {
     fn write_reports_resets_without_changing_configuration() {
         let config = vec![1, 2, 3, 4];
         for width in [1, 4] {
-            let mut transport = MmioTransport::new(0x10_000, 2, 0, 256, config.clone());
+            let mut transport = MmioTransport::new(0x10_000, 2, 0, config.clone());
             for (status, expected) in [
                 (0, Ok(WriteOutcome::Reset)),
                 (0, Ok(WriteOutcome::Reset)),
                 (1, Ok(WriteOutcome::None)),
-                (2, Err(MmioError::BadStatus)),
+                (2, Err(DeviceError::BadLen)),
                 (status::FAILED, Ok(WriteOutcome::Reset)),
                 (
                     status::ACKNOWLEDGE | status::FAILED,
                     Ok(WriteOutcome::Reset),
                 ),
-                (3, Err(MmioError::BadStatus)),
+                (3, Err(DeviceError::BadLen)),
                 (0, Ok(WriteOutcome::Reset)),
                 (1, Ok(WriteOutcome::None)),
             ] {
@@ -1289,8 +1090,8 @@ mod tests {
     }
 
     #[test]
-    fn armed_queue_rejects_size_changes() {
-        let mut transport = MmioTransport::new(0x10_000, 2, 0, 256, vec![]);
+    fn armed_queue_rejects_size_and_address_changes() {
+        let mut transport = MmioTransport::new(0x10_000, 2, 0, vec![]);
         transport.queues[0] = QueueRegs {
             num: 128,
             desc: 0x1000,
@@ -1302,26 +1103,8 @@ mod tests {
 
         assert_eq!(
             transport.write(QUEUE_NUM, 4, u64::from(256_u32)),
-            Err(MmioError::BadQueue)
+            Err(DeviceError::BadQueue)
         );
-        assert_eq!(
-            transport.queue_addrs_for(0),
-            Some((0x1000, 0x2000, 0x3000, 128))
-        );
-    }
-
-    #[test]
-    fn armed_queue_rejects_address_changes() {
-        let mut transport = MmioTransport::new(0x10_000, 2, 0, 256, vec![]);
-        transport.queues[0] = QueueRegs {
-            num: 128,
-            desc: 0x1000,
-            avail: 0x2000,
-            used: 0x3000,
-            ready: false,
-        };
-        transport.arm_queue().unwrap();
-
         for offset in [
             QUEUE_DESC_LOW,
             QUEUE_DESC_HIGH,
@@ -1332,7 +1115,7 @@ mod tests {
         ] {
             assert_eq!(
                 transport.write(offset, 4, u64::from(0xffff_ffff_u32)),
-                Err(MmioError::BadQueue)
+                Err(DeviceError::BadQueue)
             );
         }
         assert_eq!(

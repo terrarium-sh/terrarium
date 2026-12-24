@@ -655,6 +655,13 @@ mod tests {
             terra_platform::filesystem::share::file_identity(&directory_handle)?;
         let protected = directory.path().join("protected");
         std::fs::write(&protected, b"read-only metadata")?;
+        let share_root = terra_platform::filesystem::share::ShareHandle::share_root(
+            directory_handle,
+            terra_platform::filesystem::AccessMode::ReadWrite,
+        );
+        share_root
+            .symlink_at(&share_root, "link-from-an-earlier-boot", "target")
+            .map_err(|error| anyhow::anyhow!("creating a guest symlink failed: {error:?}"))?;
         let local_path = directory.path().join("host.sock");
         let local_listener = LocalListener::bind(&local_path)?;
         drop(LocalStream::connect(&local_path)?);
@@ -903,7 +910,8 @@ mod tests {
     }
 
     fn probe_granted_share_mutations(directory: &Path) -> Result<()> {
-        use terra_platform::filesystem::{AccessMode, share::ShareHandle};
+        use terra_platform::filesystem::AccessMode;
+        use terra_platform::filesystem::share::{Kind, ShareHandle};
         fn share<T>(result: Result<T, terra_platform::filesystem::share::FileError>) -> Result<T> {
             result.map_err(|error| anyhow::anyhow!("share operation failed: {error:?}"))
         }
@@ -913,6 +921,11 @@ mod tests {
             expected_directory,
         )?;
         let root = ShareHandle::share_root(directory_handle.try_clone()?, AccessMode::ReadWrite);
+        ensure!(
+            share(root.stat_at("link-from-an-earlier-boot"))?.kind == Kind::SymbolicLink,
+            "AppContainer VM does not see an earlier boot's symlink as one"
+        );
+        share(root.unlink_file_at("link-from-an-earlier-boot"))?;
         share(root.create_directory_at("platform-ops", 0o755))?;
         std::fs::write(directory.join("platform-ops/source"), b"approved")?;
         let operations = share(root.open_directory_at("platform-ops"))?;

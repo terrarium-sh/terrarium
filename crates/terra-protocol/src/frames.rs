@@ -91,6 +91,15 @@ pub async fn write_frame_async<T: Message>(
     writer.write_all(&encode_frame(value)?).await
 }
 
+/// Decode one frame from its start; `None` while its end is missing.
+pub fn decode_frame<T: Message>(bytes: &[u8]) -> io::Result<Option<T>> {
+    let Some((prefix, payload)) = bytes.split_first_chunk() else {
+        return Ok(None);
+    };
+    let len = frame_payload_len::<T>(*prefix)?;
+    payload.get(..len).map(decode_frame_payload).transpose()
+}
+
 /// Decode a complete Postcard payload, rejecting trailing bytes.
 pub fn decode_frame_payload<T: Message>(payload: &[u8]) -> io::Result<T> {
     payload_len_within_limit::<T>(payload.len())?;

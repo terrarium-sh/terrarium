@@ -6,7 +6,7 @@ use crate::SocketReply;
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::windows::io::{AsRawSocket, FromRawSocket};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -95,12 +95,9 @@ impl Request {
     fn open(self) -> io::Result<socket2::Socket> {
         match self {
             Self::ConnectTcp(peer) => {
-                let socket = socket2::Socket::new(
-                    socket2::Domain::for_address(peer),
-                    socket2::Type::STREAM,
-                    None,
-                )?;
-                socket.connect_timeout(&peer.into(), CONNECT_TIMEOUT)?;
+                // socket2's connect_timeout would fail a connection whose peer has already closed.
+                let socket =
+                    socket2::Socket::from(TcpStream::connect_timeout(&peer, CONNECT_TIMEOUT)?);
                 let raw = usize::try_from(socket.as_raw_socket()).map_err(io::Error::other)?;
                 // SAFETY: socket is live; the option takes no value.
                 let status = unsafe {

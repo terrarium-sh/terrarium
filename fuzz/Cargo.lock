@@ -1762,7 +1762,6 @@ dependencies = [
  "futures-channel",
  "futures-io",
  "futures-util",
- "serde",
  "terra-device-transport",
  "terra-protocol",
  "wit-bindgen",
@@ -1783,6 +1782,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "terra-limits",
+ "wit-bindgen",
 ]
 
 [[package]]
@@ -1814,7 +1814,6 @@ dependencies = [
  "quinn-udp",
  "serde",
  "socket2",
- "terra-limits",
  "terra-policy",
  "terra-protocol",
  "tokio",
@@ -1829,6 +1828,7 @@ version = "0.0.1"
 dependencies = [
  "async-io",
  "libc",
+ "log",
  "rustix",
  "tempfile",
  "terra-limits",
@@ -1860,7 +1860,6 @@ dependencies = [
  "terra-policy",
  "terra-protocol",
  "terra-runtime",
- "terra-share-component",
  "terra-vsock-device",
  "terra-vsock-frontend-component",
  "wasmtime",
@@ -1883,10 +1882,8 @@ dependencies = [
 name = "terra-runtime"
 version = "0.0.1"
 dependencies = [
- "bytes",
  "futures-util",
  "log",
- "rustix",
  "target-lexicon",
  "terra-hypervisor",
  "terra-limits",
@@ -1898,7 +1895,6 @@ dependencies = [
  "wasmtime",
  "wasmtime-internal-jit-icache-coherence",
  "wasmtime-wasi",
- "windows-sys 0.101.0",
  "yamux",
 ]
 
@@ -1921,16 +1917,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "terra-share-component"
-version = "0.1.0"
-dependencies = [
- "futures",
- "terra-device-transport",
- "terra-limits",
- "wit-bindgen",
-]
-
-[[package]]
 name = "terra-vsock-device"
 version = "0.0.1"
 dependencies = [
@@ -1944,7 +1930,6 @@ dependencies = [
  "futures-util",
  "terra-device-transport",
  "terra-limits",
- "terra-policy",
  "terra-protocol",
  "terra-vsock-device",
  "wit-bindgen",

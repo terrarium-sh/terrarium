@@ -3,11 +3,32 @@ package terra:network@0.1.0;
 interface types {
     enum transport { tcp, udp }
     record published-port { host-port: u16, guest-port: u16, transport: transport }
-    record config { host-service-ports: list<option<u16>>, published-ports: list<published-port>, flow-capacity: u32 }
-    enum error { malformed, backpressure, not-ready }
+}
+
+interface byte-stream {
+    use terra:host/memory@0.1.0.{guest-range};
+    /// Bytes both ways between guest RAM and a host peer. A copy fails when its ranges are refused
+    /// or the stream is lost, a wait only in the second case. Dropping the resource ends it.
+    resource guest-stream {
+        /// Queues all of the guest bytes; refused when they would not fit.
+        write-from-guest: func(sources: list<guest-range>) -> result;
+        /// Resolves with how many bytes left that queue since the last call, once any did.
+        wait-written: async func() -> result<u64>;
+        /// Refuses more guest bytes. On a network stream it resolves once the network process has
+        /// sent them all; on the agent's stream it resolves at once.
+        finish-write: async func() -> result;
+        /// Resolves with true once bytes have arrived, or with false at the end of the stream.
+        wait-readable: async func() -> result<bool>;
+        /// Copies the arrived bytes that fit into the guest and returns how many that was.
+        read-into-guest: func(targets: list<guest-range>) -> result<u64>;
+        /// Discards arrived bytes and those still to come.
+        close-read: func();
+    }
 }
 
 interface broker {
+    use byte-stream.{guest-stream};
+
     closed: func() -> future;
     variant ip-address {
         ipv4(tuple<u8, u8, u8, u8>),
@@ -15,36 +36,16 @@ interface broker {
     }
     record socket-address { address: ip-address, port: u16 }
     enum error {
-        access-denied, invalid-argument, invalid-state, limit-exceeded, cancelled,
-        connection-refused, connection-reset, timed-out, name-unresolvable,
-        resolver-busy, datagram-too-large, closed, io,
-    }
-    resource tcp {
-        send: func(data: stream<u8>) -> future<result<_, error>>;
-        receive: func() -> tuple<stream<u8>, future<result<_, error>>>;
-    }
-    /// Entry `i` of a batch is the next `length` bytes of the batch's `bytes`: one datagram when
-    /// `segment` is 0, else `segment`-byte datagrams with a possibly shorter last one.
-    record datagram-header { peer: socket-address, length: u16, segment: u16 }
-    record datagram-batch { headers: list<datagram-header>, bytes: list<u8> }
-    /// A datagram of a `send-to` batch that was not sent, by its index in the batch.
-    record send-failure { index: u32, error: error }
-    resource udp {
-        send-to: async func(batch: datagram-batch) -> result<list<send-failure>, error>;
-        receive-from: func() -> tuple<stream<datagram-batch>, future<result<_, error>>>;
-    }
-    resource listener {
-        accept: func() -> tuple<stream<tcp>, future<result<_, error>>>;
+        access-denied, invalid-argument, limit-exceeded, connection-refused, connection-reset,
+        timed-out, name-unresolvable, resolver-busy, closed, io,
     }
     record tcp-keepalive { idle-secs: u16, interval-secs: u16, probe-count: u16 }
     record tcp-open-options { inline-urgent: bool, keepalive: option<tcp-keepalive> }
-    open-tcp: async func(peer: socket-address, options: tcp-open-options) -> result<tcp, error>;
-    open-udp: async func() -> result<udp, error>;
-    published-listener: func(host-port: u16, ipv6: bool) -> result<listener, error>;
-    published-udp: async func(host-port: u16, ipv6: bool) -> result<udp, error>;
+    open-tcp: async func(peer: socket-address, options: tcp-open-options) -> result<guest-stream, error>;
+    /// Its stream, like a published one, carries the guest's datagram frames both ways.
+    open-udp: async func() -> result<guest-stream, error>;
+    /// Each connection to a published TCP port; ends at once when that port is not published.
+    published-tcp: func(host-port: u16, ipv6: bool) -> stream<guest-stream>;
+    published-udp: async func(host-port: u16, ipv6: bool) -> result<guest-stream, error>;
     resolve: async func(name: list<u8>) -> result<list<ip-address>, error>;
-}
-
-world broker-host {
-    import broker;
 }

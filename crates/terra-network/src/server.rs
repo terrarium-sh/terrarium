@@ -5,12 +5,11 @@ mod tcp;
 mod tests;
 mod udp;
 
-pub use self::peer::embeds_ipv4;
-use self::peer::validate_peer;
+use self::peer::{to_host_peer, validate_peer};
 use self::tcp::bind_tcp_listener_socket;
 use self::udp::adopt_udp;
 pub(crate) use self::udp::bind_udp_socket;
-use crate::config::{Config, PublishedListener, Ready};
+use crate::config::{Config, PublishedListener};
 use crate::{Error, SocketSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
@@ -233,13 +232,6 @@ impl Broker {
         })
     }
 
-    #[must_use]
-    pub fn ready(&self) -> Ready {
-        Ready {
-            host_service_ports: self.policy.host_service_ports().to_vec(),
-        }
-    }
-
     /// Serves one yamux connection until the client closes it; each stream is one operation.
     pub async fn serve(
         self,
@@ -264,7 +256,11 @@ impl Broker {
                         handlers.spawn(handle_stream(shared.clone(), stream.compat()));
                     }
                     None | Some(Err(yamux::ConnectionError::Closed)) => return Ok(()),
-                    Some(Err(yamux::ConnectionError::Io(error))) if is_channel_gone(&error) => return Ok(()),
+                    // yamux reports a failed write as `Io` and a failed read as `Decode`.
+                    Some(Err(
+                        yamux::ConnectionError::Io(error)
+                        | yamux::ConnectionError::Decode(yamux::FrameDecodeError::Io(error)),
+                    )) if is_channel_gone(&error) => return Ok(()),
                     Some(Err(error)) => return Err(io::Error::other(error)),
                 },
                 Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
@@ -305,11 +301,11 @@ async fn handle_stream(shared: Arc<Shared>, mut stream: Compat<yamux::Stream>) {
     }
     match prepared {
         Ok(Prepared::Tcp { tcp, permit, .. }) => {
-            tcp::relay(stream, tcp).await;
+            tcp::relay(stream.into_inner(), tcp).await;
             drop(permit);
         }
         Ok(Prepared::Udp { udp, permit, grant }) => {
-            udp::serve(stream, udp, shared.policy.clone()).await;
+            udp::serve(stream, &udp, &shared.policy).await;
             drop((permit, grant));
         }
         Err(_) => {}
@@ -339,6 +335,7 @@ impl Shared {
     async fn prepare(&self, open: Open) -> Result<Prepared, Error> {
         match open {
             Open::Tcp { peer, options } => {
+                let peer = to_host_peer(peer);
                 validate_peer(peer)?;
                 if !self.policy.authorizes(peer) {
                     return Err(Error::AccessDenied);
@@ -364,12 +361,12 @@ impl Shared {
                 let owner = self.grant_owners.claim(grant).await;
                 Ok(Prepared::Udp {
                     permit: self.claim_resource()?,
-                    udp: udp::open_published(socket.clone(), grant)?,
+                    udp: udp::open_published(socket.clone())?,
                     grant: Some(owner),
                 })
             }
             // handle_stream answers a resolve itself: it has no flow to prepare.
-            Open::Resolve(_) => Err(Error::InvalidState),
+            Open::Resolve(_) => Err(Error::Protocol),
         }
     }
 

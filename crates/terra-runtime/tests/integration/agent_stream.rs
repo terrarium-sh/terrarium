@@ -3,7 +3,7 @@ use std::assert_matches;
 
 use std::time::Duration;
 use support::{AgentGuest, plan_frame};
-use terra_runtime::component::vsock::streams::stream_types::StreamError;
+use terra_runtime::component::vsock::streams::StreamError;
 use terra_runtime::test_support::yamux;
 
 /// Fragmenting every Yamux header and lifecycle frame preserves boot-plan
@@ -22,10 +22,7 @@ async fn fragmented_stream_delivers_plan_and_lifecycle() {
     )
     .await;
     agent.read_limit = 7;
-    agent
-        .endpoint
-        .connect(agent.connection_number)
-        .expect("connect");
+    agent.endpoint.connect().expect("connect");
     let frames: Vec<u8> = terra_protocol::mux::RESERVED_STREAM_IDS
         .into_iter()
         .flat_map(|stream| yamux::encode(yamux::DATA, yamux::SYN, stream, 0, &[]))
@@ -39,11 +36,10 @@ async fn fragmented_stream_delivers_plan_and_lifecycle() {
     for byte in ready {
         agent.send_control(&[byte]).await;
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !agent.lifecycle.is_agent_ready() {
-            tokio::task::yield_now().await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        agent.lifecycle.wait_for_agent_ready(),
+    )
     .await
     .expect("fragmented lifecycle progresses");
     agent.close().await;
@@ -55,10 +51,7 @@ async fn fragmented_stream_delivers_plan_and_lifecycle() {
 async fn wrong_direction_stream_cannot_select_agent_services() {
     for stream in [yamux::FIRST_CLIENT_STREAM_ID, 5] {
         let mut agent = AgentGuest::create(plan_frame(), None, None).await;
-        agent
-            .endpoint
-            .connect(agent.connection_number)
-            .expect("connect");
+        agent.endpoint.connect().expect("connect");
         agent
             .send_session(&yamux::encode(yamux::DATA, yamux::SYN, stream, 0, &[]))
             .await;
@@ -123,19 +116,15 @@ async fn stale_connection_number_cannot_restart_agent_session() {
                 .expect("ready"),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !agent.lifecycle.is_agent_ready() {
-            tokio::task::yield_now().await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        agent.lifecycle.wait_for_agent_ready(),
+    )
     .await
     .expect("ready");
     let old_connection_number = agent.connection_number;
     agent.endpoint.disconnect(old_connection_number);
-    agent
-        .endpoint
-        .connect(old_connection_number + 1)
-        .expect("replacement");
+    let replacement = agent.endpoint.connect().expect("replacement");
     assert_matches!(
         agent.endpoint.try_write(old_connection_number, &[0]),
         Err(StreamError::Stale)
@@ -150,7 +139,7 @@ async fn stale_connection_number_cannot_restart_agent_session() {
     assert_eq!(
         agent
             .endpoint
-            .try_read(old_connection_number + 1, 65536)
+            .try_read(replacement, 65536)
             .expect("replacement read"),
         [] as [u8; 0]
     );
@@ -162,10 +151,7 @@ async fn stale_connection_number_cannot_restart_agent_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_loss_before_diagnostic_stream_terminates_worker() {
     let mut agent = AgentGuest::create(plan_frame(), None, None).await;
-    agent
-        .endpoint
-        .connect(agent.connection_number)
-        .expect("connect");
+    agent.endpoint.connect().expect("connect");
     agent
         .send_session(&yamux::encode(
             yamux::DATA,

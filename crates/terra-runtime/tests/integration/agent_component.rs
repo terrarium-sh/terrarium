@@ -47,7 +47,7 @@ async fn events_start_worker_and_close_keeps_transport_terminal() {
         )
         .expect("events");
     assert!(component.get_export_index(Some(&api), "run").is_none());
-    frontend.connect(1).expect("initial connection");
+    frontend.connect().expect("initial connection");
     let (stream,) = events
         .call_async(&mut store, ())
         .await
@@ -67,8 +67,8 @@ async fn events_start_worker_and_close_keeps_transport_terminal() {
         .await
         .expect("worker lifecycle");
     frontend.disconnect(1);
-    for connection_number in 2..=3 {
-        frontend.connect(connection_number).expect("connect");
+    for _ in 0..2 {
+        let connection_number = frontend.connect().expect("connect");
         let (mut subscription,) = events
             .call_async(&mut store, ())
             .await

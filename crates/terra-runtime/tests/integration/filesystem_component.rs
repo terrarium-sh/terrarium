@@ -11,12 +11,12 @@ use std::time::Duration;
 use terra_runtime::component::AccessMode;
 use terra_runtime::component::share::{ShareGrant, SharePool, root_handles};
 use terra_runtime::engine::device_engine;
-use terra_runtime::memory::BoundedMemory;
 use terra_runtime::test_support::fuse::{
     self, CREATE, EINVAL, EMFILE, ENAMETOOLONG, ENFILE, ENOENT, ENOSYS, EOPNOTSUPP, EPERM, ESTALE,
     FORGET, FSYNC, GETATTR, LINK, LOOKUP, MKDIR, MountedShare, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
     OPEN, OPENDIR, PendingRequest, READ, READDIR, READLINK, RECEIVE_PRUNE, RELEASE, RELEASEDIR,
-    RENAME, RMDIR, ROOT, SETATTR, STATFS, SYMLINK, ShareLayout, ShareLimits, UNLINK, USED, WRITE,
+    RENAME, RMDIR, ROOT, SETATTR, SETXATTR, STATFS, SYMLINK, ShareLayout, ShareLimits, UNLINK,
+    USED, WRITE,
 };
 use terra_runtime::test_support::virtio;
 use wasmtime::component::Component;
@@ -250,7 +250,8 @@ fn is_enfile(error: i32) -> bool {
 }
 
 /// A full-size write fits the host call. A larger one, which only a hostile guest kernel sends,
-/// is refused with EINVAL and leaves the device serving.
+/// is refused with EINVAL, and another request that takes several copies to read gets its answer.
+/// Both leave the device serving.
 #[tokio::test(flavor = "multi_thread")]
 async fn big_write_crosses_guest_pages_and_survives_fsync() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -261,13 +262,13 @@ async fn big_write_crosses_guest_pages_and_survives_fsync() {
     let inode = mounted.lookup(ROOT, "large").await;
     let handle = mounted.open(inode, O_RDWR).await;
 
-    let payload: Vec<u8> = (0..64 * 1024)
+    let payload: Vec<u8> = (0..256 * 1024)
         .map(|index| u8::try_from((index * 37 + 13) % 251).expect("payload byte"))
         .collect();
     let written = mounted
         .request(WRITE, inode, &fuse::write_body(handle, 123, &payload), 0)
         .await;
-    assert_eq!(fuse::reply_u32(&written, 16), 64 * 1024);
+    assert_eq!(fuse::reply_u32(&written, 16), 256 * 1024);
 
     let overwrite = b"across-page-boundary";
     let overwritten = mounted
@@ -280,13 +281,19 @@ async fn big_write_crosses_guest_pages_and_survives_fsync() {
 
     let fsync = fuse::fsync_body(handle);
     mounted.request(FSYNC, inode, &fsync, 0).await;
-    let oversized = fuse::write_body(handle, 123, &vec![0; 80 * 1024]);
+    let oversized = fuse::write_body(handle, 123, &vec![0; 256 * 1024 + 1]);
     mounted.request(WRITE, inode, &oversized, EINVAL).await;
+    mounted.request(SETXATTR, inode, &oversized, ENOSYS).await;
     mounted.request(FSYNC, inode, &fsync, 0).await;
     let mut expected = vec![0; 123];
     expected.extend_from_slice(&payload);
     expected[4093..4093 + overwrite.len()].copy_from_slice(overwrite);
     assert_eq!(std::fs::read(&path).expect("host readback"), expected);
+    let truncated = mounted
+        .request(SETATTR, inode, &fuse::setattr_body(None, Some(7)), 0)
+        .await;
+    assert_eq!(fuse::reply_u64(&truncated, 40), 7);
+    assert_eq!(std::fs::read(&path).expect("host truncate"), expected[..7]);
     mounted.close();
 }
 
@@ -343,6 +350,9 @@ async fn wasm_filesystem_component_serves_files_through_terra_share() {
         b"new"
     );
     assert!(!root.path().join("written").exists());
+    let reopened = mounted.open(inode, O_RDONLY).await;
+    assert_eq!(mounted.read(inode, reopened, 3).await, b"new");
+    assert_eq!(mounted.lookup(ROOT, "renamed").await, inode);
     mounted
         .request(UNLINK, ROOT, &fuse::name_body("renamed"), 0)
         .await;
@@ -424,6 +434,21 @@ async fn wasm_filesystem_component_creates_guest_symlinks() {
             EPERM,
         )
         .await;
+    mounted
+        .request(MKDIR, ROOT, &fuse::mkdir_body("directory"), 0)
+        .await;
+    assert!(root.path().join("directory").is_dir());
+    let handle = mounted.open_directory(ROOT).await;
+    let page = mounted
+        .request(READDIR, ROOT, &fuse::io_body(handle, 0, 4096), 0)
+        .await;
+    let mut names: Vec<_> = fuse::dirents(&page)
+        .expect("directory page")
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["directory", "guest-link", "visible"]);
     mounted.close();
     let host_link = root.path().join("guest-link");
     assert!(
@@ -912,14 +937,18 @@ async fn wasm_worker_drains_a_single_doorbell_without_native_queue_scheduling() 
     assert_eq!(fuse::reply_error(&first), 0);
     assert_eq!(fuse::reply_error(&second), 0);
     // Concurrent requests may complete in either order; virtio only requires each head once.
-    let memory = BoundedMemory::new(mounted.share.ram());
+    let memory = mounted.share.ram().memory();
     let mut used_heads = [USED + 12, USED + 20].map(|offset| {
         let bytes = memory.read(offset, 4).expect("used head");
         u32::from_le_bytes(bytes.try_into().expect("u32 head"))
     });
     used_heads.sort_unstable();
     assert_eq!(used_heads, [0, 2]);
-    mounted.share.channel().reset().expect("reset stays live");
+    mounted
+        .share
+        .channel()
+        .write(virtio::STATUS, &[0; 4])
+        .expect("reset stays live");
     assert_eq!(
         mounted
             .share
@@ -1127,7 +1156,7 @@ async fn wasm_filesystem_component_refuses_names_past_the_kernel_limits() {
     let root = tempfile::tempdir().expect("tempdir");
     let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
     mounted.initialize().await;
-    let long = "a".repeat(70 * 1024);
+    let long = "a".repeat(32 * 1024);
     mounted
         .request(LOOKUP, ROOT, &fuse::name_body(&long), ENAMETOOLONG)
         .await;
@@ -1149,8 +1178,10 @@ async fn wasm_filesystem_component_refuses_names_past_the_kernel_limits() {
 mod unix_hosts {
     use super::*;
 
+    /// A guest kernel that sends OPEN for a FIFO node must not block a host thread awaiting a
+    /// writer.
     #[tokio::test(flavor = "multi_thread")]
-    async fn wasm_filesystem_component_create_rejects_existing_fifo() {
+    async fn wasm_filesystem_component_refuses_to_create_or_open_a_fifo() {
         let root = tempfile::tempdir().expect("tempdir");
         let fifo = root.path().join("fifo");
         terra_runtime::test_support::create_fifo(&fifo).expect("create fifo");
@@ -1159,6 +1190,14 @@ mod unix_hosts {
         mounted
             .request(CREATE, ROOT, &fuse::create_body("fifo"), EOPNOTSUPP)
             .await;
+        let node = mounted.lookup(ROOT, "fifo").await;
+        mounted
+            .request(OPEN, node, &fuse::open_body(O_RDONLY), EOPNOTSUPP)
+            .await;
+        mounted
+            .request(UNLINK, ROOT, &fuse::name_body("fifo"), 0)
+            .await;
+        assert!(!fifo.exists());
         mounted.close();
     }
 

@@ -14,7 +14,7 @@ use super::STEP_WAIT;
 /// A guest stream endpoint: guest port and host port.
 pub(super) type Stream = (u32, u32);
 
-pub(super) struct GuestStream {
+pub(super) struct GuestStreams {
     pub(super) guest: GuestVsock,
     bytes: BTreeMap<Stream, VecDeque<u8>>,
     connected: BTreeSet<Stream>,
@@ -39,7 +39,7 @@ fn receive_window(stream: Stream) -> u32 {
     }
 }
 
-impl GuestStream {
+impl GuestStreams {
     pub(super) fn new(guest: GuestVsock) -> Self {
         Self {
             guest,

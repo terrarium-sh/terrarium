@@ -206,7 +206,7 @@ mod tests {
         ("descriptor 3 run lock, held writable", &["host:run-lock"]),
         (
             "network process",
-            &["message:network/Open", "message:network/UdpRequest"],
+            &["message:network/Open", "message:network/GuestFrame"],
         ),
         (
             "descriptor 10 agent listener, relays the guest agent's replies",
@@ -443,7 +443,7 @@ mod tests {
             root: false,
             mode,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         }
     }
 }

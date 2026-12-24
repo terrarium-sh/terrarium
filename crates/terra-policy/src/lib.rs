@@ -10,6 +10,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 
+pub use address::embedded_ipv4;
 pub use hostname::normalize_hostname;
 pub use rules::{HOST_LOOPBACK_SYMBOL, is_host_loopback, parse_port};
 pub use runtime::{BoxPolicy, LEARNED_DNS_TTL_SECS, NameLookup};

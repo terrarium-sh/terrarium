@@ -15,6 +15,8 @@ use super::{
     BoxIdentity, BoxRuntime, ComponentLoop, DeviceWorker, MAX_BOX_COMPONENT_LOOPS,
     MAX_BOX_COMPONENT_WORKERS, PreparedBoxRuntime, WorkerTask,
 };
+use crate::component::context::DeviceHost;
+use crate::component::interrupts::DeviceInterrupt;
 use crate::component::mmio::{self, DevicePlan, Serve};
 use crate::component::mmio::{Reply, Request};
 use crate::component::relay;
@@ -27,6 +29,7 @@ pub(crate) const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_
 pub(crate) type Setup = Box<
     dyn FnOnce(
             relay::Stream<Request>,
+            DeviceInterrupt,
         ) -> Pin<Box<dyn Future<Output = wasmtime::Result<PreparedWorker>> + Send>>
         + Send,
 >;
@@ -205,7 +208,7 @@ impl BoxRuntime {
         Ok((runtime.finish()?, started))
     }
 
-    pub(crate) fn grant_device_worker<H: StoreHost>(
+    pub(crate) fn grant_device_worker<H: StoreHost + DeviceHost>(
         &mut self,
         kind: DeviceKind,
         initialize: impl Future<Output = wasmtime::Result<(DeviceWorker<H>, Serve)>> + Send + 'static,
@@ -285,37 +288,19 @@ impl BoxRuntime {
         };
         let plans = std::mem::take(&mut instance.device_plan);
         let devices: Box<[_]> = plans.iter().map(|plan| Arc::clone(&plan.device)).collect();
-        for DevicePlan {
-            device,
-            mapping,
-            setup,
-        } in plans
-        {
-            let mapping =
-                mapping.ok_or_else(|| wasmtime::Error::msg("worker grant has no mapping"))?;
+        for DevicePlan { device, setup } in plans {
             let instance = self
                 .mmio
                 .as_ref()
                 .ok_or_else(|| wasmtime::Error::msg("MMIO router missing"))?;
             wasmtime::ensure!(
-                instance.channels.len() == device.slot as usize
-                    && mapping.1 != 0
-                    && mapping.0.checked_add(mapping.1).is_some(),
+                instance.channels.len() == device.slot as usize,
                 "worker grant outside box"
             );
-            for earlier in &devices[..device.slot as usize] {
-                let base = earlier.base.load(std::sync::atomic::Ordering::Acquire);
-                let end = base
-                    .checked_add(earlier.size.load(std::sync::atomic::Ordering::Acquire))
-                    .ok_or_else(|| wasmtime::Error::msg("MMIO mapping overflow"))?;
-                wasmtime::ensure!(
-                    mapping.0 >= end || base >= mapping.0 + mapping.1,
-                    "overlapping MMIO mappings"
-                );
-            }
             let (requests, request_stream) = relay::channel(crate::component::mmio::RELAY_CAPACITY);
             let PreparedWorker { worker, replies } =
-                within_setup_timeout(device.slot, setup(request_stream)).await?;
+                within_setup_timeout(device.slot, setup(request_stream, device.interrupt.clone()))
+                    .await?;
             self.mmio
                 .as_mut()
                 .ok_or_else(|| wasmtime::Error::msg("MMIO router missing"))?
@@ -337,13 +322,18 @@ impl BoxRuntime {
     }
 }
 
-pub(crate) fn setup<H: StoreHost>(
+pub(crate) fn setup<H: StoreHost + DeviceHost>(
     initialize: impl Future<Output = wasmtime::Result<(DeviceWorker<H>, Serve)>> + Send + 'static,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Setup {
-    Box::new(move |requests| {
+    Box::new(move |requests, interrupt| {
         Box::pin(async move {
             let (mut worker, serve) = initialize.await?;
+            worker
+                .store
+                .data_mut()
+                .context()
+                .connect_interrupt(interrupt);
             let requests = StreamReader::new(&mut worker.store, requests)?;
             let (reply_reader,) = serve.call_async(&mut worker.store, (requests,)).await?;
             let (sink, replies) = relay::channel(crate::component::mmio::RELAY_CAPACITY);
@@ -368,6 +358,7 @@ pub(crate) async fn within_setup_timeout<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::component::interrupts::InterruptLines;
 
     struct NotifyDrop(Option<tokio::sync::oneshot::Sender<()>>);
 
@@ -403,7 +394,8 @@ mod tests {
         );
         let Err(error) = within_setup_timeout(3, async {
             let (_sink, requests) = relay::channel(crate::component::mmio::RELAY_CAPACITY);
-            setup(requests).await
+            let interrupt = InterruptLines::new(|_| Ok(())).connect(0);
+            setup(requests, interrupt).await
         })
         .await
         else {

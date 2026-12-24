@@ -4,12 +4,13 @@ pub(crate) mod bindings;
 pub(crate) mod bridge;
 mod device;
 
+use crate::component::interrupts::{DeviceInterrupt, InterruptLines};
 use crate::component::recorded_failure;
 use crate::machine::DeviceKind;
 pub use device::MmioDevice;
 
 use crate::box_runtime::BoxRuntime;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use wasmtime::component::{StreamReader, TypedFunc};
 
@@ -42,63 +43,26 @@ pub const QUEUE_NOTIFY: u64 = 0x050;
 /// Requests or replies in flight between the MMIO bridge and one device store.
 pub const RELAY_CAPACITY: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(64).expect("nonzero relay capacity");
-pub(super) const COMMAND_CAPACITY: usize = 64;
-pub(super) const CONTROL_CAPACITY: usize = 64;
+/// Room for the one access each vCPU has in flight and the one close of each device.
+const QUEUE_CAPACITY: usize = terra_limits::MAX_VCPUS as usize + terra_limits::MAX_DEVICES;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RegisterAccess {
+    Read,
+    Write(u64),
+}
+
 enum Command {
-    Access(u64, u8, u64, bool),
-    Control(u32, Operation),
+    Access(u64, u8, RegisterAccess),
+    Close(u32),
 }
 
-impl Command {
-    const fn is_control(&self) -> bool {
-        matches!(self, Self::Control(..))
-    }
-}
+pub(crate) type Queue = tokio::sync::mpsc::Sender<Pending>;
 
-#[derive(Clone)]
-pub(crate) struct Queue {
-    sender: tokio::sync::mpsc::Sender<Pending>,
-    data_permits: Arc<tokio::sync::Semaphore>,
-    control_permits: Arc<tokio::sync::Semaphore>,
-}
-
-impl Queue {
-    fn new() -> (Self, tokio::sync::mpsc::Receiver<Pending>) {
-        let (sender, receiver) = tokio::sync::mpsc::channel(COMMAND_CAPACITY + CONTROL_CAPACITY);
-        (
-            Self {
-                sender,
-                data_permits: Arc::new(tokio::sync::Semaphore::new(COMMAND_CAPACITY)),
-                control_permits: Arc::new(tokio::sync::Semaphore::new(CONTROL_CAPACITY)),
-            },
-            receiver,
-        )
-    }
-
-    fn try_send(
-        &self,
-        pending: Pending,
-    ) -> Result<(), tokio::sync::mpsc::error::TrySendError<Pending>> {
-        self.sender.try_send(pending)
-    }
-
-    fn try_acquire(
-        &self,
-        command: &Command,
-    ) -> wasmtime::Result<tokio::sync::OwnedSemaphorePermit> {
-        let permits = if command.is_control() {
-            &self.control_permits
-        } else {
-            &self.data_permits
-        };
-        permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|error| wasmtime::Error::msg(format!("MMIO bridge unavailable: {error}")))
-    }
+fn create_queue() -> (Queue, tokio::sync::mpsc::Receiver<Pending>) {
+    tokio::sync::mpsc::channel(QUEUE_CAPACITY)
 }
 
 #[derive(Debug)]
@@ -128,40 +92,27 @@ impl std::fmt::Display for QueueError {
 pub(crate) struct Pending {
     command: Command,
     reply: ReplyOwner,
-    queue_permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-#[derive(Default)]
-struct DeviceRequestCounts {
-    completed: AtomicU64,
-    failed: AtomicU64,
 }
 
 pub(crate) struct DeviceRegistration {
     pub(super) kind: DeviceKind,
     pub(crate) slot: u32,
-    pub(crate) base: AtomicU64,
-    pub(crate) size: AtomicU64,
-    closing: AtomicBool,
+    base: u64,
+    size: u64,
     closed: AtomicBool,
-    counts: DeviceRequestCounts,
+    pub(crate) interrupt: DeviceInterrupt,
 }
 
 fn owns_access(device: &DeviceRegistration, address: u64, width: u8) -> bool {
-    let base = device.base.load(Ordering::Acquire);
-    let Some(end) = base.checked_add(device.size.load(Ordering::Acquire)) else {
-        return false;
-    };
     !device.closed.load(Ordering::Acquire)
-        && address >= base
         && address
-            .checked_add(u64::from(width))
-            .is_some_and(|access_end| access_end <= end)
+            .checked_sub(device.base)
+            .and_then(|offset| offset.checked_add(u64::from(width)))
+            .is_some_and(|end| end <= device.size)
 }
 
 pub(crate) struct DevicePlan {
     pub(crate) device: Arc<DeviceRegistration>,
-    pub(crate) mapping: Option<(u64, u64)>,
     pub(crate) setup: crate::box_runtime::setup::Setup,
 }
 
@@ -174,6 +125,7 @@ pub(crate) struct MmioInstance {
     pub(crate) admission: Arc<Mutex<Option<String>>>,
     pub(crate) devices: DeviceRegistry,
     pub(crate) device_plan: Vec<DevicePlan>,
+    interrupts: Option<InterruptLines>,
     pub(crate) failure: Arc<Mutex<Option<String>>>,
 }
 
@@ -203,13 +155,32 @@ pub(crate) struct Client {
 pub(crate) struct PostedWrite(mpsc::Receiver<Result<RoutedReply, QueueError>>);
 
 impl Client {
+    /// Answers the registers of the guest's interrupt handler without a trip to the device;
+    /// `Ok(None)` means `address` is another register.
+    pub(crate) fn access_interrupt(
+        &self,
+        address: u64,
+        width: u8,
+        access: RegisterAccess,
+    ) -> wasmtime::Result<Option<u64>> {
+        let Some(value) = self
+            .find_register(address, width)
+            .and_then(|(device, offset)| device.interrupt.access_register(offset, width, access))
+        else {
+            return Ok(None);
+        };
+        match recorded_failure(&self.failure) {
+            Some(failure) => Err(wasmtime::Error::msg(failure)),
+            None => Ok(Some(value)),
+        }
+    }
+
     /// Blocks the calling vCPU thread, so a device register access skips the VMM component.
     pub(crate) fn access_from_vcpu(
         &self,
         address: u64,
         width: u8,
-        value: u64,
-        write: bool,
+        access: RegisterAccess,
     ) -> wasmtime::Result<u64> {
         if let Some(failure) = recorded_failure(&self.failure) {
             return Err(wasmtime::Error::msg(failure));
@@ -217,7 +188,8 @@ impl Client {
         let response = enqueue(
             &self.sender,
             &self.admission,
-            Command::Access(address, width, value, write),
+            Command::Access(address, width, access),
+            None,
         )?;
         self.await_value(&response)
     }
@@ -230,7 +202,11 @@ impl Client {
         width: u8,
         value: u64,
     ) -> wasmtime::Result<Option<PostedWrite>> {
-        if !self.is_queue_notify(address, width) {
+        if width != 4
+            || self
+                .find_register(address, width)
+                .is_none_or(|(_, offset)| offset != QUEUE_NOTIFY)
+        {
             return Ok(None);
         }
         if let Some(failure) = recorded_failure(&self.failure) {
@@ -239,7 +215,8 @@ impl Client {
         enqueue(
             &self.sender,
             &self.admission,
-            Command::Access(address, width, value, true),
+            Command::Access(address, width, RegisterAccess::Write(value)),
+            None,
         )
         .map(|response| Some(PostedWrite(response)))
     }
@@ -248,45 +225,33 @@ impl Client {
         self.await_value(&posted.0).map(|_| ())
     }
 
-    fn is_queue_notify(&self, address: u64, width: u8) -> bool {
-        width == 4
-            && self.devices.get().is_some_and(|devices| {
-                devices.iter().any(|device| {
-                    owns_access(device, address, width)
-                        && address - device.base.load(Ordering::Acquire) == QUEUE_NOTIFY
-                })
-            })
+    /// The device that owns an access and the accessed offset within it.
+    fn find_register(&self, address: u64, width: u8) -> Option<(&DeviceRegistration, u64)> {
+        let device = self
+            .devices
+            .get()?
+            .iter()
+            .find(|device| owns_access(device, address, width))?;
+        Some((device, address - device.base))
     }
 
+    /// An access no device owns reads as zero and drops its write.
     fn await_value(
         &self,
         response: &mpsc::Receiver<Result<RoutedReply, QueueError>>,
     ) -> wasmtime::Result<u64> {
-        let result = response
-            .recv_timeout(RESPONSE_TIMEOUT)
-            .map_err(|error| wasmtime::Error::msg(format!("MMIO response: {error}")))?
-            .map(|reply| reply.reply.value)
-            .map_err(|error| match recorded_failure(&self.failure) {
-                Some(failure) => QueueError::Failure(wasmtime::Error::msg(failure)),
-                None => error,
-            });
-        guest_access_value(result)
-    }
-}
-
-/// An access no device owns reads as zero and drops its write; only a bridge failure is an error.
-fn guest_access_value(result: Result<u64, QueueError>) -> wasmtime::Result<u64> {
-    match result {
-        Ok(value) => Ok(value),
-        Err(QueueError::Router(_)) => Ok(0),
-        Err(QueueError::Failure(error)) => Err(error),
+        match wait_for_reply(&self.failure, response) {
+            Ok(routed) => Ok(routed.reply.value),
+            Err(QueueError::Router(_)) => Ok(0),
+            Err(QueueError::Failure(error)) => Err(error),
+        }
     }
 }
 
 impl BoxRuntime {
     pub fn initialize_mmio(&mut self) -> wasmtime::Result<()> {
         wasmtime::ensure!(self.mmio.is_none(), "MMIO already initialized");
-        let (sender, receiver) = Queue::new();
+        let (sender, receiver) = create_queue();
         self.mmio = Some(MmioInstance {
             receiver,
             channels: Vec::new(),
@@ -294,56 +259,64 @@ impl BoxRuntime {
             admission: Arc::new(Mutex::new(None)),
             devices: Arc::new(OnceLock::new()),
             device_plan: Vec::new(),
+            interrupts: None,
             failure: Arc::new(Mutex::new(None)),
         });
         Ok(())
     }
-}
 
-#[cfg(test)]
-pub(crate) fn initialize_test_mmio(root: &mut BoxRuntime) -> wasmtime::Result<()> {
-    root.initialize_mmio()
-}
-
-fn submit(
-    sender: &Queue,
-    admission: &Arc<Mutex<Option<String>>>,
-    failure: &Mutex<Option<String>>,
-    command: Command,
-    control: Option<device::ControlGuard>,
-) -> wasmtime::Result<RoutedReply> {
-    if let Some(failure) = recorded_failure(failure) {
-        return Err(wasmtime::Error::msg(failure));
+    /// Devices granted from here on interrupt the guest through `pulse`, which gets their IRQ.
+    pub fn connect_interrupts(
+        &mut self,
+        pulse: impl Fn(u32) -> wasmtime::Result<()> + Send + Sync + 'static,
+    ) -> wasmtime::Result<()> {
+        let instance = self
+            .mmio
+            .as_mut()
+            .ok_or_else(|| wasmtime::Error::msg("MMIO service missing"))?;
+        wasmtime::ensure!(
+            instance.interrupts.is_none(),
+            "interrupts already connected"
+        );
+        instance.interrupts = Some(InterruptLines::new(pulse));
+        Ok(())
     }
-    let (reply, response) = mpsc::sync_channel(1);
-    enqueue_reply(
-        sender,
-        admission,
-        command,
-        ReplySender::Sync(reply),
-        control,
-    )?;
-    wait_for_reply(failure, &response)
 }
 
 fn wait_for_reply(
     failure: &Mutex<Option<String>>,
     response: &mpsc::Receiver<Result<RoutedReply, QueueError>>,
-) -> wasmtime::Result<RoutedReply> {
-    response
-        .recv_timeout(RESPONSE_TIMEOUT)
-        .map_err(|error| wasmtime::Error::msg(format!("MMIO response: {error}")))?
-        .map_err(QueueError::into_error)
-        .map_err(|error| recorded_failure(failure).map_or(error, wasmtime::Error::msg))
+) -> Result<RoutedReply, QueueError> {
+    let outcome = response.recv_timeout(RESPONSE_TIMEOUT);
+    resolve_reply(failure, outcome.map_err(|error| error.to_string()))
+}
+
+/// `outcome` is `Err` when no reply came. A failure recorded for the whole box explains a failed
+/// request better than the request's own error.
+fn resolve_reply(
+    failure: &Mutex<Option<String>>,
+    outcome: Result<Result<RoutedReply, QueueError>, String>,
+) -> Result<RoutedReply, QueueError> {
+    let fail = |reason| QueueError::Failure(wasmtime::Error::msg(reason));
+    outcome
+        .map_err(|error| fail(format!("MMIO response: {error}")))?
+        .map_err(|error| recorded_failure(failure).map_or(error, fail))
 }
 
 fn enqueue(
     sender: &Queue,
     admission: &Arc<Mutex<Option<String>>>,
     command: Command,
+    closing: Option<device::CloseGuard>,
 ) -> wasmtime::Result<mpsc::Receiver<Result<RoutedReply, QueueError>>> {
     let (reply, response) = mpsc::sync_channel(1);
-    enqueue_reply(sender, admission, command, ReplySender::Sync(reply), None)?;
+    enqueue_reply(
+        sender,
+        admission,
+        command,
+        ReplySender::Sync(reply),
+        closing,
+    )?;
     Ok(response)
 }
 
@@ -354,7 +327,7 @@ enum ReplySender {
 
 struct ReplyOwner {
     sender: Option<ReplySender>,
-    control: Option<device::ControlGuard>,
+    closing: Option<device::CloseGuard>,
     admission: Arc<Mutex<Option<String>>>,
 }
 
@@ -364,9 +337,7 @@ impl ReplyOwner {
     }
 
     fn complete(&mut self, result: Result<RoutedReply, QueueError>) {
-        if let Some(control) = self.control.take() {
-            control.complete(result.is_ok());
-        }
+        drop(self.closing.take());
         match self.sender.take() {
             Some(ReplySender::Sync(sender)) => {
                 let _ = sender.send(result);
@@ -394,17 +365,15 @@ fn enqueue_reply(
     admission: &Arc<Mutex<Option<String>>>,
     command: Command,
     reply: ReplySender,
-    control: Option<device::ControlGuard>,
+    closing: Option<device::CloseGuard>,
 ) -> wasmtime::Result<()> {
-    let queue_permit = sender.try_acquire(&command)?;
     let pending = Pending {
         command,
         reply: ReplyOwner {
             sender: Some(reply),
-            control,
+            closing,
             admission: Arc::clone(admission),
         },
-        queue_permit,
     };
     let stopped = admission
         .lock()
@@ -423,7 +392,7 @@ async fn submit_async(
     admission: &Arc<Mutex<Option<String>>>,
     failure: &Mutex<Option<String>>,
     command: Command,
-    control: Option<device::ControlGuard>,
+    closing: Option<device::CloseGuard>,
 ) -> Result<RoutedReply, QueueError> {
     if let Some(failure) = recorded_failure(failure) {
         return Err(QueueError::Failure(wasmtime::Error::msg(failure)));
@@ -434,23 +403,26 @@ async fn submit_async(
         admission,
         command,
         ReplySender::Async(reply),
-        control,
+        closing,
     )
     .map_err(QueueError::Failure)?;
-    tokio::time::timeout(RESPONSE_TIMEOUT, response)
-        .await
-        .map_err(|error| {
-            QueueError::Failure(wasmtime::Error::msg(format!("MMIO response: {error}")))
-        })?
-        .map_err(|error| {
-            QueueError::Failure(wasmtime::Error::msg(format!("MMIO response: {error}")))
-        })?
-        .map_err(|error| match recorded_failure(failure) {
-            Some(failure) => QueueError::Failure(wasmtime::Error::msg(failure)),
-            None => error,
-        })
+    let outcome = match tokio::time::timeout(RESPONSE_TIMEOUT, response).await {
+        Ok(received) => received.map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    resolve_reply(failure, outcome)
 }
 
 pub(crate) fn router_error(error: Error) -> wasmtime::Error {
     wasmtime::Error::msg(format!("MMIO router: {error:?}"))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::BoxRuntime;
+
+    pub(crate) fn initialize_test_mmio(root: &mut BoxRuntime) -> wasmtime::Result<()> {
+        root.initialize_mmio()?;
+        root.connect_interrupts(|_| Ok(()))
+    }
 }

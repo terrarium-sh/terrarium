@@ -6,9 +6,8 @@ use std::assert_matches;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use terra::recipe::{Network, NetworkMode, StaticDnsRecord};
-use terra_policy::normalize_hostname;
-use terra_policy::{BoxPolicy, NameLookup};
-use terra_runtime::component::network::HostServiceAddresses;
+use terra_policy::{BoxPolicy, HOST_LOOPBACK_SYMBOL, NameLookup, normalize_hostname};
+use terra_protocol::socket::{HOST_SERVICE_IPV4, HOST_SERVICE_IPV6};
 
 #[allow(dead_code)]
 #[path = "../../crates/terra-policy/src/address.rs"]
@@ -30,10 +29,9 @@ impl Address {
             Self::V6(bytes) => Ipv6Addr::from(bytes).into(),
             Self::Mapped(bytes) => Ipv4Addr::from(bytes).to_ipv6_mapped().into(),
             Self::Special(index) => {
-                let layout = HostServiceAddresses::default();
                 let choices = [
-                    layout.gateway_ip.into(),
-                    layout.gateway_ip6.into(),
+                    HOST_SERVICE_IPV4.into(),
+                    HOST_SERVICE_IPV6.into(),
                     Ipv4Addr::LOCALHOST.into(),
                     Ipv6Addr::LOCALHOST.into(),
                     Ipv4Addr::new(169, 254, 169, 254).into(),
@@ -42,7 +40,7 @@ impl Address {
                     Ipv4Addr::new(224, 0, 0, 1).into(),
                     Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
                     Ipv4Addr::new(1, 1, 1, 1).into(),
-                    layout.gateway_ip.to_ipv6_mapped().into(),
+                    HOST_SERVICE_IPV4.to_ipv6_mapped().into(),
                 ];
                 choices[usize::from(index) % choices.len()]
             }
@@ -58,23 +56,40 @@ enum Step {
 }
 
 fn build_policy(network: &Network) -> Result<BoxPolicy, String> {
-    let layout = HostServiceAddresses::default();
     BoxPolicy::new(
         &network.into(),
-        [layout.gateway_ip.into(), layout.gateway_ip6.into()],
+        [HOST_SERVICE_IPV4.into(), HOST_SERVICE_IPV6.into()],
     )
 }
 
-fn check_host(policy: &BoxPolicy) {
-    let layout = HostServiceAddresses::default();
+/// Whether `text` names the host, which then opens its loopback.
+fn names_host(text: &str) -> bool {
+    let text = text.trim();
+    text.to_ascii_uppercase().contains(HOST_LOOPBACK_SYMBOL)
+        || text
+            .parse()
+            .is_ok_and(|ip: IpAddr| is_host_service(ip.to_canonical()))
+}
+
+fn is_host_service(ip: IpAddr) -> bool {
+    ip == IpAddr::V4(HOST_SERVICE_IPV4) || ip == IpAddr::V6(HOST_SERVICE_IPV6)
+}
+
+fn check_host(network: &Network, policy: &BoxPolicy) {
+    let is_loopback_granted = network.allow.iter().any(|rule| names_host(rule))
+        || network.hosts.iter().any(|record| names_host(&record.addr));
     for address in [
-        IpAddr::V4(layout.gateway_ip),
-        IpAddr::V6(layout.gateway_ip6),
-        IpAddr::V6(layout.gateway_ip.to_ipv6_mapped()),
+        IpAddr::V4(HOST_SERVICE_IPV4),
+        IpAddr::V6(HOST_SERVICE_IPV6),
+        IpAddr::V6(HOST_SERVICE_IPV4.to_ipv6_mapped()),
+        Ipv4Addr::LOCALHOST.into(),
+        Ipv6Addr::LOCALHOST.into(),
     ] {
         for port in [None, Some(0), Some(22), Some(443), Some(u16::MAX)] {
             assert!(!policy.allows(address, port));
-            if let Some(port) = port {
+            if let Some(port) = port
+                && !(is_loopback_granted && address.is_loopback())
+            {
                 assert!(!policy.authorizes(SocketAddr::new(address, port)));
             }
         }
@@ -86,15 +101,16 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(network) = serde_json::from_slice::<Network>(data)
         && let Ok(policy) = build_policy(&network)
     {
-        check_host(&policy);
+        check_host(&network, &policy);
     }
-    if let Ok(text) = std::str::from_utf8(data)
-        && let Ok(policy) = build_policy(&Network {
+    if let Ok(text) = std::str::from_utf8(data) {
+        let network = Network {
             allow: text.lines().take(16).map(str::to_owned).collect(),
             ..Network::default()
-        })
-    {
-        check_host(&policy);
+        };
+        if let Ok(policy) = build_policy(&network) {
+            check_host(&network, &policy);
+        }
     }
     let mut input = Unstructured::new(data);
     let Ok((open, port, grant_host)) = input.arbitrary::<(bool, u16, bool)>() else {
@@ -128,7 +144,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let mut learned = HashSet::new();
-    check_host(&policy);
+    check_host(&network, &policy);
     let Ok(steps) = input.arbitrary_iter::<Step>() else {
         return;
     };
@@ -160,10 +176,7 @@ fuzz_target!(|data: &[u8]| {
             Ok(Step::Check(address, query_port)) => {
                 let ip = address.ip();
                 let canonical = ip.to_canonical();
-                let layout = HostServiceAddresses::default();
-                let host = canonical == IpAddr::V4(layout.gateway_ip)
-                    || canonical == IpAddr::V6(layout.gateway_ip6);
-                let expected = if host {
+                let expected = if is_host_service(canonical) {
                     false
                 } else {
                     !is_floored(canonical)

@@ -20,7 +20,6 @@ terra-device-transport = { path = "../components/device-transport" }
 terra-agent-component = { path = "../components/agent", features = ["fuzzing"] }
 terra-vsock-device = { path = "../components/vsock-device", features = ["fuzzing"] }
 terra-vsock-frontend-component = { path = "../components/vsock-frontend", features = ["fuzzing"] }
-terra-share-component = { path = "../components/share" }
 wasmtime = { version = "=51.0.2", default-features = false, features = ["std", "cranelift"] }
 
 [[bin]]
@@ -43,13 +42,6 @@ bench = false
 [[bin]]
 name = "device_queue"
 path = "fuzz_targets/device_queue.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "fuse_wire"
-path = "fuzz_targets/fuse_wire.rs"
 test = false
 doc = false
 bench = false

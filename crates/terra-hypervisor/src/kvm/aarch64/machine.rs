@@ -4,7 +4,7 @@
 
 use super::super::KvmError;
 use crate::memory::GuestMemory;
-use crate::vm::VmConfig;
+use crate::vm::{VmConfig, gic_interrupt_id};
 use kvm_bindings::{
     KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_TYPE_SPI, KVM_ARM_VCPU_POWER_OFF, KVM_ARM_VCPU_PSCI_0_2,
     KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR, KVM_DEV_ARM_VGIC_GRP_CTRL,
@@ -16,14 +16,12 @@ use kvm_ioctls::{DeviceFd, Kvm, VcpuFd, VmFd};
 use std::sync::Arc;
 use terra_limits::ARM_MAX_VCPUS;
 
-const GIC_SPI_OFFSET: u32 = 32;
 const VGIC_IRQS: u32 = 128;
 
 pub(crate) struct Machine {
     vgic: DeviceFd,
     vm: Arc<VmFd>,
     ram: GuestMemory,
-    irqs: Vec<u32>,
 }
 
 impl Machine {
@@ -82,12 +80,7 @@ impl Machine {
             addr: std::ptr::from_ref(&VGIC_IRQS) as u64,
             flags: 0,
         })?;
-        Ok(Self {
-            vgic,
-            vm,
-            ram,
-            irqs: config.irq_routes.clone(),
-        })
+        Ok(Self { vgic, vm, ram })
     }
 
     pub(super) fn prepare_vcpus(&self, count: usize) -> Result<Vec<VcpuFd>, KvmError> {
@@ -121,32 +114,19 @@ impl Machine {
         self.ram.clone()
     }
 
-    pub(crate) fn clear_interrupts(&self) -> Result<(), String> {
-        self.irqs
-            .iter()
-            .try_for_each(|irq| self.set_irq_line(*irq, false))
-            .map_err(|error| error.to_string())
-    }
-
-    pub(crate) fn inject_interrupt(&self, irq: u32, level: bool) -> Result<(), String> {
-        self.set_irq_line(irq, level)
+    pub(crate) fn set_interrupt_line(&self, irq: u32, level: bool) -> Result<(), String> {
+        let spi = gic_interrupt_id(irq)?;
+        self.vm
+            .set_irq_line(
+                (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | spi,
+                level,
+            )
             .map_err(|error| format!("ARM interrupt: {error}"))
     }
 
     #[allow(clippy::unused_self)]
     pub(crate) fn request_x86_interrupt(&self, _: u8, _: u8) -> Result<(), String> {
         Err("x86 interrupt injection is unavailable on ARM".to_owned())
-    }
-
-    fn set_irq_line(&self, irq: u32, level: bool) -> Result<(), KvmError> {
-        let irq = GIC_SPI_OFFSET
-            .checked_add(irq)
-            .ok_or(KvmError::IrqOutOfRange(irq))?;
-        self.vm.set_irq_line(
-            (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | irq,
-            level,
-        )?;
-        Ok(())
     }
 }
 

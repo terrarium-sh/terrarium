@@ -72,9 +72,7 @@ impl AgentGuest {
     }
 
     pub async fn negotiate(&mut self) {
-        self.endpoint
-            .connect(self.connection_number)
-            .expect("connect");
+        self.endpoint.connect().expect("connect");
         let streams: Vec<u8> = terra_protocol::mux::RESERVED_STREAM_IDS
             .into_iter()
             .flat_map(|stream| yamux::encode(yamux::DATA, yamux::SYN, stream, 0, &[]))
@@ -116,7 +114,9 @@ impl AgentGuest {
     /// Reads the boot plan and the host state frame that follows it.
     pub async fn read_plan(&mut self) -> terra_protocol::Plan {
         let plan = self.read_control_message().await;
-        let _: terra_protocol::HostState = self.read_control_message().await;
+        let state: terra_protocol::HostState = self.read_control_message().await;
+        assert!(state.time.nanoseconds < 1_000_000_000);
+        assert_ne!(state.seed, [0; 32]);
         plan
     }
 

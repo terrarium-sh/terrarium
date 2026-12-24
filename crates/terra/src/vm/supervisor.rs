@@ -1,4 +1,4 @@
-use super::boot::{self, BootSpec, BrokerMetadata, LaunchedVm};
+use super::boot::{self, BootSpec, LaunchedVm};
 use crate::process::SupervisedChild;
 use crate::state::{self, BoxRef};
 use crate::sys;
@@ -31,7 +31,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) fn spawn(bx: &BoxRef, spec: &BootSpec, lock: &File, exe: &Path) -> Result<LaunchedVm> {
     super::resources::prepare_volumes(spec, bx)?;
     ensure!(
-        spec.network_broker.is_none(),
+        spec.broker_listeners.is_none(),
         "broker metadata must be supplied by the supervisor"
     );
     let bytes = boot::encode_boot_spec(spec)?;
@@ -169,7 +169,7 @@ fn start_optional_broker(
     boot: &mut BootSpec,
 ) -> Result<Option<(SupervisedChild, LocalStream)>> {
     ensure!(
-        boot.network_broker.is_none(),
+        boot.broker_listeners.is_none(),
         "broker metadata must be supplied by the supervisor"
     );
     if !boot.active_network().enabled {
@@ -179,8 +179,8 @@ fn start_optional_broker(
     let host_listeners = terra_network::bind_listeners(&mut config)?;
     let listeners = config.listeners.clone();
     let (endpoint, broker_endpoint) = create_local_pair()?;
-    let (broker, ready) = start_broker(executable, &config, host_listeners, broker_endpoint)?;
-    boot.network_broker = Some(BrokerMetadata { ready, listeners });
+    let broker = start_broker(executable, &config, host_listeners, broker_endpoint)?;
+    boot.broker_listeners = Some(listeners);
     Ok(Some((broker, endpoint)))
 }
 
@@ -358,7 +358,7 @@ pub(crate) fn start_broker(
     config: &terra_network::config::Config,
     host_listeners: Vec<socket2::Socket>,
     endpoint: LocalStream,
-) -> Result<(SupervisedChild, terra_network::config::Ready)> {
+) -> Result<SupervisedChild> {
     let (startup, configuration) = create_local_pair()?;
     startup.set_read_timeout(Some(BROKER_STARTUP_TIMEOUT))?;
     startup.set_write_timeout(Some(BROKER_STARTUP_TIMEOUT))?;
@@ -395,8 +395,8 @@ pub(crate) fn start_broker(
         broker_pid,
         config: bytes,
     };
-    let ready = exchange_broker_startup(startup, startup_input, BROKER_STARTUP_TIMEOUT)?;
-    Ok((broker, ready))
+    exchange_broker_startup(startup, startup_input, BROKER_STARTUP_TIMEOUT)?;
+    Ok(broker)
 }
 
 /// The outbound sockets a sandboxed broker's launcher opens for it.
@@ -454,7 +454,7 @@ fn exchange_broker_startup(
     mut startup: LocalStream,
     input: BrokerStartup,
     timeout: Duration,
-) -> Result<terra_network::config::Ready> {
+) -> Result<()> {
     let interrupt = startup.try_clone()?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -465,13 +465,9 @@ fn exchange_broker_startup(
                 drop(input.listeners);
                 startup.write_all(&input.config)?;
                 startup.shutdown(Shutdown::Write)?;
-                let ready: terra_network::config::Ready = terra_protocol::read_frame(&mut startup)?
+                terra_protocol::read_frame::<terra_network::config::Ready>(&mut startup)?
                     .context("network broker closed its readiness channel")?;
-                ensure!(
-                    ready.host_service_ports.len() <= terra_policy::MAX_EXPANDED_RULES,
-                    "invalid broker readiness metadata"
-                );
-                Ok(ready)
+                Ok(())
             })();
             let _ = sender.send(result);
         })?;
@@ -531,7 +527,9 @@ pub(crate) fn run_broker() -> Result<ExitCode> {
         .build()?;
     let result = runtime.block_on(async move {
         let broker = terra_network::Broker::new(&config, listeners, sockets)?;
-        startup.write_all(&terra_protocol::encode_frame(&broker.ready())?)?;
+        startup.write_all(&terra_protocol::encode_frame(
+            &terra_network::config::Ready,
+        )?)?;
         drop(startup);
         broker.serve(AsyncLocalStream::from_std(channel)?).await
     });
@@ -609,7 +607,7 @@ mod tests {
             root: false,
             mode: terra_protocol::PlanMode::Setup,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         for mode in [
             terra_protocol::PlanMode::Setup,
@@ -642,7 +640,7 @@ mod tests {
             root: false,
             mode: terra_protocol::PlanMode::Run,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         let expected = sys::host_addresses().unwrap();
         assert!(!expected.is_empty(), "host reports no interface addresses");
@@ -669,39 +667,33 @@ mod tests {
             root: false,
             mode: terra_protocol::PlanMode::Run,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         assert!(
             start_optional_broker(Path::new("missing-broker-executable"), &mut boot)
                 .unwrap()
                 .is_none()
         );
-        assert!(boot.network_broker.is_none());
+        assert!(boot.broker_listeners.is_none());
     }
 
     #[test]
-    fn startup_exchange_rejects_invalid_metadata_and_absolute_timeout() {
+    fn startup_exchange_sends_its_input_and_has_an_absolute_timeout() {
         {
-            let ready = terra_network::config::Ready {
-                host_service_ports: vec![None; terra_policy::MAX_EXPANDED_RULES + 1],
-            };
             let (startup, mut broker) = create_local_pair().unwrap();
             let worker = std::thread::spawn(move || {
                 assert!(receive_sockets(&broker).unwrap().is_empty());
                 let mut input = Vec::new();
                 broker.read_to_end(&mut input).unwrap();
                 broker
-                    .write_all(&terra_protocol::encode_frame(&ready).unwrap())
+                    .write_all(
+                        &terra_protocol::encode_frame(&terra_network::config::Ready).unwrap(),
+                    )
                     .unwrap();
                 assert_eq!(input, b"config");
             });
-            let error =
-                exchange_broker_startup(startup, startup_input(b"config"), Duration::from_secs(2))
-                    .unwrap_err();
-            assert!(
-                error.to_string().contains("invalid broker readiness"),
-                "{error:#}"
-            );
+            exchange_broker_startup(startup, startup_input(b"config"), Duration::from_secs(2))
+                .unwrap();
             worker.join().unwrap();
         }
         let (startup, mut broker) = create_local_pair().unwrap();

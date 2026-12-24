@@ -46,10 +46,9 @@ fn native_exit(exit: vm::VcpuExit) -> Option<Exit> {
         vm::VcpuExit::PioWrite(vm::PioWrite { port, length }) => {
             Some(Exit::PioWrite(platform::PioWrite { port, length }))
         }
-        vm::VcpuExit::MmioRead(_)
-        | vm::VcpuExit::MmioWrite(_)
-        | vm::VcpuExit::IoApicAccess(_)
-        | vm::VcpuExit::IoApicEoi(_) => None,
+        vm::VcpuExit::MmioRead(_) | vm::VcpuExit::MmioWrite(_) | vm::VcpuExit::IoApicAccess(_) => {
+            None
+        }
         vm::VcpuExit::Stopped => Some(Exit::Stopped),
     }
 }
@@ -338,7 +337,6 @@ mod tests {
             })),
             None
         );
-        assert_eq!(native_exit(vm::VcpuExit::IoApicEoi(32)), None);
         assert_eq!(
             native_exit(vm::VcpuExit::MmioRead(vm::MmioRead {
                 address: 0x1234,

@@ -2,10 +2,8 @@ package terra:boot@0.1.0;
 
 interface boot {
     enum architecture { x86, arm }
-    enum device-kind { block, vsock, fs, memory }
 
     record device {
-        kind: device-kind,
         mmio-base: u64,
         irq: u32,
     }
@@ -39,7 +37,6 @@ interface boot {
     enum error {
         invalid-ram,
         invalid-vcpus,
-        invalid-device,
         command-line-too-long,
         invalid-kernel,
         kernel-architecture,

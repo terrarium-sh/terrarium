@@ -3,24 +3,24 @@ package terra:host@0.1.0;
 /// Component-supplied IDs never select a disk, VM, interrupt line, or
 /// foreign resource table.
 interface memory {
-    record read-range { offset: u64, len: u64 }
-    record write-range { offset: u64, data: list<u8> }
-    /// One bounded guest-physical copy. Offsets and lengths are checked
-    /// for arithmetic overflow, mapped RAM regions, holes, and aggregate
-    /// batch limits before anything is allocated or copied.
-    read: func(offset: u64, len: u64) -> result<list<u8>, memory-error>;
-    read-ranges: func(ranges: list<read-range>) -> result<list<u8>, memory-error>;
-    write: func(offset: u64, data: list<u8>) -> result<_, memory-error>;
-    /// Validate the whole bounded batch, then write in order with a release fence before each range.
-    write-ranges: func(ranges: list<write-range>) -> result<_, memory-error>;
+    record guest-range { offset: u64, len: u64 }
+    /// Bounded copies of headers, descriptors and ring entries between this component and guest
+    /// RAM. A call is refused before a byte moves unless every range is mapped RAM.
+    read: func(sources: list<guest-range>) -> result<list<u8>>;
+    /// Read an aligned little-endian ring index or flags, ordered after this device's earlier
+    /// writes and before its later reads.
+    read-u16: func(offset: u64) -> result<u16>;
+    /// Fill the front of the targets after a release fence; refused when the data does not fit.
+    write: func(targets: list<guest-range>, data: list<u8>) -> result;
     address-limit: func() -> u64;
-    enum memory-error { out-of-range, too-large, unmapped }
 }
 
 interface interrupt {
-    /// Assert or deassert this device's own interrupt. No caller-chosen
-    /// IRQ; the native side coalesces and rate-bounds.
-    set-asserted: func(asserted: bool);
+    /// Tell the guest to look for finished work, once that work is in guest RAM. Only this
+    /// device's own interrupt; raises that the guest has yet to answer merge.
+    raise: func();
+    /// Withdraw an unanswered interrupt when the device resets.
+    clear: func();
 }
 
 interface device-api {
@@ -30,15 +30,16 @@ interface device-api {
 }
 
 interface disk {
+    use memory.{guest-range};
     /// One fixed-capacity disk grant per component instance. Offsets and
     /// lengths are checked natively; read-only grants reject every mutation.
-    /// Sync makes prior writes durable.
-    read-at: async func(offset: u64, len: u64) -> result<list<u8>, disk-error>;
-    write-at: async func(offset: u64, data: list<u8>) -> result<_, disk-error>;
-    discard: async func(offset: u64, len: u64) -> result<_, disk-error>;
-    sync: async func() -> result<_, disk-error>;
+    /// Sync makes prior writes durable. Data moves between the disk and the
+    /// guest-RAM ranges without entering component memory.
+    read-into-guest: async func(offset: u64, targets: list<guest-range>) -> result;
+    write-from-guest: async func(offset: u64, sources: list<guest-range>) -> result;
+    discard: async func(offset: u64, len: u64) -> result;
+    sync: async func() -> result;
     capacity: func() -> u64;
-    enum disk-error { out-of-range, readonly, io, too-large }
 }
 
 world host-interfaces {

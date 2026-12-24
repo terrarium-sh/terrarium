@@ -8,9 +8,6 @@ wasmtime::component::bindgen!({
     world: "device",
     path: "../../components/share/wit",
     exports: { default: async },
-    imports: {
-        "terra:share/host.read-directory": store | trappable,
-    },
     with: {
         "terra:host/memory@0.1.0": crate::component::bindings::memory,
         "terra:host/interrupt@0.1.0": crate::component::bindings::interrupt,

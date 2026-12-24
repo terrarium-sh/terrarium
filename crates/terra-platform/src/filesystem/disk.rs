@@ -1,7 +1,13 @@
 //! A block backing file that the guest reaches only through range- and access-checked calls.
 
-use super::AccessMode;
-use std::{fs::File, io, path::Path};
+use core::sync::atomic::AtomicU8;
+use std::fs::File;
+use std::io;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+
+use super::{AccessMode, positional};
+use crate::guest_runs::total_len;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskError {
@@ -25,6 +31,8 @@ pub struct DiskHandle {
     file: File,
     capacity: u64,
     access: AccessMode,
+    /// The first failure takes the path to name the disk in the log.
+    unlogged_path: Mutex<Option<Box<Path>>>,
 }
 
 impl DiskHandle {
@@ -35,6 +43,7 @@ impl DiskHandle {
             file,
             capacity,
             access,
+            unlogged_path: Mutex::new(Some(path.into())),
         })
     }
 
@@ -48,25 +57,38 @@ impl DiskHandle {
         self.access
     }
 
-    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        check_range(self.capacity, offset, buf.len() as u64)?;
-        read_exact_at(&self.file, offset, buf).map_err(|_| DiskError::Io)
+    /// Fills `guest`; an image its host file no longer covers is `Io`.
+    pub fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), DiskError> {
+        let len = total_len(guest);
+        check_range(self.capacity, offset, len as u64)?;
+        match positional::read_at(&self.file, offset, guest) {
+            Ok(read) if read == len => Ok(()),
+            Ok(_) => Err(self.log_failure("read", &io::ErrorKind::UnexpectedEof.into())),
+            Err(error) => Err(self.log_failure("read", &error)),
+        }
     }
 
-    pub fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), DiskError> {
+    pub fn write_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), DiskError> {
         self.ensure_writable()?;
-        check_range(self.capacity, offset, buf.len() as u64)?;
-        write_all_at(&self.file, offset, buf).map_err(|_| DiskError::Io)
+        check_range(self.capacity, offset, total_len(guest) as u64)?;
+        positional::write_all_at(&self.file, offset, guest)
+            .map_err(|error| self.log_failure("write", &error))
     }
 
-    pub fn discard(&mut self, offset: u64, len: u64) -> Result<(), DiskError> {
+    pub fn discard(&self, offset: u64, len: u64) -> Result<(), DiskError> {
         self.ensure_writable()?;
         check_range(self.capacity, offset, len)?;
-        discard(&self.file, offset, len).map_err(|_| DiskError::Io)
+        discard(&self.file, offset, len).map_err(|error| self.log_failure("discard", &error))
     }
 
+    /// A read-only disk has nothing to sync, and Windows refuses to flush its handle.
     pub fn sync(&self) -> Result<(), DiskError> {
-        self.file.sync_all().map_err(|_| DiskError::Io)
+        if self.access.is_read_only() {
+            return Ok(());
+        }
+        self.file
+            .sync_data()
+            .map_err(|error| self.log_failure("sync", &error))
     }
 
     const fn ensure_writable(&self) -> Result<(), DiskError> {
@@ -75,63 +97,19 @@ impl DiskHandle {
         }
         Ok(())
     }
-}
 
-#[cfg(windows)]
-fn positional_io(
-    offset: u64,
-    total: usize,
-    zero_error: impl Fn() -> io::Error,
-    mut step: impl FnMut(usize, u64) -> io::Result<usize>,
-) -> io::Result<()> {
-    let mut done = 0;
-    while done < total {
-        let at = offset
-            .checked_add(u64::try_from(done).map_err(io::Error::other)?)
-            .ok_or_else(|| io::Error::other("file offset overflow"))?;
-        match step(done, at) {
-            Ok(0) => return Err(zero_error()),
-            Ok(len) => done += len,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+    /// The guest learns only that its request failed, and may repeat it without end, so the log
+    /// names each disk's first cause.
+    fn log_failure(&self, operation: &str, error: &io::Error) -> DiskError {
+        let unlogged_path = self
+            .unlogged_path
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(path) = unlogged_path {
+            log::warn!("a {operation} of disk {} failed: {error}", path.display());
         }
-    }
-    Ok(())
-}
-
-fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt as _;
-        file.read_exact_at(buf, offset)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt as _;
-        positional_io(
-            offset,
-            buf.len(),
-            || io::Error::from(io::ErrorKind::UnexpectedEof),
-            |done, at| file.seek_read(&mut buf[done..], at),
-        )
-    }
-}
-
-pub fn write_all_at(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt as _;
-        file.write_all_at(buf, offset)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt as _;
-        positional_io(
-            offset,
-            buf.len(),
-            || io::Error::new(io::ErrorKind::WriteZero, "zero-length positional write"),
-            |done, at| file.seek_write(&buf[done..], at),
-        )
+        DiskError::Io
     }
 }
 
@@ -266,10 +244,10 @@ fn zero_file_range(file: &File, mut offset: u64, mut len: u64) -> io::Result<()>
     if end > file.metadata()?.len() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    let zeroes = vec![0; usize::try_from(len.min(64 * 1024)).map_err(io::Error::other)?];
+    let zeroes: Vec<_> = (0..len.min(64 * 1024)).map(|_| AtomicU8::new(0)).collect();
     while len > 0 {
         let chunk = usize::try_from(len.min(zeroes.len() as u64)).map_err(io::Error::other)?;
-        write_all_at(file, offset, &zeroes[..chunk])?;
+        positional::write_all_at(file, offset, &[&zeroes[..chunk]])?;
         offset += chunk as u64;
         len -= chunk as u64;
     }
@@ -287,6 +265,30 @@ mod proofs;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::filesystem::positional::tests::guest_bytes;
+
+    fn open_shrunk_disk() -> DiskHandle {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(512).unwrap();
+        let disk = DiskHandle::open(file.path(), AccessMode::ReadOnly).unwrap();
+        file.as_file().set_len(0).unwrap();
+        disk
+    }
+
+    /// One disk that keeps failing must not hide the first failure of another.
+    #[test]
+    fn each_disk_logs_its_own_first_failure() {
+        let is_unlogged = |disk: &DiskHandle| disk.unlogged_path.lock().unwrap().is_some();
+        let (failing, healthy) = (open_shrunk_disk(), open_shrunk_disk());
+        for _ in 0..2 {
+            assert_eq!(
+                failing.read_at(0, &[&guest_bytes(&[0; 512])]),
+                Err(DiskError::Io)
+            );
+            assert!(!is_unlogged(&failing));
+            assert!(is_unlogged(&healthy));
+        }
+    }
 
     /// A FIFO at a backing path is refused as not a regular file; without `O_NONBLOCK` the
     /// read-only open would block until a writer appeared.
@@ -311,15 +313,20 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_discard_tests {
     use super::*;
+    use crate::filesystem::positional::tests::{guest_bytes, host_bytes};
 
     #[test]
     fn zero_fill_fallback_preserves_neighbors_and_file_length() {
         let file = tempfile::tempfile().unwrap();
         file.set_len(200_000).unwrap();
-        write_all_at(&file, 0, &vec![0xa5; 200_000]).unwrap();
+        positional::write_all_at(&file, 0, &[&guest_bytes(&vec![0xa5; 200_000])]).unwrap();
         zero_file_range(&file, 500, 131_000).unwrap();
-        let mut contents = vec![0; 200_000];
-        read_exact_at(&file, 0, &mut contents).unwrap();
+        let contents = guest_bytes(&vec![0; 200_000]);
+        assert_eq!(
+            positional::read_at(&file, 0, &[&contents]).unwrap(),
+            200_000
+        );
+        let contents = host_bytes(&contents);
         assert!(contents[..500].iter().all(|byte| *byte == 0xa5));
         assert!(contents[500..131_500].iter().all(|byte| *byte == 0));
         assert!(contents[131_500..].iter().all(|byte| *byte == 0xa5));

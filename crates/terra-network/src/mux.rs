@@ -13,7 +13,7 @@ pub(crate) type Channel<T> = Compat<BufStream<T>>;
 pub fn broker_yamux_config() -> yamux::Config {
     terra_protocol::mux::yamux_config(
         crate::MAX_STREAMS,
-        terra_protocol::network::MAX_NETWORK_PAYLOAD_BYTES,
+        terra_protocol::network::MAX_NETWORK_FRAME_BYTES,
     )
 }
 

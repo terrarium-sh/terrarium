@@ -10,7 +10,7 @@ reads the imports from each built production component and compares them with
 [`component-authority.json`](../scripts/checks/component-authority.json). The
 list is exact, down to resource destructors and empty type interfaces. A new
 import or component fails `make verify` until the list and its reason are
-reviewed. The `component_imports` test also proves that boot and the interrupt
+reviewed. The `component_grants` test also proves that boot and the interrupt
 controller link with an empty linker.
 
 Components target `wasm32-unknown-unknown`. The agent targets `wasm32-wasip3`
@@ -20,13 +20,13 @@ so upstream Yamux can use the standard monotonic clock.
 
 | Component | Imports | Why, and what bounds it |
 | --- | --- | --- |
-| Interrupt controller (x86 only) | None | Gets its routes and operations through exports. Native code validates every line, vector, destination and cleanup it returns. |
+| Interrupt controller (Windows x86 only) | None | Gets its operations through exports. Native code validates every vector and destination it returns. |
 | VMM | VM and vCPU resources, lifecycle events | Resources are scoped to the prepared machine. |
 | Boot | None | Gets the machine configuration and kernel through exports. Native code validates every segment and write before copying into guest RAM. |
 | Block | Guest RAM, interrupt, disk read/write/discard/sync | One fixed-size disk and its interrupt line; every disk range is checked. |
 | Share | Guest RAM, interrupt, Terra share host interface (`descriptor` and `opened` resources), monotonic clock `now` and `wait-for` | One recipe-selected directory grant; its host descriptors come from one VM-wide pool. The clock times the cache, prune and retry timers. No WASI filesystem interface is linked. |
 | Memory | Guest RAM, interrupt, discard | Reclaims checked ranges of its own VM's RAM only. |
-| Vsock frontend | Guest RAM, interrupt, the agent pipe, broker TCP/UDP/DNS methods, configured listeners, `wait-for` | Runs the one vsock device and its network streams. The broker still authorizes every connection. No agent, filesystem or VM imports. |
+| Vsock frontend | Guest RAM, interrupt, the agent pipe, broker TCP/UDP/DNS methods, connections to published ports, `wait-for` | Runs the one vsock device and its network streams. The broker still authorizes every connection. No agent, filesystem or VM imports. |
 | Agent | The agent endpoint, authorized service streams, clocks, WASI CLI | No guest RAM, interrupt, broker or filesystem imports. Its environment is empty, stdin is closed and output goes to sinks. |
 
 ## How grants are wired
@@ -36,11 +36,22 @@ role's imports. Shared helpers register common capabilities without giving a
 component the union of all of them. Each store keeps its own Wasm memory and
 resource handles.
 
-- **Guest RAM.** The VM and its devices share one native mapping. Memory
-  imports make checked copies and never expose host pointers.
-  `memory.read-ranges` copies scattered buffers in one call: the host checks
-  every range, limits each range to 16 KiB, each call to 32 ranges and 64 KiB
-  total, and grants no address range beyond `memory.read`.
+- **Guest RAM.** The VM and its devices share one native mapping. Every import
+  that moves guest bytes names them as guest ranges and never gets a host
+  pointer. One check covers all of them: it admits at most 64 ranges per call,
+  and 64 KiB copied to or from a component or 256 KiB moved past it, and
+  resolves every range to mapped RAM before a byte moves.
+  `memory.read` and `memory.write` copy headers, descriptors and control
+  messages, and `memory.read-u16` reads a ring index in order with the device's
+  own writes.
+- **Payloads.** Disk, file, socket and agent bytes bypass the device
+  components: the host moves them between the named ranges and the component's
+  own grant. Only what a guest sends on a socket before its stream has a host
+  peer waits inside the vsock frontend. A device reset waits for its running
+  host I/O, so none of it touches RAM the guest has taken back.
+- **Interrupts.** The host keeps each device's pending interrupt, pulses its line
+  and answers the guest's status and acknowledge registers. A component can only
+  raise or clear its own device's interrupt.
 - **Share.** The share host interface registers explicit `descriptor` and
   `opened` resources one operation at a time. A store can pass only resources
   its own table holds, and every one of them descends from its grant's root by
@@ -48,9 +59,10 @@ resource handles.
   open's rights. Dropping an opened resource queues the host close off the
   worker. No guest supplies a raw file descriptor, share selector, path flag or
   follow option.
-- **Network.** The frontend owns device interrupts, guest-memory copies and
-  packet parsing, and calls the broker directly. TCP opens carry typed options
-  (`inline-urgent`, keepalive); there is no generic socket-option call. See
+- **Network.** The frontend owns device interrupts, packet parsing and control
+  frames, and calls the broker directly. The network process never receives
+  guest RAM. TCP opens carry typed options (`inline-urgent`, keepalive); there
+  is no generic socket-option call. See
   [network transport](../README.dev.md#network-transport).
 - **Agent.** A fixed, bounded pipe carries agent bytes from the frontend to the
   agent's own store. The host validates each boot plan and stamps its clock and
@@ -62,8 +74,8 @@ resource handles.
   the CLI and broker.
 
 The native linkers and their negative tests sit with the capability they grant:
-`component/share.rs`, `component/network/broker_linker.rs`, and
-`tests/integration/component_imports.rs` and `component_grants.rs`.
+`component/share.rs`, `component/vsock.rs`, and
+`tests/integration/component_grants.rs`.
 
 ## What this does not stop
 

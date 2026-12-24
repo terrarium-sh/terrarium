@@ -87,6 +87,9 @@ GUEST_IMG_INODES_PER_GROUP := 8192
 # The resize inode reserves descriptors for only 1024x the baked size, and resize2fs aborts
 # growing past it ("Illegal doubly indirect block"); without one it moves blocks instead.
 GUEST_IMG_MKE2FS_FLAGS := -t ext4 -b 4096 -N $(GUEST_IMG_INODES_PER_GROUP) -O ^resize_inode
+# Every mount reads each orphan file block on its own, so the default 32 cost 6 ms a boot.
+# Without an orphan file, deleting many files takes a third longer.
+GUEST_IMG_MKE2FS_FLAGS += -E orphan_file_size=2
 
 # A recipe that dies partway through — Ctrl-C, ENOSPC, the OOM killer — must not
 # leave its target behind. Three of the guest images below are written straight
@@ -107,7 +110,8 @@ COMPONENT_WASM_DIR := components/target/wasm-components/release
 
 # Pin changes invalidate every embedded guest payload.
 PINS := $(ARCH) $(KERNEL_VERSION) $(KERNEL_SHA256) $(E2FSPROGS_VERSION) $(E2FSPROGS_SHA256) \
-        $(ALPINE_VERSION) $(ALPINE_SHA256) $(DOAS_SHA256) $(DOAS_SHIM_SHA256)
+        $(ALPINE_VERSION) $(ALPINE_SHA256) $(DOAS_SHA256) $(DOAS_SHIM_SHA256) \
+        $(GUEST_IMG_MKE2FS_FLAGS)
 PIN_STAMP := $(BUILD)/.pins
 
 .PHONY: FORCE

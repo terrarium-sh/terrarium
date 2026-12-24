@@ -170,7 +170,7 @@ impl Vm {
     #[allow(clippy::unnecessary_wraps)]
     pub const fn capabilities() -> Result<VmCapabilities, String> {
         Ok(VmCapabilities {
-            interrupt_mode: InterruptMode::ArmIrqLines,
+            interrupt_mode: InterruptMode::NativeLines,
             tsc_frequency: None,
         })
     }
@@ -281,7 +281,7 @@ fn run_psci(cpu: &Cpu, cpus: &Cpus, stop: &Stop) -> Result<CpuRun, String> {
         .map_err(|_| "powered CPU state poisoned")?
         .clone();
     let is_entry_valid =
-        |entry: u64| entry.is_multiple_of(4) && cpus.machine.memory().read(entry, 4).is_ok();
+        |entry: u64| entry.is_multiple_of(4) && cpus.machine.memory().contains_range(entry, 4);
     let status = match psci::decide(
         PsciCall::from_registers(registers),
         &powered_cpus,
@@ -389,7 +389,6 @@ mod tests {
                     redistributor_base: terra_limits::ARM_GIC_REDIST_BASE,
                     redistributor_size: terra_limits::ARM_GIC_REDIST_SIZE,
                 }),
-                irq_routes: Vec::new(),
             },
             None,
         )

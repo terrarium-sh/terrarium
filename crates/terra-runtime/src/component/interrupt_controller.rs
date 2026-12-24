@@ -1,9 +1,9 @@
-//! Native boundary for the isolated interrupt-controller component.
+//! Native boundary for the isolated IOAPIC component.
 
 use crate::box_runtime::store::{StoreHost, StoreState};
 use crate::box_runtime::{BoxRuntime, DeviceWorker};
-use crate::machine::{Architecture, DeviceKind, MachineConfig};
-use std::sync::{Arc, Mutex, mpsc};
+use crate::machine::Architecture;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use tokio::sync::{mpsc as queue, watch};
 use wasmtime::component::Component;
 
@@ -17,117 +17,104 @@ mod bindings {
 }
 
 use bindings::exports::terra::interrupt_controller::controller;
-pub use controller::{IoapicReply, X86Interrupt};
+pub use controller::X86Interrupt;
 
-const IOAPIC_PINS: usize = terra_limits::X86_IOAPIC_PINS as usize;
 const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const COMMAND_CAPACITY: usize = 256;
+/// Queue slots that pulses leave free, since a refused register access would stop the box.
+const RESERVED_FOR_ACCESSES: usize = COMMAND_CAPACITY / 2;
 
 struct ControllerHost;
 
 impl StoreHost for ControllerHost {}
 
-fn inject_x86_interrupts(
-    interrupts: Vec<X86Interrupt>,
+fn inject_x86_interrupt(
+    interrupt: X86Interrupt,
     vcpus: u8,
     inject: impl Fn(X86Interrupt) -> wasmtime::Result<()>,
 ) -> wasmtime::Result<()> {
     wasmtime::ensure!(
-        interrupts.len() <= IOAPIC_PINS,
-        "IOAPIC interrupt batch exceeds pins"
+        interrupt.vector >= 32,
+        "IOAPIC interrupt vector is reserved"
     );
-    for interrupt in &interrupts {
-        wasmtime::ensure!(
-            interrupt.vector >= 32,
-            "IOAPIC interrupt vector is reserved"
-        );
-        wasmtime::ensure!(
-            interrupt.destination == u8::MAX || interrupt.destination < vcpus,
-            "IOAPIC interrupt destination outside vCPU grant"
-        );
-    }
-    interrupts.into_iter().try_for_each(inject)
+    wasmtime::ensure!(
+        interrupt.destination == u8::MAX || interrupt.destination < vcpus,
+        "IOAPIC interrupt destination outside vCPU grant"
+    );
+    inject(interrupt)
 }
 
-fn inject_irq_level(
-    slot: u8,
-    change: Option<controller::IrqLevel>,
-    routes: &[u32],
-    inject: impl Fn(u32, bool) -> wasmtime::Result<()>,
-) -> wasmtime::Result<()> {
-    let Some(change) = change else {
-        return Ok(());
-    };
-    wasmtime::ensure!(
-        routes.get(usize::from(slot)) == Some(&change.gsi),
-        "interrupt GSI outside device line grant"
-    );
-    inject(change.gsi, change.asserted)
+struct Access {
+    offset: u8,
+    width: u8,
+    write: bool,
+    value: u32,
+    response: mpsc::SyncSender<wasmtime::Result<u32>>,
+}
+
+enum Command {
+    Pulse(u8),
+    Access(Access),
 }
 
 type CompletionSender = watch::Sender<Option<Result<(), String>>>;
 
-struct InterruptQueue<T> {
-    sender: Arc<Mutex<Option<queue::Sender<T>>>>,
+#[derive(Clone)]
+pub struct IoApicHandle {
+    sender: Arc<Mutex<Option<queue::Sender<Command>>>>,
     completion: watch::Receiver<Option<Result<(), String>>>,
 }
 
-impl<T> Clone for InterruptQueue<T> {
-    fn clone(&self) -> Self {
-        Self {
-            sender: Arc::clone(&self.sender),
-            completion: self.completion.clone(),
-        }
-    }
-}
-
-impl<T: Send + 'static> InterruptQueue<T> {
-    fn bind_line(
-        &self,
-        config: &MachineConfig,
-        kind: DeviceKind,
-        ordinal: usize,
-        line_command: fn(u8, bool) -> T,
-    ) -> wasmtime::Result<crate::component::InterruptCallback> {
-        let slot = config.device_slot(kind, ordinal)?;
-        let queue = self.clone();
-        Ok(Arc::new(move |level| {
-            queue.send_if_open(line_command(slot, level))
-        }))
+impl IoApicHandle {
+    fn new() -> (Self, queue::Receiver<Command>, CompletionSender) {
+        let (sender, receiver) = queue::channel(COMMAND_CAPACITY);
+        let (finished, completion) = watch::channel(None);
+        (
+            Self {
+                sender: Arc::new(Mutex::new(Some(sender))),
+                completion,
+            },
+            receiver,
+            finished,
+        )
     }
 
-    fn send(&self, command: T) -> wasmtime::Result<()> {
-        self.send_or(command, || {
-            Err(wasmtime::Error::msg("interrupt queue closed"))
-        })
+    fn sender(&self) -> MutexGuard<'_, Option<queue::Sender<Command>>> {
+        self.sender.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn send_if_open(&self, command: T) -> wasmtime::Result<()> {
-        self.send_or(command, || Ok(()))
-    }
-
-    fn send_or(
-        &self,
-        command: T,
-        when_closed: impl FnOnce() -> wasmtime::Result<()>,
-    ) -> wasmtime::Result<()> {
-        match self
-            .sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            Some(sender) => sender
-                .try_send(command)
+    /// Drops a pulse the busy queue has no room for, as the IOAPIC does on a masked pin: the device
+    /// repeats it until the guest answers.
+    pub fn pulse(&self, irq: u32) -> wasmtime::Result<()> {
+        let pin = u8::try_from(irq)?;
+        match self.sender().as_ref() {
+            Some(sender) if sender.capacity() > RESERVED_FOR_ACCESSES => sender
+                .try_send(Command::Pulse(pin))
                 .map_err(|error| wasmtime::Error::msg(format!("interrupt queue: {error}"))),
-            None => when_closed(),
+            _ => Ok(()),
         }
     }
 
-    async fn close(&self) -> wasmtime::Result<()> {
-        self.sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+    pub fn access(&self, offset: u8, width: u8, write: bool, value: u32) -> wasmtime::Result<u32> {
+        let (response, receiver) = mpsc::sync_channel(1);
+        self.sender()
+            .as_ref()
+            .ok_or_else(|| wasmtime::Error::msg("interrupt queue closed"))?
+            .try_send(Command::Access(Access {
+                offset,
+                width,
+                write,
+                value,
+                response,
+            }))
+            .map_err(|error| wasmtime::Error::msg(format!("interrupt queue: {error}")))?;
+        receiver
+            .recv_timeout(RESPONSE_TIMEOUT)
+            .map_err(|error| wasmtime::Error::msg(format!("IOAPIC response: {error}")))?
+    }
+
+    pub async fn close(&self) -> wasmtime::Result<()> {
+        self.sender().take();
         let mut completion = self.completion.clone();
         tokio::time::timeout(RESPONSE_TIMEOUT, async {
             completion
@@ -141,20 +128,6 @@ impl<T: Send + 'static> InterruptQueue<T> {
         .await
         .map_err(|_| wasmtime::Error::msg("interrupt shutdown timed out"))?
     }
-}
-
-fn interrupt_queue<T>() -> (InterruptQueue<T>, queue::Receiver<T>, CompletionSender) {
-    // ponytail: 256 pending transitions; raise capacity if bursts overflow, since coalescing loses edge pulses.
-    let (sender, receiver) = queue::channel(256);
-    let (finished, completion) = watch::channel(None);
-    (
-        InterruptQueue {
-            sender: Arc::new(Mutex::new(Some(sender))),
-            completion,
-        },
-        receiver,
-        finished,
-    )
 }
 
 async fn complete_worker(
@@ -171,101 +144,9 @@ async fn complete_worker(
     result
 }
 
-enum IoApicCommand {
-    Line(u8, bool),
-    Access(u8, u8, bool, u32),
-    Eoi(u8),
-}
-
-struct IoApicPending {
-    command: IoApicCommand,
-    response: Option<mpsc::SyncSender<wasmtime::Result<u32>>>,
-}
-
-#[derive(Clone)]
-pub struct IoApicHandle {
-    queue: InterruptQueue<IoApicPending>,
-    config: MachineConfig,
-}
-
-impl IoApicHandle {
-    pub fn bind_interrupt(
-        &self,
-        kind: DeviceKind,
-        ordinal: usize,
-    ) -> wasmtime::Result<crate::component::InterruptCallback> {
-        self.queue
-            .bind_line(&self.config, kind, ordinal, |slot, level| IoApicPending {
-                command: IoApicCommand::Line(slot, level),
-                response: None,
-            })
-    }
-
-    pub fn access(&self, offset: u8, width: u8, write: bool, value: u32) -> wasmtime::Result<u32> {
-        self.request(IoApicCommand::Access(offset, width, write, value))
-    }
-
-    pub fn eoi(&self, vector: u8) -> wasmtime::Result<()> {
-        self.request(IoApicCommand::Eoi(vector)).map(|_| ())
-    }
-    pub async fn close(&self) -> wasmtime::Result<()> {
-        self.queue.close().await
-    }
-
-    fn request(&self, command: IoApicCommand) -> wasmtime::Result<u32> {
-        let (response, receiver) = mpsc::sync_channel(1);
-        self.queue.send(IoApicPending {
-            command,
-            response: Some(response),
-        })?;
-        receiver
-            .recv_timeout(RESPONSE_TIMEOUT)
-            .map_err(|error| wasmtime::Error::msg(format!("IOAPIC response: {error}")))?
-    }
-}
-
-struct GsiCommand(u8, bool);
-
-#[derive(Clone)]
-pub struct IrqHandle {
-    queue: InterruptQueue<GsiCommand>,
-    config: MachineConfig,
-    routes: Arc<[u32]>,
-    inject: Arc<dyn Fn(u32, bool) -> wasmtime::Result<()> + Send + Sync>,
-}
-
-impl IrqHandle {
-    pub fn bind_interrupt(
-        &self,
-        kind: DeviceKind,
-        ordinal: usize,
-    ) -> wasmtime::Result<crate::component::InterruptCallback> {
-        self.queue
-            .bind_line(&self.config, kind, ordinal, GsiCommand)
-    }
-    pub async fn close(&self) -> wasmtime::Result<()> {
-        let result = self.queue.close().await;
-        let cleanup = self.deassert();
-        result.and(cleanup)
-    }
-
-    fn deassert(&self) -> wasmtime::Result<()> {
-        let mut first_error = None;
-        for (index, gsi) in self.routes.iter().enumerate() {
-            if !self.routes[..index].contains(gsi)
-                && let Err(error) = (self.inject)(*gsi, false)
-            {
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
-    }
-}
-
 async fn instantiate(
     root: &mut BoxRuntime,
     component: &Component,
-    config: controller::Config,
 ) -> wasmtime::Result<(DeviceWorker<ControllerHost>, controller::Guest)> {
     let mut worker = root.new_child(ControllerHost);
     let linker =
@@ -273,13 +154,8 @@ async fn instantiate(
     let instance =
         bindings::InterruptController::instantiate_async(&mut worker.store, component, &linker)
             .await?;
-    let controller = instance.terra_interrupt_controller_controller();
-    let (result,) = controller
-        .func_configure()
-        .call_async(&mut worker.store, (&config,))
-        .await?;
-    result.map_err(controller_error)?;
-    Ok((worker, controller.clone()))
+    let controller = instance.terra_interrupt_controller_controller().clone();
+    Ok((worker, controller))
 }
 
 async fn call_bounded<T>(
@@ -291,26 +167,8 @@ async fn call_bounded<T>(
 }
 
 impl BoxRuntime {
-    async fn start_controller(
-        &mut self,
-        component: &Component,
-        mode: controller::Mode,
-    ) -> wasmtime::Result<(
-        MachineConfig,
-        DeviceWorker<ControllerHost>,
-        controller::Guest,
-    )> {
-        let config = self.claim_x86_controller()?;
-        let controller_config = controller::Config {
-            mode,
-            routes: config.irq_routes(),
-        };
-        let (worker, controller) =
-            call_bounded(instantiate(self, component, controller_config)).await?;
-        Ok((config, worker, controller))
-    }
-
-    fn claim_x86_controller(&self) -> wasmtime::Result<MachineConfig> {
+    /// Returns the machine's vCPU count.
+    fn claim_x86_controller(&self) -> wasmtime::Result<u8> {
         let config = self
             .store
             .data()
@@ -329,7 +187,7 @@ impl BoxRuntime {
             !self.interrupt_controller_configured,
             "interrupt controller already configured"
         );
-        Ok(config.clone())
+        Ok(config.vcpus())
     }
 
     pub async fn grant_ioapic(
@@ -337,58 +195,45 @@ impl BoxRuntime {
         component: &Component,
         inject: impl Fn(X86Interrupt) -> wasmtime::Result<()> + Send + Sync + 'static,
     ) -> wasmtime::Result<IoApicHandle> {
-        let (config, mut worker, controller) = self
-            .start_controller(component, controller::Mode::Ioapic)
-            .await?;
-        let (queue, mut receiver, completion) = interrupt_queue::<IoApicPending>();
+        let vcpus = self.claim_x86_controller()?;
+        let (mut worker, controller) = call_bounded(instantiate(self, component)).await?;
+        let (handle, mut receiver, completion) = IoApicHandle::new();
+        let pulse = controller.func_pulse();
         let access = controller.func_access();
-        let line = controller.func_ioapic_line();
-        let eoi = controller.func_eoi();
-        let vcpus = config.vcpus();
         worker.register_loop(Box::new(move |accessor| {
             Box::pin(complete_worker(
                 async move {
-                    while let Some(pending) = receiver.recv().await {
-                        let result: wasmtime::Result<u32> = async {
-                            let (value, interrupts) = match pending.command {
-                                IoApicCommand::Line(slot, level) => {
-                                    let (result,) =
-                                        call_bounded(line.call_concurrent(accessor, (slot, level)))
-                                            .await?;
-                                    (0, result.map_err(controller_error)?)
+                    while let Some(command) = receiver.recv().await {
+                        match command {
+                            Command::Pulse(pin) => {
+                                let (interrupt,) =
+                                    call_bounded(pulse.call_concurrent(accessor, (pin,))).await?;
+                                if let Some(interrupt) = interrupt {
+                                    inject_x86_interrupt(interrupt, vcpus, &inject)?;
                                 }
-                                IoApicCommand::Eoi(vector) => {
-                                    let (result,) =
-                                        call_bounded(eoi.call_concurrent(accessor, (vector,)))
-                                            .await?;
-                                    (0, result.map_err(controller_error)?)
-                                }
-                                IoApicCommand::Access(offset, width, write, value) => {
-                                    let (result,) =
-                                        call_bounded(access.call_concurrent(
-                                            accessor,
-                                            (offset, width, write, value),
-                                        ))
-                                        .await?;
-                                    let reply = result.map_err(controller_error)?;
-                                    (reply.value, reply.interrupts)
-                                }
-                            };
-                            inject_x86_interrupts(interrupts, vcpus, &inject)?;
-                            Ok(value)
-                        }
-                        .await;
-                        match (pending.response, result) {
-                            (Some(response), Ok(value)) => {
-                                let _ = response.send(Ok(value));
                             }
-                            (Some(response), Err(error)) => {
-                                let message = error.to_string();
-                                let _ = response.send(Err(error));
-                                return Err(wasmtime::Error::msg(message));
+                            Command::Access(Access {
+                                offset,
+                                width,
+                                write,
+                                value,
+                                response,
+                            }) => {
+                                let result = call_bounded(
+                                    access.call_concurrent(accessor, (offset, width, write, value)),
+                                )
+                                .await;
+                                match result {
+                                    Ok((value,)) => {
+                                        let _ = response.send(Ok(value));
+                                    }
+                                    Err(error) => {
+                                        let message = error.to_string();
+                                        let _ = response.send(Err(error));
+                                        return Err(wasmtime::Error::msg(message));
+                                    }
+                                }
                             }
-                            (None, Ok(_)) => {}
-                            (None, Err(error)) => return Err(error),
                         }
                     }
                     Ok(())
@@ -398,50 +243,8 @@ impl BoxRuntime {
         }))?;
         self.attach_worker(worker.prepare(self.shutdown_receiver()))?;
         self.interrupt_controller_configured = true;
-        Ok(IoApicHandle { queue, config })
+        Ok(handle)
     }
-
-    pub async fn grant_irq_lines(
-        &mut self,
-        component: &Component,
-        inject: impl Fn(u32, bool) -> wasmtime::Result<()> + Send + Sync + 'static,
-    ) -> wasmtime::Result<IrqHandle> {
-        let (config, mut worker, controller) = self
-            .start_controller(component, controller::Mode::IrqLines)
-            .await?;
-        let routes: Arc<[u32]> = config.irq_routes().into();
-        let inject: Arc<dyn Fn(u32, bool) -> wasmtime::Result<()> + Send + Sync> = Arc::new(inject);
-        let (queue, mut receiver, completion) = interrupt_queue::<GsiCommand>();
-        let line = controller.func_irq_line();
-        let worker_routes = Arc::clone(&routes);
-        let worker_inject = Arc::clone(&inject);
-        worker.register_loop(Box::new(move |accessor| {
-            Box::pin(complete_worker(
-                async move {
-                    while let Some(GsiCommand(slot, level)) = receiver.recv().await {
-                        let (result,) =
-                            call_bounded(line.call_concurrent(accessor, (slot, level))).await?;
-                        let change = result.map_err(controller_error)?;
-                        inject_irq_level(slot, change, &worker_routes, &*worker_inject)?;
-                    }
-                    Ok(())
-                },
-                completion,
-            ))
-        }))?;
-        self.attach_worker(worker.prepare(self.shutdown_receiver()))?;
-        self.interrupt_controller_configured = true;
-        Ok(IrqHandle {
-            queue,
-            config,
-            routes,
-            inject,
-        })
-    }
-}
-
-fn controller_error(error: controller::Error) -> wasmtime::Error {
-    wasmtime::Error::msg(format!("interrupt controller: {error:?}"))
 }
 
 #[cfg(kani)]
@@ -463,16 +266,7 @@ mod tests {
             .interrupt_controller
             .deserialize(&engine)
             .unwrap();
-        let (mut interrupts, controller) = instantiate(
-            &mut root,
-            &component,
-            controller::Config {
-                mode: controller::Mode::IrqLines,
-                routes: vec![3],
-            },
-        )
-        .await
-        .unwrap();
+        let (mut interrupts, controller) = instantiate(&mut root, &component).await.unwrap();
         let mut sibling = root.new_child(ControllerHost);
         let spin =
             wasmtime::Module::new(&engine, "(module (func (export \"run\") (loop br 0)))").unwrap();
@@ -488,20 +282,18 @@ mod tests {
             Poll::Ready(())
         })
         .await;
-        let line = controller.func_irq_line();
+        let pulse = controller.func_pulse();
         let progress = async {
             tokio::select! {
                 result = &mut busy => panic!("sibling spin ended unexpectedly: {result:?}"),
-                result = line.call_async(&mut interrupts.store, (0, true)) => result,
+                result = pulse.call_async(&mut interrupts.store, (3,)) => result,
             }
         };
-        let (result,) = tokio::time::timeout(Duration::from_secs(1), progress)
+        let (interrupt,) = tokio::time::timeout(Duration::from_secs(1), progress)
             .await
             .unwrap()
             .unwrap();
-        let change = result.unwrap().unwrap();
-        assert_eq!(change.gsi, 3);
-        assert!(change.asserted);
+        assert_eq!(interrupt, None, "the guest has not routed the pin");
         assert!(
             tokio::time::timeout(Duration::from_millis(50), busy)
                 .await
@@ -510,29 +302,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_close_drains_and_ignores_late_device_lines_but_rejects_cpu_requests() {
+    async fn explicit_close_drains_and_ignores_late_pulses_but_rejects_cpu_accesses() {
         use futures_util::FutureExt;
 
-        let (queue, mut receiver, completion) = interrupt_queue();
-        let retained = queue.clone();
-        for value in 0..256 {
-            queue.send(value).unwrap();
+        let (ioapic, mut receiver, completion) = IoApicHandle::new();
+        let retained = ioapic.clone();
+        for _ in 0..COMMAND_CAPACITY {
+            ioapic.pulse(3).unwrap();
         }
-        assert!(queue.send(256).is_err());
-        assert!(queue.send_if_open(256).is_err());
+        assert_eq!(
+            ioapic.sender().as_ref().unwrap().capacity(),
+            RESERVED_FOR_ACCESSES
+        );
         {
-            let closing = queue.close();
+            let closing = ioapic.close();
             tokio::pin!(closing);
             assert!(closing.as_mut().now_or_never().is_none());
         }
-        assert!(retained.send(257).is_err());
-        retained.send_if_open(257).unwrap();
+        assert!(retained.access(0, 4, false, 0).is_err(), "closed queue");
+        retained.pulse(3).unwrap();
         complete_worker(
             async move {
-                for value in 0..256 {
-                    assert_eq!(receiver.recv().await, Some(value));
+                let mut pulses = 0;
+                while let Some(Command::Pulse(3)) = receiver.recv().await {
+                    pulses += 1;
                 }
-                assert_eq!(receiver.recv().await, None);
+                assert_eq!(pulses, COMMAND_CAPACITY - RESERVED_FOR_ACCESSES);
                 Ok(())
             },
             completion,
@@ -540,23 +335,23 @@ mod tests {
         .await
         .unwrap();
         retained.close().await.unwrap();
-        queue.close().await.unwrap();
+        ioapic.close().await.unwrap();
     }
 
     #[tokio::test]
     async fn interrupt_close_reports_worker_failure_and_abandonment() {
-        let (queue, _receiver, completion) = interrupt_queue::<()>();
+        let (ioapic, _receiver, completion) = IoApicHandle::new();
         let error = complete_worker(async { wasmtime::bail!("injection failed") }, completion)
             .await
             .unwrap_err();
         assert_eq!(
-            queue.close().await.unwrap_err().to_string(),
+            ioapic.close().await.unwrap_err().to_string(),
             error.to_string()
         );
-        let (queue, _receiver, completion) = interrupt_queue::<()>();
+        let (ioapic, _receiver, completion) = IoApicHandle::new();
         drop(completion);
         assert!(
-            queue
+            ioapic
                 .close()
                 .await
                 .unwrap_err()
@@ -566,34 +361,9 @@ mod tests {
     }
 
     #[test]
-    fn device_lines_report_unexpected_worker_shutdown() {
-        let (queue, receiver, _completion) = interrupt_queue::<()>();
+    fn pulses_report_unexpected_worker_shutdown() {
+        let (ioapic, receiver, _completion) = IoApicHandle::new();
         drop(receiver);
-        assert!(queue.send_if_open(()).is_err());
-    }
-
-    #[tokio::test]
-    async fn failed_controller_cleanup_deasserts_every_granted_line() {
-        let (queue, _receiver, completion) = interrupt_queue();
-        completion.send_replace(Some(Err("controller trapped".into())));
-        let injected = Arc::new(Mutex::new(Vec::new()));
-        let observed = injected.clone();
-        let handle = IrqHandle {
-            queue,
-            config: MachineConfig::new(Architecture::X86, 4096, 1, Vec::new()).unwrap(),
-            routes: vec![3, 3, 4].into(),
-            inject: Arc::new(move |gsi, level| {
-                observed.lock().unwrap().push((gsi, level));
-                if gsi == 3 {
-                    wasmtime::bail!("first line failed");
-                }
-                Ok(())
-            }),
-        };
-        assert_eq!(
-            handle.close().await.unwrap_err().to_string(),
-            "controller trapped"
-        );
-        assert_eq!(*injected.lock().unwrap(), vec![(3, false), (4, false)]);
+        assert!(ioapic.pulse(3).is_err());
     }
 }

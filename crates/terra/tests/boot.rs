@@ -373,9 +373,26 @@ fn select_socket_probe_flags() -> &'static [&'static str] {
     }
 }
 
-fn render_socket_probe_workload(arguments: &[String]) -> String {
+/// Boots a box that runs the socket probe with `arguments` under the `network` policy.
+fn boot_socket_probe(
+    suite: &Suite,
+    probe: &Path,
+    name: &str,
+    network: &str,
+    arguments: &str,
+) -> String {
+    let recipe = suite.get_work_dir().join(format!("{name}.yaml"));
+    let text = format!(
+        "{}  network: {{ {network} }}\n  mounts:\n    - {}:/work:ro\n",
+        render_socket_probe_workload(arguments),
+        probe.parent().unwrap().display()
+    );
+    std::fs::write(&recipe, text).unwrap();
+    suite.boot_recipe(&recipe, name, select_socket_probe_flags())
+}
+
+fn render_socket_probe_workload(arguments: &str) -> String {
     let collect_kernel_log = !select_socket_probe_flags().is_empty();
-    let arguments = arguments.join(" ");
     let run = if collect_kernel_log {
         format!(
             "mknod /dev/kmsg c 1 11 2>/dev/null || true; /work/kmsg-reader & kernel_log_reader=$!; /work/terra-socket-probe {arguments}; status=$?; kill \"$kernel_log_reader\"; wait \"$kernel_log_reader\" || true; dmesg; exit \"$status\""
@@ -540,17 +557,8 @@ fn static_socket_selection_preserves_local_and_namespace_routes() {
         ("socket-routes", true, "--routes", "SOCKET_ROUTES_OK"),
         ("socket-errors", true, "--errors", "SOCKET_ERRORS_OK"),
     ] {
-        let recipe = suite.get_work_dir().join(format!("{name}.yaml"));
-        std::fs::write(
-            &recipe,
-            format!(
-                "{}  network:\n    enabled: {enabled}\n  mounts:\n    - {}:/work:ro\n",
-                render_socket_probe_workload(&[mode.into()]),
-                probe.parent().unwrap().display()
-            ),
-        )
-        .unwrap();
-        let output = suite.boot_recipe(&recipe, name, select_socket_probe_flags());
+        let network = format!("enabled: {enabled}");
+        let output = boot_socket_probe(&suite, &probe, name, &network, mode);
         assert!(output.contains("SOCKET_LOCAL_OK"), "{name}: {output}");
         assert!(output.contains(marker), "{name}: {output}");
     }
@@ -704,7 +712,7 @@ fn static_tcp_send_limits_preserve_user_overrides_and_queued_fin() {
         let recipe = suite.get_work_dir().join("socket-send-limits.yaml");
         std::fs::write(&recipe, format!(
             "{}  network:\n    allow: [HOST_LOOPBACK:{port}, HOST_LOOPBACK:{refused_port}]\n  mounts:\n    - {}:/work:rw\n",
-            render_socket_probe_workload(&["--send-limits".into(), "100.96.0.1".into(), port.to_string(), refused_port.to_string()]),
+            render_socket_probe_workload(&format!("--send-limits 100.96.0.1 {port} {refused_port}")),
             directory.display()
         )).unwrap();
         let mut flags = select_socket_probe_flags().to_vec();
@@ -733,24 +741,12 @@ fn static_udp_error_queue_consumption_resumes_buffered_reply() {
     let stop = std::sync::atomic::AtomicBool::new(false);
     let output = std::thread::scope(|threads| {
         threads.spawn(|| serve_socket_probe_udp(&socket, &stop, &reply_marker));
-        let recipe = suite.get_work_dir().join("socket-udp-error-budget.yaml");
-        std::fs::write(
-            &recipe,
-            format!(
-                "{}  network:\n    allow: [HOST_LOOPBACK:{port}]\n  mounts:\n    - {}:/work:ro\n",
-                render_socket_probe_workload(&[
-                    "--udp-error-budget".into(),
-                    "100.96.0.1".into(),
-                    port.to_string()
-                ]),
-                probe.parent().unwrap().display()
-            ),
-        )
-        .unwrap();
-        let output = suite.boot_recipe(
-            &recipe,
+        let output = boot_socket_probe(
+            &suite,
+            &probe,
             "socket-udp-error-budget",
-            select_socket_probe_flags(),
+            &format!("allow: [HOST_LOOPBACK:{port}]"),
+            &format!("--udp-error-budget 100.96.0.1 {port}"),
         );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         output
@@ -778,21 +774,13 @@ fn static_quic_socket_options_and_gso_preserve_udp_boundaries() {
     let output = std::thread::scope(|threads| {
         let ipv4_server = threads.spawn(|| serve_socket_probe_udp(&ipv4, &stop, &reply_marker));
         let ipv6_server = threads.spawn(|| serve_socket_probe_udp(&ipv6, &stop, &reply_marker));
-        let recipe = suite.get_work_dir().join("socket-quic.yaml");
-        std::fs::write(
-            &recipe,
-            format!(
-                "{}  network:\n    allow: [HOST_LOOPBACK:{port}]\n  mounts:\n    - {}:/work:ro\n",
-                render_socket_probe_workload(&[
-                    "--quic-socket".into(),
-                    "100.96.0.1".into(),
-                    port.to_string()
-                ]),
-                probe.parent().unwrap().display()
-            ),
-        )
-        .unwrap();
-        let output = suite.boot_recipe(&recipe, "socket-quic", select_socket_probe_flags());
+        let output = boot_socket_probe(
+            &suite,
+            &probe,
+            "socket-quic",
+            &format!("allow: [HOST_LOOPBACK:{port}]"),
+            &format!("--quic-socket 100.96.0.1 {port}"),
+        );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
             ipv4_server.join().unwrap(),
@@ -864,21 +852,13 @@ fn static_quic_gso_requests_credit_for_an_atomic_batch() {
             }
             datagrams
         });
-        let recipe = suite.get_work_dir().join("socket-quic-credit.yaml");
-        std::fs::write(
-            &recipe,
-            format!(
-                "{}  network:\n    allow: [HOST_LOOPBACK:{port}]\n  mounts:\n    - {}:/work:ro\n",
-                render_socket_probe_workload(&[
-                    "--quic-credit".into(),
-                    "100.96.0.1".into(),
-                    port.to_string()
-                ]),
-                directory.display()
-            ),
-        )
-        .unwrap();
-        let output = suite.boot_recipe(&recipe, "socket-quic-credit", select_socket_probe_flags());
+        let output = boot_socket_probe(
+            &suite,
+            &probe,
+            "socket-quic-credit",
+            &format!("allow: [HOST_LOOPBACK:{port}]"),
+            &format!("--quic-credit 100.96.0.1 {port}"),
+        );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(sink.join().unwrap(), 41, "{output}");
         output
@@ -907,14 +887,16 @@ fn static_socket_calls_forward_tcp_and_udp_through_authorized_broker() {
         threads.spawn(|| serve_socket_probe_udp(&first_udp, &stop, &reply_marker));
         threads.spawn(|| serve_socket_probe_udp(&second_udp, &stop, &reply_marker));
         threads.spawn(|| serve_socket_probe_udp(&ipv6_udp, &stop, &reply_marker));
-        let recipe = suite.get_work_dir().join("socket-external.yaml");
-        std::fs::write(&recipe, format!(
-            "{}  network:\n    allow: [HOST_LOOPBACK:{}, HOST_LOOPBACK:{}, HOST_LOOPBACK:{}]\n  mounts:\n    - {}:/work:ro\n",
-            render_socket_probe_workload(&["--external".into(), "100.96.0.1".into(), ports[0].to_string(), ports[1].to_string(), ports[2].to_string()]),
-            ports[0], ports[1], ports[2],
-            probe.parent().unwrap().display()
-        )).unwrap();
-        let output = suite.boot_recipe(&recipe, "socket-external", select_socket_probe_flags());
+        let [tcp_port, first_port, second_port] = ports;
+        let output = boot_socket_probe(
+            &suite,
+            &probe,
+            "socket-external",
+            &format!(
+                "allow: [HOST_LOOPBACK:{tcp_port}, HOST_LOOPBACK:{first_port}, HOST_LOOPBACK:{second_port}]"
+            ),
+            &format!("--external 100.96.0.1 {tcp_port} {first_port} {second_port}"),
+        );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         output
     });
@@ -1167,19 +1149,12 @@ fn native_tcp_reset_after_fin_preserves_the_socket_error() {
         assert_eq!(&observed_fin, b"R");
         rustix::net::sockopt::set_socket_linger(&stream, Some(Duration::ZERO)).unwrap();
     });
-    let recipe = suite.get_work_dir().join("socket-reset-after-fin.yaml");
-    let recipe_json = serde_json::json!({
-        "workload": {
-            "network": {"allow": [format!("HOST_LOOPBACK:{port}")]},
-            "mounts": [format!("{}:/work:ro", probe.parent().unwrap().display())],
-            "run": format!("exec /work/terra-socket-probe --reset-after-fin 100.96.0.1 {port}"),
-        },
-    });
-    std::fs::write(&recipe, serde_json::to_vec(&recipe_json).unwrap()).unwrap();
-    let output = suite.boot_recipe(
-        &recipe,
+    let output = boot_socket_probe(
+        &suite,
+        &probe,
         "socket-reset-after-fin",
-        select_socket_probe_flags(),
+        &format!("allow: [HOST_LOOPBACK:{port}]"),
+        &format!("--reset-after-fin 100.96.0.1 {port}"),
     );
     server.join().unwrap();
     assert!(output.contains("SOCKET_RESET_AFTER_FIN_OK"), "{output}");
@@ -1227,6 +1202,74 @@ fn sequential_execs_reuse_agent_client_slots() {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// An exec whose input stays open returns as soon as its command ends, and the command gets all
+/// input written so far, also past the 4 KiB one terminal read returns.
+#[test]
+#[ignore = "boots a real microVM - requires a native hypervisor: cargo test --test boot -- --ignored"]
+fn exec_with_open_input_neither_waits_for_it_nor_holds_it_back() {
+    use std::io::{Read as _, Write as _};
+
+    const INPUT_BYTES: usize = 6000;
+    /// How long the input thread waits between two looks at whether the exec has ended.
+    const INPUT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+    let suite = Suite::new();
+    let project = suite.create_project_dir("server");
+    let recipe = suite.get_work_dir().join("server.yaml");
+    std::fs::write(&recipe, "workload:\n  run: exec /bin/sleep infinity\n").unwrap();
+    let project = project.to_str().unwrap();
+    assert_eq!(suite.run_terra_status(&setup_args(&recipe, project)).1, 0);
+    assert_eq!(
+        suite
+            .run_terra_status(&["server", "-d", "--project", project])
+            .1,
+        0
+    );
+    let spawn_exec = |command: &[&str]| {
+        Command::new(&suite.terra)
+            .args(["server", "exec", "--project", project, "--"])
+            .args(command)
+            .env("HOME", &suite.home)
+            .env("USERPROFILE", &suite.home)
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let fastest = (0..10)
+        .map(|_| {
+            let started = Instant::now();
+            let mut child = spawn_exec(&["/bin/true"]);
+            let open_input = child.stdin.take();
+            assert!(child.wait().unwrap().success());
+            drop(open_input);
+            started.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(
+        fastest < INPUT_CHECK_INTERVAL,
+        "every exec waited for its input thread: {fastest:?}"
+    );
+
+    let mut child = spawn_exec(&["head", "-c", &INPUT_BYTES.to_string()]);
+    let mut open_input = child.stdin.take().unwrap();
+    open_input.write_all(&[b'x'; INPUT_BYTES]).unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let (sender, echoed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes).unwrap();
+        let _ = sender.send(bytes.len());
+    });
+    let echoed = echoed.recv_timeout(Duration::from_secs(10));
+    drop(open_input);
+    child.wait().unwrap();
+    assert_eq!(echoed, Ok(INPUT_BYTES), "input stuck until the next write");
 }
 
 #[cfg(target_os = "linux")]
@@ -1770,7 +1813,15 @@ fn run_boot_suite() {
         "--project",
         server.to_str().unwrap(),
     ]);
-    let (namespace_probe, status) = s.exec(false, &["/tmp/terra-namespace-probe"]);
+    // A file sent from Windows arrives without the executable bit.
+    let (namespace_probe, status) = s.exec(
+        false,
+        &[
+            "sh",
+            "-ec",
+            "chmod 755 /tmp/terra-namespace-probe; exec /tmp/terra-namespace-probe",
+        ],
+    );
     assert_eq!(
         status, 0,
         "unprivileged namespace creation: {namespace_probe}"
@@ -2672,9 +2723,10 @@ fn run_at_console(
 
 /// Part of the fixed reset terra writes when it hands the terminal back.
 #[cfg(unix)]
-const TERMINAL_RESET_PARTS: [&[u8]; 14] = [
+const TERMINAL_RESET_PARTS: [&[u8]; 15] = [
     b"\x1b[?2026l",
-    b"\x1b[?1049h\x1b[?1049l",
+    b"\x1b[?1049h\x1b[=0u\x1b[?1049l",
+    b"\x1b[>4m\x1b[=0u",
     b"\x1b[?9l",
     b"\x1b[?1000l",
     b"\x1b[?1005l",
@@ -2731,7 +2783,7 @@ fn assert_exec_resets_the_terminal(suite: &Suite, project: &str) {
 /// The host terminal is handed back with a fixed reset however the box's program switched it:
 /// detaching after the program entered the alternate screen with mouse reporting resets the
 /// terminal, a redirected stdout gets no reset, and exec resets the terminal whether or not the
-/// command had a tty.
+/// command had a tty. Attaching again switches the modes back on, because the program will not.
 #[cfg(unix)]
 #[test]
 #[ignore = "boots a real VM and requires a native hypervisor"]
@@ -2742,7 +2794,7 @@ fn handing_back_the_terminal_resets_the_modes_the_box_switched_on() {
     let recipe = suite.get_work_dir().join("modes.yaml");
     std::fs::write(
         &recipe,
-        "hw: {cpus: 1, mem_mib: 512}\nworkload:\n  run: printf '\\033[?1049h\\033[?1000h\\033[?1006hMODES_ON'; sleep 600\n",
+        "hw: {cpus: 1, mem_mib: 512}\nworkload:\n  run: printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[?2004h\\033[>4;2mMODES_ON'; sleep 600\n",
     )
     .unwrap();
     let (_, setup_code) = suite.run_terra_status(&setup_args(&recipe, project));
@@ -2759,19 +2811,33 @@ fn handing_back_the_terminal_resets_the_modes_the_box_switched_on() {
     assert!(status.success(), "first detach exited {status}");
     assert_terminal_reset(&detached, "first detach");
 
-    let (_, detached, status) = run_at_console(
+    let (repainted, detached, status) = run_at_console(
         &suite,
         &attach,
         ConsoleStdout::Pipe,
         b"MODES_ON",
         ConsoleEnd::DetachAtReady,
     );
+    let reconnected = [repainted, detached].concat();
     assert!(status.success(), "piped detach exited {status}");
     assert!(
-        find_bytes(&detached, b"\x1b[?1000l").is_none(),
+        find_bytes(&reconnected, b"\x1b[?1000l").is_none(),
         "a redirected stdout got the reset: {:?}",
-        String::from_utf8_lossy(&detached)
+        String::from_utf8_lossy(&reconnected)
     );
+    for mode in [
+        "\x1b[?1049h",
+        "\x1b[?1000h",
+        "\x1b[?1006h",
+        "\x1b[?2004h",
+        "\x1b[>4;2m",
+    ] {
+        assert!(
+            find_bytes(&reconnected, mode.as_bytes()).is_some(),
+            "{mode:?} not restored: {:?}",
+            String::from_utf8_lossy(&reconnected)
+        );
+    }
 
     assert_exec_resets_the_terminal(&suite, project);
 
@@ -2936,6 +3002,9 @@ fn attached_console_streams_hooks_before_workload_and_exit() {
     assert!(output.find("WORKLOAD_READY").unwrap() < output.find("HOOK_STOP").unwrap());
 }
 
+/// Volumes and shares share a few edge-triggered interrupt lines here, so an interrupt lost between
+/// two devices of one line would stall the workload. The hundred reads at the end wait for an
+/// interrupt each: a platform that lost every pulse would take 100 ms for each of them.
 #[test]
 #[ignore = "boots a VM at platform CPU/storage capacity and requires a native hypervisor"]
 fn capacity_machine_vcpus_and_storage_devices() {
@@ -2973,7 +3042,7 @@ fn capacity_machine_vcpus_and_storage_devices() {
     std::fs::write(
         &recipe,
         format!(
-            "hw: {{cpus: {cpus}, mem_mib: 512}}\nvolumes:\n{volumes}\nworkload:\n  mounts:\n{mounts}\n  run: |\n      set -e\n      test \"$(nproc)\" = {cpus}\n      test \"$(cat /sys/devices/system/cpu/online)\" = 0-{last_cpu}\n      grep -Eq '0x0*5' /sys/bus/virtio/devices/*/device\n      for target in {targets}; do\n        (\n          i=0\n          while test \"$i\" -lt 16; do\n            value=\"$target:$i\"\n            printf '%s' \"$value\" > \"$target/roundtrip\"\n            test \"$(cat \"$target/roundtrip\")\" = \"$value\"\n            i=$((i + 1))\n          done\n        ) &\n      done\n      wait\n      for index in $(seq 0 {last_mount}); do test \"$(cat /mount-$index/host-seed)\" = host-$index; done\n      echo CAPACITY_OK\n"
+            "hw: {{cpus: {cpus}, mem_mib: 512}}\nvolumes:\n{volumes}\nworkload:\n  mounts:\n{mounts}\n  run: |\n      set -e\n      test \"$(nproc)\" = {cpus}\n      test \"$(cat /sys/devices/system/cpu/online)\" = 0-{last_cpu}\n      grep -Eq '0x0*5' /sys/bus/virtio/devices/*/device\n      for target in {targets}; do\n        (\n          i=0\n          while test \"$i\" -lt 16; do\n            value=\"$target:$i\"\n            printf '%s' \"$value\" > \"$target/roundtrip\"\n            test \"$(cat \"$target/roundtrip\")\" = \"$value\"\n            i=$((i + 1))\n          done\n        ) &\n      done\n      wait\n      grep virtio /proc/interrupts > /tmp/lines\n      grep -qi edge /tmp/lines\n      test -z \"$(grep -vi edge /tmp/lines)\"\n      start=$(cut -d. -f1 /proc/uptime)\n      for index in $(seq 100); do cat /mount-0/host-seed > /dev/null; done\n      test $(($(cut -d. -f1 /proc/uptime) - start)) -lt 10\n      for index in $(seq 0 {last_mount}); do test \"$(cat /mount-$index/host-seed)\" = host-$index; done\n      echo CAPACITY_OK\n"
         ),
     )
     .unwrap();

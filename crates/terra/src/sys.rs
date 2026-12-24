@@ -382,7 +382,10 @@ mod tests {
         }
         std::fs::write(directory.join("wrapper"), child.id().to_string()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !directory.join("grandchild").exists() {
+        // The shell creates the file before it writes the PID.
+        while !std::fs::read_to_string(directory.join("grandchild"))
+            .is_ok_and(|pid| pid.ends_with('\n'))
+        {
             assert!(Instant::now() < deadline, "wrapper did not spawn its child");
             std::thread::sleep(Duration::from_millis(10));
         }

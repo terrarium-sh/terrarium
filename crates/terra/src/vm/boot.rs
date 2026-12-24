@@ -32,14 +32,8 @@ pub struct BootSpec {
     pub root: bool,
     pub mode: terra_protocol::PlanMode,
     pub foreground: bool,
-    #[serde(default)]
-    pub network_broker: Option<BrokerMetadata>,
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct BrokerMetadata {
-    pub ready: terra_network::config::Ready,
-    pub listeners: Vec<terra_network::config::PublishedListener>,
+    /// Set by the supervisor once it started the network broker.
+    pub broker_listeners: Option<Vec<terra_network::config::PublishedListener>>,
 }
 
 impl BootSpec {
@@ -64,7 +58,7 @@ impl BootSpec {
             project_dir,
             mode: terra_protocol::PlanMode::Run,
             foreground: boot == BootMode::Foreground,
-            network_broker: None,
+            broker_listeners: None,
         }
     }
 }
@@ -112,7 +106,7 @@ pub async fn run_setup_vm(recipe: &Recipe, bx: &BoxRef, lock: &File) -> Result<(
         root: false,
         mode: terra_protocol::PlanMode::Setup,
         foreground: false,
-        network_broker: None,
+        broker_listeners: None,
     };
     eprintln!("terra: preparing {bx} in an isolated VM");
     let setting_up = BoxRef::mark_setting_up(lock).context("marking the setup VM")?;

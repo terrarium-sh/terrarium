@@ -117,14 +117,10 @@ fn run_vcpu(
             }
             RunExit::IoPortAccess => {
                 let mut memory = |address, write, data: &mut [u8]| {
-                    if machine.contains_guest_memory(address, data.len()) {
-                        machine.access_guest_memory(address, write, data)
-                    } else {
-                        if !write {
-                            data.fill(0);
-                        }
-                        Ok(())
+                    if machine.access_guest_memory(address, write, data).is_none() && !write {
+                        data.fill(0);
                     }
+                    Ok(())
                 };
                 let mut io = |port, write, length, value: &mut u32| -> Result<_, MachineError> {
                     pio_access(handler, port, write, length, value)
@@ -135,9 +131,8 @@ fn run_vcpu(
                     .emulate_io(&mut context, &raw)
                     .map_err(|error| error.to_string())?;
             }
-            RunExit::ApicEoi(vector) => {
-                require_reentry(handler, VcpuExit::IoApicEoi(vector))?;
-            }
+            // Only a level-triggered interrupt exits here, such as one the guest sends itself.
+            RunExit::ApicEoi => {}
             RunExit::Halt => {
                 require_reentry(handler, VcpuExit::Halt)?;
             }
@@ -162,6 +157,10 @@ fn require_reentry(handler: &mut dyn VcpuHandler, exit: VcpuExit) -> Result<(), 
         .ok_or("unexpected Windows x64 VMM completion".to_owned())
 }
 
+fn reject_action_other_than(expected: &str) -> MachineError {
+    MachineError::Handler(format!("vCPU action must be {expected}"))
+}
+
 fn access_memory(
     machine: &Machine,
     handler: &mut dyn VcpuHandler,
@@ -169,8 +168,8 @@ fn access_memory(
     write: bool,
     data: &mut [u8],
 ) -> Result<(), MachineError> {
-    if machine.contains_guest_memory(address, data.len()) {
-        return machine.access_guest_memory(address, write, data);
+    if machine.access_guest_memory(address, write, data).is_some() {
+        return Ok(());
     }
     if (IOAPIC_BASE..IOAPIC_BASE + IOAPIC_SIZE).contains(&address) {
         return ioapic_access(handler, address, write, data);
@@ -204,13 +203,13 @@ fn mmio_access(
                 value: u64::from_le_bytes(value),
             }),
         )
-        .map_err(|_| MachineError::Transport);
+        .map_err(MachineError::Handler);
     }
     let action = handler
         .exchange(VcpuExit::MmioRead(crate::vm::MmioRead { address, width }))
-        .map_err(|_| MachineError::Transport)?;
+        .map_err(MachineError::Handler)?;
     let VcpuAction::MmioRead(value) = action else {
-        return Err(MachineError::Transport);
+        return Err(reject_action_other_than("mmio-read"));
     };
     data.copy_from_slice(&value.to_le_bytes()[..usize::from(width)]);
     Ok(())
@@ -231,16 +230,16 @@ fn pio_access(
                 length: u32::from(length),
             }),
         )
-        .map_err(|_| MachineError::Transport);
+        .map_err(MachineError::Handler);
     }
     let action = handler
         .exchange(VcpuExit::PioRead(crate::vm::PioRead {
             port,
             length: u32::from(length),
         }))
-        .map_err(|_| MachineError::Transport)?;
+        .map_err(MachineError::Handler)?;
     if !matches!(action, VcpuAction::PioZero) {
-        return Err(MachineError::Transport);
+        return Err(reject_action_other_than("pio-zero"));
     }
     *value = 0;
     Ok(())
@@ -284,9 +283,9 @@ fn ioapic_access(
             write,
             value,
         }))
-        .map_err(|_| MachineError::Transport)?;
+        .map_err(MachineError::Handler)?;
     let VcpuAction::IoApicValue(value) = action else {
-        return Err(MachineError::Transport);
+        return Err(reject_action_other_than("ioapic-value"));
     };
     if !write {
         let Some(destination) = data.get_mut(..4) else {
@@ -306,7 +305,36 @@ fn valid_mmio_width(length: usize) -> Option<u8> {
 }
 
 #[cfg(test)]
-mod width_tests {
+mod tests {
+    use super::*;
+
+    /// The vCPU's error is the first one a failed box reports, so it must name the device's.
+    #[test]
+    fn a_failed_exchange_keeps_the_handlers_reason() {
+        struct FailedDevice;
+        impl VcpuHandler for FailedDevice {
+            fn exchange(&mut self, _: VcpuExit) -> Result<VcpuAction, String> {
+                Err("device failed".to_owned())
+            }
+
+            fn finished(&mut self, _: VcpuOutcome) {}
+        }
+
+        let device = &mut FailedDevice;
+        for write in [false, true] {
+            for result in [
+                mmio_access(device, 0, write, &mut [0; 4]),
+                ioapic_access(device, IOAPIC_BASE, write, &mut [0; 4]),
+                pio_access(device, 0, write, 1, &mut 0),
+            ] {
+                assert_eq!(
+                    result,
+                    Err(MachineError::Handler("device failed".to_owned()))
+                );
+            }
+        }
+    }
+
     #[test]
     fn whp_mmio_widths_match_the_native_dispatcher() {
         for width in [1, 2, 4, 8] {

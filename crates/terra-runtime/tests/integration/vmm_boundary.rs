@@ -10,7 +10,6 @@ use terra_runtime::component::context::DeviceContext;
 use terra_runtime::component::vmm::{
     BootEntry, Completion, Exit, PreparedMachine, StartedVcpus, VirtualMachine,
 };
-use terra_runtime::component::{AccessMode, InterruptCallback};
 use terra_runtime::engine::device_engine;
 use terra_runtime::machine::{Architecture, Device, DeviceKind, MachineConfig};
 use terra_runtime::memory::GuestRam;
@@ -19,8 +18,8 @@ use wasmtime::component::Component;
 struct TestVm(GuestRam);
 
 impl VirtualMachine for TestVm {
-    fn memory(&self) -> wasmtime::Result<GuestRam> {
-        Ok(self.0.clone())
+    fn memory(&self) -> GuestRam {
+        self.0.clone()
     }
 }
 
@@ -55,10 +54,6 @@ async fn attach_test_machine(
         })
         .expect("native boot acceptance");
     runtime.attach_machine(prepared).await.expect("attach VM")
-}
-
-fn no_interrupt() -> InterruptCallback {
-    Arc::new(|_| Ok(()))
 }
 
 fn router(engine: &wasmtime::Engine) -> Component {
@@ -103,12 +98,11 @@ async fn wasm_vmm_routes_native_exits_and_stops_with_the_box() {
     let mut runtime = BoxRuntime::new(&engine, BoxHost::new()).expect("runtime");
     initialize_vmm(&mut runtime, &engine).await;
     let (mut runtime, machine) = attach_test_machine(runtime, ram.clone()).await;
-    let ram_grant = machine.ram();
-    let memory = terra_runtime::component::mem::register_device_with_host_factory(
+    runtime.connect_interrupts(|_| Ok(())).expect("interrupts");
+    let memory = terra_runtime::component::mem::register_device(
         &mut runtime,
-        move || Ok(DeviceContext::with_ram(ram_grant.resolve()?)),
+        DeviceContext::with_ram(machine.ram()),
         &memory(&engine),
-        no_interrupt(),
     )
     .expect("memory device");
     let (runtime, startup) = prepare_test_vcpus(runtime).await.expect("vCPU grants");
@@ -389,7 +383,6 @@ async fn wasi_requests_cpu_stop_before_publishing_terminal_outcomes() {
             machine.machine().0.address_limit() > 0,
             "native handles retain the VM through cleanup"
         );
-        assert!(machine.ram().resolve().is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(reaped.load(Ordering::SeqCst), 1);
         let teardown = teardown
@@ -430,19 +423,11 @@ async fn deferred_device_failure_prevents_cpu_launch() {
     let mut runtime = BoxRuntime::new(&engine, BoxHost::new()).expect("runtime");
     initialize_vmm(&mut runtime, &engine).await;
     let (mut runtime, _) = attach_test_machine(runtime, ram.clone()).await;
+    runtime.connect_interrupts(|_| Ok(())).expect("interrupts");
     let _channel = terra_runtime::component::block::register_device(
         &mut runtime,
-        terra_runtime::component::block::BlockHost::new(
-            ram,
-            terra_runtime::component::block::backing::DiskGrant::Mem(
-                terra_runtime::component::block::backing::BoundedDisk::new(
-                    0,
-                    AccessMode::ReadWrite,
-                ),
-            ),
-        ),
+        terra_runtime::component::block::BlockHost::new(ram, support::temporary_disk(0)),
         &memory(&engine),
-        no_interrupt(),
     )
     .expect("grant is deferred until composition");
     let launched = Arc::new(AtomicBool::new(false));
@@ -469,41 +454,28 @@ async fn deferred_device_failure_prevents_cpu_launch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wasi_composes_multiple_deferred_workers_with_their_final_mappings() {
-    use terra_runtime::component::block::backing::BoundedDisk;
-
-    use terra_runtime::component::block::backing::DiskGrant;
-
     let engine = device_engine().expect("engine");
     let ram = GuestRam::new(8 << 20).expect("RAM");
     let mut runtime = BoxRuntime::new(&engine, BoxHost::new()).expect("runtime");
     initialize_vmm(&mut runtime, &engine).await;
     let (mut runtime, _) = attach_test_machine(runtime, ram.clone()).await;
+    runtime.connect_interrupts(|_| Ok(())).expect("interrupts");
     let block = Component::new(&engine, support::artifacts::wasm::BLOCK).expect("block component");
     let mut channels = Vec::new();
-    for bytes in [4096, 8192, 12288] {
+    for bytes in [4096, 8192] {
         let host = terra_runtime::component::block::BlockHost::new(
             ram.clone(),
-            DiskGrant::Mem(BoundedDisk::new(bytes, AccessMode::ReadWrite)),
+            support::temporary_disk(bytes),
         );
-        let channel = terra_runtime::component::block::register_device(
-            &mut runtime,
-            host,
-            &block,
-            no_interrupt(),
-        )
-        .expect("deferred block grant");
-        if bytes == 12288 {
-            channel
-                .map_mmio(&mut runtime, 0xe000_0000, 0x1000)
-                .expect("explicit mapping for an additional device");
-        }
+        let channel = terra_runtime::component::block::register_device(&mut runtime, host, &block)
+            .expect("deferred block grant");
         channels.push(channel);
     }
     let (runtime, startup) = prepare_test_vcpus(runtime).await.expect("startup grant");
     let running = runtime.start();
     let controls = startup;
     tokio::task::spawn_blocking(move || {
-        for (channel, sectors) in channels.into_iter().zip([8_u32, 16, 24]) {
+        for (channel, sectors) in channels.into_iter().zip([8_u32, 16]) {
             assert_eq!(
                 channel.read(0, 4).expect("magic"),
                 0x7472_6976_u32.to_le_bytes()
@@ -531,13 +503,6 @@ async fn wasi_lifecycle_closes_a_device_through_the_running_mmio_bridge() {
     let mut runtime = BoxRuntime::new(&engine, BoxHost::new()).expect("runtime");
     initialize_vmm(&mut runtime, &engine).await;
     let (mut runtime, _) = attach_test_machine(runtime, ram.clone()).await;
-    let channel = terra_runtime::component::mem::register_device(
-        &mut runtime,
-        DeviceContext::with_ram(ram),
-        &memory(&engine),
-        no_interrupt(),
-    )
-    .expect("memory grant");
     let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
     let injections = Arc::clone(&delivered);
     let ioapic = runtime
@@ -556,10 +521,16 @@ async fn wasi_lifecycle_closes_a_device_through_the_running_mmio_bridge() {
             .await
             .is_err()
     );
-    let memory_irq = ioapic
-        .bind_interrupt(DeviceKind::Memory, 0)
-        .expect("bind memory interrupt");
-    assert!(ioapic.bind_interrupt(DeviceKind::Memory, 1).is_err());
+    let lines = ioapic.clone();
+    runtime
+        .connect_interrupts(move |irq| lines.pulse(irq))
+        .expect("interrupts");
+    let channel = terra_runtime::component::mem::register_device(
+        &mut runtime,
+        DeviceContext::with_ram(ram),
+        &memory(&engine),
+    )
+    .expect("memory grant");
     let interrupt_handle = ioapic.clone();
     runtime
         .grant_interrupt_shutdown(async move {
@@ -576,11 +547,12 @@ async fn wasi_lifecycle_closes_a_device_through_the_running_mmio_bridge() {
     let running = runtime.start();
     let controls = startup;
     tokio::task::block_in_place(|| {
+        ioapic.pulse(15).expect("a masked pin drops the pulse");
         ioapic.access(0, 4, true, 0x2e).expect("select pin 15");
         ioapic
             .access(0x10, 4, true, 0x40)
             .expect("route pin 15 to vector 64");
-        memory_irq(true).expect("assert memory IRQ by kind");
+        ioapic.pulse(15).expect("pulse the memory device's pin");
         ioapic.access(0, 4, false, 0).expect("drain IRQ queue");
     });
     {
@@ -601,101 +573,15 @@ async fn wasi_lifecycle_closes_a_device_through_the_running_mmio_bridge() {
         .expect("native teardown closes the device and interrupts");
     assert!(channel.read(0, 4).is_err());
     let interrupts_after_close = delivered.lock().expect("interrupt observer").clone();
-    for level in [false, true, false] {
-        memory_irq(level).expect("ignore late device IRQ after teardown");
-    }
+    ioapic
+        .pulse(15)
+        .expect("ignore late device IRQ after teardown");
     assert!(ioapic.access(0, 4, false, 0).is_err());
-    assert!(ioapic.eoi(0x40).is_err());
     drop(controls);
     running.join().await.expect("runtime stopped");
     assert_eq!(
         *delivered.lock().expect("interrupt observer"),
         interrupts_after_close
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wasi_irq_lines_drain_assertions_before_vm_release() {
-    let engine = device_engine().expect("engine");
-    let mut runtime = BoxRuntime::new(&engine, BoxHost::new()).expect("runtime");
-    initialize_vmm(&mut runtime, &engine).await;
-    let ram = GuestRam::new(8 << 20).expect("RAM");
-    let (mut runtime, _) = attach_test_machine(runtime, ram.clone()).await;
-    terra_runtime::component::mem::register_device(
-        &mut runtime,
-        DeviceContext::with_ram(ram),
-        &memory(&engine),
-        no_interrupt(),
-    )
-    .expect("memory grant");
-    let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let injections = Arc::clone(&delivered);
-    let lines = runtime
-        .grant_irq_lines(&interrupt_controller(&engine), move |gsi, level| {
-            injections
-                .lock()
-                .expect("interrupt observer")
-                .push((gsi, level));
-            Ok(())
-        })
-        .await
-        .expect("IRQ grant");
-    assert!(
-        runtime
-            .grant_irq_lines(&interrupt_controller(&engine), |_, _| Ok(()))
-            .await
-            .is_err()
-    );
-    assert!(
-        runtime
-            .grant_ioapic(&interrupt_controller(&engine), |_| Ok(()))
-            .await
-            .is_err()
-    );
-    let memory_irq = lines
-        .bind_interrupt(DeviceKind::Memory, 0)
-        .expect("bind memory interrupt");
-    assert!(lines.bind_interrupt(DeviceKind::Memory, 1).is_err());
-    for _ in 0..256 {
-        memory_irq(true).expect("queue accepts its full capacity");
-    }
-    assert!(memory_irq(false).is_err());
-    let interrupt_handle = lines.clone();
-    runtime
-        .grant_interrupt_shutdown(async move {
-            interrupt_handle
-                .close()
-                .await
-                .map_err(|error| error.to_string())
-        })
-        .expect("cleanup grant");
-    let teardown = runtime.native_teardown();
-    let (runtime, startup) = prepare_test_vcpus(runtime).await.expect("startup grant");
-    let lifecycle = runtime.lifecycle_notifier();
-    let running = runtime.start();
-    let controls = startup;
-    lifecycle.guest_exit(0);
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        teardown.wait_until(Instant::now() + Duration::from_secs(3)),
-    )
-    .await
-    .expect("IRQ cleanup completes")
-    .expect("IRQ cleanup");
-    for level in [false, true, false] {
-        memory_irq(level).expect("ignore late device IRQ after teardown");
-    }
-    drop(controls);
-    running.join().await.expect("runtime stopped");
-    assert_eq!(
-        *delivered.lock().expect("interrupt observer"),
-        [
-            (15, true),
-            (11, false),
-            (12, false),
-            (13, false),
-            (15, false)
-        ]
     );
 }
 

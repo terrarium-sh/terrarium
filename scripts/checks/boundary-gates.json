@@ -3,13 +3,13 @@
     "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus HVF exit decoding"
   },
   "exit-decode:kvm/aarch64": {
-    "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus kvm/aarch64 exit decoding"
+    "unproved": "missing proofs: kvm.rs and kvm/aarch64 exit decoding"
   },
   "exit-decode:kvm/x86_64": {
-    "unproved": "missing proofs: kvm/x86_64/machine.rs and kvm/x86_64.rs exit decoding"
+    "unproved": "missing proofs: kvm.rs, kvm/x86_64/machine.rs and kvm/x86_64.rs exit decoding"
   },
   "exit-decode:whp/aarch64": {
-    "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus WHP aarch64 exit loop"
+    "unproved": "missing proofs: arm.rs data-abort and system-register decoding, plus WHP aarch64 exit loop"
   },
   "exit-decode:whp/x86_64": {
     "unproved": "missing proofs: whp/x86_64.rs exit decoding and emulator callbacks"
@@ -21,18 +21,7 @@
     "unproved": "new: stops or resumes only this VM"
   },
   "exit:IoApicAccess": {
-    "proofs": [
-      "x86_interrupts_are_injected_only_when_the_whole_batch_is_granted",
-      "x86_interrupt_batches_beyond_the_ioapic_pins_inject_nothing",
-      "x86_interrupt_batches_of_one_per_ioapic_pin_are_injected"
-    ]
-  },
-  "exit:IoApicEoi": {
-    "proofs": [
-      "x86_interrupts_are_injected_only_when_the_whole_batch_is_granted",
-      "x86_interrupt_batches_beyond_the_ioapic_pins_inject_nothing",
-      "x86_interrupt_batches_of_one_per_ioapic_pin_are_injected"
-    ]
+    "trusted": "the access goes to the IOAPIC component, which has no imports, and its register value returns to the same vCPU; it injects nothing, and a failed answer stops only this box"
   },
   "exit:MmioRead": {
     "unproved": "missing proofs: component/mmio/bridge.rs, mmio.rs, and mmio/device.rs"
@@ -91,11 +80,11 @@
       "a_copy_writes_exactly_its_announced_size"
     ]
   },
-  "message:network/Open": {
-    "unproved": "missing proofs: terra-protocol network.rs, terra-policy address.rs and runtime.rs, and terra-network server/peer.rs and server/udp.rs"
+  "message:network/GuestFrame": {
+    "unproved": "missing proofs: terra-protocol application.rs, terra-policy address.rs and runtime.rs, and terra-network server/peer.rs and server/udp.rs"
   },
-  "message:network/UdpRequest": {
-    "unproved": "missing proofs: terra-protocol network.rs, terra-policy address.rs and runtime.rs, and terra-network server/peer.rs and server/udp.rs"
+  "message:network/Open": {
+    "unproved": "missing proofs: terra-protocol network.rs, terra-policy address.rs and runtime.rs, and terra-network server/peer.rs, server/tcp.rs and server/udp.rs"
   },
   "message:session/AgentOutput": {
     "unproved": "missing proofs: terra-protocol frames.rs and bounded.rs"
@@ -141,56 +130,63 @@
   },
   "terra:host@0.1.0/disk#discard": {
     "proofs": [
-      "a_file_grant_hands_every_call_to_its_handle",
-      "a_request_is_admitted_only_inside_the_limits",
       "check_range_admits_exactly_the_ranges_inside_capacity",
       "discard_reaches_the_native_only_for_writable_handles_inside_capacity",
-      "read_only_handle_reaches_no_mutating_native",
-      "a_packed_disk_is_read_only",
       "discards_reach_the_disk_only_inside_the_grant",
-      "the_gate_takes_its_capacity_and_access_from_the_grant",
       "an_unsupported_punch_counts_as_done"
     ]
   },
-  "terra:host@0.1.0/disk#read-at": {
+  "terra:host@0.1.0/disk#read-into-guest": {
     "proofs": [
-      "a_file_grant_hands_every_call_to_its_handle",
-      "a_request_is_admitted_only_inside_the_limits",
       "check_range_admits_exactly_the_ranges_inside_capacity",
       "read_at_reaches_the_native_only_inside_capacity",
       "a_packed_disk_reads_the_image_only_inside_capacity",
       "read_at_indexes_only_inside_the_image",
       "reads_reach_the_disk_only_inside_the_grant",
-      "the_gate_takes_its_capacity_and_access_from_the_grant",
-      "a_block_is_accepted_only_when_it_decodes_to_its_chunk"
+      "a_block_is_accepted_only_when_it_decodes_to_its_chunk",
+      "dma_resolves_only_mapped_ranges_within_the_byte_limit",
+      "dma_with_too_many_ranges_is_refused_whole",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
+      "a_range_resolves_to_the_bytes_of_the_allocation_that_holds_it",
+      "reads_fill_the_guest_bytes_or_stop_at_the_end_of_the_file",
+      "writes_fill_the_runs_in_order",
+      "a_store_changes_exactly_its_slice",
+      "stores_tear_no_aligned_u16",
+      "stores_tear_no_aligned_u32",
+      "stores_tear_no_aligned_u64",
+      "a_copy_moves_the_shorter_of_its_two_lengths"
     ]
   },
   "terra:host@0.1.0/disk#sync": {
     "proofs": [
-      "a_file_grant_hands_every_call_to_its_handle",
-      "read_only_handle_reaches_no_mutating_native",
+      "sync_reaches_the_native_only_for_writable_handles",
       "a_sync_reaches_the_disk_only_as_a_sync"
     ]
   },
-  "terra:host@0.1.0/disk#write-at": {
+  "terra:host@0.1.0/disk#write-from-guest": {
     "proofs": [
-      "a_file_grant_hands_every_call_to_its_handle",
-      "a_request_is_admitted_only_inside_the_limits",
       "check_range_admits_exactly_the_ranges_inside_capacity",
       "write_at_reaches_the_native_only_for_writable_handles_inside_capacity",
-      "read_only_handle_reaches_no_mutating_native",
-      "a_packed_disk_is_read_only",
       "writes_reach_the_disk_only_inside_the_grant",
-      "the_gate_takes_its_capacity_and_access_from_the_grant"
+      "dma_resolves_only_mapped_ranges_within_the_byte_limit",
+      "dma_with_too_many_ranges_is_refused_whole",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
+      "a_range_resolves_to_the_bytes_of_the_allocation_that_holds_it",
+      "writes_move_every_guest_byte_or_fail"
     ]
   },
-  "terra:host@0.1.0/interrupt#set-asserted": {
+  "terra:host@0.1.0/interrupt#clear": {
     "proofs": [
-      "the_line_follows_the_level_and_wakes_only_on_a_change_within_the_budget",
-      "x86_interrupts_are_injected_only_when_the_whole_batch_is_granted",
-      "x86_interrupt_batches_beyond_the_ioapic_pins_inject_nothing",
-      "x86_interrupt_batches_of_one_per_ioapic_pin_are_injected",
-      "irq_levels_reach_the_vm_only_on_the_gsi_granted_to_their_slot"
+      "no_step_loses_an_interrupt",
+      "the_guest_reads_and_answers_exactly_the_raised_interrupt"
+    ]
+  },
+  "terra:host@0.1.0/interrupt#raise": {
+    "proofs": [
+      "no_step_loses_an_interrupt",
+      "a_fresh_line_has_nothing_lost_and_an_idle_guest_has_seen_everything",
+      "the_guest_reads_and_answers_exactly_the_raised_interrupt",
+      "an_x86_interrupt_is_injected_only_within_the_vcpu_grant"
     ]
   },
   "terra:host@0.1.0/memory#address-limit": {
@@ -200,110 +196,48 @@
   },
   "terra:host@0.1.0/memory#read": {
     "proofs": [
-      "single_reads_copy_only_within_the_single_copy_limit",
-      "memory_refusals_reach_the_guest_as_their_own_error",
-      "range_single",
-      "range_holey",
-      "empty_holey",
+      "dma_resolves_only_mapped_ranges_within_the_byte_limit",
+      "dma_with_too_many_ranges_is_refused_whole",
       "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
-      "access_width_is_the_widest_aligned_access_that_fits",
-      "fields_cover_the_range_with_the_widest_aligned_accesses",
-      "read_single",
-      "read_holey",
-      "reads_copy_exactly_the_bytes_of_the_allocation_that_holds_them",
-      "read_append_keeps_the_vector_and_appends_the_copy",
-      "copies_no_allocation_holds_are_refused_and_touch_nothing"
+      "a_range_resolves_to_the_bytes_of_the_allocation_that_holds_it",
+      "a_read_returns_its_ranges_in_order",
+      "a_load_copies_every_byte_of_its_slice",
+      "loads_tear_no_aligned_u16",
+      "loads_tear_no_aligned_u32",
+      "loads_tear_no_aligned_u64"
     ]
   },
-  "terra:host@0.1.0/memory#read-ranges": {
+  "terra:host@0.1.0/memory#read-u16": {
     "proofs": [
-      "batched_reads_copy_only_within_the_copy_limits",
-      "memory_refusals_reach_the_guest_as_their_own_error",
-      "oversized_read_batches_of_any_length_are_refused_whole",
-      "range_single",
-      "range_holey",
-      "empty_holey",
-      "append_single",
-      "append_holey",
-      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
-      "access_width_is_the_widest_aligned_access_that_fits",
-      "fields_cover_the_range_with_the_widest_aligned_accesses",
-      "reads_copy_exactly_the_bytes_of_the_allocation_that_holds_them",
-      "read_append_keeps_the_vector_and_appends_the_copy",
-      "copies_no_allocation_holds_are_refused_and_touch_nothing"
+      "ring_index_reads_stay_inside_mapped_ram",
+      "a_field_resolves_only_aligned_inside_one_allocation",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it"
     ]
   },
   "terra:host@0.1.0/memory#write": {
     "proofs": [
-      "single_writes_copy_only_within_the_single_copy_limit",
-      "memory_refusals_reach_the_guest_as_their_own_error",
-      "range_single",
-      "range_holey",
-      "empty_holey",
+      "a_write_moves_whole_or_not_at_all",
+      "dma_resolves_only_mapped_ranges_within_the_byte_limit",
+      "dma_with_too_many_ranges_is_refused_whole",
       "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
-      "access_width_is_the_widest_aligned_access_that_fits",
-      "fields_cover_the_range_with_the_widest_aligned_accesses",
-      "write_single",
-      "write_holey",
-      "writes_change_exactly_the_bytes_of_the_allocation_that_holds_them",
-      "copies_no_allocation_holds_are_refused_and_touch_nothing",
-      "a_resolved_range_writes_only_a_buffer_of_its_own_length"
-    ]
-  },
-  "terra:host@0.1.0/memory#write-ranges": {
-    "proofs": [
-      "batched_writes_write_only_within_the_copy_limits",
-      "memory_refusals_reach_the_guest_as_their_own_error",
-      "batched_writes_stop_at_the_batch_limit",
-      "oversized_write_batches_of_any_length_are_refused_whole",
-      "range_single",
-      "range_holey",
-      "empty_holey",
-      "write_single",
-      "write_holey",
-      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
-      "access_width_is_the_widest_aligned_access_that_fits",
-      "fields_cover_the_range_with_the_widest_aligned_accesses",
-      "writes_change_exactly_the_bytes_of_the_allocation_that_holds_them",
-      "copies_no_allocation_holds_are_refused_and_touch_nothing",
-      "a_resolved_range_writes_only_a_buffer_of_its_own_length"
+      "a_range_resolves_to_the_bytes_of_the_allocation_that_holds_it",
+      "writes_fill_the_runs_in_order",
+      "a_store_changes_exactly_its_slice",
+      "stores_tear_no_aligned_u16",
+      "stores_tear_no_aligned_u32",
+      "stores_tear_no_aligned_u64",
+      "a_copy_moves_the_shorter_of_its_two_lengths"
     ]
   },
   "terra:mem@0.1.0/host#discard": {
     "proofs": [
-      "reported_ranges_reach_the_native_discard_only_when_the_whole_batch_is_valid",
-      "range_holey",
-      "range_single",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
+      "a_range_resolves_to_the_bytes_of_the_allocation_that_holds_it",
       "discard_holey",
       "full_host_pages_misses_no_whole_page",
       "full_host_pages_returns_whole_pages_inside_the_range",
-      "discard_batch_reaches_backing_only_when_every_range_is_valid",
-      "oversized_discard_batches_of_any_length_are_refused_whole"
+      "discard_batch_reaches_backing_only_when_every_range_is_valid"
     ]
-  },
-  "terra:network@0.1.0/broker#[method]listener.accept": {
-    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
-  },
-  "terra:network@0.1.0/broker#[method]tcp.receive": {
-    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
-  },
-  "terra:network@0.1.0/broker#[method]tcp.send": {
-    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
-  },
-  "terra:network@0.1.0/broker#[method]udp.receive-from": {
-    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
-  },
-  "terra:network@0.1.0/broker#[method]udp.send-to": {
-    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
-  },
-  "terra:network@0.1.0/broker#[resource-drop]listener": {
-    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
-  },
-  "terra:network@0.1.0/broker#[resource-drop]tcp": {
-    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
-  },
-  "terra:network@0.1.0/broker#[resource-drop]udp": {
-    "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
   },
   "terra:network@0.1.0/broker#closed": {
     "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
@@ -314,7 +248,7 @@
   "terra:network@0.1.0/broker#open-udp": {
     "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
   },
-  "terra:network@0.1.0/broker#published-listener": {
+  "terra:network@0.1.0/broker#published-tcp": {
     "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
   },
   "terra:network@0.1.0/broker#published-udp": {
@@ -322,6 +256,49 @@
   },
   "terra:network@0.1.0/broker#resolve": {
     "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
+  },
+  "terra:network@0.1.0/byte-stream#[method]guest-stream.close-read": {
+    "trusted": "drops this stream's arrived bytes, on its own pipe or broker stream; touches no guest memory (closing_an_unread_download_lets_the_upload_finish, closing_an_unread_udp_download_lets_the_upload_finish, dropping_role_input_stops_frontend_input_but_preserves_output)"
+  },
+  "terra:network@0.1.0/byte-stream#[method]guest-stream.finish-write": {
+    "trusted": "ends the guest's bytes on this stream's own pipe or broker stream; touches no guest memory (a_finished_upload_refuses_more_guest_bytes, a_finished_udp_stream_has_sent_every_datagram, bounded_streams_preserve_partial_io_half_close_and_connection_numbers)"
+  },
+  "terra:network@0.1.0/byte-stream#[method]guest-stream.read-into-guest": {
+    "proofs": [
+      "dma_resolves_only_mapped_ranges_within_the_byte_limit",
+      "dma_with_too_many_ranges_is_refused_whole",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
+      "a_range_resolves_to_the_bytes_of_the_allocation_that_holds_it",
+      "writes_fill_the_runs_in_order",
+      "a_store_changes_exactly_its_slice",
+      "stores_tear_no_aligned_u16",
+      "stores_tear_no_aligned_u32",
+      "stores_tear_no_aligned_u64",
+      "a_copy_moves_the_shorter_of_its_two_lengths"
+    ]
+  },
+  "terra:network@0.1.0/byte-stream#[method]guest-stream.wait-readable": {
+    "trusted": "waits on this stream's own pipe or broker stream; touches no guest memory (download_delivers_every_byte_then_ends_on_peer_fin, udp_waits_resolve_on_a_later_write_and_close_read, waits_resolve_on_data_progress_and_close)"
+  },
+  "terra:network@0.1.0/byte-stream#[method]guest-stream.wait-written": {
+    "trusted": "waits on this stream's own pipe or broker stream; touches no guest memory (upload_preserves_order_and_completes_after_finish, udp_waits_resolve_on_a_later_write_and_close_read, waits_resolve_on_data_progress_and_close)"
+  },
+  "terra:network@0.1.0/byte-stream#[method]guest-stream.write-from-guest": {
+    "proofs": [
+      "a_queue_never_takes_more_than_the_stream_buffer",
+      "dma_resolves_only_mapped_ranges_within_the_byte_limit",
+      "dma_with_too_many_ranges_is_refused_whole",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
+      "a_range_resolves_to_the_bytes_of_the_allocation_that_holds_it",
+      "a_read_returns_its_ranges_in_order",
+      "a_load_copies_every_byte_of_its_slice",
+      "loads_tear_no_aligned_u16",
+      "loads_tear_no_aligned_u32",
+      "loads_tear_no_aligned_u64"
+    ]
+  },
+  "terra:network@0.1.0/byte-stream#[resource-drop]guest-stream": {
+    "unproved": "missing proofs: component/vsock/guest_stream.rs and component/network/stream.rs; egress is enforced by the network process (message:network/*)"
   },
   "terra:share@0.1.0/host#[resource-drop]descriptor": {
     "trusted": "releases the guest's reference to a share descriptor off the device worker; acts on nothing else"
@@ -347,7 +324,7 @@
       "stat_file_touches_only_its_handle"
     ]
   },
-  "terra:share@0.1.0/host#identity-at": {
+  "terra:share@0.1.0/host#identities-at": {
     "proofs": [
       "share_roots_are_distinct_shares_with_their_own_access",
       "opened_handles_carry_their_parents_access",
@@ -376,7 +353,22 @@
       "open_directory_at_opens_a_validated_leaf_as_a_directory",
       "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
       "stat_at_stats_a_validated_leaf_without_following_links",
-      "pin_directory_refuses_delete_sharing"
+      "pin_directory_refuses_delete_sharing",
+      "walk_opens_the_parents_in_order_and_returns_the_leaf",
+      "walk_refuses_any_unvalidated_component",
+      "walk_stops_at_the_first_refused_directory",
+      "readlink_refuses_other_shares",
+      "readlink_at_returns_only_a_validated_target",
+      "absolute_link_targets_are_refused",
+      "readlink_yields_only_guest_safe_targets",
+      "only_link_tags_are_readable",
+      "only_name_surrogate_reparse_points_are_links",
+      "find_data_links_come_only_from_std",
+      "reparse_paths_stay_inside_the_buffer",
+      "reparse_data_stays_inside_the_buffer",
+      "wsl_symlink_data_is_parsed_exactly",
+      "broker_runs_each_request_only_on_its_granted_root",
+      "reading_calls_get_the_handles_own_file"
     ]
   },
   "terra:share@0.1.0/host#lookup": {
@@ -392,7 +384,22 @@
       "open_metadata_at_without_path_handles_makes_no_syscall",
       "stat_at_stats_a_validated_leaf_without_following_links",
       "inspecting_opens_hold_no_write_data_right",
-      "reading_calls_get_the_handles_own_file"
+      "reading_calls_get_the_handles_own_file",
+      "walk_opens_the_parents_in_order_and_returns_the_leaf",
+      "walk_refuses_any_unvalidated_component",
+      "walk_stops_at_the_first_refused_directory",
+      "readlink_refuses_other_shares",
+      "readlink_at_returns_only_a_validated_target",
+      "absolute_link_targets_are_refused",
+      "readlink_yields_only_guest_safe_targets",
+      "only_link_tags_are_readable",
+      "only_name_surrogate_reparse_points_are_links",
+      "find_data_links_come_only_from_std",
+      "reparse_paths_stay_inside_the_buffer",
+      "reparse_data_stays_inside_the_buffer",
+      "wsl_symlink_data_is_parsed_exactly",
+      "broker_runs_each_request_only_on_its_granted_root",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory"
     ]
   },
   "terra:share@0.1.0/host#mkdir": {
@@ -445,17 +452,6 @@
       "reading_calls_get_the_handles_own_file"
     ]
   },
-  "terra:share@0.1.0/host#read": {
-    "proofs": [
-      "share_roots_are_distinct_shares_with_their_own_access",
-      "opened_handles_carry_their_parents_access",
-      "read_refuses_oversized_and_overflowing_requests",
-      "read_returns_at_most_the_length_and_is_short_only_at_the_end",
-      "read_accepts_exactly_the_bound",
-      "read_at_touches_only_its_handle",
-      "transfers_are_bounded_exactly"
-    ]
-  },
   "terra:share@0.1.0/host#read-directory": {
     "proofs": [
       "share_roots_are_distinct_shares_with_their_own_access",
@@ -467,6 +463,19 @@
       "errnos_map_exactly_as_the_table_says",
       "reading_calls_get_the_handles_own_file",
       "pin_directory_refuses_delete_sharing"
+    ]
+  },
+  "terra:share@0.1.0/host#read-into-guest": {
+    "proofs": [
+      "share_roots_are_distinct_shares_with_their_own_access",
+      "opened_handles_carry_their_parents_access",
+      "read_refuses_overflowing_requests",
+      "reading_calls_get_the_handles_own_file",
+      "dma_resolves_only_mapped_ranges_within_the_byte_limit",
+      "dma_with_too_many_ranges_is_refused_whole",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
+      "a_range_resolves_to_the_bytes_of_the_allocation_that_holds_it",
+      "reads_fill_the_guest_bytes_or_stop_at_the_end_of_the_file"
     ]
   },
   "terra:share@0.1.0/host#readlink": {
@@ -564,7 +573,22 @@
       "modes_map_exactly_and_chmod_changes_only_regular_files",
       "open_directory_at_opens_a_validated_leaf_as_a_directory",
       "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
-      "stat_at_stats_a_validated_leaf_without_following_links"
+      "stat_at_stats_a_validated_leaf_without_following_links",
+      "walk_opens_the_parents_in_order_and_returns_the_leaf",
+      "walk_refuses_any_unvalidated_component",
+      "walk_stops_at_the_first_refused_directory",
+      "readlink_refuses_other_shares",
+      "readlink_at_returns_only_a_validated_target",
+      "absolute_link_targets_are_refused",
+      "readlink_yields_only_guest_safe_targets",
+      "only_link_tags_are_readable",
+      "only_name_surrogate_reparse_points_are_links",
+      "find_data_links_come_only_from_std",
+      "reparse_paths_stay_inside_the_buffer",
+      "reparse_data_stays_inside_the_buffer",
+      "wsl_symlink_data_is_parsed_exactly",
+      "broker_runs_each_request_only_on_its_granted_root",
+      "reading_calls_get_the_handles_own_file"
     ]
   },
   "terra:share@0.1.0/host#stat": {
@@ -584,7 +608,21 @@
       "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
       "stat_at_stats_a_validated_leaf_without_following_links",
       "inspecting_opens_hold_no_write_data_right",
-      "reading_calls_get_the_handles_own_file"
+      "reading_calls_get_the_handles_own_file",
+      "walk_opens_the_parents_in_order_and_returns_the_leaf",
+      "walk_refuses_any_unvalidated_component",
+      "walk_stops_at_the_first_refused_directory",
+      "readlink_refuses_other_shares",
+      "readlink_at_returns_only_a_validated_target",
+      "absolute_link_targets_are_refused",
+      "readlink_yields_only_guest_safe_targets",
+      "only_link_tags_are_readable",
+      "only_name_surrogate_reparse_points_are_links",
+      "find_data_links_come_only_from_std",
+      "reparse_paths_stay_inside_the_buffer",
+      "reparse_data_stays_inside_the_buffer",
+      "wsl_symlink_data_is_parsed_exactly",
+      "broker_runs_each_request_only_on_its_granted_root"
     ]
   },
   "terra:share@0.1.0/host#statfs": {
@@ -624,7 +662,17 @@
       "broker_runs_each_request_only_on_its_granted_root",
       "the_link_walk_never_enters_a_read_only_grant",
       "open_directory_at_opens_a_validated_leaf_as_a_directory",
-      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle"
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
+      "readlink_refuses_other_shares",
+      "readlink_at_returns_only_a_validated_target",
+      "readlink_yields_only_guest_safe_targets",
+      "only_link_tags_are_readable",
+      "only_name_surrogate_reparse_points_are_links",
+      "find_data_links_come_only_from_std",
+      "reparse_paths_stay_inside_the_buffer",
+      "reparse_data_stays_inside_the_buffer",
+      "wsl_symlink_data_is_parsed_exactly",
+      "reading_calls_get_the_handles_own_file"
     ]
   },
   "terra:share@0.1.0/host#sync-data": {
@@ -659,13 +707,17 @@
       "pin_directory_refuses_delete_sharing"
     ]
   },
-  "terra:share@0.1.0/host#write": {
+  "terra:share@0.1.0/host#write-from-guest": {
     "proofs": [
       "share_roots_are_distinct_shares_with_their_own_access",
       "opened_handles_carry_their_parents_access",
       "write_refuses_read_only",
-      "write_refuses_oversized_and_overflowing_data",
-      "transfers_are_bounded_exactly"
+      "write_refuses_overflowing_data",
+      "dma_resolves_only_mapped_ranges_within_the_byte_limit",
+      "dma_with_too_many_ranges_is_refused_whole",
+      "a_copy_resolves_into_a_region_exactly_when_the_region_holds_it",
+      "a_range_resolves_to_the_bytes_of_the_allocation_that_holds_it",
+      "writes_move_every_guest_byte_or_fail"
     ]
   },
   "terra:vmm@0.1.0/lifecycle-platform#next-event": {
@@ -686,8 +738,8 @@
   "terra:vmm@0.1.0/virtualization#[resource-drop]vm": {
     "unproved": "missing proofs: vmm/vcpu.rs, vmm/virtualization.rs, and vmm/boot.rs"
   },
-  "terra:vsock@0.1.0/frontend-stream#connect": {
-    "unproved": "missing proofs: vsock/streams.rs"
+  "terra:vsock-frontend@0.1.0/agent#connect": {
+    "trusted": "attaches the frontend's own pipe to a connection number no earlier connection used; touches no guest memory (bounded_streams_preserve_partial_io_half_close_and_connection_numbers, retiring_the_agent_rejects_reconnection)"
   },
   "terra:vsock@0.1.0/role-stream#accept": {
     "unproved": "missing proofs: vsock/streams.rs"

@@ -5,8 +5,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashSet, VecDeque};
 
 use super::{
-    Arc, COMMAND_CAPACITY, CONTROL_CAPACITY, Command, DeviceChannel, Mutex, Operation, Ordering,
-    Pending, Queue, QueueError, REQUEST_TIMEOUT, ReplyOwner, RoutedReply,
+    Arc, Command, DeviceChannel, Mutex, Operation, Ordering, Pending, Queue, QueueError,
+    REQUEST_TIMEOUT, RegisterAccess, ReplyOwner, RoutedReply,
 };
 
 type BridgeOperation<'a> = BoxFuture<'a, Completion>;
@@ -48,13 +48,11 @@ fn complete_device(context: &BridgeContext, routed: &RoutedReply) -> wasmtime::R
         .and_then(|devices| devices.get(routed.slot as usize))
         .ok_or_else(|| wasmtime::Error::msg("invalid MMIO reply slot"))?;
     if let Some(error) = routed.reply.error {
-        device.counts.failed.fetch_add(1, Ordering::Relaxed);
         return Err(wasmtime::Error::msg(format!(
             "MMIO {} device error {error:?}",
             device.kind.name()
         )));
     }
-    device.counts.completed.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -69,7 +67,7 @@ fn all_devices_closed(context: &BridgeContext) -> bool {
 
 fn command_slot(context: &BridgeContext, command: &Command) -> Option<u32> {
     match command {
-        Command::Control(slot, _) => Some(*slot),
+        Command::Close(slot) => Some(*slot),
         Command::Access(address, width, ..) => context
             .devices
             .get()
@@ -85,25 +83,14 @@ fn command_slot(context: &BridgeContext, command: &Command) -> Option<u32> {
 fn next_pending(
     pending: &VecDeque<(Pending, Option<u32>)>,
     active_slots: &HashSet<u32>,
-    control_operations: usize,
-    data_operations: usize,
 ) -> Option<usize> {
-    pending
-        .iter()
-        .enumerate()
-        .find_map(|(index, (request, slot))| {
-            let capacity = if request.command.is_control() {
-                control_operations < CONTROL_CAPACITY
-            } else {
-                data_operations < COMMAND_CAPACITY
-            };
-            let predecessor = pending
-                .iter()
-                .take(index)
-                .any(|(_, earlier_slot)| earlier_slot == slot && slot.is_some());
-            (capacity && !predecessor && slot.is_none_or(|slot| !active_slots.contains(&slot)))
-                .then_some(index)
-        })
+    pending.iter().enumerate().find_map(|(index, (_, slot))| {
+        let predecessor = pending
+            .iter()
+            .take(index)
+            .any(|(_, earlier_slot)| earlier_slot == slot && slot.is_some());
+        (!predecessor && slot.is_none_or(|slot| !active_slots.contains(&slot))).then_some(index)
+    })
 }
 
 fn router_failure(error: super::Error) -> QueueError {
@@ -123,7 +110,7 @@ fn request_fields(
     slot: Option<u32>,
 ) -> Result<(Operation, u64, u8, u64), QueueError> {
     match *command {
-        Command::Access(address, width, value, write) => {
+        Command::Access(address, width, access) => {
             if !matches!(width, 1 | 2 | 4 | 8) {
                 return Err(router_failure(super::Error::BadWidth));
             }
@@ -134,18 +121,13 @@ fn request_fields(
                 .and_then(|slot| context.devices.get()?.get(slot as usize))
                 .filter(|device| !device.closed.load(Ordering::Acquire))
                 .ok_or_else(|| router_failure(super::Error::Unmapped))?;
-            Ok((
-                if write {
-                    Operation::Write
-                } else {
-                    Operation::Read
-                },
-                address - device.base.load(Ordering::Acquire),
-                width,
-                value,
-            ))
+            let (operation, value) = match access {
+                RegisterAccess::Read => (Operation::Read, 0),
+                RegisterAccess::Write(value) => (Operation::Write, value),
+            };
+            Ok((operation, address - device.base, width, value))
         }
-        Command::Control(_, operation) => Ok((operation, 0, 0, 0)),
+        Command::Close(_) => Ok((Operation::Close, 0, 0, 0)),
     }
 }
 
@@ -155,12 +137,7 @@ fn dispatch_pending(
     slot: Option<u32>,
     channel: Option<DeviceChannel>,
 ) -> BridgeOperation<'_> {
-    let Pending {
-        command,
-        reply,
-        queue_permit,
-    } = pending;
-    drop(queue_permit);
+    let Pending { command, reply } = pending;
     Box::pin(async move {
         let mut channel = slot.zip(channel);
         let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
@@ -219,11 +196,7 @@ fn stop_bridge(
     while receiver.try_recv().is_ok() {}
 }
 
-async fn drain_operations<'a>(control_operations: Operations<'a>, data_operations: Operations<'a>) {
-    let mut operations = control_operations
-        .into_iter()
-        .chain(data_operations)
-        .collect::<Operations<'a>>();
+async fn drain_operations(mut operations: Operations<'_>) {
     while let Some((reply, _, result)) = operations.next().await {
         reply.send(result);
     }
@@ -234,34 +207,21 @@ async fn run_bridge(
     context: BridgeContext,
     mut channels: Vec<Option<DeviceChannel>>,
 ) -> wasmtime::Result<()> {
-    let mut control_operations = Operations::new();
-    let mut data_operations = Operations::new();
+    let mut operations = Operations::new();
     let mut active_slots = HashSet::new();
     let mut pending: VecDeque<(Pending, Option<u32>)> = VecDeque::new();
     loop {
-        let next = next_pending(
-            &pending,
-            &active_slots,
-            control_operations.len(),
-            data_operations.len(),
-        );
+        let next = next_pending(&pending, &active_slots);
         if let Some((request, slot)) = next.and_then(|index| pending.remove(index)) {
             let channel = slot.and_then(|slot| {
                 active_slots.insert(slot);
                 channels.get_mut(slot as usize)?.take()
             });
-            let is_control = request.command.is_control();
-            let operation = dispatch_pending(&context, request, slot, channel);
-            if is_control {
-                control_operations.push(operation);
-            } else {
-                data_operations.push(operation);
-            }
+            operations.push(dispatch_pending(&context, request, slot, channel));
             continue;
         }
         let event = tokio::select! {
-            completion = control_operations.next(), if !control_operations.is_empty() => completion.map(BridgeEvent::Completion),
-            completion = data_operations.next(), if !data_operations.is_empty() => completion.map(BridgeEvent::Completion),
+            completion = operations.next(), if !operations.is_empty() => completion.map(BridgeEvent::Completion),
             pending = receiver.recv() => pending.map(BridgeEvent::Pending),
         };
         match event {
@@ -285,7 +245,7 @@ async fn run_bridge(
                 }
                 if all_devices_closed(&context) {
                     stop_bridge(&context.admission, &mut receiver, "MMIO bridge stopped");
-                    drain_operations(control_operations, data_operations).await;
+                    drain_operations(operations).await;
                     return Ok(());
                 }
             }
@@ -299,14 +259,14 @@ async fn run_bridge(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{BoxRuntime, Reply, ReplySender, enqueue, mpsc};
+    use super::super::{BoxRuntime, Reply, ReplySender, create_queue, enqueue, mpsc};
     use super::*;
     use crate::box_runtime::BoxHost;
     use crate::machine::DeviceKind;
     use std::assert_matches;
 
     fn access() -> Command {
-        Command::Access(0, 4, 0, false)
+        Command::Access(0, 4, RegisterAccess::Read)
     }
 
     fn native_device(
@@ -317,12 +277,12 @@ mod tests {
         crate::component::relay::Stream<super::super::Request>,
         crate::component::relay::Sink<Reply>,
     ) {
-        use super::super::{
-            AtomicBool, AtomicU64, DeviceRegistration, DeviceRequestCounts, OnceLock,
-        };
+        use super::super::{AtomicBool, DeviceRegistration, OnceLock};
+        use crate::component::interrupts::InterruptLines;
         use crate::component::mmio::RELAY_CAPACITY;
         use crate::component::relay::channel;
 
+        let mut lines = InterruptLines::new(|_| Ok(()));
         let devices = Arc::new(OnceLock::new());
         assert!(
             devices
@@ -331,11 +291,10 @@ mod tests {
                         .map(|slot| Arc::new(DeviceRegistration {
                             kind: DeviceKind::Block,
                             slot,
-                            base: AtomicU64::new(0x1000 * (u64::from(slot) + 1)),
-                            size: AtomicU64::new(0x200),
-                            closing: AtomicBool::new(false),
+                            base: 0x1000 * (u64::from(slot) + 1),
+                            size: 0x200,
                             closed: AtomicBool::new(false),
-                            counts: DeviceRequestCounts::default(),
+                            interrupt: lines.connect(slot),
                         }))
                         .collect::<Vec<_>>()
                         .into_boxed_slice()
@@ -363,11 +322,12 @@ mod tests {
     async fn native_dispatch_rejects_stale_and_future_reply_sequences() {
         for sequence in [6, 8] {
             let (context, channel, mut requests, mut replies) = native_device(1);
-            let (queue, mut receiver) = Queue::new();
+            let (queue, mut receiver) = create_queue();
             let response = enqueue(
                 &queue,
                 &context.admission,
-                Command::Access(0x1018, 4, 0, false),
+                Command::Access(0x1018, 4, RegisterAccess::Read),
+                None,
             )
             .unwrap();
             replies
@@ -391,28 +351,16 @@ mod tests {
                 &result,
                 Err(QueueError::Failure(error)) if error.to_string().contains("Device")
             );
-            assert_eq!(
-                context.devices.get().unwrap()[0]
-                    .counts
-                    .completed
-                    .load(Ordering::Relaxed),
-                0
-            );
             reply.send(result);
             assert_matches!(response.recv().unwrap(), Err(QueueError::Failure(_)));
         }
     }
 
     #[tokio::test]
-    async fn native_dispatch_preserves_typed_device_errors_and_failed_counts() {
+    async fn native_dispatch_preserves_typed_device_errors() {
         let (context, channel, mut requests, mut replies) = native_device(1);
-        let (queue, mut receiver) = Queue::new();
-        let response = enqueue(
-            &queue,
-            &context.admission,
-            Command::Control(0, Operation::Reset),
-        )
-        .unwrap();
+        let (queue, mut receiver) = create_queue();
+        let response = enqueue(&queue, &context.admission, Command::Close(0), None).unwrap();
         replies
             .send(Reply {
                 sequence: 7,
@@ -428,14 +376,11 @@ mod tests {
             Some(channel),
         )
         .await;
-        assert_eq!(requests.next().await.unwrap().operation, Operation::Reset);
+        assert_eq!(requests.next().await.unwrap().operation, Operation::Close);
         assert_matches!(
             &result,
             Err(QueueError::Failure(error)) if error.to_string() == format!("MMIO block device error {:?}", super::super::DeviceError::BadLen)
         );
-        let counts = &context.devices.get().unwrap()[0].counts;
-        assert_eq!(counts.completed.load(Ordering::Relaxed), 0);
-        assert_eq!(counts.failed.load(Ordering::Relaxed), 1);
         reply.send(result);
         assert_matches!(response.recv().unwrap(), Err(QueueError::Failure(_)));
     }
@@ -446,15 +391,23 @@ mod tests {
         use futures_util::FutureExt;
 
         let (context, channel, mut requests, mut replies) = native_device(1);
-        let devices = Arc::clone(&context.devices);
         let admission = Arc::clone(&context.admission);
         let failure = Mutex::new(None);
-        let (queue, receiver) = Queue::new();
+        let (queue, receiver) = create_queue();
         let bridge = tokio::spawn(run_bridge(receiver, context, vec![Some(channel)]));
         for (command, expected) in [
-            (Command::Access(0x1000, 3, 0, false), Error::BadWidth),
-            (Command::Access(u64::MAX, 8, 0, false), Error::Overflow),
-            (Command::Access(0x1200, 4, 0, false), Error::Unmapped),
+            (
+                Command::Access(0x1000, 3, RegisterAccess::Read),
+                Error::BadWidth,
+            ),
+            (
+                Command::Access(u64::MAX, 8, RegisterAccess::Read),
+                Error::Overflow,
+            ),
+            (
+                Command::Access(0x1200, 4, RegisterAccess::Read),
+                Error::Unmapped,
+            ),
         ] {
             assert_matches!(submit_async(&queue, &admission, &failure, command, None).await,
                 Err(QueueError::Router(error)) if error == expected
@@ -467,7 +420,7 @@ mod tests {
                 &queue,
                 &admission,
                 &failure,
-                Command::Access(0x1018, 4, 0xa5, true),
+                Command::Access(0x1018, 4, RegisterAccess::Write(0xa5)),
                 None,
             );
             tokio::pin!(access);
@@ -497,20 +450,6 @@ mod tests {
         };
         assert_eq!(routed.slot, 0);
         assert_eq!(routed.reply.value, 0x42);
-        assert_eq!(
-            devices.get().unwrap()[0]
-                .counts
-                .completed
-                .load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            devices.get().unwrap()[0]
-                .counts
-                .failed
-                .load(Ordering::Relaxed),
-            0
-        );
         drop(queue);
         assert_eq!(
             bridge.await.unwrap().unwrap_err().to_string(),
@@ -529,7 +468,7 @@ mod tests {
         let (context, channel, mut requests, mut replies) = native_device(1);
         let admission = Arc::clone(&context.admission);
         let devices = Arc::clone(&context.devices);
-        let (queue, receiver) = Queue::new();
+        let (queue, receiver) = create_queue();
         let bridge = tokio::spawn(run_bridge(receiver, context, vec![Some(channel)]));
         let client = Client {
             sender: queue,
@@ -539,16 +478,21 @@ mod tests {
         };
         let unmapped = client.clone();
         assert_eq!(
-            tokio::task::spawn_blocking(move || unmapped.access_from_vcpu(0x1200, 4, 0, false))
-                .await
-                .unwrap()
-                .unwrap(),
+            tokio::task::spawn_blocking(move || unmapped.access_from_vcpu(
+                0x1200,
+                4,
+                RegisterAccess::Read
+            ))
+            .await
+            .unwrap()
+            .unwrap(),
             0
         );
         assert!(requests.next().now_or_never().is_none());
         let routed = client.clone();
-        let access =
-            tokio::task::spawn_blocking(move || routed.access_from_vcpu(0x1018, 4, 0xa5, true));
+        let access = tokio::task::spawn_blocking(move || {
+            routed.access_from_vcpu(0x1018, 4, RegisterAccess::Write(0xa5))
+        });
         let request = requests.next().await.unwrap();
         assert_eq!(
             (request.operation, request.offset, request.value),
@@ -566,13 +510,55 @@ mod tests {
         *client.failure.lock().unwrap() = Some("device failed".to_owned());
         assert_eq!(
             client
-                .access_from_vcpu(0x1018, 4, 0, false)
+                .access_from_vcpu(0x1018, 4, RegisterAccess::Read)
                 .unwrap_err()
                 .to_string(),
             "device failed"
         );
         drop(client);
         assert!(bridge.await.unwrap().is_err());
+    }
+
+    #[test]
+    fn a_devices_interrupt_registers_are_answered_without_the_bridge_until_it_closes() {
+        use super::super::Client;
+
+        let (context, _channel, _requests, _replies) = native_device(2);
+        let client = Client {
+            sender: create_queue().0,
+            admission: context.admission,
+            failure: Arc::new(Mutex::new(None)),
+            devices: Arc::clone(&context.devices),
+        };
+        let status = |address| {
+            client
+                .access_interrupt(address, 4, RegisterAccess::Read)
+                .unwrap()
+        };
+        let acknowledge = |value| {
+            client
+                .access_interrupt(0x1064, 4, RegisterAccess::Write(value))
+                .unwrap()
+        };
+        let device = &context.devices.get().unwrap()[0];
+        device.interrupt.raise();
+        assert_eq!(status(0x1060), Some(1));
+        assert_eq!(status(0x2060), Some(0), "another device's status");
+        assert_eq!(status(0x1070), None, "the device's own register");
+        assert_eq!(status(0x3060), None, "no device");
+        assert_eq!(acknowledge(0), Some(0));
+        assert_eq!(status(0x1060), Some(1), "the guest saw nothing to answer");
+        assert_eq!(acknowledge(1), Some(0));
+        assert_eq!(status(0x1060), Some(0));
+
+        *client.failure.lock().unwrap() = Some("device failed".to_owned());
+        let error = client
+            .access_interrupt(0x1060, 4, RegisterAccess::Read)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "device failed");
+        *client.failure.lock().unwrap() = None;
+        device.closed.store(true, Ordering::Release);
+        assert_eq!(status(0x1060), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -584,7 +570,7 @@ mod tests {
         let (context, channel, mut requests, mut replies) = native_device(1);
         let admission = Arc::clone(&context.admission);
         let devices = Arc::clone(&context.devices);
-        let (queue, receiver) = Queue::new();
+        let (queue, receiver) = create_queue();
         let bridge = tokio::spawn(run_bridge(receiver, context, vec![Some(channel)]));
         let client = Client {
             sender: queue,
@@ -628,7 +614,7 @@ mod tests {
         use futures_util::FutureExt;
 
         let (context, channel, mut requests, _replies) = native_device(2);
-        let command = Command::Access(0x1018, 4, 0, false);
+        let command = Command::Access(0x1018, 4, RegisterAccess::Read);
         let queued_slot = command_slot(&context, &command);
         assert_eq!(queued_slot, Some(0));
         context.devices.get().unwrap()[0]
@@ -637,16 +623,17 @@ mod tests {
         assert!(!all_devices_closed(&context));
         assert_eq!(command_slot(&context, &command), None);
         assert_eq!(
-            command_slot(&context, &Command::Access(0x2018, 4, 0, false)),
+            command_slot(&context, &Command::Access(0x2018, 4, RegisterAccess::Read)),
             Some(1)
         );
-        let (queue, mut receiver) = Queue::new();
+        let (queue, mut receiver) = create_queue();
         let mut channel = Some(channel);
         for slot in [None, queued_slot] {
             let response = enqueue(
                 &queue,
                 &context.admission,
-                Command::Access(0x1018, 4, 0, false),
+                Command::Access(0x1018, 4, RegisterAccess::Read),
+                None,
             )
             .unwrap();
             let selected_channel = if slot.is_some() { channel.take() } else { None };
@@ -692,7 +679,7 @@ mod tests {
     async fn native_queue_keeps_guest_errors_typed_for_the_vmm_client() {
         let admission = Arc::new(Mutex::new(None));
         let failure = Mutex::new(None);
-        let (queue, mut receiver) = Queue::new();
+        let (queue, mut receiver) = create_queue();
         let request = super::super::submit_async(&queue, &admission, &failure, access(), None);
         tokio::pin!(request);
         let pending = tokio::select! {
@@ -711,7 +698,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_queue_resolves_async_callers_with_the_stop_reason() {
         let admission = Arc::new(Mutex::new(None));
-        let (sender, receiver) = Queue::new();
+        let (sender, receiver) = create_queue();
         let (reply, response) = tokio::sync::oneshot::channel();
         super::super::enqueue_reply(
             &sender,
@@ -741,79 +728,33 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_controls_bypass_a_saturated_data_queue() {
+    fn scheduling_keeps_a_devices_close_behind_its_access() {
         let admission = Arc::new(Mutex::new(None));
-        let (queue, mut receiver) = Queue::new();
-        for _ in 0..COMMAND_CAPACITY {
-            enqueue(&queue, &admission, access()).expect("data queue accepts capacity");
-        }
-        assert!(enqueue(&queue, &admission, access()).is_err());
-        enqueue(&queue, &admission, Command::Control(0, Operation::Reset))
-            .expect("reset bypasses data saturation");
-        enqueue(&queue, &admission, Command::Control(1, Operation::Close))
-            .expect("close bypasses data saturation");
-
-        let commands = std::iter::from_fn(|| receiver.try_recv().ok())
-            .map(|pending| pending.command)
-            .collect::<Vec<_>>();
-        assert!(
-            commands
-                .iter()
-                .any(|command| matches!(command, Command::Control(0, Operation::Reset)))
-        );
-        assert!(
-            commands
-                .iter()
-                .any(|command| matches!(command, Command::Control(1, Operation::Close)))
-        );
-    }
-
-    #[test]
-    fn fifo_keeps_an_access_ahead_of_a_later_control() {
-        let admission = Arc::new(Mutex::new(None));
-        let (queue, mut receiver) = Queue::new();
-        enqueue(&queue, &admission, access()).expect("access queues");
-        enqueue(&queue, &admission, Command::Control(0, Operation::Reset)).expect("reset queues");
-        assert!(matches!(
-            receiver.try_recv().unwrap().command,
-            Command::Access(..)
-        ));
-        assert!(matches!(
-            receiver.try_recv().unwrap().command,
-            Command::Control(0, Operation::Reset)
-        ));
-    }
-
-    #[test]
-    fn scheduling_keeps_same_device_controls_behind_an_access() {
-        let admission = Arc::new(Mutex::new(None));
-        let (queue, mut receiver) = Queue::new();
-        enqueue(&queue, &admission, access()).expect("access queues");
-        enqueue(&queue, &admission, Command::Control(0, Operation::Reset))
-            .expect("same-device reset queues");
-        enqueue(&queue, &admission, Command::Control(1, Operation::Reset))
-            .expect("other-device reset queues");
+        let (queue, mut receiver) = create_queue();
+        enqueue(&queue, &admission, access(), None).expect("access queues");
+        enqueue(&queue, &admission, Command::Close(0), None).expect("same-device close queues");
+        enqueue(&queue, &admission, Command::Close(1), None).expect("other-device close queues");
         let pending = VecDeque::from([
             (receiver.try_recv().unwrap(), Some(0)),
             (receiver.try_recv().unwrap(), Some(0)),
             (receiver.try_recv().unwrap(), Some(1)),
         ]);
 
-        assert_eq!(next_pending(&pending, &HashSet::new(), 0, 0), Some(0));
-        assert_eq!(next_pending(&pending, &HashSet::from([0]), 0, 0), Some(2));
+        assert_eq!(next_pending(&pending, &HashSet::new()), Some(0));
+        assert_eq!(next_pending(&pending, &HashSet::from([0])), Some(2));
     }
 
     #[test]
     fn stopping_rejects_new_work_and_completes_queued_callers() {
         let admission = Arc::new(Mutex::new(None));
-        let (sender, mut receiver) = Queue::new();
-        let first = enqueue(&sender, &admission, access()).expect("first request");
-        let second = enqueue(&sender, &admission, access()).expect("second request");
+        let (sender, mut receiver) = create_queue();
+        let first = enqueue(&sender, &admission, access(), None).expect("first request");
+        let second = enqueue(&sender, &admission, access(), None).expect("second request");
         *admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some("MMIO bridge stopped".to_owned());
-        assert!(enqueue(&sender, &admission, access()).is_err());
+        assert!(enqueue(&sender, &admission, access(), None).is_err());
         while receiver.try_recv().is_ok() {}
         assert!(first.recv().expect("first response").is_err());
         assert!(second.recv().expect("second response").is_err());
@@ -822,11 +763,11 @@ mod tests {
     #[test]
     fn stopping_completes_in_flight_callers_without_waiting_for_the_component() {
         let admission = Arc::new(Mutex::new(None));
-        let (sender, mut receiver) = Queue::new();
+        let (sender, mut receiver) = create_queue();
         let (reply, response) = mpsc::sync_channel(1);
         let reply = ReplyOwner {
             sender: Some(ReplySender::Sync(reply)),
-            control: None,
+            closing: None,
             admission: Arc::clone(&admission),
         };
         let operation: BridgeOperation<'_> = Box::pin(async move {
@@ -847,7 +788,7 @@ mod tests {
                 .to_string(),
             "MMIO router failed"
         );
-        assert!(enqueue(&sender, &admission, access()).is_err());
+        assert!(enqueue(&sender, &admission, access(), None).is_err());
     }
 
     #[tokio::test]
@@ -866,15 +807,15 @@ mod tests {
         let admission = Arc::new(Mutex::new(None));
         let first_reply = ReplyOwner {
             sender: Some(ReplySender::Sync(first_reply)),
-            control: None,
+            closing: None,
             admission: Arc::clone(&admission),
         };
         let second_reply = ReplyOwner {
             sender: Some(ReplySender::Sync(second_reply)),
-            control: None,
+            closing: None,
             admission,
         };
-        let control_operations = [
+        let operations = [
             Box::pin(async move {
                 released.await.expect("second operation releases first");
                 (first_reply, None, Ok(reply(0)))
@@ -886,12 +827,9 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            drain_operations(control_operations, Operations::new()),
-        )
-        .await
-        .expect("shutdown polls all in-flight operations");
+        tokio::time::timeout(REQUEST_TIMEOUT, drain_operations(operations))
+            .await
+            .expect("shutdown polls all in-flight operations");
         assert_eq!(
             first
                 .recv()

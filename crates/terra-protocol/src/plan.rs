@@ -32,10 +32,10 @@ fn block_device(mut index: usize) -> String {
     format!("/dev/vd{}", suffix.chars().rev().collect::<String>())
 }
 
-/// Kernel cmdline for booting the guest agent from the boot disk.
-/// `loglevel=3` keeps ext4's read-only orphan-cleanup warning off the console.
+/// `loglevel=3` keeps ext4's read-only orphan-cleanup warning off the console. Without
+/// `rcu_expedited`, which the agent turns off again, boot sleeps through two RCU grace periods.
 pub const KERNEL_CMDLINE: &str = "reboot=k panic=-1 panic_print=0 quiet loglevel=3 no-kvmapf \
-     root=/dev/vda rootfstype=ext4 ro init=/terra-agent";
+     rcupdate.rcu_expedited=1 root=/dev/vda rootfstype=ext4 ro init=/terra-agent";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PlanMode {

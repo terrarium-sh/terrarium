@@ -2,7 +2,7 @@
 
 use super::{
     broker_error, deliver_bytes, deliver_opening, disable_networking, host_ip_address,
-    mark_control_ready, message_bytes, read_message, run_before_deadline,
+    message_bytes, publish_ports, read_message, run_before_deadline,
 };
 use crate::terra::network::broker;
 use futures_util::{
@@ -24,7 +24,7 @@ pub(super) async fn serve(connection: ConnectionId) {
 /// Answers the agent's connection with Ready, then up to [`MAX_DNS_QUERIES`] queries at once.
 async fn run(connection: ConnectionId) -> Result<(), SocketError> {
     run_before_deadline(OPEN_TIMEOUT_SECS, async {
-        mark_control_ready();
+        publish_ports();
         deliver_opening(connection, message_bytes(&FrontendControl::Ready)?).await
     })
     .await??;

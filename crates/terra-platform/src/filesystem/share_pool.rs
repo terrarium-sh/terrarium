@@ -1,7 +1,7 @@
 //! Virtual share descriptors, reopened by name within one VM-wide budget of host descriptors.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -9,6 +9,7 @@ use super::share::{
     Access, DirectoryEntry, Disposition, FileError, FileId, Kind, ShareHandle, Stat, Time,
 };
 use crate::filesystem::FilesystemStat;
+use terra_limits::MAX_DIRECTORY_LISTING_BYTES;
 
 /// Host descriptors one operation holds at once: two resolved parents and the next walk step.
 pub const MIN_OPERATION_DESCRIPTORS: usize = 3;
@@ -398,15 +399,28 @@ pub struct Opened {
 impl Descriptor {
     pub fn lookup(self: &Arc<Self>, name: &str) -> Result<(Arc<Self>, Stat), FileError> {
         let directory = self.resolve_directory()?;
-        let stat = directory.stat_at(name)?;
+        let stat = self.size_link(&directory, name, directory.stat_at(name)?);
         Ok((self.intern_child(&stat, name)?, stat))
     }
 
     pub fn stat(self: &Arc<Self>) -> Result<Stat, FileError> {
-        match self.held_file() {
-            Some(file) => file.stat(),
-            None => self.locate().map(|(_, _, stat)| stat),
+        if let Some(file) = self.held_file() {
+            return file.stat();
         }
+        let (directory, name, stat) = self.locate()?;
+        Ok(self.size_link(&directory, &name, stat))
+    }
+
+    /// Windows reports links without a size; the guest sizes readlink buffers from it, and Git
+    /// takes a link of size 0 for an empty one. A link whose target cannot be read keeps size 0.
+    fn size_link(&self, directory: &ShareHandle, name: &str, mut stat: Stat) -> Stat {
+        if stat.kind == Kind::SymbolicLink
+            && stat.size == 0
+            && let Ok(target) = self.share.root.readlink_at(directory, name)
+        {
+            stat.size = target.len() as u64;
+        }
+        stat
     }
 
     pub fn identity_at(self: &Arc<Self>, name: &str) -> Result<FileId, FileError> {
@@ -558,14 +572,11 @@ impl Descriptor {
     ) -> Result<(Arc<Self>, Stat), FileError> {
         let directory = self.resolve_directory()?;
         self.share.root.symlink_at(&directory, name, target)?;
-        let mut stat = directory.stat_at(name).map_err(map_record_error)?;
+        let stat = directory.stat_at(name).map_err(map_record_error)?;
         if stat.kind != Kind::SymbolicLink {
             return Err(FileError::Stale);
         }
-        // Windows reports links without a size; the guest sizes readlink buffers from it.
-        if stat.size == 0 {
-            stat.size = target.len() as u64;
-        }
+        let stat = self.size_link(&directory, name, stat);
         Ok((self.intern_child(&stat, name)?, stat))
     }
 
@@ -580,7 +591,7 @@ impl Descriptor {
         let stat = directory.stat_at(name).map_err(map_record_error)?;
         self.verify(&stat)?;
         lock(&self.share.descriptors).relocate(self.identity, parent, name);
-        Ok(stat)
+        Ok(self.size_link(&directory, name, stat))
     }
 
     pub fn rename(
@@ -831,15 +842,14 @@ impl Opened {
         }
     }
 
-    /// Reads up to `length` bytes at `offset`; fewer only at the end of the file.
-    pub fn read_at(&self, offset: u64, length: u64) -> Result<Vec<u8>, FileError> {
+    pub fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<usize, FileError> {
         self.ensure_rights(Access::reads)?;
-        self.file.read_at(offset, length)
+        self.file.read_at(offset, guest)
     }
 
-    pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), FileError> {
+    pub fn write_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), FileError> {
         self.ensure_rights(Access::writes)?;
-        self.file.write_at(offset, bytes)
+        self.file.write_at(offset, guest)
     }
 
     pub fn sync_data(&self) -> Result<(), FileError> {
@@ -856,22 +866,23 @@ impl Opened {
         self.file.sync_directory()
     }
 
-    /// Lists the directory through its own cursor, passing entries on while `deliver` accepts.
-    pub fn read_directory(
-        &self,
-        mut deliver: impl FnMut(DirectoryEntry) -> bool,
-    ) -> Result<(), FileError> {
+    /// Lists the directory through its own cursor; one past [`MAX_DIRECTORY_LISTING_BYTES`] is refused.
+    pub fn read_directory(&self) -> Result<Vec<DirectoryEntry>, FileError> {
         if self.descriptor.kind != Kind::Directory {
             return Err(FileError::NotDirectory);
         }
         let _cursor = self.descriptor.share.pool.charge()?;
         let mut entries = self.file.directory_reader()?;
+        let mut listing = Vec::new();
+        let mut bytes = 0;
         while let Some(entry) = entries.next()? {
-            if !deliver(entry) {
-                break;
+            bytes += size_of_val(&entry) + entry.name.len();
+            if bytes > MAX_DIRECTORY_LISTING_BYTES {
+                return Err(FileError::LogicalCapacity);
             }
+            listing.push(entry);
         }
-        Ok(())
+        Ok(listing)
     }
 }
 
@@ -910,7 +921,6 @@ fn map_record_error(error: FileError) -> FileError {
         | FileError::TooManyLinks
         | FileError::BadDescriptor
         | FileError::Overflow
-        | FileError::MessageSize
         | FileError::DescriptorBudget
         | FileError::OutOfMemory
         | FileError::FileTooLarge

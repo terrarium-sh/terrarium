@@ -1,31 +1,42 @@
 //! Broker authority for the combined network/device frontend.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
 pub struct NetworkHost {
     broker: Option<terra_network::Client>,
     pub(super) listener_grants: Vec<terra_network::config::PublishedListener>,
-    denial_diagnostics: DenialDiagnostics,
+    pub(super) denial_diagnostics: DenialDiagnostics,
 }
 
 const MAX_DENIAL_DIAGNOSTICS: u8 = 64;
 
 /// What the egress policy refused.
 #[derive(Clone, Copy)]
-pub(super) enum Denial {
+pub(crate) enum Denial {
     Access,
     NameLookup,
 }
 
-#[derive(Default)]
-struct DenialDiagnostics {
-    emitted: u8,
+/// Clones share one limit.
+#[derive(Clone, Default)]
+pub(crate) struct DenialDiagnostics {
+    emitted: Arc<AtomicU8>,
 }
 
 impl DenialDiagnostics {
-    fn format_next(&mut self, target: &str, denial: Denial) -> Option<String> {
-        if self.emitted == MAX_DENIAL_DIAGNOSTICS {
-            return None;
+    pub(crate) fn report(&self, target: &str, denial: Denial) {
+        if let Some(message) = self.format_next(target, denial) {
+            log::warn!("terra: {message}");
         }
-        self.emitted += 1;
+    }
+
+    fn format_next(&self, target: &str, denial: Denial) -> Option<String> {
+        self.emitted
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |emitted| {
+                (emitted < MAX_DENIAL_DIAGNOSTICS).then_some(emitted + 1)
+            })
+            .ok()?;
         let target = target
             .escape_debug()
             .take(terra_protocol::network::MAX_NETWORK_NAME_BYTES)
@@ -41,14 +52,7 @@ impl DenialDiagnostics {
 #[derive(Clone)]
 pub struct NetworkBackend {
     pub client: terra_network::Client,
-    pub ready: terra_network::config::Ready,
     pub listeners: Vec<terra_network::config::PublishedListener>,
-}
-
-impl NetworkBackend {
-    pub(crate) fn host_service_ports(&self) -> &[Option<u16>] {
-        &self.ready.host_service_ports
-    }
 }
 
 impl NetworkHost {
@@ -76,21 +80,19 @@ impl NetworkHost {
             broker.disconnect();
         }
     }
-
-    pub(super) fn report_denial(&mut self, target: &str, denial: Denial) {
-        if let Some(message) = self.denial_diagnostics.format_next(target, denial) {
-            log::warn!("terra: {message}");
-        }
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Denial, DenialDiagnostics, MAX_DENIAL_DIAGNOSTICS};
+pub(crate) mod tests {
+    use super::{Denial, DenialDiagnostics, MAX_DENIAL_DIAGNOSTICS, Ordering};
+
+    pub(crate) fn emitted_denials(diagnostics: &DenialDiagnostics) -> u8 {
+        diagnostics.emitted.load(Ordering::Relaxed)
+    }
 
     #[test]
     fn denial_diagnostics_escape_targets_and_stop_after_sixty_four_events() {
-        let mut diagnostics = DenialDiagnostics::default();
+        let diagnostics = DenialDiagnostics::default();
         assert_eq!(
             diagnostics
                 .format_next("169.254.169.254:80", Denial::Access)
@@ -117,6 +119,9 @@ mod tests {
                 None
             );
         }
-        assert_eq!(diagnostics.emitted, MAX_DENIAL_DIAGNOSTICS);
+        assert_eq!(
+            diagnostics.emitted.load(Ordering::Relaxed),
+            MAX_DENIAL_DIAGNOSTICS
+        );
     }
 }

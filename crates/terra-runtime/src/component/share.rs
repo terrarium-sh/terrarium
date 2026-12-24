@@ -10,16 +10,16 @@ mod tests;
 
 use wasmtime::component::Component;
 
-use crate::component::InterruptCallback;
 use crate::component::MmioDevice;
-use crate::component::device_loop::DeviceLoop;
+use crate::component::device_loop;
 use crate::machine::DeviceKind;
 
 pub use grant::{ShareGrant, root_handles, share_tag};
 pub use host::ShareHost;
 pub use terra_platform::filesystem::share_pool::SharePool;
 
-const MAX_BLOCKING_THREADS: usize = 33;
+/// The host file calls one mount runs at once; the guest can queue far more, and those wait.
+const MAX_BLOCKING_THREADS: usize = 32;
 
 pub(crate) type ShareLinker =
     wasmtime::component::Linker<crate::box_runtime::store::StoreState<ShareHost>>;
@@ -41,44 +41,16 @@ pub fn register_device(
     component: &Component,
     tag: &str,
     max_nodes: u32,
-    interrupt: InterruptCallback,
 ) -> wasmtime::Result<MmioDevice> {
-    register_device_with_host_factory(
-        runtime,
-        move || Ok(host),
-        component,
-        tag,
-        max_nodes,
-        interrupt,
-    )
-}
-
-pub fn register_device_with_host_factory(
-    runtime: &mut crate::box_runtime::BoxRuntime,
-    create_host: impl FnOnce() -> wasmtime::Result<ShareHost> + Send + 'static,
-    component: &Component,
-    tag: &str,
-    max_nodes: u32,
-    interrupt: InterruptCallback,
-) -> wasmtime::Result<MmioDevice> {
-    register_device_with_linker(
-        runtime,
-        create_host,
-        component,
-        tag,
-        max_nodes,
-        interrupt,
-        |_| Ok(()),
-    )
+    register_device_with_linker(runtime, host, component, tag, max_nodes, |_| Ok(()))
 }
 
 pub(crate) fn register_device_with_linker(
     runtime: &mut crate::box_runtime::BoxRuntime,
-    create_host: impl FnOnce() -> wasmtime::Result<ShareHost> + Send + 'static,
+    host: ShareHost,
     component: &Component,
     tag: &str,
     max_nodes: u32,
-    interrupt: InterruptCallback,
     extend_linker: impl FnOnce(&mut ShareLinker) -> wasmtime::Result<()> + Send + 'static,
 ) -> wasmtime::Result<MmioDevice> {
     let tag = tag.to_owned();
@@ -86,12 +58,12 @@ pub(crate) fn register_device_with_linker(
     let component = component.clone();
     let setup = crate::box_runtime::setup::setup(
         async move {
-            let child = child(create_host()?);
-            create_worker(child, &component, tag, max_nodes, interrupt, extend_linker).await
+            let child = child(host);
+            create_worker(child, &component, tag, max_nodes, extend_linker).await
         },
         runtime.shutdown_receiver(),
     );
-    let setup: crate::box_runtime::setup::Setup = Box::new(move |requests| {
+    let setup: crate::box_runtime::setup::Setup = Box::new(move |requests, interrupt| {
         Box::pin(async move {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -103,7 +75,7 @@ pub(crate) fn register_device_with_linker(
             let worker_handle = handle.clone();
             let executor = ShareRuntime(Some(runtime));
             tokio_util::task::AbortOnDropHandle::new(handle.spawn(async move {
-                let mut prepared = setup(requests).await?;
+                let mut prepared = setup(requests, interrupt).await?;
                 prepared.worker = prepared.worker.run_on(worker_handle, executor);
                 Ok(prepared)
             }))
@@ -118,13 +90,11 @@ async fn create_worker(
     component: &Component,
     tag: String,
     max_nodes: u32,
-    interrupt: InterruptCallback,
     extend_linker: impl FnOnce(&mut ShareLinker) -> wasmtime::Result<()>,
 ) -> wasmtime::Result<(
     crate::box_runtime::DeviceWorker<ShareHost>,
     crate::component::mmio::Serve,
 )> {
-    let wake = child.store.data().device.interrupt_notification();
     let mut linker = share_component_linker(child.store.engine())?;
     extend_linker(&mut linker)?;
     let instance =
@@ -138,12 +108,8 @@ async fn create_worker(
         .await
         .map_err(|error| error.context("share component configuration"))?;
     configured.map_err(|error| wasmtime::Error::msg(format!("share configure: {error:?}")))?;
-    let device_loop = DeviceLoop {
-        run: transport.func_run(),
-        interrupt,
-    };
     let serve = instance.terra_mmio_device().func_serve();
-    device_loop.register(&mut child, wake, DeviceKind::Fs)?;
+    device_loop::register(&mut child, transport.func_run(), DeviceKind::Fs)?;
     Ok((child, serve))
 }
 

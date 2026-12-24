@@ -41,17 +41,6 @@ class NativeGateTests(unittest.TestCase):
         self.assertIn('      - name: Check fixed vsock ABI\n', WORKFLOW)
         self.assertIn('        run: python3 -B scripts/kernel/check-vsock-abi.py\n', WORKFLOW)
 
-    def test_frontend_requires_stock_vsock_device_id(self):
-        module = self.vsock_checks
-        source = 'MmioTransport::new(memory::address_limit(), 19, 1 << 32, QUEUE_SIZE, Vec::new())'
-        module.validate_device_id(source)
-        for device_id in ('0', '1', '42', '65_535', '65536'):
-            with self.subTest(device_id=device_id), self.assertRaises(ValueError):
-                module.validate_device_id(source.replace(', 19,', f', {device_id},'))
-        module.validate_device_id(source.replace(', ', ',\n    '))
-        with self.assertRaises(ValueError):
-            module.validate_device_id('')
-
     def test_guest_configs_require_built_in_stock_vsock(self):
         module = self.vsock_checks
         source = 'CONFIG_VSOCKETS=y\nCONFIG_VIRTIO_VSOCKETS=y\n'

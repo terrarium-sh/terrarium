@@ -4,6 +4,7 @@ pub mod block;
 pub(crate) mod clocks;
 pub mod context;
 pub mod interrupt_controller;
+pub(crate) mod interrupts;
 pub mod mem;
 pub mod mmio;
 pub mod network;
@@ -20,8 +21,6 @@ pub(crate) fn recorded_failure(failure: &std::sync::Mutex<Option<String>>) -> Op
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
 }
-
-pub type InterruptCallback = std::sync::Arc<dyn Fn(bool) -> wasmtime::Result<()> + Send + Sync>;
 
 mod device_loop;
 

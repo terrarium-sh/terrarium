@@ -115,9 +115,14 @@ Runtime derives the fixed machine layout and asks platform to create the VM,
 RAM, disks and vCPUs. A short-lived boot component plans kernel placement;
 runtime validates its writes and result before CPUs start. The VMM component
 then owns exit interpretation and lifecycle decisions. Native MMIO routing connects
-device components through bounded request/reply streams. Software interrupt
-emulation runs in its own store with no imported host functions. Hypervisor
-operations and authority checks remain native. See the
+device components through bounded request/reply streams.
+`component/interrupts.rs` keeps each device's pending interrupt, answers the two
+registers of the guest's interrupt handler on the vCPU thread, and pulses the
+device's edge-triggered line. A pulse the guest leaves unanswered for
+`REPEAT_AFTER` is repeated, so a platform that drops one delays a device instead
+of hanging it. WHP on x86 has no IOAPIC, so one runs there as a component in its
+own store with no imported host functions. Hypervisor operations and authority
+checks remain native. See the
 [security model](docs/security.md) for trust boundaries and resource limits.
 
 `components/vsock-frontend` owns one stock virtio-vsock device, using
@@ -132,8 +137,8 @@ layout, validated machine configuration, and conversion to native VM configurati
 A prepared VM runs through `PreparedVm::run`, which keeps its component runtime
 and outcome observer paired. `box_runtime/setup.rs` owns device preparation and
 startup sequencing. `component/vmm.rs` initializes the VMM; `component/mmio.rs` owns routing and device
-streams, and `component/interrupt_controller.rs` validates interrupt effects before
-native injection. `component/vmm/vcpu.rs` hosts the vCPU rendezvous.
+streams, and `component/interrupt_controller.rs` validates the IOAPIC component's interrupts
+before native injection. `component/vmm/vcpu.rs` hosts the vCPU rendezvous.
 Device module roots own registration and selected public exports; private
 `bindings.rs` files hold generated interfaces, and `host.rs` implements native imports.
 Network socket authorization lives in `crates/terra-network/src/server.rs`;
@@ -200,6 +205,11 @@ a port never selects a host capability. Local-only mode
 (`enabled: false` in the booting phase's `setup.network` or `workload.network`)
 admits only the agent stream and runs no broker.
 
+The frontend reads headers, credits and control frames. Payload bytes move
+between guest RAM and the host's queue for their flow without entering Wasm,
+except for what the guest sends before its flow has a host peer; see
+[the authority inventory](docs/component-authority.md).
+
 Frames are an 8-byte header (opcode, reserved, payload length) plus payload; the
 opcodes, endpoint encoding and error codes are defined in
 `crates/terra-protocol/src/application.rs` and `socket.rs`, and the
@@ -218,8 +228,8 @@ boot, and `make kernel-abi` renders the kernel's copy of the constants.
   come back as UdpError, which sets the socket's asynchronous error and, with
   `IP_RECVERR`, an error-queue entry. `connect` is guest-local filtering. The
   broker accepts inbound datagrams only from the 128 most recent peers the socket
-  sent to within 60 seconds. Frontend and broker exchange ordered batches of up to
-  64 datagrams per IPC frame.
+  sent to within 60 seconds. The guest's datagram frames travel unchanged to the
+  broker over the socket's own yamux stream; sends are never acknowledged.
 - **QUIC compatibility:** external UDP accepts the options QUIC stacks set, as
   documented no-ops where the host cannot honor them: DF/MTU discovery
   (`IP_MTU_DISCOVER`, `IPV6_DONTFRAG`), ECN (`IP_RECVTOS`, `IP_TOS` and their IPv6
@@ -248,8 +258,10 @@ Queued-payload budgets per stream:
 | Control | 32 KiB | 128 KiB |
 | Each TCP/UDP/publication stream | 64 KiB | 80 KiB |
 
-The 1024 flows' allowances total 144 MiB inside the frontend's 216-MiB Wasm
-memory floor, which applies whatever `components.memory_mib` says.
+The 1024 flows' upstream windows total 64 MiB, the most flow payload they can
+queue inside the frontend's 152-MiB Wasm memory floor, which applies whatever
+`components.memory_mib` says. A flow's reply figure caps its unacknowledged
+bytes; reply payload stays outside Wasm.
 Local-only boxes use the ordinary component limit. Guest UDP sockets keep a 64-KiB carrier window and a decoded queue
 of at most 48 datagrams. VM process and broker share one yamux connection, which
 grants each stream a 256 KiB receive window, so 1024 flows can queue about 256 MiB
@@ -282,13 +294,13 @@ read-only.
 
 ## Shared mounts
 
-Each mount runs up to 32 filesystem requests at once and queues up to 256,
-counting reads, writes, flushes and metadata calls individually; requests on
-one file run in order. Cancellation bypasses the queue through reserved virtio-fs ring capacity. Each
-mount has its own runtime with at most 33 blocking threads, so a stalled mount
-does not starve other mounts or disks. A released file closes off the worker
-and keeps its pool slot until it has closed; teardown waits at most one second
-for remaining tasks.
+Each mount runs the guest's filesystem requests side by side; the guest kernel
+holds back a request that depends on another until that one is answered. Each
+mount has its own runtime with at most `MAX_BLOCKING_THREADS` blocking threads,
+so a stalled mount does not starve other mounts or disks, and a disk runs at most
+`MAX_ACTIVE_DISK_REQUESTS` at once. A released file closes off the worker and
+keeps its pool slot until it has closed; teardown waits at most one second for
+remaining tasks.
 
 Host edits reach the guest only through the share's one-second name and
 attribute cache, never as guest inotify events. To keep the node table bounded, the
@@ -663,9 +675,9 @@ minimized findings in `fuzz/corpus/` and add regressions for the violated proper
 Runtime versions are pinned in [terra-runtime/Cargo.toml](crates/terra-runtime/Cargo.toml),
 component bindings in the component manifests, and component build commands in
 [Makefile](Makefile). Vendored [WASI interfaces](components/wit/wasi/README.md)
-are version 0.3.1. The `wasi_version` runtime integration test checks that the
-share component imports no WASI filesystem interface and that the Terra share
-linker grants enough to instantiate it; update that test, the WIT and host
+are version 0.3.1. The `component_grants` runtime integration tests check that the
+share linker grants no WASI filesystem interface and enough to instantiate the
+share component; update those tests, the WIT and host
 bindings together when changing runtime versions.
 
 ## Performance tools

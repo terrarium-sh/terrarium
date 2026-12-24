@@ -32,7 +32,9 @@ pub use files::{
 };
 #[cfg(feature = "futures-io")]
 pub use frames::read_frame_futures;
-pub use frames::{Message, decode_frame_payload, encode_frame, frame_payload_len, read_frame};
+pub use frames::{
+    Message, decode_frame, decode_frame_payload, encode_frame, frame_payload_len, read_frame,
+};
 #[cfg(feature = "tokio")]
 pub use frames::{read_frame_async, write_frame_async};
 pub use guest_root::{WORKLOAD_HOME, WORKLOAD_ID, WORKLOAD_USER_NAME};
@@ -47,8 +49,8 @@ pub use session::{
 
 #[cfg(test)]
 mod tests {
-    /// The types of the `impl Message for` blocks at the top of `source`, each header read up to
-    /// its `{` even when rustfmt breaks it across lines.
+    /// The types of the `impl Message for` and `impl Frame for` blocks at the top of `source`, each
+    /// header read up to its `{` even when rustfmt breaks it across lines.
     fn message_types(source: &str) -> Vec<String> {
         let mut types = Vec::new();
         let mut lines = source.lines();
@@ -63,7 +65,9 @@ mod tests {
                 header.push_str(next);
             }
             let header = header.split_whitespace().collect::<Vec<_>>().join(" ");
-            if let Some((head, rest)) = header.split_once("Message for ")
+            if let Some((head, rest)) = header
+                .split_once("Message for ")
+                .or_else(|| header.split_once("Frame<'a> for "))
                 && head.ends_with([' ', ':'])
             {
                 let (ty, _) = rest.split_once(" where ").unwrap_or((rest, ""));
@@ -91,7 +95,7 @@ mod tests {
     fn message_gate(message: &str) -> Option<&'static str> {
         match message {
             "Open" => Some("message:network/Open"),
-            "UdpRequest" => Some("message:network/UdpRequest"),
+            "GuestFrame<&'a [u8]>" => Some("message:network/GuestFrame"),
             "AgentOutput" => Some("message:session/AgentOutput"),
             "SessionControlReply" => Some("message:session/SessionControlReply"),
             "FileReply" => Some("message:files/FileReply"),
@@ -99,7 +103,7 @@ mod tests {
             "Result<Resolved, Error>"
             | "Result<(), Error>"
             | "TcpEvent"
-            | "UdpReply"
+            | "HostFrame<&'a [u8]>"
             // The guest agent decodes what the host sends it.
             | "ClientInput"
             | "SessionControlRequest"
@@ -120,7 +124,7 @@ mod tests {
         }
     }
 
-    /// Every type the frame codec decodes (each `impl Message` in a workspace crate's sources) is
+    /// Every type the frame codecs decode (each `impl Message` or `impl Frame` in a crate's sources) is
     /// classified: a gate in `scripts/checks/boundary-gates.json` when a host process outside the
     /// VM worker decodes it from bytes the guest or the worker controls, otherwise named in
     /// `message_gate` with who decodes it. A new message type fails here until it is classified,

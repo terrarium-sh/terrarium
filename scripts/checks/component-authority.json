@@ -55,19 +55,19 @@
     "terra:host@0.1.0/disk": [
       "capacity",
       "discard",
-      "read-at",
+      "read-into-guest",
       "sync",
-      "write-at"
+      "write-from-guest"
     ],
     "terra:host@0.1.0/interrupt": [
-      "set-asserted"
+      "clear",
+      "raise"
     ],
     "terra:host@0.1.0/memory": [
       "address-limit",
       "read",
-      "read-ranges",
-      "write",
-      "write-ranges"
+      "read-u16",
+      "write"
     ],
     "terra:mmio@0.1.0/types": []
   },
@@ -75,11 +75,13 @@
   "terra-interrupt-controller-component": {},
   "terra-mem-component": {
     "terra:host@0.1.0/interrupt": [
-      "set-asserted"
+      "clear",
+      "raise"
     ],
     "terra:host@0.1.0/memory": [
       "address-limit",
       "read",
+      "read-u16",
       "write"
     ],
     "terra:mem@0.1.0/host": [
@@ -89,28 +91,28 @@
   },
   "terra-share-component": {
     "terra:host@0.1.0/interrupt": [
-      "set-asserted"
+      "clear",
+      "raise"
     ],
     "terra:host@0.1.0/memory": [
       "address-limit",
       "read",
-      "read-ranges",
-      "write",
-      "write-ranges"
+      "read-u16",
+      "write"
     ],
     "terra:mmio@0.1.0/types": [],
     "terra:share@0.1.0/host": [
       "[resource-drop]descriptor",
       "[resource-drop]opened",
       "create",
-      "identity-at",
+      "identities-at",
       "link",
       "lookup",
       "mkdir",
       "open",
       "open-directory",
-      "read",
       "read-directory",
+      "read-into-guest",
       "readlink",
       "rename",
       "rmdir",
@@ -122,7 +124,7 @@
       "sync-data",
       "sync-directory",
       "unlink",
-      "write"
+      "write-from-guest"
     ],
     "wasi:clocks@0.3.1/monotonic-clock": [
       "now",
@@ -147,37 +149,37 @@
   },
   "terra-vsock-frontend-component": {
     "terra:host@0.1.0/interrupt": [
-      "set-asserted"
+      "clear",
+      "raise"
     ],
     "terra:host@0.1.0/memory": [
       "address-limit",
       "read",
-      "read-ranges",
-      "write",
-      "write-ranges"
+      "read-u16",
+      "write"
     ],
     "terra:mmio@0.1.0/types": [],
     "terra:network@0.1.0/broker": [
-      "[method]listener.accept",
-      "[method]tcp.receive",
-      "[method]tcp.send",
-      "[method]udp.receive-from",
-      "[method]udp.send-to",
-      "[resource-drop]listener",
-      "[resource-drop]tcp",
-      "[resource-drop]udp",
       "closed",
       "open-tcp",
       "open-udp",
-      "published-listener",
+      "published-tcp",
       "published-udp",
       "resolve"
     ],
+    "terra:network@0.1.0/byte-stream": [
+      "[method]guest-stream.close-read",
+      "[method]guest-stream.finish-write",
+      "[method]guest-stream.read-into-guest",
+      "[method]guest-stream.wait-readable",
+      "[method]guest-stream.wait-written",
+      "[method]guest-stream.write-from-guest",
+      "[resource-drop]guest-stream"
+    ],
     "terra:network@0.1.0/types": [],
-    "terra:vsock@0.1.0/frontend-stream": [
+    "terra:vsock-frontend@0.1.0/agent": [
       "connect"
     ],
-    "terra:vsock@0.1.0/stream-types": [],
     "wasi:clocks@0.3.1/monotonic-clock": [
       "wait-for"
     ],
