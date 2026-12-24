@@ -14,7 +14,8 @@ interface byte-stream {
         write-from-guest: func(sources: list<guest-range>) -> result;
         /// Resolves with how many bytes left that queue since the last call, once any did.
         wait-written: async func() -> result<u64>;
-        /// Refuses more guest bytes. Once it resolves, the network process has sent them all.
+        /// Refuses more guest bytes. On a network stream it resolves once the network process has
+        /// sent them all; on the agent's stream it resolves at once.
         finish-write: async func() -> result;
         /// Resolves with true once bytes have arrived, or with false at the end of the stream.
         wait-readable: async func() -> result<bool>;

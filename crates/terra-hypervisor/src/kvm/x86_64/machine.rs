@@ -140,9 +140,9 @@ fn trace_exit(exit: &str) {
 
 fn pio_length(length: usize) -> Result<u32, KvmError> {
     if length > MAX_IO_BYTES {
-        return Err(KvmError::ExitTooLarge);
+        return Err(KvmError::UnsupportedExitSize);
     }
-    u32::try_from(length).map_err(|_| KvmError::ExitTooLarge)
+    u32::try_from(length).map_err(|_| KvmError::UnsupportedExitSize)
 }
 
 #[allow(clippy::too_many_lines)]

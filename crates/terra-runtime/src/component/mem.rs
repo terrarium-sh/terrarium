@@ -5,9 +5,6 @@ mod host;
 
 use crate::machine::DeviceKind;
 
-#[cfg(test)]
-use std::sync::Arc;
-
 use crate::component::context::DeviceContext;
 use wasmtime::component::Component;
 
@@ -16,22 +13,6 @@ pub use host::mem_component_linker;
 
 use crate::component::MmioDevice;
 use crate::component::device_loop;
-
-#[cfg(test)]
-pub(crate) async fn instantiate(
-    engine: &wasmtime::Engine,
-    host: DeviceContext,
-    component: &Component,
-) -> wasmtime::Result<crate::component::StandaloneDevice> {
-    let mut runtime =
-        crate::box_runtime::BoxRuntime::new(engine, crate::box_runtime::store::BoxHost::new())?;
-    crate::component::mmio::initialize_test_mmio(&mut runtime)?;
-    let channel = register_device(&mut runtime, host, component)?;
-    Ok(crate::component::StandaloneDevice {
-        _runtime: Arc::new(runtime.prepare().await?.start()),
-        device: channel,
-    })
-}
 
 pub fn register_device(
     runtime: &mut crate::box_runtime::BoxRuntime,
@@ -78,6 +59,22 @@ mod tests {
     use crate::component::context::DeviceContext;
     use crate::engine::device_engine;
     use crate::memory::GuestRam;
+    use std::sync::Arc;
+
+    async fn instantiate(
+        engine: &wasmtime::Engine,
+        host: DeviceContext,
+        component: &Component,
+    ) -> wasmtime::Result<crate::component::StandaloneDevice> {
+        let mut runtime =
+            crate::box_runtime::BoxRuntime::new(engine, crate::box_runtime::store::BoxHost::new())?;
+        crate::component::mmio::tests::initialize_test_mmio(&mut runtime)?;
+        let channel = register_device(&mut runtime, host, component)?;
+        Ok(crate::component::StandaloneDevice {
+            _runtime: Arc::new(runtime.prepare().await?.start()),
+            device: channel,
+        })
+    }
 
     async fn channel() -> crate::component::StandaloneDevice {
         let engine = device_engine().expect("engine builds");
@@ -85,7 +82,7 @@ mod tests {
             Component::new(&engine, crate::test_fixtures::wasm::MEM).expect("component compiles");
         let ram = GuestRam::new(64 * 1024).expect("RAM");
         let host = DeviceContext::with_ram(ram.clone());
-        crate::component::mem::instantiate(&engine, host, &component)
+        instantiate(&engine, host, &component)
             .await
             .expect("actor instantiates")
     }
@@ -140,9 +137,7 @@ mod tests {
         let ram = GuestRam::new(64 * 1024).unwrap();
         let memory = ram.memory();
         let host = DeviceContext::with_ram(ram.clone());
-        let channel = crate::component::mem::instantiate(&engine, host, &component)
-            .await
-            .unwrap();
+        let channel = instantiate(&engine, host, &component).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         let mut descriptor = [0; 16];
         descriptor[..8].copy_from_slice(&0x4000u64.to_le_bytes());

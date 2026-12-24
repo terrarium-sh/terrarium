@@ -4,10 +4,9 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
-use super::network_stream::GuestStream;
+use super::network_stream::GuestStreams;
 use super::network_stream::Stream;
 use super::vsock::{GuestVsock, count_interrupts, read_stream, wait_connected};
-use crate::TrustedArtifacts;
 use crate::box_runtime::{BoxHost, BoxRuntime};
 use crate::component::network::{NetworkBackend, PortMapping};
 use crate::component::vsock::streams::StreamEndpoint;
@@ -612,17 +611,11 @@ fn configure_stream(stream: &TcpStream) -> wasmtime::Result<()> {
     Ok(())
 }
 
-async fn run_with_backend(
-    artifacts: &TrustedArtifacts,
-    engine: &wasmtime::Engine,
-    backend: NetworkBackend,
-    endpoints: Endpoints,
-) -> wasmtime::Result<()> {
-    let (mut guest, mut agent, running) =
-        start_guest(artifacts, engine, backend.clone(), Vec::new()).await?;
+async fn run_with_backend(backend: NetworkBackend, endpoints: Endpoints) -> wasmtime::Result<()> {
+    let (mut guest, mut agent, running) = start_guest(backend.clone(), Vec::new()).await?;
     let result = async {
         exercise_control_failure(&mut guest, &mut agent).await?;
-        run_socket_streams(artifacts, engine, backend, endpoints).await
+        run_socket_streams(backend, endpoints).await
     }
     .await;
     let closed = guest.stream.guest.device.close_async().await;
@@ -630,15 +623,10 @@ async fn run_with_backend(
     result?;
     closed?;
     stopped?;
-    run_dns_fallback(artifacts, engine).await
+    run_dns_fallback().await
 }
 
-async fn run_socket_streams(
-    artifacts: &TrustedArtifacts,
-    engine: &wasmtime::Engine,
-    backend: NetworkBackend,
-    endpoints: Endpoints,
-) -> wasmtime::Result<()> {
+async fn run_socket_streams(backend: NetworkBackend, endpoints: Endpoints) -> wasmtime::Result<()> {
     let requests = (0..8).map(|_| backend.client.resolve("loopback.test".into()));
     for reply in futures_util::future::join_all(requests).await {
         wasmtime::ensure!(
@@ -648,8 +636,6 @@ async fn run_socket_streams(
     }
     let broker_client = backend.client.clone();
     let (mut guest, mut agent, running) = start_guest(
-        artifacts,
-        engine,
         backend,
         vec![
             PortMapping::new(endpoints.published, 8080),
@@ -786,8 +772,6 @@ async fn exercise_admission_pressure(
 }
 
 async fn start_guest(
-    artifacts: &TrustedArtifacts,
-    engine: &wasmtime::Engine,
     backend: NetworkBackend,
     mappings: Vec<PortMapping>,
 ) -> wasmtime::Result<(
@@ -797,13 +781,14 @@ async fn start_guest(
 )> {
     let ram = GuestRam::new(2 * 1024 * 1024)
         .ok_or_else(|| wasmtime::Error::msg("network device suite RAM allocation"))?;
-    let mut runtime = BoxRuntime::new(engine, BoxHost::new())?;
+    let engine = crate::engine::device_engine()?;
+    let mut runtime = BoxRuntime::new(&engine, BoxHost::new())?;
     let (agent_frontend, agent) = StreamEndpoint::pair();
     let events = count_interrupts(&mut runtime)?;
     let device = crate::component::vsock::register_device(
         &mut runtime,
         ram.clone(),
-        artifacts.vsock_frontend,
+        crate::test_fixtures::trusted_artifacts().vsock_frontend,
         agent_frontend,
         Some(backend),
         mappings,
@@ -812,7 +797,7 @@ async fn start_guest(
     let mut transport = GuestVsock::new(device.clone(), ram, events);
     let result = async {
         transport.configure()?;
-        let mut guest = GuestNetwork::new(GuestStream::new(transport))
+        let mut guest = GuestNetwork::new(GuestStreams::new(transport))
             .await
             .map_err(|error| error.context("network control admission and ABI readiness"))?;
         guest
@@ -833,14 +818,11 @@ async fn start_guest(
     }
 }
 
-async fn run_dns_fallback(
-    artifacts: &TrustedArtifacts,
-    engine: &wasmtime::Engine,
-) -> wasmtime::Result<()> {
+async fn run_dns_fallback() -> wasmtime::Result<()> {
     let (backend, stop, broker_task) = create_dns_fallback_backend();
     let client = backend.client.clone();
     let result = async {
-        let (mut guest, _, running) = start_guest(artifacts, engine, backend, Vec::new()).await?;
+        let (mut guest, _, running) = start_guest(backend, Vec::new()).await?;
         let exercised = guest.exercise_dns_fallback().await;
         let closed = guest.stream.guest.device.close_async().await;
         let joined = running.join().await;
@@ -997,14 +979,14 @@ async fn exercise_socket_stream(
 }
 
 struct GuestNetwork {
-    stream: GuestStream,
+    stream: GuestStreams,
     next_guest_port: u32,
     next_query: u32,
     udp_publications: Vec<Stream>,
 }
 
 impl GuestNetwork {
-    async fn new(stream: GuestStream) -> wasmtime::Result<Self> {
+    async fn new(stream: GuestStreams) -> wasmtime::Result<Self> {
         let mut guest = Self {
             stream,
             next_guest_port: 10000,
@@ -1555,6 +1537,20 @@ impl GuestNetwork {
 mod tests {
     use super::*;
 
+    async fn disconnect_broker(
+        client: &terra_network::Client,
+        broker_task: tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        client.disconnect();
+        require_broker_peer_shutdown(
+            tokio::time::timeout(STEP_WAIT, broker_task)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+    }
+
     /// Accepted sockets inherit nonblocking mode on macOS; fixture reads must wait for delayed input.
     #[test]
     fn configured_fixture_stream_waits_for_delayed_input() {
@@ -1628,14 +1624,7 @@ mod tests {
         });
         let (backend, broker_task) = create_backend(endpoints).unwrap();
         let client = backend.client.clone();
-        let (mut guest, _, running) = start_guest(
-            &crate::test_fixtures::trusted_artifacts(),
-            &crate::engine::device_engine().unwrap(),
-            backend,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        let (mut guest, _, running) = start_guest(backend, Vec::new()).await.unwrap();
         let guest_port = guest.allocate_guest_port();
         let stream = guest.open_udp(guest_port).await.unwrap();
         let peer = (socket::HOST_SERVICE_IPV4, endpoints.udp).into();
@@ -1678,14 +1667,7 @@ mod tests {
         guest.stream.guest.device.close_async().await.unwrap();
         running.join().await.unwrap();
         server.join().unwrap();
-        client.disconnect();
-        require_broker_peer_shutdown(
-            tokio::time::timeout(STEP_WAIT, broker_task)
-                .await
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
+        disconnect_broker(&client, broker_task).await;
     }
 
     /// Returns how many `payload_bytes` echoes one message carries; the broker may coalesce a
@@ -1747,14 +1729,7 @@ mod tests {
         });
         let (backend, broker_task) = create_backend(endpoints).unwrap();
         let client = backend.client.clone();
-        let (mut guest, _, running) = start_guest(
-            &crate::test_fixtures::trusted_artifacts(),
-            &crate::engine::device_engine().unwrap(),
-            backend,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        let (mut guest, _, running) = start_guest(backend, Vec::new()).await.unwrap();
         let payload = vec![37; PAYLOAD_BYTES];
         let payload_mib = f64::from(u32::try_from(payload.len()).unwrap()) / 1024.0 / 1024.0;
         println!(
@@ -1789,14 +1764,7 @@ mod tests {
         guest.stream.guest.device.close_async().await.unwrap();
         running.join().await.unwrap();
         server.join().unwrap();
-        client.disconnect();
-        require_broker_peer_shutdown(
-            tokio::time::timeout(STEP_WAIT, broker_task)
-                .await
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
+        disconnect_broker(&client, broker_task).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1804,21 +1772,14 @@ mod tests {
         use crate::test_support::virtio::{STATUS, STATUS_RESET};
 
         let (backend, stop, broker) = create_dns_fallback_backend();
-        let (guest, _agent, running) = start_guest(
-            &crate::test_fixtures::trusted_artifacts(),
-            &crate::engine::device_engine().unwrap(),
-            backend,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        let (guest, _agent, running) = start_guest(backend, Vec::new()).await.unwrap();
         let mut transport = guest.stream.guest;
         transport
             .device
             .write(STATUS, &STATUS_RESET.to_le_bytes())
             .unwrap();
         transport.configure().unwrap();
-        let mut guest = GuestNetwork::new(GuestStream::new(transport))
+        let mut guest = GuestNetwork::new(GuestStreams::new(transport))
             .await
             .unwrap();
         guest.exercise_dns_fallback().await.unwrap();
@@ -1859,14 +1820,10 @@ mod tests {
         })
         .unwrap();
         let client = backend.client.clone();
-        let (mut guest, _agent, running) = start_guest(
-            &crate::test_fixtures::trusted_artifacts(),
-            &crate::engine::device_engine().unwrap(),
-            backend,
-            vec![PortMapping::new(published, 8080)],
-        )
-        .await
-        .unwrap();
+        let (mut guest, _agent, running) =
+            start_guest(backend, vec![PortMapping::new(published, 8080)])
+                .await
+                .unwrap();
         accept_published_connection(&mut guest, published).await;
         let mut transport = guest.stream.guest;
         transport
@@ -1874,20 +1831,13 @@ mod tests {
             .write(STATUS, &STATUS_RESET.to_le_bytes())
             .unwrap();
         transport.configure().unwrap();
-        let mut guest = GuestNetwork::new(GuestStream::new(transport))
+        let mut guest = GuestNetwork::new(GuestStreams::new(transport))
             .await
             .unwrap();
         accept_published_connection(&mut guest, published).await;
         guest.stream.guest.device.close_async().await.unwrap();
         running.join().await.unwrap();
-        client.disconnect();
-        require_broker_peer_shutdown(
-            tokio::time::timeout(STEP_WAIT, broker_task)
-                .await
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
+        disconnect_broker(&client, broker_task).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1896,26 +1846,13 @@ mod tests {
         let endpoints = servers.endpoints;
         let (backend, broker_task) = create_backend(endpoints).unwrap();
         let client = backend.client.clone();
-        let result = run_with_backend(
-            &crate::test_fixtures::trusted_artifacts(),
-            &crate::engine::device_engine().unwrap(),
-            backend,
-            endpoints,
-        )
-        .await;
+        let result = run_with_backend(backend, endpoints).await;
         let served = servers.finish();
         assert!(
             result.is_ok() && served.is_ok(),
             "network guest: {result:?}; servers: {served:?}"
         );
-        client.disconnect();
-        require_broker_peer_shutdown(
-            tokio::time::timeout(STEP_WAIT, broker_task)
-                .await
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
+        disconnect_broker(&client, broker_task).await;
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, endpoints.published)).is_err());
         assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, endpoints.published)).is_ok());
     }

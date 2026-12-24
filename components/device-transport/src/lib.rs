@@ -102,7 +102,6 @@ pub fn write(address: u64, bytes: &[u8]) -> Result<(), DeviceError> {
     memory::write(&[target], bytes).map_err(|()| DeviceError::Unmapped)
 }
 
-/// Reads an aligned ring index or flags.
 pub fn read_u16(address: u64) -> Result<u16, DeviceError> {
     memory::read_u16(address).map_err(|()| DeviceError::Unmapped)
 }
@@ -269,12 +268,12 @@ pub async fn answer(
     (reply, request.operation == Operation::Close)
 }
 
-/// Implements the invoking component's MMIO export for `$device` from its operations.
+/// Exports `$device` as the invoking component, serving MMIO through its operations.
 // The export trait and the stream constructors belong to the invoking component's bindings.
 #[allow(clippy::crate_in_macro_def)]
 #[macro_export]
 macro_rules! mmio_device {
-    ($device:ty, $read:expr, $write:expr, $close:expr) => {
+    ($device:ident, $read:expr, $write:expr, $close:expr) => {
         impl crate::bindings::exports::terra::mmio::device::Guest for $device {
             #[allow(clippy::unused_async_trait_impl)]
             async fn serve(
@@ -293,6 +292,14 @@ macro_rules! mmio_device {
                 });
                 reader
             }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[allow(unsafe_code)]
+        mod component_exports {
+            use super::{$device, bindings};
+
+            bindings::export!($device with_types_in bindings);
         }
     };
 }
@@ -348,7 +355,6 @@ fn complete_split_ring_entry(
     )
 }
 
-/// The guest address `offset` bytes into the ring at `base`.
 pub fn ring_address(base: u64, offset: u64) -> Result<u64, DeviceError> {
     base.checked_add(offset).ok_or(DeviceError::Unmapped)
 }
@@ -367,8 +373,7 @@ pub struct SplitRingDescriptor {
     pub next: u16,
 }
 
-/// Parses entry `index` of a descriptor table that holds `size` entries.
-pub fn split_ring_descriptor(
+pub fn parse_split_ring_descriptor(
     table: &[u8],
     index: u16,
     size: u16,
@@ -423,7 +428,7 @@ pub fn split_ring_chain(
     let mut chain = Vec::with_capacity(max_descriptors);
     let mut visited = vec![false; usize::from(size)];
     for _ in 0..max_descriptors {
-        let descriptor = split_ring_descriptor(table, index, size)?;
+        let descriptor = parse_split_ring_descriptor(table, index, size)?;
         visited[usize::from(index)] = true;
         let has_next = descriptor.flags & SPLIT_RING_DESC_F_NEXT != 0;
         chain.push(descriptor);
@@ -459,7 +464,6 @@ const QUEUE_AVAIL_HIGH: u64 = 0x094;
 const QUEUE_USED_LOW: u64 = 0x0a0;
 const QUEUE_USED_HIGH: u64 = 0x0a4;
 const CONFIG_GENERATION: u64 = 0x0fc;
-/// The register offset where the device's config space starts.
 pub const CONFIG_BASE: u64 = 0x100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -725,7 +729,6 @@ impl MmioTransport {
         self.queues.fill(QueueRegs::default());
         self.selected = 0;
         self.guest_features = 0;
-        // Withdraws an interrupt the guest has not answered.
         if cfg!(target_arch = "wasm32") {
             interrupt::clear();
         }
@@ -1087,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn armed_queue_rejects_size_changes() {
+    fn armed_queue_rejects_size_and_address_changes() {
         let mut transport = MmioTransport::new(0x10_000, 2, 0, vec![]);
         transport.queues[0] = QueueRegs {
             num: 128,
@@ -1102,24 +1105,6 @@ mod tests {
             transport.write(QUEUE_NUM, 4, u64::from(256_u32)),
             Err(DeviceError::BadQueue)
         );
-        assert_eq!(
-            transport.queue_addrs_for(0),
-            Some((0x1000, 0x2000, 0x3000, 128))
-        );
-    }
-
-    #[test]
-    fn armed_queue_rejects_address_changes() {
-        let mut transport = MmioTransport::new(0x10_000, 2, 0, vec![]);
-        transport.queues[0] = QueueRegs {
-            num: 128,
-            desc: 0x1000,
-            avail: 0x2000,
-            used: 0x3000,
-            ready: false,
-        };
-        transport.arm_queue().unwrap();
-
         for offset in [
             QUEUE_DESC_LOW,
             QUEUE_DESC_HIGH,

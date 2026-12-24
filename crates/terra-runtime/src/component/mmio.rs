@@ -43,13 +43,19 @@ pub const QUEUE_NOTIFY: u64 = 0x050;
 /// Requests or replies in flight between the MMIO bridge and one device store.
 pub const RELAY_CAPACITY: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(64).expect("nonzero relay capacity");
-/// Room for the one access each vCPU waits for and the one close of each device.
+/// Room for the one access each vCPU has in flight and the one close of each device.
 const QUEUE_CAPACITY: usize = terra_limits::MAX_VCPUS as usize + terra_limits::MAX_DEVICES;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RegisterAccess {
+    Read,
+    Write(u64),
+}
+
 enum Command {
-    Access(u64, u8, u64, bool),
+    Access(u64, u8, RegisterAccess),
     Close(u32),
 }
 
@@ -155,16 +161,11 @@ impl Client {
         &self,
         address: u64,
         width: u8,
-        value: u64,
-        write: bool,
+        access: RegisterAccess,
     ) -> wasmtime::Result<Option<u64>> {
         let Some(value) = self
             .find_register(address, width)
-            .and_then(|(device, offset)| {
-                device
-                    .interrupt
-                    .access_register(offset, width, value, write)
-            })
+            .and_then(|(device, offset)| device.interrupt.access_register(offset, width, access))
         else {
             return Ok(None);
         };
@@ -179,8 +180,7 @@ impl Client {
         &self,
         address: u64,
         width: u8,
-        value: u64,
-        write: bool,
+        access: RegisterAccess,
     ) -> wasmtime::Result<u64> {
         if let Some(failure) = recorded_failure(&self.failure) {
             return Err(wasmtime::Error::msg(failure));
@@ -188,7 +188,8 @@ impl Client {
         let response = enqueue(
             &self.sender,
             &self.admission,
-            Command::Access(address, width, value, write),
+            Command::Access(address, width, access),
+            None,
         )?;
         self.await_value(&response)
     }
@@ -214,7 +215,8 @@ impl Client {
         enqueue(
             &self.sender,
             &self.admission,
-            Command::Access(address, width, value, true),
+            Command::Access(address, width, RegisterAccess::Write(value)),
+            None,
         )
         .map(|response| Some(PostedWrite(response)))
     }
@@ -281,33 +283,6 @@ impl BoxRuntime {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn initialize_test_mmio(root: &mut BoxRuntime) -> wasmtime::Result<()> {
-    root.initialize_mmio()?;
-    root.connect_interrupts(|_| Ok(()))
-}
-
-fn submit(
-    sender: &Queue,
-    admission: &Arc<Mutex<Option<String>>>,
-    failure: &Mutex<Option<String>>,
-    command: Command,
-    closing: Option<device::CloseGuard>,
-) -> wasmtime::Result<RoutedReply> {
-    if let Some(failure) = recorded_failure(failure) {
-        return Err(wasmtime::Error::msg(failure));
-    }
-    let (reply, response) = mpsc::sync_channel(1);
-    enqueue_reply(
-        sender,
-        admission,
-        command,
-        ReplySender::Sync(reply),
-        closing,
-    )?;
-    wait_for_reply(failure, &response).map_err(QueueError::into_error)
-}
-
 fn wait_for_reply(
     failure: &Mutex<Option<String>>,
     response: &mpsc::Receiver<Result<RoutedReply, QueueError>>,
@@ -332,9 +307,16 @@ fn enqueue(
     sender: &Queue,
     admission: &Arc<Mutex<Option<String>>>,
     command: Command,
+    closing: Option<device::CloseGuard>,
 ) -> wasmtime::Result<mpsc::Receiver<Result<RoutedReply, QueueError>>> {
     let (reply, response) = mpsc::sync_channel(1);
-    enqueue_reply(sender, admission, command, ReplySender::Sync(reply), None)?;
+    enqueue_reply(
+        sender,
+        admission,
+        command,
+        ReplySender::Sync(reply),
+        closing,
+    )?;
     Ok(response)
 }
 
@@ -433,4 +415,14 @@ async fn submit_async(
 
 pub(crate) fn router_error(error: Error) -> wasmtime::Error {
     wasmtime::Error::msg(format!("MMIO router: {error:?}"))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::BoxRuntime;
+
+    pub(crate) fn initialize_test_mmio(root: &mut BoxRuntime) -> wasmtime::Result<()> {
+        root.initialize_mmio()?;
+        root.connect_interrupts(|_| Ok(()))
+    }
 }

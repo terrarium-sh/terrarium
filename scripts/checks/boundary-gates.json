@@ -3,13 +3,13 @@
     "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus HVF exit decoding"
   },
   "exit-decode:kvm/aarch64": {
-    "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus kvm.rs and kvm/aarch64 exit decoding"
+    "unproved": "missing proofs: kvm.rs and kvm/aarch64 exit decoding"
   },
   "exit-decode:kvm/x86_64": {
     "unproved": "missing proofs: kvm.rs, kvm/x86_64/machine.rs and kvm/x86_64.rs exit decoding"
   },
   "exit-decode:whp/aarch64": {
-    "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus WHP aarch64 exit loop"
+    "unproved": "missing proofs: arm.rs data-abort and system-register decoding, plus WHP aarch64 exit loop"
   },
   "exit-decode:whp/x86_64": {
     "unproved": "missing proofs: whp/x86_64.rs exit decoding and emulator callbacks"
@@ -353,7 +353,22 @@
       "open_directory_at_opens_a_validated_leaf_as_a_directory",
       "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
       "stat_at_stats_a_validated_leaf_without_following_links",
-      "pin_directory_refuses_delete_sharing"
+      "pin_directory_refuses_delete_sharing",
+      "walk_opens_the_parents_in_order_and_returns_the_leaf",
+      "walk_refuses_any_unvalidated_component",
+      "walk_stops_at_the_first_refused_directory",
+      "readlink_refuses_other_shares",
+      "readlink_at_returns_only_a_validated_target",
+      "absolute_link_targets_are_refused",
+      "readlink_yields_only_guest_safe_targets",
+      "only_link_tags_are_readable",
+      "only_name_surrogate_reparse_points_are_links",
+      "find_data_links_come_only_from_std",
+      "reparse_paths_stay_inside_the_buffer",
+      "reparse_data_stays_inside_the_buffer",
+      "wsl_symlink_data_is_parsed_exactly",
+      "broker_runs_each_request_only_on_its_granted_root",
+      "reading_calls_get_the_handles_own_file"
     ]
   },
   "terra:share@0.1.0/host#lookup": {
@@ -369,7 +384,22 @@
       "open_metadata_at_without_path_handles_makes_no_syscall",
       "stat_at_stats_a_validated_leaf_without_following_links",
       "inspecting_opens_hold_no_write_data_right",
-      "reading_calls_get_the_handles_own_file"
+      "reading_calls_get_the_handles_own_file",
+      "walk_opens_the_parents_in_order_and_returns_the_leaf",
+      "walk_refuses_any_unvalidated_component",
+      "walk_stops_at_the_first_refused_directory",
+      "readlink_refuses_other_shares",
+      "readlink_at_returns_only_a_validated_target",
+      "absolute_link_targets_are_refused",
+      "readlink_yields_only_guest_safe_targets",
+      "only_link_tags_are_readable",
+      "only_name_surrogate_reparse_points_are_links",
+      "find_data_links_come_only_from_std",
+      "reparse_paths_stay_inside_the_buffer",
+      "reparse_data_stays_inside_the_buffer",
+      "wsl_symlink_data_is_parsed_exactly",
+      "broker_runs_each_request_only_on_its_granted_root",
+      "open_directory_at_opens_a_validated_leaf_as_a_directory"
     ]
   },
   "terra:share@0.1.0/host#mkdir": {
@@ -543,7 +573,22 @@
       "modes_map_exactly_and_chmod_changes_only_regular_files",
       "open_directory_at_opens_a_validated_leaf_as_a_directory",
       "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
-      "stat_at_stats_a_validated_leaf_without_following_links"
+      "stat_at_stats_a_validated_leaf_without_following_links",
+      "walk_opens_the_parents_in_order_and_returns_the_leaf",
+      "walk_refuses_any_unvalidated_component",
+      "walk_stops_at_the_first_refused_directory",
+      "readlink_refuses_other_shares",
+      "readlink_at_returns_only_a_validated_target",
+      "absolute_link_targets_are_refused",
+      "readlink_yields_only_guest_safe_targets",
+      "only_link_tags_are_readable",
+      "only_name_surrogate_reparse_points_are_links",
+      "find_data_links_come_only_from_std",
+      "reparse_paths_stay_inside_the_buffer",
+      "reparse_data_stays_inside_the_buffer",
+      "wsl_symlink_data_is_parsed_exactly",
+      "broker_runs_each_request_only_on_its_granted_root",
+      "reading_calls_get_the_handles_own_file"
     ]
   },
   "terra:share@0.1.0/host#stat": {
@@ -563,7 +608,21 @@
       "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
       "stat_at_stats_a_validated_leaf_without_following_links",
       "inspecting_opens_hold_no_write_data_right",
-      "reading_calls_get_the_handles_own_file"
+      "reading_calls_get_the_handles_own_file",
+      "walk_opens_the_parents_in_order_and_returns_the_leaf",
+      "walk_refuses_any_unvalidated_component",
+      "walk_stops_at_the_first_refused_directory",
+      "readlink_refuses_other_shares",
+      "readlink_at_returns_only_a_validated_target",
+      "absolute_link_targets_are_refused",
+      "readlink_yields_only_guest_safe_targets",
+      "only_link_tags_are_readable",
+      "only_name_surrogate_reparse_points_are_links",
+      "find_data_links_come_only_from_std",
+      "reparse_paths_stay_inside_the_buffer",
+      "reparse_data_stays_inside_the_buffer",
+      "wsl_symlink_data_is_parsed_exactly",
+      "broker_runs_each_request_only_on_its_granted_root"
     ]
   },
   "terra:share@0.1.0/host#statfs": {
@@ -603,7 +662,17 @@
       "broker_runs_each_request_only_on_its_granted_root",
       "the_link_walk_never_enters_a_read_only_grant",
       "open_directory_at_opens_a_validated_leaf_as_a_directory",
-      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle"
+      "open_metadata_at_opens_a_validated_leaf_as_a_path_handle",
+      "readlink_refuses_other_shares",
+      "readlink_at_returns_only_a_validated_target",
+      "readlink_yields_only_guest_safe_targets",
+      "only_link_tags_are_readable",
+      "only_name_surrogate_reparse_points_are_links",
+      "find_data_links_come_only_from_std",
+      "reparse_paths_stay_inside_the_buffer",
+      "reparse_data_stays_inside_the_buffer",
+      "wsl_symlink_data_is_parsed_exactly",
+      "reading_calls_get_the_handles_own_file"
     ]
   },
   "terra:share@0.1.0/host#sync-data": {

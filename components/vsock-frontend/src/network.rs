@@ -24,7 +24,6 @@ mod control;
 mod publish;
 mod tcp;
 
-/// Whether a reply for `connection` has yet to reach the guest.
 pub(crate) fn has_unsent_reply(connection: ConnectionId) -> bool {
     // The transport locks its state before the switch, so the switch is released first.
     let is_queued = switch().has_pending_replies_for(connection);

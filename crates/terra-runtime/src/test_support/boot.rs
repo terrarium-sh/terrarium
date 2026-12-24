@@ -1,17 +1,16 @@
 //! Exercise boot planning and bounded staging without virtualization.
 
-use crate::TrustedArtifacts;
 use crate::box_runtime::{BoxHost, BoxRuntime};
 use crate::machine::{Architecture, build_machine_layout_for};
 use crate::memory::GuestRam;
 use terra_hypervisor::memory::GuestMemory;
 
-pub(super) async fn run(
-    artifacts: &TrustedArtifacts,
-    engine: &wasmtime::Engine,
-) -> wasmtime::Result<()> {
-    let component = artifacts.boot.deserialize(engine)?;
-    let runtime = BoxRuntime::new(engine, BoxHost::new())?;
+pub(super) async fn run() -> wasmtime::Result<()> {
+    let engine = crate::engine::device_engine()?;
+    let component = crate::test_fixtures::trusted_artifacts()
+        .boot
+        .deserialize(&engine)?;
+    let runtime = BoxRuntime::new(&engine, BoxHost::new())?;
     for architecture in [Architecture::X86, Architecture::Arm] {
         let layout = build_machine_layout_for(architecture, 8 << 20, 1, 0).map_err(|error| {
             wasmtime::Error::msg(format!("boot device suite layout: {error:?}"))
@@ -118,9 +117,6 @@ fn kernel_image(architecture: Architecture) -> Vec<u8> {
 mod tests {
     #[tokio::test]
     async fn stages_both_architectures_without_virtualization() {
-        let engine = crate::engine::device_engine().unwrap();
-        super::run(&crate::test_fixtures::trusted_artifacts(), &engine)
-            .await
-            .unwrap();
+        super::run().await.unwrap();
     }
 }

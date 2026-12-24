@@ -173,11 +173,10 @@ async fn control_progress_survives_stalled_bulk_delivery() {
                 .expect("ready frame"),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !agent.lifecycle.is_agent_ready() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        agent.lifecycle.wait_for_agent_ready(),
+    )
     .await
     .expect("readiness progresses while client credit is exhausted");
     stop_sender
@@ -243,11 +242,10 @@ async fn cancelling_client_stream_preserves_agent_readiness() {
         ))
         .await;
     wait_for_client_eof(&mut client).await;
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !agent.lifecycle.is_agent_ready() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        agent.lifecycle.wait_for_agent_ready(),
+    )
     .await
     .expect("readiness survives client cancellation");
     assert!(agent.agent.failure().is_none());

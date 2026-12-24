@@ -1,6 +1,7 @@
 //! VM component orchestration and guest device assembly.
 
 use crate::component::interrupt_controller::IoApicHandle;
+use crate::component::mmio::RegisterAccess;
 use crate::component::network::{NetworkBackend, PortMapping};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -204,12 +205,13 @@ fn start_native_vcpus(
     ))
 }
 
-/// Device register exits go straight to the MMIO bridge, which owns address routing; the VMM
-/// component only forwarded them.
+/// Answers device and IOAPIC register exits itself and passes every other exit to the VMM
+/// component.
 struct RuntimeVcpu {
     native: crate::component::vmm::NativeVcpu,
     mmio: crate::component::mmio::Client,
-    /// At most one kick in flight per vCPU, settled before the vCPU's next access to a device.
+    /// At most one kick in flight per vCPU, settled before its next access that the device itself
+    /// answers.
     posted_write: Option<crate::component::mmio::PostedWrite>,
     ioapic: Option<IoApicHandle>,
     lifecycle: crate::component::vmm::lifecycle::LifecycleNotifier,
@@ -227,20 +229,19 @@ impl RuntimeVcpu {
         &mut self,
         address: u64,
         width: u8,
-        value: u64,
-        write: bool,
+        access: RegisterAccess,
     ) -> wasmtime::Result<u64> {
-        if let Some(value) = self.mmio.access_interrupt(address, width, value, write)? {
+        if let Some(value) = self.mmio.access_interrupt(address, width, access)? {
             return Ok(value);
         }
         self.settle_posted_write()?;
-        if write {
+        if let RegisterAccess::Write(value) = access {
             self.posted_write = self.mmio.post_queue_notify(address, width, value)?;
             if self.posted_write.is_some() {
                 return Ok(0);
             }
         }
-        self.mmio.access_from_vcpu(address, width, value, write)
+        self.mmio.access_from_vcpu(address, width, access)
     }
 }
 
@@ -255,7 +256,7 @@ impl vm::VcpuHandler for RuntimeVcpu {
                 .map(vm::VcpuAction::IoApicValue)
                 .map_err(|error| error.to_string()),
             vm::VcpuExit::MmioRead(vm::MmioRead { address, width }) => self
-                .access_device(address, width, 0, false)
+                .access_device(address, width, RegisterAccess::Read)
                 .map(vm::VcpuAction::MmioRead)
                 .map_err(|error| error.to_string()),
             vm::VcpuExit::MmioWrite(vm::MmioWrite {
@@ -263,10 +264,15 @@ impl vm::VcpuHandler for RuntimeVcpu {
                 width,
                 value,
             }) => self
-                .access_device(address, width, value, true)
+                .access_device(address, width, RegisterAccess::Write(value))
                 .map(|_| vm::VcpuAction::Reenter)
                 .map_err(|error| error.to_string()),
-            exit => vm::VcpuHandler::exchange(&mut self.native, exit),
+            exit @ (vm::VcpuExit::Halt
+            | vm::VcpuExit::Shutdown
+            | vm::VcpuExit::Interrupted
+            | vm::VcpuExit::PioRead(_)
+            | vm::VcpuExit::PioWrite(_)
+            | vm::VcpuExit::Stopped) => vm::VcpuHandler::exchange(&mut self.native, exit),
         }
     }
 
@@ -345,7 +351,7 @@ mod tests {
         let mut runtime =
             crate::box_runtime::BoxRuntime::new(&engine, crate::box_runtime::BoxHost::new())
                 .unwrap();
-        crate::component::mmio::initialize_test_mmio(&mut runtime).unwrap();
+        crate::component::mmio::tests::initialize_test_mmio(&mut runtime).unwrap();
         crate::component::mmio::MmioDevice::grant_worker(
             &mut runtime,
             crate::machine::DeviceKind::Block,

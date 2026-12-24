@@ -619,8 +619,8 @@ mod tests {
     }
 
     /// A fresh console window queues focus and mouse records, and a line-mode console holds typed
-    /// keys until Enter; treating either as readable blocks the stdin thread, so a finished
-    /// `terra exec` hangs until the user presses Enter.
+    /// keys until Enter; treating either as readable would block the stdin thread in a read that
+    /// takes keys typed after `terra exec` ended.
     #[test]
     fn console_input_is_readable_only_when_a_read_would_return() {
         use windows_sys::Win32::System::Console::{FOCUS_EVENT, KEY_EVENT, MOUSE_EVENT};

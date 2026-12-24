@@ -10,7 +10,7 @@ reads the imports from each built production component and compares them with
 [`component-authority.json`](../scripts/checks/component-authority.json). The
 list is exact, down to resource destructors and empty type interfaces. A new
 import or component fails `make verify` until the list and its reason are
-reviewed. The `component_imports` test also proves that boot and the interrupt
+reviewed. The `component_grants` test also proves that boot and the interrupt
 controller link with an empty linker.
 
 Components target `wasm32-unknown-unknown`. The agent targets `wasm32-wasip3`
@@ -75,7 +75,7 @@ resource handles.
 
 The native linkers and their negative tests sit with the capability they grant:
 `component/share.rs`, `component/vsock.rs`, and
-`tests/integration/component_imports.rs` and `component_grants.rs`.
+`tests/integration/component_grants.rs`.
 
 ## What this does not stop
 

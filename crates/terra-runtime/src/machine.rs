@@ -171,8 +171,6 @@ pub const MAX_GUEST_STORAGE_DEVICES: usize = match host_architecture() {
     Architecture::Arm => terra_limits::ARM_MAX_DEVICES,
 } - FIXED_DEVICES;
 
-const PAGE_SIZE: u64 = 4096;
-
 pub fn build_machine_layout(
     ram_size: u64,
     block_count: usize,
@@ -197,7 +195,7 @@ pub(crate) fn build_machine_layout_for(
     if ram_size == 0 {
         return Err(LayoutError::ZeroSized);
     }
-    if !ram_size.is_multiple_of(PAGE_SIZE) {
+    if !ram_size.is_multiple_of(terra_limits::RAM_PAGE_SIZE) {
         return Err(LayoutError::Unaligned);
     }
     match architecture {
@@ -433,13 +431,15 @@ mod tests {
         assert_eq!(
             build_machine_layout_for(
                 Architecture::X86,
-                terra_limits::X86_RAM_LOW_END - terra_limits::X86_RAM_BASE + PAGE_SIZE,
+                terra_limits::X86_RAM_LOW_END - terra_limits::X86_RAM_BASE
+                    + terra_limits::RAM_PAGE_SIZE,
                 1,
                 0,
             )
             .unwrap()
             .ram_size(),
-            terra_limits::X86_RAM_LOW_END - terra_limits::X86_RAM_BASE + PAGE_SIZE
+            terra_limits::X86_RAM_LOW_END - terra_limits::X86_RAM_BASE
+                + terra_limits::RAM_PAGE_SIZE
         );
         assert_eq!(
             build_machine_layout_for(Architecture::X86, 512 << 20, usize::MAX, 0),

@@ -134,7 +134,6 @@ fn request_type(header: &SplitRingDescriptor) -> Result<(u32, u64), u8> {
     ))
 }
 
-/// Answers one request and returns how many bytes of its buffers were written.
 async fn answer(_queue: usize, buffers: Vec<SplitRingDescriptor>) -> u32 {
     let [header, data @ .., status] = buffers.as_slice() else {
         return 0;
@@ -213,14 +212,6 @@ impl Guest for Block {
             .await;
         Ok(())
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-#[allow(unsafe_code)]
-mod component_export {
-    use super::{Block, bindings};
-
-    bindings::export!(Block with_types_in bindings);
 }
 
 #[cfg(test)]

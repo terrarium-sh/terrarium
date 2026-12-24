@@ -34,7 +34,7 @@ pub enum KvmError {
     FatalExit(&'static str, u64),
     #[cfg(target_arch = "x86_64")]
     InternalError(u32, Vec<u64>),
-    ExitTooLarge,
+    UnsupportedExitSize,
     KickHandler(std::io::Error),
     Handler(String),
 }
@@ -72,7 +72,9 @@ impl fmt::Display for KvmError {
                 formatter,
                 "KVM internal error {suberror:#x}, data {data:x?}"
             ),
-            Self::ExitTooLarge => formatter.write_str("KVM exit payload is too large"),
+            Self::UnsupportedExitSize => {
+                formatter.write_str("KVM exit payload has an unsupported size")
+            }
             Self::KickHandler(error) => {
                 write!(formatter, "installing KVM vCPU kick handler: {error}")
             }
@@ -97,7 +99,7 @@ impl error::Error for KvmError {
             Self::BadVcpuCount(_)
             | Self::Memory(_)
             | Self::UnexpectedExit(_)
-            | Self::ExitTooLarge
+            | Self::UnsupportedExitSize
             | Self::Handler(_) => None,
         }
     }
@@ -122,7 +124,7 @@ fn mmio_width(data: &[u8]) -> Result<u8, KvmError> {
         2 => Ok(2),
         4 => Ok(4),
         8 => Ok(8),
-        _ => Err(KvmError::ExitTooLarge),
+        _ => Err(KvmError::UnsupportedExitSize),
     }
 }
 

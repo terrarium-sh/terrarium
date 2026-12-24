@@ -168,7 +168,6 @@ fn read_request_buffers(chain: &[SplitRingDescriptor]) -> Result<RequestBuffers<
     })
 }
 
-/// Answers one request and returns how many bytes of its buffers were written.
 async fn answer(_queue: usize, chain: Vec<SplitRingDescriptor>) -> u32 {
     let Ok(RequestBuffers {
         bytes,

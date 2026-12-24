@@ -17,13 +17,13 @@ use crate::memory::{append_runs, write_runs};
 pub enum StreamError {
     /// This direction ended.
     Closed,
-    /// The connection is not the current one.
+    /// The connection ended or was replaced.
     Stale,
     /// The peer's buffer has no room for the bytes.
     Full,
 }
 
-/// What a pipe holds in each direction, so the guest may send this much before the host takes any.
+/// What a stream queues for its peer, so the guest may send this much before the host takes any.
 pub const STREAM_BUFFER_BYTES: usize = terra_protocol::vsock::AGENT_UPSTREAM_BYTES as usize;
 
 /// Bytes of the `offered` ones that a queue already holding `queued` may take.

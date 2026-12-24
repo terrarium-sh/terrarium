@@ -58,8 +58,9 @@ fn sync_model(_: &DiskHandle) -> Result<(), DiskError> {
 #[allow(unsafe_code)]
 fn file_disk() -> DiskGate {
     const { assert!(AccessMode::ReadOnly as u8 == 0) };
-    // SAFETY: DiskHandle holds a descriptor, an integer and AccessMode whose zero value is
-    // `ReadOnly` (pinned above); the models never use it, and harnesses forget it.
+    // SAFETY: DiskHandle holds a descriptor, an integer, an unlocked `Mutex` around a `None` box
+    // and AccessMode whose zero value is `ReadOnly` (pinned above); the models never use it, and
+    // harnesses forget it.
     let handle = unsafe { std::mem::zeroed::<DiskHandle>() };
     DiskGate(Arc::new(DiskGrant::File(handle)))
 }

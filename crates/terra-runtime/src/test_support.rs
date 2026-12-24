@@ -1,5 +1,6 @@
 //! Fixtures that exercise the production device runtime without starting a virtual machine.
 
+use crate::component::network::NetworkBackend;
 use crate::component::vsock::streams::{StreamEndpoint, StreamError};
 
 #[cfg(test)]
@@ -31,6 +32,19 @@ impl StreamEndpoint {
         bytes.truncate(count);
         Ok(bytes)
     }
+}
+
+pub fn start_test_broker(
+    config: terra_network::config::Config,
+) -> wasmtime::Result<NetworkBackend> {
+    let broker = terra_network::Broker::bind(&config)?;
+    let (worker, endpoint) =
+        tokio::io::duplex(terra_protocol::network::MAX_NETWORK_FRAME_BYTES * 2);
+    tokio::spawn(broker.serve(endpoint));
+    Ok(NetworkBackend {
+        client: terra_network::Client::new(worker),
+        listeners: config.listeners,
+    })
 }
 
 fn write_memory(ram: &crate::memory::GuestRam, address: u64, bytes: &[u8]) -> wasmtime::Result<()> {

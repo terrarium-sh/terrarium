@@ -60,10 +60,10 @@ impl crate::Message for Result<(), Error> {
     const MAX_PAYLOAD_BYTES: usize = 2;
 }
 
-/// Broker frames on a TCP stream; the client sends chunks of a little-endian `u32` length and that
-/// many bytes, then a length of 0. That replaces a FIN, after which yamux cannot reset the stream,
-/// so the broker would keep the socket of a client that is gone. The broker drops the stream when
-/// the socket fails.
+/// Broker frames on a TCP stream, which the broker drops when the socket fails; the client sends
+/// chunks of a little-endian `u32` length and that many bytes. A length of 0 ends the upload
+/// instead of a FIN, after which yamux could not reset the stream and the broker would keep the
+/// socket of a client that is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TcpEvent {
     /// This many raw bytes follow the frame: at least one, at most [`MAX_NETWORK_CHUNK_BYTES`].

@@ -38,10 +38,3 @@ impl exports::terra::share::transport::Guest for Share {
         Ok(())
     }
 }
-
-#[cfg(target_arch = "wasm32")]
-#[allow(unsafe_code)]
-mod component_exports {
-    use super::{Share, bindings};
-    bindings::export!(Share with_types_in bindings);
-}

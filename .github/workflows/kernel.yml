@@ -15,7 +15,6 @@ on:
       - scripts/kernel/test-kernel-vsock.py
       - scripts/kernel/vsock-tests/**
       - scripts/kernel/check-vsock-abi.py
-      - components/vsock-frontend/src/transport.rs
       - .github/workflows/kernel.yml
   pull_request:
     paths:
@@ -29,7 +28,6 @@ on:
       - scripts/kernel/test-kernel-vsock.py
       - scripts/kernel/vsock-tests/**
       - scripts/kernel/check-vsock-abi.py
-      - components/vsock-frontend/src/transport.rs
       - .github/workflows/kernel.yml
 
 permissions:

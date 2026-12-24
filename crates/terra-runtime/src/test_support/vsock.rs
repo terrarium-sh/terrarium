@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use terra_protocol::vsock::{AGENT_PORT, CONTROL_PORT, GUEST_CID, HOST_CID, UDP_PORT};
 
-use crate::TrustedArtifacts;
 use crate::box_runtime::{BoxHost, BoxRuntime};
 use crate::component::MmioDevice;
 use crate::component::vsock::streams::StreamEndpoint;
@@ -26,19 +25,17 @@ const TRANSMIT_PAYLOAD: u64 = 0x9000;
 const RECEIVE_DATA: u64 = 0x20000;
 const RECEIVE_BYTES: u32 = 512;
 
-pub(super) async fn run(
-    artifacts: &TrustedArtifacts,
-    engine: &wasmtime::Engine,
-) -> wasmtime::Result<()> {
+pub(super) async fn run() -> wasmtime::Result<()> {
     let ram = GuestRam::new(2 * 1024 * 1024)
         .ok_or_else(|| wasmtime::Error::msg("vsock device suite RAM allocation"))?;
-    let mut runtime = BoxRuntime::new(engine, BoxHost::new())?;
+    let engine = crate::engine::device_engine()?;
+    let mut runtime = BoxRuntime::new(&engine, BoxHost::new())?;
     let (agent_frontend, mut agent) = StreamEndpoint::pair();
     let events = count_interrupts(&mut runtime)?;
     let device = crate::component::vsock::register_device(
         &mut runtime,
         ram.clone(),
-        artifacts.vsock_frontend,
+        crate::test_fixtures::trusted_artifacts().vsock_frontend,
         agent_frontend,
         None,
         Vec::new(),
@@ -459,18 +456,20 @@ impl GuestVsock {
             &self.transmitted.to_le_bytes(),
         )?;
         self.device
-            .write(virtio::INTERRUPT_ACK, &3_u32.to_le_bytes())?;
-        self.device
             .write(virtio::QUEUE_NOTIFY, &1_u32.to_le_bytes())?;
         within(
             &format!("vsock transmit {source}:{destination} operation {op}"),
             async {
-                while self.used_index(TRANSMIT_USED)? != self.transmitted {
+                // Acknowledging after the check would clear the interrupt of a send that finished
+                // in between.
+                loop {
                     self.device
                         .write(virtio::INTERRUPT_ACK, &3_u32.to_le_bytes())?;
+                    if self.used_index(TRANSMIT_USED)? == self.transmitted {
+                        return wasmtime::Result::Ok(());
+                    }
                     self.events.changed().await?;
                 }
-                wasmtime::Result::Ok(())
             },
         )
         .await?
@@ -630,11 +629,6 @@ mod tests {
     /// Receive readiness remains observable after another wait consumes the interrupt notification.
     #[tokio::test(flavor = "multi_thread")]
     async fn frontend_exercises_agent_descriptors_local_only_and_physical_reset() {
-        super::run(
-            &crate::test_fixtures::trusted_artifacts(),
-            &crate::engine::device_engine().unwrap(),
-        )
-        .await
-        .unwrap();
+        super::run().await.unwrap();
     }
 }

@@ -695,8 +695,8 @@ mod tests {
         .await;
     }
 
-    /// The broker stops reading a flow whose download is full, so an upload could never finish
-    /// while the guest keeps an unread download open.
+    /// The broker's word that an upload finished waits behind a full download, so the upload could
+    /// never finish while the guest keeps an unread download open.
     #[tokio::test]
     async fn closing_an_unread_download_lets_the_upload_finish() {
         bounded(async {
@@ -774,13 +774,9 @@ mod tests {
             let (stream, socket, client) = opened_udp().await;
             let socket = socket.into_std().unwrap();
             let side = &stream.0;
+            let peer = socket.local_addr().unwrap();
             for index in 0..20 {
-                let datagram = GuestFrame::UdpSend(UdpRun {
-                    peer: socket.local_addr().unwrap(),
-                    segment: 0,
-                    bytes: vec![index; 1000],
-                });
-                send_guest_bytes(side, &datagram.encode().unwrap());
+                send_guest_bytes(side, &datagrams(peer, vec![index; 1000], 0));
             }
             side.finish_write().await.unwrap();
             for index in 0..20 {

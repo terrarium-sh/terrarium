@@ -502,7 +502,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite>(
     };
 }
 
-/// Sends the guest's datagrams in order until its stream ends after a whole frame.
+/// Sends the guest's datagrams in order until its stream ends.
 async fn send_datagrams<S: AsyncRead + AsyncWrite>(
     mut stream: ReadHalf<S>,
     replies: &Replies<S>,

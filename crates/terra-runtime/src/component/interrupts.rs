@@ -1,5 +1,6 @@
 //! Edge-triggered device interrupts: the host keeps each device's pending bit and pulses its line.
 
+use super::mmio::RegisterAccess;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -59,7 +60,6 @@ struct Line {
     pulse: Pulse,
 }
 
-/// A box's interrupt lines.
 pub(crate) struct InterruptLines {
     pulse: Pulse,
     lines: Vec<Arc<Line>>,
@@ -73,7 +73,6 @@ impl InterruptLines {
         }
     }
 
-    /// Connects one device to line `irq`.
     pub(crate) fn connect(&mut self, irq: u32) -> DeviceInterrupt {
         let line = if let Some(line) = self.lines.iter().find(|line| line.irq == irq) {
             Arc::clone(line)
@@ -120,12 +119,11 @@ impl DeviceInterrupt {
         &self,
         offset: u64,
         width: u8,
-        value: u64,
-        write: bool,
+        access: RegisterAccess,
     ) -> Option<u64> {
-        match (offset, width, write) {
-            (INTERRUPT_STATUS, 4, false) => Some(self.pending.status()),
-            (INTERRUPT_ACK, 4, true) => {
+        match (offset, width, access) {
+            (INTERRUPT_STATUS, 4, RegisterAccess::Read) => Some(self.pending.status()),
+            (INTERRUPT_ACK, 4, RegisterAccess::Write(value)) => {
                 self.pending.acknowledge(value);
                 Some(0)
             }
@@ -197,9 +195,9 @@ mod tests {
     }
 
     fn acknowledge(interrupt: &DeviceInterrupt) {
-        let status = interrupt.access_register(INTERRUPT_STATUS, 4, 0, false);
+        let status = interrupt.access_register(INTERRUPT_STATUS, 4, RegisterAccess::Read);
         interrupt
-            .access_register(INTERRUPT_ACK, 4, status.unwrap(), true)
+            .access_register(INTERRUPT_ACK, 4, RegisterAccess::Write(status.unwrap()))
             .unwrap();
     }
 
@@ -207,14 +205,14 @@ mod tests {
     #[test]
     fn only_the_interrupt_handlers_registers_are_answered() {
         let interrupt = count_pulses().0.connect(5);
-        for (offset, width, write) in [
-            (INTERRUPT_STATUS, 4, true),
-            (INTERRUPT_STATUS, 1, false),
-            (INTERRUPT_ACK, 4, false),
-            (INTERRUPT_ACK, 8, true),
-            (0x070, 4, false),
+        for (offset, width, access) in [
+            (INTERRUPT_STATUS, 4, RegisterAccess::Write(1)),
+            (INTERRUPT_STATUS, 1, RegisterAccess::Read),
+            (INTERRUPT_ACK, 4, RegisterAccess::Read),
+            (INTERRUPT_ACK, 8, RegisterAccess::Write(1)),
+            (0x070, 4, RegisterAccess::Read),
         ] {
-            assert_eq!(interrupt.access_register(offset, width, 1, write), None);
+            assert_eq!(interrupt.access_register(offset, width, access), None);
         }
     }
 

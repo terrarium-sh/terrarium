@@ -113,7 +113,7 @@ impl Flow {
             };
             match received {
                 Some(packet) => self.receive(packet.map_err(drop)?)?,
-                None => self.end()?,
+                None => self.receive_end()?,
             }
         }
         if self.ends() != ends {
@@ -122,7 +122,6 @@ impl Flow {
         Ok(())
     }
 
-    /// How far each direction has ended.
     fn ends(&self) -> (Upload, bool) {
         (self.upload, self.has_download_ended)
     }
@@ -179,7 +178,7 @@ impl Flow {
     }
 
     /// Takes the broker's end of the stream; `Err` when it came too early.
-    fn end(&mut self) -> Result<(), ()> {
+    fn receive_end(&mut self) -> Result<(), ()> {
         match self.framing {
             Framing::Udp(..) if self.upload == Upload::Ended => {
                 self.upload = Upload::Delivered;
@@ -352,7 +351,6 @@ impl BrokerStream {
         Ok(has_bytes)
     }
 
-    /// Ends the yamux stream and every pending wait.
     pub(crate) fn disconnect(&self) {
         *self.lock() = None;
         self.changes.0.notify_waiters();

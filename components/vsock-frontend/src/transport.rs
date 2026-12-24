@@ -2,8 +2,8 @@ use std::sync::{LazyLock, Mutex};
 
 use terra_device_transport::{
     DeviceError, GuestBytes, MmioTransport, SPLIT_RING_DESC_F_WRITE, SPLIT_RING_DESCRIPTOR_BYTES,
-    SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome, memory, read, read_guest_bytes,
-    read_u16, resync_pending_queue_entries, ring_address, split_ring_chain, split_ring_descriptor,
+    SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome, memory, parse_split_ring_descriptor,
+    read, read_guest_bytes, read_u16, resync_pending_queue_entries, ring_address, split_ring_chain,
     write, write_guest_bytes,
 };
 use terra_limits::MAX_GUEST_TRANSFER_RANGES;
@@ -84,17 +84,6 @@ fn new_state() -> State {
 
 static STATE: LazyLock<Mutex<Option<State>>> = LazyLock::new(|| Mutex::new(None));
 
-#[cfg(test)]
-pub(super) fn set_test_pending_reply(reply: Option<Reply>) {
-    *STATE.lock().unwrap() = reply.map(|reply| State {
-        mmio: MmioTransport::new(4096, 19, VIRTIO_F_VERSION_1, Vec::new()),
-        next: [0; 2],
-        pending_rx: Some(reply),
-        pending: [false; 2],
-        held_tx_completions: 0,
-    });
-}
-
 fn state<T>(f: impl FnOnce(&mut State) -> Result<T, DeviceError>) -> Result<T, DeviceError> {
     let mut state = STATE
         .lock()
@@ -135,7 +124,6 @@ fn capture_queue_batch(
     }))
 }
 
-/// The `count` heads from ring position `next` on, in an available ring of `size` entries.
 fn available_heads(entries: &[u8], size: u16, next: u16, count: usize) -> Vec<u16> {
     let (entries, _) = entries.as_chunks::<2>();
     let start = usize::from(next % size);
@@ -159,7 +147,6 @@ fn publish_batch(
     if batch.completions.is_empty() {
         return Ok(false);
     }
-    // The used index goes last, after every entry it publishes.
     let mut used_index = batch.used_index;
     let mut completions = batch.completions.as_slice();
     while !completions.is_empty() {
@@ -218,7 +205,7 @@ fn read_tx_header(
     size: u16,
     read_memory: impl FnOnce(u64, u64) -> Result<Vec<u8>, DeviceError>,
 ) -> Option<VsockHeader> {
-    let first = split_ring_descriptor(table, head, size).ok()?;
+    let first = parse_split_ring_descriptor(table, head, size).ok()?;
     if first.flags & SPLIT_RING_DESC_F_WRITE != 0 || (first.len as usize) < VSOCK_HEADER_BYTES {
         return None;
     }
@@ -525,7 +512,7 @@ pub fn process_pending(max_steps: usize) -> Result<bool, DeviceError> {
     })
 }
 
-pub fn has_pending_reply_for(connection: terra_vsock_device::ConnectionId) -> bool {
+pub fn has_pending_reply_for(connection: ConnectionId) -> bool {
     state(|state| {
         Ok(state.pending_rx.as_ref().is_some_and(|reply| {
             reply.header.src_port == connection.host_port
@@ -585,11 +572,21 @@ pub fn fuzz_tx_descriptors(bytes: &[u8], head: u16, queue_size: u16) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use terra_device_transport::{GuestRange, SPLIT_RING_DESC_F_NEXT};
     use terra_protocol::vsock::MAX_PACKET_DATA_BYTES;
     use terra_protocol::vsock::{AGENT_PORT, AGENT_UPSTREAM_BYTES, GUEST_CID, HOST_CID};
+
+    pub(crate) fn set_test_pending_reply(reply: Option<Reply>) {
+        *STATE.lock().unwrap() = reply.map(|reply| State {
+            mmio: MmioTransport::new(4096, 19, VIRTIO_F_VERSION_1, Vec::new()),
+            next: [0; 2],
+            pending_rx: Some(reply),
+            pending: [false; 2],
+            held_tx_completions: 0,
+        });
+    }
 
     fn header(len: u32) -> VsockHeader {
         VsockHeader {

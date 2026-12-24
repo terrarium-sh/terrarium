@@ -338,7 +338,6 @@ impl ShareHandle {
         native::remove_directory_at(&self.file, name)
     }
 
-    /// Fills the guest runs in order from `offset`, stopping short only at the end of the file.
     pub fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<usize, FileError> {
         check_end(offset, total_len(guest))?;
         positional::read_at(&self.file, offset, guest).map_err(native::map_io)

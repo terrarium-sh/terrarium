@@ -49,9 +49,8 @@ impl Backing {
         })
     }
 
-    /// The host bytes of a guest range that one allocation holds whole.
     #[allow(unsafe_code)]
-    pub(super) fn bytes(&self, addr: u64, len: u64) -> Option<&[AtomicU8]> {
+    pub(super) fn resolve(&self, addr: u64, len: u64) -> Option<&[AtomicU8]> {
         let host = self.host_address_within_region(addr, len)?;
         // One allocation holds the range, and its size is a usize, so the cast is lossless.
         #[allow(clippy::cast_possible_truncation)]
@@ -62,9 +61,9 @@ impl Backing {
     }
 
     #[allow(unsafe_code)]
-    pub(super) fn field_u16(&self, addr: u64) -> Option<&AtomicU16> {
+    pub(super) fn resolve_u16(&self, addr: u64) -> Option<&AtomicU16> {
         // SAFETY: any two bytes are a valid `AtomicU16`.
-        match unsafe { self.bytes(addr, 2)?.align_to() } {
+        match unsafe { self.resolve(addr, 2)?.align_to() } {
             ([], [field], []) => Some(field),
             _ => None,
         }
@@ -78,7 +77,6 @@ impl Backing {
     }
 }
 
-/// Appends all of the guest bytes to `target`.
 pub fn append_from_guest(guest: &[AtomicU8], target: &mut Vec<u8>) {
     let old_len = target.len();
     target.resize(old_len + guest.len(), 0);

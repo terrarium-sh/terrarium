@@ -245,10 +245,10 @@ mod tests {
         finish_flow(connection);
         assert!(!drain_flow_tasks());
         let shutdown = switch().take_reply().unwrap();
-        transport::set_test_pending_reply(Some(shutdown));
+        transport::tests::set_test_pending_reply(Some(shutdown));
         assert!(!drain_flow_tasks());
         assert!(!registration.handle().is_aborted());
-        transport::set_test_pending_reply(None);
+        transport::tests::set_test_pending_reply(None);
         assert!(drain_flow_tasks());
         assert!(registration.handle().is_aborted());
         assert!(switch().is_retiring(connection));

@@ -231,7 +231,6 @@ impl Relay {
             .unwrap_or(0)
     }
 
-    /// Sends `event` and the bytes it announces.
     async fn send(&self, event: TcpEvent, data: &[u8]) -> bool {
         let Ok(mut frame) = terra_protocol::encode_frame(&event) else {
             return false;

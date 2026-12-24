@@ -1,7 +1,10 @@
 //! A block backing file that the guest reaches only through range- and access-checked calls.
 
 use core::sync::atomic::AtomicU8;
-use std::{fs::File, io, path::Path, sync::Once};
+use std::fs::File;
+use std::io;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use super::{AccessMode, positional};
 use crate::guest_runs::total_len;
@@ -28,6 +31,8 @@ pub struct DiskHandle {
     file: File,
     capacity: u64,
     access: AccessMode,
+    /// The first failure takes the path to name the disk in the log.
+    unlogged_path: Mutex<Option<Box<Path>>>,
 }
 
 impl DiskHandle {
@@ -38,6 +43,7 @@ impl DiskHandle {
             file,
             capacity,
             access,
+            unlogged_path: Mutex::new(Some(path.into())),
         })
     }
 
@@ -57,8 +63,8 @@ impl DiskHandle {
         check_range(self.capacity, offset, len as u64)?;
         match positional::read_at(&self.file, offset, guest) {
             Ok(read) if read == len => Ok(()),
-            Ok(_) => Err(log_failure("read", &io::ErrorKind::UnexpectedEof.into())),
-            Err(error) => Err(log_failure("read", &error)),
+            Ok(_) => Err(self.log_failure("read", &io::ErrorKind::UnexpectedEof.into())),
+            Err(error) => Err(self.log_failure("read", &error)),
         }
     }
 
@@ -66,13 +72,13 @@ impl DiskHandle {
         self.ensure_writable()?;
         check_range(self.capacity, offset, total_len(guest) as u64)?;
         positional::write_all_at(&self.file, offset, guest)
-            .map_err(|error| log_failure("write", &error))
+            .map_err(|error| self.log_failure("write", &error))
     }
 
     pub fn discard(&self, offset: u64, len: u64) -> Result<(), DiskError> {
         self.ensure_writable()?;
         check_range(self.capacity, offset, len)?;
-        discard(&self.file, offset, len).map_err(|error| log_failure("discard", &error))
+        discard(&self.file, offset, len).map_err(|error| self.log_failure("discard", &error))
     }
 
     /// A read-only disk has nothing to sync, and Windows refuses to flush its handle.
@@ -82,7 +88,7 @@ impl DiskHandle {
         }
         self.file
             .sync_data()
-            .map_err(|error| log_failure("sync", &error))
+            .map_err(|error| self.log_failure("sync", &error))
     }
 
     const fn ensure_writable(&self) -> Result<(), DiskError> {
@@ -91,14 +97,20 @@ impl DiskHandle {
         }
         Ok(())
     }
-}
 
-/// The guest learns only that its request failed, and may repeat it without end, so the log names
-/// the first cause.
-fn log_failure(operation: &str, error: &io::Error) -> DiskError {
-    static FIRST_FAILURE: Once = Once::new();
-    FIRST_FAILURE.call_once(|| log::warn!("a disk {operation} failed on the host: {error}"));
-    DiskError::Io
+    /// The guest learns only that its request failed, and may repeat it without end, so the log
+    /// names each disk's first cause.
+    fn log_failure(&self, operation: &str, error: &io::Error) -> DiskError {
+        let unlogged_path = self
+            .unlogged_path
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(path) = unlogged_path {
+            log::warn!("a {operation} of disk {} failed: {error}", path.display());
+        }
+        DiskError::Io
+    }
 }
 
 fn discard(file: &File, offset: u64, len: u64) -> io::Result<()> {
@@ -253,6 +265,30 @@ mod proofs;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::filesystem::positional::tests::guest_bytes;
+
+    fn open_shrunk_disk() -> DiskHandle {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(512).unwrap();
+        let disk = DiskHandle::open(file.path(), AccessMode::ReadOnly).unwrap();
+        file.as_file().set_len(0).unwrap();
+        disk
+    }
+
+    /// One disk that keeps failing must not hide the first failure of another.
+    #[test]
+    fn each_disk_logs_its_own_first_failure() {
+        let is_unlogged = |disk: &DiskHandle| disk.unlogged_path.lock().unwrap().is_some();
+        let (failing, healthy) = (open_shrunk_disk(), open_shrunk_disk());
+        for _ in 0..2 {
+            assert_eq!(
+                failing.read_at(0, &[&guest_bytes(&[0; 512])]),
+                Err(DiskError::Io)
+            );
+            assert!(!is_unlogged(&failing));
+            assert!(is_unlogged(&healthy));
+        }
+    }
 
     /// A FIFO at a backing path is refused as not a regular file; without `O_NONBLOCK` the
     /// read-only open would block until a writer appeared.

@@ -69,7 +69,7 @@ impl<'a> Grants<'a> {
             .with_context(|| format!("resolving Windows sandbox grant {}", path.display()))?;
         self.roots.push(path.clone());
         let _lock = AclLock::acquire()?;
-        for path in walk_objects(&path, false)? {
+        for path in walk_objects(&path, MissingEntry::Fail)? {
             ensure!(
                 self.objects.len() < MAX_GRANTED_OBJECTS,
                 "Windows sandbox exceeds {MAX_GRANTED_OBJECTS} filesystem grants"
@@ -155,7 +155,7 @@ impl<'a> Grants<'a> {
             }
         }
         for root in self.roots.drain(..) {
-            let result = walk_objects(&root, true)
+            let result = walk_objects(&root, MissingEntry::Skip)
                 .and_then(|paths| remove_grants_from_paths(&paths, self.profile));
             if let Err(error) = result {
                 first_error.get_or_insert(error);
@@ -175,15 +175,25 @@ impl Drop for Grants<'_> {
     }
 }
 
-/// Cleanup skips deleted entries when `skip_missing` is true. Reparse points are skipped, since
-/// Windows could follow them out of the grant, except the guest symlinks it never follows.
-fn walk_objects(root: &Path, skip_missing: bool) -> Result<Vec<PathBuf>> {
+/// What a walk does about an entry that was deleted before the walk reached it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingEntry {
+    Fail,
+    Skip,
+}
+
+/// Reparse points are skipped, since Windows could follow them out of the grant, except the guest
+/// symlinks it never follows.
+fn walk_objects(root: &Path, missing_entry: MissingEntry) -> Result<Vec<PathBuf>> {
+    let is_skipped = |error: &std::io::Error| {
+        missing_entry == MissingEntry::Skip && error.kind() == ErrorKind::NotFound
+    };
     let mut paths = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(error) if skip_missing && error.kind() == ErrorKind::NotFound => continue,
+            Err(error) if is_skipped(&error) => continue,
             Err(error) => return Err(error.into()),
         };
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -200,13 +210,13 @@ fn walk_objects(root: &Path, skip_missing: bool) -> Result<Vec<PathBuf>> {
         if metadata.is_dir() {
             let entries = match std::fs::read_dir(&path) {
                 Ok(entries) => entries,
-                Err(error) if skip_missing && error.kind() == ErrorKind::NotFound => continue,
+                Err(error) if is_skipped(&error) => continue,
                 Err(error) => return Err(error.into()),
             };
             for entry in entries {
                 let entry = match entry {
                     Ok(entry) => entry,
-                    Err(error) if skip_missing && error.kind() == ErrorKind::NotFound => {
+                    Err(error) if is_skipped(&error) => {
                         continue;
                     }
                     Err(error) => return Err(error.into()),
@@ -600,14 +610,17 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let missing = directory.path().join("deleted");
         assert_eq!(
-            walk_objects(&missing, false)
+            walk_objects(&missing, MissingEntry::Fail)
                 .unwrap_err()
                 .downcast_ref::<std::io::Error>()
                 .unwrap()
                 .kind(),
             ErrorKind::NotFound
         );
-        assert_eq!(walk_objects(&missing, true)?, Vec::<PathBuf>::new());
+        assert_eq!(
+            walk_objects(&missing, MissingEntry::Skip)?,
+            Vec::<PathBuf>::new()
+        );
         Ok(())
     }
 
@@ -757,7 +770,7 @@ mod tests {
             grants.add(&root, writable)?;
             assert!(read_file_acl_entries(&existing)?.len() > original_entries.len());
             assert_eq!(read_file_acl_entries(outside.path())?, outside_entries);
-            assert!(!walk_objects(&root, false)?.contains(&windows_link));
+            assert!(!walk_objects(&root, MissingEntry::Fail)?.contains(&windows_link));
             create_link("made-while-running")?;
             let made_while_running = root.join("made-while-running");
             assert_ne!(
@@ -847,7 +860,7 @@ mod tests {
         grants.add(directory.path(), true)?;
         assert!(count_file_acl_entries(&surviving)? > original_entries);
 
-        let paths = walk_objects(directory.path(), false)?;
+        let paths = walk_objects(directory.path(), MissingEntry::Fail)?;
         grants.objects.clear();
         std::fs::remove_file(&deleted)?;
         remove_grants_from_paths(&paths, &profile)?;

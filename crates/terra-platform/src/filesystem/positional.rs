@@ -22,7 +22,6 @@ pub(super) fn write_all_at(file: &File, offset: u64, guest: &[&[AtomicU8]]) -> i
     Ok(())
 }
 
-/// Repeats `once` on the runs still left until none are or it moves nothing.
 fn transfer(
     offset: u64,
     guest: &[&[AtomicU8]],

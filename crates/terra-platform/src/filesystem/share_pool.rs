@@ -842,7 +842,6 @@ impl Opened {
         }
     }
 
-    /// Fills `guest` from `offset`, stopping short only at the end of the file.
     pub fn read_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<usize, FileError> {
         self.ensure_rights(Access::reads)?;
         self.file.read_at(offset, guest)

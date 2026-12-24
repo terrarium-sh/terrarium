@@ -75,7 +75,7 @@ fn a_range_resolves_to_the_bytes_of_the_allocation_that_holds_it() {
     let (mut first, mut second): (Host, Host) = (kani::any(), kani::any());
     let backing = backing(&mut first, &mut second);
     let (addr, len): (u64, u64) = (kani::any(), kani::any());
-    let guest = backing.bytes(addr, len);
+    let guest = backing.resolve(addr, len);
     let host = backing.host_address_within_region(addr, len);
     match holding_allocation(backing, addr, len) {
         Some((index, offset)) => {
@@ -242,7 +242,7 @@ fn a_field_resolves_only_aligned_inside_one_allocation() {
     let backing = backing(&mut first, &mut second);
     let addr: u64 = kani::any();
     let holder = holding_allocation(backing, addr, 2);
-    let field = backing.field_u16(addr).map(AtomicU16::as_ptr);
+    let field = backing.resolve_u16(addr).map(AtomicU16::as_ptr);
     match holder {
         Some((index, offset)) if offset % 2 == 0 => {
             let base = backing.allocations[index].address.as_ptr();

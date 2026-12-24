@@ -45,7 +45,9 @@ impl GuestMemory {
         #[cfg(target_os = "linux")]
         memory
             .backing
-            .choose_page_size(huge_pages::boot_bytes(memory.mapped_bytes()));
+            .choose_page_size(huge_pages::estimate_bytes_touched_by_boot(
+                memory.mapped_bytes(),
+            ));
         Some(memory)
     }
 
@@ -98,13 +100,13 @@ impl GuestMemory {
     /// The host bytes of a guest range, or `None` unless one region holds it whole.
     #[must_use]
     pub fn resolve(&self, addr: u64, len: u64) -> Option<&[AtomicU8]> {
-        self.backing.bytes(addr, len)
+        self.backing.resolve(addr, len)
     }
 
     /// The aligned 2-byte field at `addr`.
     #[must_use]
     pub fn resolve_u16(&self, addr: u64) -> Option<&AtomicU16> {
-        self.backing.field_u16(addr)
+        self.backing.resolve_u16(addr)
     }
 
     #[must_use]

@@ -196,7 +196,7 @@ pub(super) async fn fixture_with_host(
     component: &Component,
 ) -> Fixture {
     let ram = host.context.guest_ram().clone();
-    let device = crate::component::block::instantiate(engine, host, component)
+    let device = super::tests::instantiate(engine, host, component)
         .await
         .expect("block worker starts");
     Fixture {

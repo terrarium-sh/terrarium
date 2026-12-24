@@ -116,11 +116,10 @@ async fn stale_connection_number_cannot_restart_agent_session() {
                 .expect("ready"),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !agent.lifecycle.is_agent_ready() {
-            tokio::task::yield_now().await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        agent.lifecycle.wait_for_agent_ready(),
+    )
     .await
     .expect("ready");
     let old_connection_number = agent.connection_number;

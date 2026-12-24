@@ -43,8 +43,8 @@ same authority inventory and linked explicitly. Clock access uses explicit WIT i
 only where protocol timers or guest clock synchronization require it.
 
 The [component authority inventory](../../docs/component-authority.md) records each
-remaining imported function and resource scope. `component_imports` checks every
-built component artifact. `component_grants` probes native linkers: only VMM receives VM/vCPU
+remaining imported function and resource scope. `check-component-authority.py`
+checks every built component artifact. `component_grants` probes native linkers: only VMM receives VM/vCPU
 resources, boot and the interrupt controller require no host functions, and device-specific share descriptor/opened,
 socket and local-client resources remain restricted.
 

@@ -80,7 +80,7 @@ impl fmt::Display for AvailabilityError {
 
 impl Error for AvailabilityError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineError {
     Availability(AvailabilityError),
     InvalidMemorySize,
@@ -88,7 +88,7 @@ pub enum MachineError {
     InvalidGic,
     InvalidVcpu,
     #[cfg(target_arch = "x86_64")]
-    Transport,
+    Handler(String),
     Api(WhpError),
 }
 
@@ -105,7 +105,7 @@ impl fmt::Display for MachineError {
                 formatter.write_str("virtual processor index is outside the configured partition")
             }
             #[cfg(target_arch = "x86_64")]
-            Self::Transport => formatter.write_str("VMM transport failed"),
+            Self::Handler(error) => write!(formatter, "vCPU handler: {error}"),
             Self::Api(error) => error.fmt(formatter),
         }
     }

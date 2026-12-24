@@ -35,11 +35,17 @@ fn decoded_bytes_model(_: &[&[AtomicU8]], _: usize, bytes: &[u8]) -> usize {
     bytes.len()
 }
 
+/// Keeps file I/O, which no packed grant reaches, out of the solver.
+fn unreached_file_read(_: &DiskHandle, _: u64, _: &[&[AtomicU8]]) -> Result<(), DiskError> {
+    panic!("a packed grant reads its image")
+}
+
 /// A packed disk reads the image once, with the guest's offset and length, only for a range
 /// `check_range` admits; a failed decode is `Io`.
 #[kani::proof]
 #[kani::unwind(5)]
 #[kani::stub(PackedImage::read_at, image_read_model)]
+#[kani::stub(DiskHandle::read_at, unreached_file_read)]
 #[kani::stub(write_runs, decoded_bytes_model)]
 fn a_packed_disk_reads_the_image_only_inside_capacity() {
     let capacity = kani::any();

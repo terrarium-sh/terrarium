@@ -2782,7 +2782,7 @@ fn assert_exec_resets_the_terminal(suite: &Suite, project: &str) {
 /// The host terminal is handed back with a fixed reset however the box's program switched it:
 /// detaching after the program entered the alternate screen with mouse reporting resets the
 /// terminal, a redirected stdout gets no reset, and exec resets the terminal whether or not the
-/// command had a tty.
+/// command had a tty. Attaching again switches the modes back on, because the program will not.
 #[cfg(unix)]
 #[test]
 #[ignore = "boots a real VM and requires a native hypervisor"]
@@ -2793,7 +2793,7 @@ fn handing_back_the_terminal_resets_the_modes_the_box_switched_on() {
     let recipe = suite.get_work_dir().join("modes.yaml");
     std::fs::write(
         &recipe,
-        "hw: {cpus: 1, mem_mib: 512}\nworkload:\n  run: printf '\\033[?1049h\\033[?1000h\\033[?1006hMODES_ON'; sleep 600\n",
+        "hw: {cpus: 1, mem_mib: 512}\nworkload:\n  run: printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[?2004h\\033[>4;2mMODES_ON'; sleep 600\n",
     )
     .unwrap();
     let (_, setup_code) = suite.run_terra_status(&setup_args(&recipe, project));
@@ -2810,19 +2810,33 @@ fn handing_back_the_terminal_resets_the_modes_the_box_switched_on() {
     assert!(status.success(), "first detach exited {status}");
     assert_terminal_reset(&detached, "first detach");
 
-    let (_, detached, status) = run_at_console(
+    let (repainted, detached, status) = run_at_console(
         &suite,
         &attach,
         ConsoleStdout::Pipe,
         b"MODES_ON",
         ConsoleEnd::DetachAtReady,
     );
+    let reconnected = [repainted, detached].concat();
     assert!(status.success(), "piped detach exited {status}");
     assert!(
-        find_bytes(&detached, b"\x1b[?1000l").is_none(),
+        find_bytes(&reconnected, b"\x1b[?1000l").is_none(),
         "a redirected stdout got the reset: {:?}",
-        String::from_utf8_lossy(&detached)
+        String::from_utf8_lossy(&reconnected)
     );
+    for mode in [
+        "\x1b[?1049h",
+        "\x1b[?1000h",
+        "\x1b[?1006h",
+        "\x1b[?2004h",
+        "\x1b[>4;2m",
+    ] {
+        assert!(
+            find_bytes(&reconnected, mode.as_bytes()).is_some(),
+            "{mode:?} not restored: {:?}",
+            String::from_utf8_lossy(&reconnected)
+        );
+    }
 
     assert_exec_resets_the_terminal(&suite, project);
 

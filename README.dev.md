@@ -675,9 +675,9 @@ minimized findings in `fuzz/corpus/` and add regressions for the violated proper
 Runtime versions are pinned in [terra-runtime/Cargo.toml](crates/terra-runtime/Cargo.toml),
 component bindings in the component manifests, and component build commands in
 [Makefile](Makefile). Vendored [WASI interfaces](components/wit/wasi/README.md)
-are version 0.3.1. The `wasi_version` runtime integration test checks that the
-share component imports no WASI filesystem interface and that the Terra share
-linker grants enough to instantiate it; update that test, the WIT and host
+are version 0.3.1. The `component_grants` runtime integration tests check that the
+share linker grants no WASI filesystem interface and enough to instantiate the
+share component; update those tests, the WIT and host
 bindings together when changing runtime versions.
 
 ## Performance tools

@@ -36,7 +36,6 @@ impl BlockHost {
     }
 }
 
-/// The device's one disk.
 struct DiskGate(Arc<DiskGrant>);
 
 impl DiskGate {

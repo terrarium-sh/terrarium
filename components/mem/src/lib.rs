@@ -45,10 +45,3 @@ impl Guest for Mem {
         Ok(())
     }
 }
-
-#[cfg(target_arch = "wasm32")]
-#[allow(unsafe_code)]
-mod component_exports {
-    use super::{Mem, bindings};
-    bindings::export!(Mem with_types_in bindings);
-}

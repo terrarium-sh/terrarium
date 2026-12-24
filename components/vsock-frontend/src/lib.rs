@@ -88,13 +88,6 @@ async fn close_device() {
     worker::finish().await;
 }
 
-#[cfg(target_arch = "wasm32")]
-#[allow(unsafe_code)]
-mod component_exports {
-    use super::{Frontend, bindings};
-    bindings::export!(Frontend with_types_in bindings);
-}
-
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_tx_descriptors(bytes: &[u8], head: u16, queue_size: u16) {
     transport::fuzz_tx_descriptors(bytes, head, queue_size);

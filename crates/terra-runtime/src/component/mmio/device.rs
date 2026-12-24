@@ -2,7 +2,7 @@
 
 use super::{
     Arc, Command, DEVICE_SPAN, DevicePlan, DeviceRegistration, Mutex, Ordering, Queue, QueueError,
-    enqueue, recorded_failure, submit, submit_async, wait_for_reply,
+    submit_async,
 };
 use crate::box_runtime::BoxRuntime;
 use crate::machine::{Architecture, DeviceKind};
@@ -97,32 +97,6 @@ impl MmioDevice {
         Ok(())
     }
 
-    pub fn read(&self, offset: u64, len: usize) -> wasmtime::Result<Vec<u8>> {
-        validate_width(len)?;
-        let width = u8::try_from(len)?;
-        let bytes = self.access(offset, width, 0, false)?.to_le_bytes();
-        Ok(bytes
-            .get(..len)
-            .ok_or_else(|| wasmtime::Error::msg("MMIO reply width invalid"))?
-            .to_vec())
-    }
-
-    pub fn write(&self, offset: u64, bytes: &[u8]) -> wasmtime::Result<()> {
-        validate_width(bytes.len())?;
-        let mut value = [0; 8];
-        value
-            .get_mut(..bytes.len())
-            .ok_or_else(|| wasmtime::Error::msg("MMIO width too large"))?
-            .copy_from_slice(bytes);
-        self.access(
-            offset,
-            u8::try_from(bytes.len())?,
-            u64::from_le_bytes(value),
-            true,
-        )
-        .map(|_| ())
-    }
-
     /// Returns `None` for a device that is closed already.
     fn begin_close(&self) -> wasmtime::Result<Option<CloseGuard>> {
         let mut state = self
@@ -140,20 +114,6 @@ impl MmioDevice {
         }))
     }
 
-    pub fn close(&self) -> wasmtime::Result<()> {
-        let Some(closing) = self.begin_close()? else {
-            return Ok(());
-        };
-        submit(
-            &self.sender,
-            &self.admission,
-            &self.failure,
-            Command::Close(self.device.slot),
-            Some(closing),
-        )
-        .map(|_| ())
-    }
-
     pub async fn close_async(&self) -> wasmtime::Result<()> {
         let Some(closing) = self.begin_close()? else {
             return Ok(());
@@ -168,41 +128,6 @@ impl MmioDevice {
         .await
         .map(|_| ())
         .map_err(QueueError::into_error)
-    }
-    #[must_use]
-    pub fn failure(&self) -> Option<String> {
-        recorded_failure(&self.failure)
-    }
-
-    fn access(&self, offset: u64, width: u8, value: u64, write: bool) -> wasmtime::Result<u64> {
-        if let Some(failure) = recorded_failure(&self.failure) {
-            return Err(wasmtime::Error::msg(failure));
-        }
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *state != DeviceState::Open {
-            return Err(wasmtime::Error::msg("MMIO device unavailable"));
-        }
-        if let Some(value) = self
-            .device
-            .interrupt
-            .access_register(offset, width, value, write)
-        {
-            return Ok(value);
-        }
-        let address = self
-            .device
-            .base
-            .checked_add(offset)
-            .ok_or_else(|| wasmtime::Error::msg("MMIO address overflow"))?;
-        let command = Command::Access(address, width, value, write);
-        let response = enqueue(&self.sender, &self.admission, command)?;
-        drop(state);
-        wait_for_reply(&self.failure, &response)
-            .map(|routed| routed.reply.value)
-            .map_err(QueueError::into_error)
     }
 }
 
@@ -222,13 +147,8 @@ impl Drop for CloseGuard {
     }
 }
 
-fn validate_width(width: usize) -> wasmtime::Result<()> {
-    if matches!(width, 1 | 2 | 4 | 8) {
-        Ok(())
-    } else {
-        Err(wasmtime::Error::msg("invalid MMIO width"))
-    }
-}
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 
 #[cfg(test)]
 mod tests {
@@ -330,7 +250,7 @@ mod tests {
             let engine = crate::engine::device_engine().unwrap();
             let mut runtime =
                 BoxRuntime::new(&engine, crate::box_runtime::store::BoxHost::new()).unwrap();
-            crate::component::mmio::initialize_test_mmio(&mut runtime).unwrap();
+            crate::component::mmio::tests::initialize_test_mmio(&mut runtime).unwrap();
             let registry = Arc::downgrade(&runtime.mmio.as_ref().unwrap().devices);
             let cancelled = tokio_util::sync::CancellationToken::new();
             let owner = cancelled.clone().drop_guard();
@@ -370,7 +290,7 @@ mod tests {
         let engine = crate::engine::device_engine().unwrap();
         let mut runtime =
             BoxRuntime::new(&engine, crate::box_runtime::store::BoxHost::new()).unwrap();
-        crate::component::mmio::initialize_test_mmio(&mut runtime).unwrap();
+        crate::component::mmio::tests::initialize_test_mmio(&mut runtime).unwrap();
         for _ in 0..crate::box_runtime::MAX_BOX_COMPONENTS {
             let worker = runtime.new_child(crate::box_runtime::store::RootHost::new());
             runtime.attach_child(worker).unwrap();
@@ -381,16 +301,6 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "box has too many components");
-    }
-
-    #[test]
-    fn accepts_only_virtio_mmio_widths() {
-        for width in [1, 2, 4, 8] {
-            validate_width(width).expect("valid MMIO width");
-        }
-        for width in [0, 3, 5, 9] {
-            assert!(validate_width(width).is_err());
-        }
     }
 
     #[tokio::test]

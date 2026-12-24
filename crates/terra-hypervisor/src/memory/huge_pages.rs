@@ -6,15 +6,14 @@ use super::unix::HUGE_PAGE_BYTES;
 /// Memory a guest boot touches besides its page records.
 const BOOT_WORKING_SET_BYTES: u64 = 32 << 20;
 
-/// How much of its RAM a guest touches while it boots.
-pub(super) fn boot_bytes(ram_bytes: u64) -> u64 {
+pub(super) fn estimate_bytes_touched_by_boot(ram_bytes: u64) -> u64 {
     // The guest kernel writes a 64-byte record for each 4 KiB page of its RAM.
     let page_records = ram_bytes / 64;
     page_records + BOOT_WORKING_SET_BYTES
 }
 
 /// Each zone's line counts its free blocks of 1, 2, 4... pages.
-fn free_huge_page_bytes(buddyinfo: &str, page_bytes: u64) -> u64 {
+fn sum_free_huge_page_bytes(buddyinfo: &str, page_bytes: u64) -> u64 {
     buddyinfo
         .lines()
         .filter_map(|line| line.split_once("zone"))
@@ -31,7 +30,7 @@ impl Backing {
     #[allow(unsafe_code)]
     pub(super) fn choose_page_size(&self, needed_bytes: u64) {
         let free_bytes = std::fs::read_to_string("/proc/buddyinfo").map_or(0, |buddyinfo| {
-            free_huge_page_bytes(&buddyinfo, Self::host_page_bytes() as u64)
+            sum_free_huge_page_bytes(&buddyinfo, Self::host_page_bytes() as u64)
         });
         let advice = if free_bytes >= needed_bytes {
             libc::MADV_HUGEPAGE
@@ -59,8 +58,11 @@ mod tests {
 Node 0, zone      DMA      1      1      0      0      0      0      0      0      1      1      2
 Node 0, zone   Normal  30754  49733  54864  51832  29188  14755   6252   1275    129      3      0
 ";
-        assert_eq!(free_huge_page_bytes(buddyinfo, 4096), (1 + 2 * 2 + 3) << 21);
-        assert_eq!(free_huge_page_bytes("", 4096), 0);
+        assert_eq!(
+            sum_free_huge_page_bytes(buddyinfo, 4096),
+            (1 + 2 * 2 + 3) << 21
+        );
+        assert_eq!(sum_free_huge_page_bytes("", 4096), 0);
     }
 
     /// The kernel names a mapping's advice in its `VmFlags`: `hg` for huge pages, `nh` for none.

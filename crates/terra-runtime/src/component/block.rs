@@ -6,9 +6,6 @@ mod host;
 
 use crate::machine::DeviceKind;
 
-#[cfg(test)]
-use std::sync::Arc;
-
 use wasmtime::component::Component;
 
 use bindings::BlockDevice;
@@ -19,22 +16,6 @@ pub use host::{BlockHost, block_component_linker};
 use crate::component::MmioDevice;
 
 use crate::component::device_loop;
-
-#[cfg(test)]
-pub(crate) async fn instantiate(
-    engine: &wasmtime::Engine,
-    host: BlockHost,
-    component: &Component,
-) -> wasmtime::Result<crate::component::StandaloneDevice> {
-    let mut runtime =
-        crate::box_runtime::BoxRuntime::new(engine, crate::box_runtime::store::BoxHost::new())?;
-    crate::component::mmio::initialize_test_mmio(&mut runtime)?;
-    let channel = register_device(&mut runtime, host, component)?;
-    Ok(crate::component::StandaloneDevice {
-        _runtime: Arc::new(runtime.prepare().await?.start()),
-        device: channel,
-    })
-}
 
 pub fn register_device(
     runtime: &mut crate::box_runtime::BoxRuntime,
@@ -74,10 +55,12 @@ async fn create_worker(
 
 #[cfg(test)]
 mod tests {
+    use super::{BlockHost, register_device};
     use crate::component::AccessMode;
     use crate::component::block::backing::tests::temporary_disk;
     use crate::engine::device_engine;
     use crate::test_support::virtio;
+    use std::sync::Arc;
     use wasmtime::component::Component;
 
     const QUEUE: virtio::QueueLayout = virtio::QueueLayout {
@@ -87,20 +70,33 @@ mod tests {
         used: 0x3000,
     };
 
+    pub(super) async fn instantiate(
+        engine: &wasmtime::Engine,
+        host: BlockHost,
+        component: &Component,
+    ) -> wasmtime::Result<crate::component::StandaloneDevice> {
+        let mut runtime =
+            crate::box_runtime::BoxRuntime::new(engine, crate::box_runtime::store::BoxHost::new())?;
+        crate::component::mmio::tests::initialize_test_mmio(&mut runtime)?;
+        let channel = register_device(&mut runtime, host, component)?;
+        Ok(crate::component::StandaloneDevice {
+            _runtime: Arc::new(runtime.prepare().await?.start()),
+            device: channel,
+        })
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn component_resyncs_overfull_guest_queue_and_completes_new_work() {
         let engine = device_engine().unwrap();
         let component = Component::new(&engine, crate::test_fixtures::wasm::BLOCK).unwrap();
-        let host = crate::component::block::BlockHost::new(
+        let host = BlockHost::new(
             crate::memory::GuestRam::new(64 * 1024).unwrap(),
             temporary_disk(4096, AccessMode::ReadWrite),
         );
         let ram = host.context.guest_ram().clone();
 
         ram.memory().write(0x2002, &257u16.to_le_bytes()).unwrap();
-        let channel = crate::component::block::instantiate(&engine, host, &component)
-            .await
-            .unwrap();
+        let channel = instantiate(&engine, host, &component).await.unwrap();
         virtio::start_single_queue(&channel, 0, 0, QUEUE).unwrap();
         channel
             .write(virtio::QUEUE_NOTIFY, &0u32.to_le_bytes())
