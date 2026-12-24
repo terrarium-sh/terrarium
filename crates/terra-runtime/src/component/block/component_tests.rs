@@ -404,32 +404,38 @@ async fn component_read_write_round_trip() {
     assert_eq!(fixture.read(DATA, 512).expect("read back"), [0xCDu8; 512]);
 }
 
+/// macOS frees only whole filesystem blocks and keeps the rest of a discarded range, so the range
+/// is one block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn component_discard_reaches_the_backing_without_changing_neighbors() {
-    let mut fixture = fixture(8, AccessMode::ReadWrite).await;
-    fixture.write(DATA, &[0x5A; 1536]).expect("payload staged");
-    let status = fixture
-        .submit_request(T_OUT, 0, &one(DATA, 1536), STATUS)
-        .await;
+    const BLOCK_BYTES: usize = 4096;
+    const BLOCK_SECTORS: u32 = 8;
+    let mut fixture = fixture(3 * u64::from(BLOCK_SECTORS), AccessMode::ReadWrite).await;
+    let blocks = one(0x30000, 3 * BLOCK_BYTES as u64);
+    fixture
+        .write(blocks[0].addr, &[0x5A; 3 * BLOCK_BYTES])
+        .expect("payload staged");
+    let status = fixture.submit_request(T_OUT, 0, &blocks, STATUS).await;
     assert_eq!(status, 0);
 
     let mut discard = [0; 16];
-    discard[..8].copy_from_slice(&1_u64.to_le_bytes());
-    discard[8..12].copy_from_slice(&1_u32.to_le_bytes());
+    discard[..8].copy_from_slice(&u64::from(BLOCK_SECTORS).to_le_bytes());
+    discard[8..12].copy_from_slice(&BLOCK_SECTORS.to_le_bytes());
     fixture.write(DATA, &discard).expect("discard range staged");
     let status = fixture
         .submit_request(T_DISCARD, 0, &one(DATA, 16), STATUS)
         .await;
     assert_eq!(status, 0);
 
-    let status = fixture
-        .submit_request(T_IN, 0, &one(DATA, 1536), STATUS)
-        .await;
+    let status = fixture.submit_request(T_IN, 0, &blocks, STATUS).await;
     assert_eq!(status, 0);
-    let contents = fixture.read(DATA, 1536).expect("read back");
-    assert_eq!(&contents[..512], &[0x5A; 512]);
-    assert_eq!(&contents[512..1024], &[0; 512]);
-    assert_eq!(&contents[1024..], &[0x5A; 512]);
+    let contents = fixture
+        .read(blocks[0].addr, 3 * BLOCK_BYTES)
+        .expect("read back");
+    let (before, rest) = contents.split_at(BLOCK_BYTES);
+    let (discarded, after) = rest.split_at(BLOCK_BYTES);
+    assert!(before.iter().chain(after).all(|byte| *byte == 0x5A));
+    assert!(discarded.iter().all(|byte| *byte == 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
