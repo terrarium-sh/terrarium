@@ -457,7 +457,8 @@ For how rules are enforced, see [network](https://terrarium.sh/docs/security/#ne
 
 - **`mode: allowlist`** (default) allows nothing until an `allow` entry names a
   hostname, IP or CIDR, optionally with `:PORT`. Hostnames match exactly;
-  `*.example.com` matches subdomains but not `example.com`.
+  `*.example.com` matches subdomains but not `example.com`. No address range
+  opens the host's loopback, not even `0.0.0.0/0`: allow `HOST_LOOPBACK` for it.
 - **`mode: unrestricted-public`** allows public addresses, including public
   addresses on your LAN. The host's own interface IPs, private and link-local
   ranges, and cloud-metadata addresses still need an explicit rule.

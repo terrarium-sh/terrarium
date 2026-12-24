@@ -1491,7 +1491,7 @@ pub(crate) mod tests {
             assert_eq!(state.pending, [false, false]);
             assert!(super::super::switch().connection(Role::Agent).is_none());
             assert!(super::super::switch().connection(Role::Control).is_none());
-            assert_eq!(super::super::switch().retirements().count(), 2);
+            assert_eq!(super::super::switch().finished_retirements().count(), 2);
         }
     }
 }

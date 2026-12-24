@@ -461,8 +461,8 @@ pub(crate) async fn pump_session_output(
 const TERMINAL_RESET: &[u8] = concat!(
     "\x1b[?2026l",
     // Entering first gives the leave the current cursor to restore; on the main screen tmux would
-    // otherwise restore the cursor its last `?1049h` saved.
-    "\x1b[?1049h\x1b[?1049l",
+    // otherwise restore the cursor its last `?1049h` saved. Each screen has its own keyboard flags.
+    "\x1b[?1049h\x1b[=0u\x1b[?1049l",
     "\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l",
     "\x1b[?1004l\x1b[?2031l\x1b[?2048l",
     "\x1b[?25h",

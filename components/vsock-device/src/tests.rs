@@ -50,7 +50,7 @@ fn fixed_endpoints_reject_unknown_and_duplicate_connections() {
     switch.rx(&guest(1, CONTROL_PORT, CONTROL_PORT, 0, 0), &[]);
     assert_eq!(switch.take_replies()[0].header.op, 2);
     assert!(switch.connection(Role::Agent).is_none());
-    assert_eq!(switch.retirements().count(), 1);
+    assert_eq!(switch.finished_retirements().count(), 1);
     assert!(switch.connection(Role::Control).is_some());
 }
 
@@ -706,7 +706,7 @@ fn tcp_credit_and_receive_exhaustion_retire_only_the_affected_flow() {
     );
     switch.rx(&guest(5, second.guest_port, TCP_PORT, 1, 0), b"x");
     assert!(switch.connection_for(second.guest_port, TCP_PORT).is_none());
-    assert_eq!(switch.retirements().count(), 2);
+    assert!(switch.is_retiring(first) && switch.is_retiring(second));
 }
 
 #[test]
@@ -795,11 +795,12 @@ fn network_failure_and_physical_reset_have_distinct_scopes() {
     assert_eq!(switch.connection(Role::Agent), Some(old_agent));
     assert!(switch.connection(Role::Control).is_none());
     assert_eq!(switch.take_live_flows_if_changed(), Some([].into()));
-    assert_eq!(switch.retirements().count(), 3);
+    assert_eq!(switch.pending_reply_count(), 3);
+    assert_eq!(switch.finished_retirements().count(), 0);
     assert_eq!(switch.network_socket_count(), 2);
     switch.reset_connections();
     assert_eq!(switch.connections(), [] as [ConnectionId; 0]);
-    assert_eq!(switch.retirements().count(), 4);
+    assert_eq!(switch.finished_retirements().count(), 4);
     assert_eq!(switch.pending_reply_count(), 0);
 }
 
@@ -1060,7 +1061,7 @@ fn publication_streams_are_host_initiated_and_refuse_guest_requests() {
     switch.rx(&guest(3, PUBLICATION_PORT, host_port + 1, 0, 0), &[]);
     assert!(!switch.is_connecting(refused));
     assert_eq!(
-        switch.retirements().collect::<Vec<_>>(),
+        switch.finished_retirements().collect::<Vec<_>>(),
         [ConnectionId {
             number: refused.number,
             ..refused
@@ -1089,7 +1090,7 @@ fn rejected_publication_handshakes_retire_before_a_late_response() {
         switch.rx(&packet, payload);
         assert!(!switch.is_connecting(pending));
         assert!(!switch.is_reply_current(&request));
-        assert_eq!(switch.retirements().collect::<Vec<_>>(), [pending]);
+        assert!(switch.is_retiring(pending));
         switch.rx(&guest_response(host_port), &[]);
         assert!(!switch.is_current(pending));
         assert!(
@@ -1109,5 +1110,5 @@ fn rejected_publication_handshakes_retire_before_a_late_response() {
     malformed.flags = 1;
     switch.rx(&malformed, &[]);
     assert!(!switch.is_connecting(pending));
-    assert_eq!(switch.retirements().collect::<Vec<_>>(), [pending]);
+    assert!(switch.is_retiring(pending));
 }

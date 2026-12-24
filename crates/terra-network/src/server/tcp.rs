@@ -17,9 +17,10 @@ use terra_protocol::application::TcpOpenOptions;
 use terra_protocol::network::{MAX_NETWORK_CHUNK_BYTES, MAX_NETWORK_FRAME_BYTES, TcpEvent};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
-/// How often a stalled socket write looks whether the client dropped the stream, which yamux
-/// reports to nobody while the stream has unread bytes.
-const DROPPED_STREAM_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a socket write may stall before it looks whether the client dropped the stream, which
+/// yamux reports to nobody while the stream has unread bytes. Long enough for a slow peer to take
+/// the rest of a finished upload.
+pub(super) const DROPPED_STREAM_STALL_LIMIT: Duration = Duration::from_secs(60);
 
 /// Applies the options every outbound TCP socket carries.
 fn configure_outbound(socket: &SockRef<'_>, options: TcpOpenOptions) -> io::Result<()> {
@@ -185,6 +186,8 @@ struct Relay {
 
 /// Copies bytes both ways until both directions finish or one fails; dropping the stream aborts.
 pub(super) async fn relay(stream: yamux::Stream, tcp: TcpStream) {
+    // Undone in `shutdown_write`; see an_unfinished_upload_ends_in_a_reset_for_the_peer.
+    let _ = tcp.set_zero_linger();
     let relay = Relay {
         tcp,
         stream: Mutex::new(stream),
@@ -262,7 +265,7 @@ impl Relay {
     async fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             let writable = self.tcp.writable();
-            match tokio::time::timeout(DROPPED_STREAM_CHECK_INTERVAL, writable).await {
+            match tokio::time::timeout(DROPPED_STREAM_STALL_LIMIT, writable).await {
                 Ok(ready) => ready?,
                 Err(_) if self.stream().is_closed() => {
                     return Err(io::ErrorKind::BrokenPipe.into());
@@ -316,6 +319,7 @@ impl Relay {
     }
 
     fn shutdown_write(&self) -> io::Result<()> {
+        SockRef::from(&self.tcp).set_linger(None)?;
         #[cfg(windows)]
         self.write_shutdown_started.store(true, Ordering::SeqCst);
         let shutdown = SockRef::from(&self.tcp).shutdown(std::net::Shutdown::Write);

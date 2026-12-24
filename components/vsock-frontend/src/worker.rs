@@ -7,16 +7,10 @@ const MAX_DEVICE_STEPS: usize = 32;
 static RUN: futures_util::lock::Mutex<()> = futures_util::lock::Mutex::new(());
 
 fn retire_connections() -> bool {
-    let candidates: Vec<_> = {
-        let device = switch();
-        device
-            .retirements()
-            .filter(|connection| {
-                !device.has_pending_replies_for(*connection)
-                    && relay::endpoint(*connection).is_none()
-            })
-            .collect()
-    };
+    let candidates: Vec<_> = switch()
+        .finished_retirements()
+        .filter(|connection| relay::endpoint(*connection).is_none())
+        .collect();
     let mut progressed = false;
     for connection in candidates {
         if !transport::has_pending_reply_for(connection) && switch().retire_connection(connection) {

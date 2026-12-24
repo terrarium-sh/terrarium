@@ -915,12 +915,12 @@ impl VsockSwitch {
         true
     }
 
-    pub fn retirements(&self) -> impl Iterator<Item = ConnectionId> + '_ {
-        self.endpoints.iter().filter_map(|endpoint| {
-            endpoint
-                .retiring
-                .map(|connection_number| endpoint.identity(connection_number))
-        })
+    /// The connections that [`Self::retire_connection`] releases: no reset waits for the guest.
+    pub fn finished_retirements(&self) -> impl Iterator<Item = ConnectionId> + '_ {
+        self.endpoints
+            .iter()
+            .filter(|endpoint| endpoint.stream.replies.is_empty())
+            .filter_map(|endpoint| Some(endpoint.identity(endpoint.retiring?)))
     }
 
     #[must_use]

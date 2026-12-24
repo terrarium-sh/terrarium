@@ -138,8 +138,8 @@ fuzz_target!(|bytes: &[u8]| {
         for _ in 0..selector % 4 {
             switch.take_reply();
         }
-        for connection in switch.retirements().collect::<Vec<_>>() {
-            let _ = switch.retire_connection(connection);
+        for connection in switch.finished_retirements().collect::<Vec<_>>() {
+            assert!(switch.retire_connection(connection));
         }
         switch.rx(&opening, &[]);
         switch.assert_bounds();

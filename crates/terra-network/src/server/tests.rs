@@ -2,6 +2,7 @@
 
 use super::dns::resolve_addresses;
 use super::peer::to_guest_peer;
+use super::tcp::DROPPED_STREAM_STALL_LIMIT;
 use super::udp::{UDP_PEER_TTL, UdpPeers, UdpResource, receive_datagrams, send_run};
 use super::*;
 use crate::config::{GATEWAY_ADDRESSES, PublishedListener};
@@ -400,19 +401,59 @@ async fn requested_inline_urgent_data_stays_in_the_tcp_byte_stream() {
     .await;
 }
 
+/// A clean end would make the truncated upload look complete.
 #[tokio::test]
-async fn dropping_every_flow_half_closes_the_broker_socket() {
+async fn an_unfinished_upload_ends_in_a_reset_for_the_peer() {
+    for is_session_ending in [false, true] {
+        bounded(async {
+            let (client, session) = start(&config());
+            let (mut tcp, _listener) = connect_tcp(&client, false).await;
+            send_chunk(&mut tcp.upload, b"part").await.unwrap();
+            let mut received = [0; 4];
+            tcp.remote.read_exact(&mut received).await.unwrap();
+            if is_session_ending {
+                client.disconnect();
+            } else {
+                drop((tcp.upload, tcp.download));
+            }
+            let end = tcp.remote.read(&mut received).await;
+            assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+            finish_session(client, session).await;
+        })
+        .await;
+    }
+}
+
+/// The guest kernel resets a connection 8 seconds after its program closed it, and a slow peer may
+/// still be reading then.
+#[tokio::test]
+async fn a_finished_upload_reaches_a_slow_peer_after_its_flow_is_dropped() {
     bounded(async {
         let (client, session) = start(&config());
-        let (tcp, _listener) = connect_tcp(&client, false).await;
-        let Tcp {
-            upload,
-            download,
-            mut remote,
-        } = tcp;
-        drop((upload, download));
-        let mut bytes = [0; 1];
-        assert!(matches!(remote.read(&mut bytes).await, Ok(0) | Err(_)));
+        let (mut tcp, _listener) = connect_tcp(&client, false).await;
+        // A growing buffer could take the whole upload, and then the broker would never stall.
+        SockRef::from(&tcp.remote)
+            .set_recv_buffer_size(64 << 10)
+            .unwrap();
+        let bytes: Vec<u8> = (0..251).cycle().take(2 << 20).collect();
+        let mut received = Vec::new();
+        {
+            let mut sending = std::pin::pin!(async {
+                send_chunk(&mut tcp.upload, &bytes).await?;
+                send_chunk(&mut tcp.upload, &[]).await
+            });
+            // Reading only while the upload is stuck leaves every buffer full at its end.
+            let stall = Duration::from_millis(20);
+            while tokio::time::timeout(stall, &mut sending).await.is_err() {
+                let mut part = vec![0; 64 << 10];
+                tcp.remote.read_exact(&mut part).await.unwrap();
+                received.extend(part);
+            }
+        }
+        drop((tcp.upload, tcp.download));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tcp.remote.read_to_end(&mut received).await.unwrap();
+        assert!(received == bytes, "{} bytes arrived", received.len());
         finish_session(client, session).await;
     })
     .await;
@@ -568,18 +609,24 @@ async fn a_flow_dropped_after_its_upload_finished_releases_its_socket() {
 /// The peer stopped reading, so the broker waits on the socket and not on the stream.
 #[tokio::test]
 async fn a_flow_dropped_during_a_stalled_upload_releases_its_socket() {
+    let (client, session) = start_with_one_resource();
+    let (mut tcp, _listener) = connect_tcp(&client, false).await;
+    let stall = Duration::from_millis(500);
+    while let Ok(sent) =
+        tokio::time::timeout(stall, send_chunk(&mut tcp.upload, &[1; 16 << 10])).await
+    {
+        sent.unwrap();
+    }
+    drop((tcp.upload, tcp.download));
+    // The broker must see the drop before its next look, or it waits for one more limit.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::pause();
+    tokio::time::advance(DROPPED_STREAM_STALL_LIMIT).await;
+    tokio::time::resume();
     bounded(async {
-        let (client, session) = start_with_one_resource();
-        let (mut tcp, _listener) = connect_tcp(&client, false).await;
-        let stall = Duration::from_millis(500);
-        while let Ok(sent) =
-            tokio::time::timeout(stall, send_chunk(&mut tcp.upload, &[1; 16 << 10])).await
-        {
-            sent.unwrap();
-        }
-        drop((tcp.upload, tcp.download));
         wait_released(&client).await;
-        drop(tcp.remote);
+        let end = tcp.remote.read_to_end(&mut Vec::new()).await;
+        assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
         finish_session(client, session).await;
     })
     .await;

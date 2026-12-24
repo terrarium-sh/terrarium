@@ -2723,9 +2723,10 @@ fn run_at_console(
 
 /// Part of the fixed reset terra writes when it hands the terminal back.
 #[cfg(unix)]
-const TERMINAL_RESET_PARTS: [&[u8]; 14] = [
+const TERMINAL_RESET_PARTS: [&[u8]; 15] = [
     b"\x1b[?2026l",
-    b"\x1b[?1049h\x1b[?1049l",
+    b"\x1b[?1049h\x1b[=0u\x1b[?1049l",
+    b"\x1b[>4m\x1b[=0u",
     b"\x1b[?9l",
     b"\x1b[?1000l",
     b"\x1b[?1005l",
