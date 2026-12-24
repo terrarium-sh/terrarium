@@ -5,8 +5,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashSet, VecDeque};
 
 use super::{
-    Arc, COMMAND_CAPACITY, CONTROL_CAPACITY, Command, DeviceChannel, Mutex, Operation, Ordering,
-    Pending, Queue, QueueError, REQUEST_TIMEOUT, ReplyOwner, RoutedReply,
+    Arc, COMMAND_CAPACITY, Command, DeviceChannel, Mutex, Operation, Ordering, Pending, Queue,
+    QueueError, REQUEST_TIMEOUT, ReplyOwner, RoutedReply,
 };
 
 type BridgeOperation<'a> = BoxFuture<'a, Completion>;
@@ -85,25 +85,18 @@ fn command_slot(context: &BridgeContext, command: &Command) -> Option<u32> {
 fn next_pending(
     pending: &VecDeque<(Pending, Option<u32>)>,
     active_slots: &HashSet<u32>,
-    control_operations: usize,
-    data_operations: usize,
+    operations: usize,
 ) -> Option<usize> {
-    pending
-        .iter()
-        .enumerate()
-        .find_map(|(index, (request, slot))| {
-            let capacity = if request.command.is_control() {
-                control_operations < CONTROL_CAPACITY
-            } else {
-                data_operations < COMMAND_CAPACITY
-            };
-            let predecessor = pending
-                .iter()
-                .take(index)
-                .any(|(_, earlier_slot)| earlier_slot == slot && slot.is_some());
-            (capacity && !predecessor && slot.is_none_or(|slot| !active_slots.contains(&slot)))
-                .then_some(index)
-        })
+    if operations >= COMMAND_CAPACITY {
+        return None;
+    }
+    pending.iter().enumerate().find_map(|(index, (_, slot))| {
+        let predecessor = pending
+            .iter()
+            .take(index)
+            .any(|(_, earlier_slot)| earlier_slot == slot && slot.is_some());
+        (!predecessor && slot.is_none_or(|slot| !active_slots.contains(&slot))).then_some(index)
+    })
 }
 
 fn router_failure(error: super::Error) -> QueueError {
@@ -219,11 +212,7 @@ fn stop_bridge(
     while receiver.try_recv().is_ok() {}
 }
 
-async fn drain_operations<'a>(control_operations: Operations<'a>, data_operations: Operations<'a>) {
-    let mut operations = control_operations
-        .into_iter()
-        .chain(data_operations)
-        .collect::<Operations<'a>>();
+async fn drain_operations(mut operations: Operations<'_>) {
     while let Some((reply, _, result)) = operations.next().await {
         reply.send(result);
     }
@@ -234,34 +223,21 @@ async fn run_bridge(
     context: BridgeContext,
     mut channels: Vec<Option<DeviceChannel>>,
 ) -> wasmtime::Result<()> {
-    let mut control_operations = Operations::new();
-    let mut data_operations = Operations::new();
+    let mut operations = Operations::new();
     let mut active_slots = HashSet::new();
     let mut pending: VecDeque<(Pending, Option<u32>)> = VecDeque::new();
     loop {
-        let next = next_pending(
-            &pending,
-            &active_slots,
-            control_operations.len(),
-            data_operations.len(),
-        );
+        let next = next_pending(&pending, &active_slots, operations.len());
         if let Some((request, slot)) = next.and_then(|index| pending.remove(index)) {
             let channel = slot.and_then(|slot| {
                 active_slots.insert(slot);
                 channels.get_mut(slot as usize)?.take()
             });
-            let is_control = request.command.is_control();
-            let operation = dispatch_pending(&context, request, slot, channel);
-            if is_control {
-                control_operations.push(operation);
-            } else {
-                data_operations.push(operation);
-            }
+            operations.push(dispatch_pending(&context, request, slot, channel));
             continue;
         }
         let event = tokio::select! {
-            completion = control_operations.next(), if !control_operations.is_empty() => completion.map(BridgeEvent::Completion),
-            completion = data_operations.next(), if !data_operations.is_empty() => completion.map(BridgeEvent::Completion),
+            completion = operations.next(), if !operations.is_empty() => completion.map(BridgeEvent::Completion),
             pending = receiver.recv() => pending.map(BridgeEvent::Pending),
         };
         match event {
@@ -285,7 +261,7 @@ async fn run_bridge(
                 }
                 if all_devices_closed(&context) {
                     stop_bridge(&context.admission, &mut receiver, "MMIO bridge stopped");
-                    drain_operations(control_operations, data_operations).await;
+                    drain_operations(operations).await;
                     return Ok(());
                 }
             }
@@ -333,7 +309,6 @@ mod tests {
                             slot,
                             base: 0x1000 * (u64::from(slot) + 1),
                             size: 0x200,
-                            closing: AtomicBool::new(false),
                             closed: AtomicBool::new(false),
                             counts: DeviceRequestCounts::default(),
                             interrupt: lines.connect(slot),
@@ -776,23 +751,17 @@ mod tests {
             enqueue(&queue, &admission, access()).expect("data queue accepts capacity");
         }
         assert!(enqueue(&queue, &admission, access()).is_err());
-        enqueue(&queue, &admission, Command::Close(0))
-            .expect("first close bypasses data saturation");
-        enqueue(&queue, &admission, Command::Close(1)).expect("close bypasses data saturation");
-
-        let commands = std::iter::from_fn(|| receiver.try_recv().ok())
-            .map(|pending| pending.command)
+        let slots = 0..u32::try_from(terra_limits::MAX_DEVICES).unwrap();
+        for slot in slots.clone() {
+            enqueue(&queue, &admission, Command::Close(slot)).expect("close bypasses saturation");
+        }
+        let closed = std::iter::from_fn(|| receiver.try_recv().ok())
+            .filter_map(|pending| match pending.command {
+                Command::Close(slot) => Some(slot),
+                Command::Access(..) => None,
+            })
             .collect::<Vec<_>>();
-        assert!(
-            commands
-                .iter()
-                .any(|command| matches!(command, Command::Close(0)))
-        );
-        assert!(
-            commands
-                .iter()
-                .any(|command| matches!(command, Command::Close(1)))
-        );
+        assert_eq!(closed, slots.collect::<Vec<_>>());
     }
 
     #[test]
@@ -824,8 +793,11 @@ mod tests {
             (receiver.try_recv().unwrap(), Some(1)),
         ]);
 
-        assert_eq!(next_pending(&pending, &HashSet::new(), 0, 0), Some(0));
-        assert_eq!(next_pending(&pending, &HashSet::from([0]), 0, 0), Some(2));
+        assert_eq!(next_pending(&pending, &HashSet::new(), 0), Some(0));
+        assert_eq!(next_pending(&pending, &HashSet::from([0]), 0), Some(2));
+        let limit = COMMAND_CAPACITY;
+        assert_eq!(next_pending(&pending, &HashSet::new(), limit - 1), Some(0));
+        assert_eq!(next_pending(&pending, &HashSet::new(), limit), None);
     }
 
     #[test]
@@ -899,7 +871,7 @@ mod tests {
             control: None,
             admission,
         };
-        let control_operations = [
+        let operations = [
             Box::pin(async move {
                 released.await.expect("second operation releases first");
                 (first_reply, None, Ok(reply(0)))
@@ -911,12 +883,9 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            drain_operations(control_operations, Operations::new()),
-        )
-        .await
-        .expect("shutdown polls all in-flight operations");
+        tokio::time::timeout(REQUEST_TIMEOUT, drain_operations(operations))
+            .await
+            .expect("shutdown polls all in-flight operations");
         assert_eq!(
             first
                 .recv()

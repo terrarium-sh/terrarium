@@ -35,21 +35,6 @@ impl VirtualMachine for terra_hypervisor::vm::VmHandle {
     }
 }
 
-#[derive(Clone)]
-pub struct RamGrant(Arc<dyn Fn() -> wasmtime::Result<GuestRam> + Send + Sync>);
-
-impl RamGrant {
-    pub fn resolve(&self) -> wasmtime::Result<GuestRam> {
-        (self.0)()
-    }
-}
-
-impl From<GuestRam> for RamGrant {
-    fn from(ram: GuestRam) -> Self {
-        Self(Arc::new(move || Ok(ram.clone())))
-    }
-}
-
 pub struct MachineHandle<M>(Arc<M>);
 
 impl<M> Clone for MachineHandle<M> {
@@ -64,10 +49,8 @@ impl<M: VirtualMachine> MachineHandle<M> {
         Arc::clone(&self.0)
     }
 
-    #[must_use]
-    pub fn ram(&self) -> RamGrant {
-        let handle = self.clone();
-        RamGrant(Arc::new(move || handle.machine().memory()))
+    pub fn ram(&self) -> wasmtime::Result<GuestRam> {
+        self.0.memory()
     }
 }
 

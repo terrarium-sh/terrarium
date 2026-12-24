@@ -303,9 +303,6 @@ mod tests {
     };
     use terra_platform::filesystem::share_pool::MIN_OPERATION_DESCRIPTORS;
 
-    /// Reads that stall at once.
-    const CONCURRENT_READS: u32 = 32;
-
     type BodyForHandle = fn(u64) -> Vec<u8>;
     /// The `(opcode, node, body)` that a stalled metadata call is sent as, from the slow file's
     /// node and an open directory's handle.
@@ -313,7 +310,6 @@ mod tests {
 
     struct Mounted {
         share: MountedShare,
-        request_slot: u16,
     }
 
     impl Mounted {
@@ -339,10 +335,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let mut mounted = Self {
-                share,
-                request_slot: 1,
-            };
+            let mut mounted = Self { share };
             mounted.initialize_prune().await;
             mounted
         }
@@ -376,7 +369,7 @@ mod tests {
             body: &[u8],
             expected_error: i32,
         ) -> Vec<u8> {
-            let target = self.submit(self.request_slot, opcode, node, body);
+            let target = self.submit(1, opcode, node, body);
             let response = self.receive(target).await;
             assert_eq!(
                 fuse::reply_error(&response),
@@ -639,30 +632,6 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn saturated_io_preserves_cancellation_and_close() {
-        let (_root, mut mounted, gate) = mount_gated(Operation::Read).await;
-        let mut handles = Vec::new();
-        for index in 0..CONCURRENT_READS {
-            handles.push(mounted.open(&format!("slot-{index}")).await);
-        }
-        mounted.request_slot = 33;
-        gate.arm(handles.len());
-        for (index, (node, handle)) in handles.into_iter().enumerate() {
-            mounted.submit(
-                u16::try_from(index).unwrap(),
-                READ,
-                node,
-                &read_body(handle, 0),
-            );
-        }
-        gate.wait_started(CONCURRENT_READS).await;
-        mounted.request(CANCEL_PRUNE, ROOT, &[]).await;
-        mounted.share.channel().close().unwrap();
-        gate.release.notify_waiters();
-        mounted.share.abort_and_join().await;
-    }
-
     /// The component counts a listing only once all of it arrived, so several at once would run it
     /// out of memory.
     #[tokio::test(flavor = "multi_thread")]
@@ -754,7 +723,7 @@ mod tests {
         for index in 0..62 {
             handles.push(mounted.open(&format!("slot-{index}")).await);
         }
-        gate.arm(CONCURRENT_READS as usize);
+        gate.arm(handles.len());
         for (index, (node, handle)) in handles.into_iter().enumerate() {
             mounted.submit(
                 u16::try_from(index).unwrap(),
@@ -763,7 +732,7 @@ mod tests {
                 &read_body(handle, 0),
             );
         }
-        gate.wait_started(CONCURRENT_READS).await;
+        gate.wait_started(62).await;
         let receive = mounted.submit(62, RECEIVE_PRUNE, ROOT, &[]);
         let cancel = mounted.submit(63, CANCEL_PRUNE, ROOT, &[]);
         assert_eq!(fuse::reply_error(&mounted.receive(cancel).await), 0);

@@ -56,25 +56,14 @@ impl Doorbell {
         self.waker.wake();
     }
 
-    /// Returns whether the doorbell was already closed.
-    pub fn close(&self) -> bool {
-        let was_closed = self.closed.swap(true, Ordering::AcqRel);
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         self.waker.wake();
-        was_closed
     }
 
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
-    }
-
-    pub fn reset(&self) {
-        self.clear();
-        self.closed.store(false, Ordering::Release);
-    }
-
-    pub fn clear(&self) {
-        self.bits.store(0, Ordering::Release);
     }
 
     #[must_use]
@@ -242,13 +231,6 @@ impl GuestCopies {
     }
 }
 
-/// Withdraws an interrupt the guest has not answered.
-pub fn clear_interrupt() {
-    if cfg!(target_arch = "wasm32") {
-        interrupt::clear();
-    }
-}
-
 mod status {
     pub const RESET: u8 = 0;
     pub const ACKNOWLEDGE: u8 = 1;
@@ -291,28 +273,30 @@ pub async fn answer(
     (reply, request.operation == Operation::Close)
 }
 
-/// Adapts a device's operations to the MMIO request and reply streams.
-// The stream constructors belong to the invoking component's bindings.
+/// Implements the invoking component's MMIO export for `$device` from its operations.
+// The export trait and the stream constructors belong to the invoking component's bindings.
 #[allow(clippy::crate_in_macro_def)]
 #[macro_export]
 macro_rules! mmio_device {
-    ($read:expr, $write:expr, $close:path) => {
-        use $crate::types::{DeviceError, Reply, Request};
-
-        pub async fn serve(
-            requests: wit_bindgen::StreamReader<Request>,
-        ) -> wit_bindgen::StreamReader<Reply> {
-            let (mut writer, reader) = crate::wit_stream::new::<Reply>();
-            wit_bindgen::spawn_local(async move {
-                let mut requests = requests;
-                while let Some(request) = requests.next().await {
-                    let (reply, is_closed) = $crate::answer(request, $read, $write, $close).await;
-                    if writer.write_one(reply).await.is_some() || is_closed {
-                        break;
+    ($device:ty, $read:expr, $write:expr, $close:expr) => {
+        impl crate::bindings::exports::terra::mmio::device::Guest for $device {
+            #[allow(clippy::unused_async_trait_impl)]
+            async fn serve(
+                requests: wit_bindgen::StreamReader<$crate::types::Request>,
+            ) -> wit_bindgen::StreamReader<$crate::types::Reply> {
+                let (mut writer, reader) = crate::wit_stream::new::<$crate::types::Reply>();
+                wit_bindgen::spawn_local(async move {
+                    let mut requests = requests;
+                    while let Some(request) = requests.next().await {
+                        let (reply, is_closed) =
+                            $crate::answer(request, $read, $write, $close).await;
+                        if writer.write_one(reply).await.is_some() || is_closed {
+                            break;
+                        }
                     }
-                }
-            });
-            reader
+                });
+                reader
+            }
         }
     };
 }
@@ -327,22 +311,22 @@ pub fn resync_pending_queue_entries(next: &mut u16, available: u16, size: u16) -
     }
 }
 
-/// Returns the published available index and the next descriptor head.
+/// Returns the next descriptor head, or `None` when the guest published none.
 pub fn read_split_ring_available(
     available_ring: u64,
     size: u16,
     next: &mut u16,
     read: impl Fn(u64) -> Result<u16, DeviceError>,
-) -> Result<(u16, Option<u16>), DeviceError> {
+) -> Result<Option<u16>, DeviceError> {
     if size == 0 {
         return Err(DeviceError::BadQueue);
     }
     let available = read(ring_address(available_ring, 2)?)?;
     if resync_pending_queue_entries(next, available, size) == 0 {
-        return Ok((available, None));
+        return Ok(None);
     }
     let offset = 4 + u64::from(*next % size) * 2;
-    read(ring_address(available_ring, offset)?).map(|head| (available, Some(head)))
+    read(ring_address(available_ring, offset)?).map(Some)
 }
 
 pub fn complete_split_ring_entry(
@@ -368,7 +352,8 @@ pub fn complete_split_ring_entry(
     )
 }
 
-fn ring_address(base: u64, offset: u64) -> Result<u64, DeviceError> {
+/// The guest address `offset` bytes into the ring at `base`.
+pub fn ring_address(base: u64, offset: u64) -> Result<u64, DeviceError> {
     base.checked_add(offset).ok_or(DeviceError::Unmapped)
 }
 
@@ -386,6 +371,50 @@ pub struct SplitRingDescriptor {
     pub next: u16,
 }
 
+/// Parses entry `index` of a descriptor table that holds `size` entries.
+pub fn split_ring_descriptor(
+    table: &[u8],
+    index: u16,
+    size: u16,
+) -> Result<SplitRingDescriptor, DeviceError> {
+    if index >= size {
+        return Err(DeviceError::BadLen);
+    }
+    let offset = usize::from(index) * SPLIT_RING_DESCRIPTOR_BYTES;
+    let bytes: &[u8; SPLIT_RING_DESCRIPTOR_BYTES] = table
+        .get(offset..offset + SPLIT_RING_DESCRIPTOR_BYTES)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(DeviceError::BadLen)?;
+    let &[
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        l0,
+        l1,
+        l2,
+        l3,
+        f0,
+        f1,
+        n0,
+        n1,
+    ] = bytes;
+    let flags = u16::from_le_bytes([f0, f1]);
+    if flags & !(SPLIT_RING_DESC_F_NEXT | SPLIT_RING_DESC_F_WRITE) != 0 {
+        return Err(DeviceError::BadLen);
+    }
+    Ok(SplitRingDescriptor {
+        addr: u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
+        len: u32::from_le_bytes([l0, l1, l2, l3]),
+        flags,
+        next: u16::from_le_bytes([n0, n1]),
+    })
+}
+
 pub fn split_ring_chain(
     table: &[u8],
     mut index: u16,
@@ -398,43 +427,8 @@ pub fn split_ring_chain(
     let mut chain = Vec::with_capacity(max_descriptors);
     let mut visited = vec![false; usize::from(size)];
     for _ in 0..max_descriptors {
-        if index >= size || visited[usize::from(index)] {
-            return Err(DeviceError::BadLen);
-        }
+        let descriptor = split_ring_descriptor(table, index, size)?;
         visited[usize::from(index)] = true;
-        let offset = usize::from(index) * SPLIT_RING_DESCRIPTOR_BYTES;
-        let bytes: &[u8; SPLIT_RING_DESCRIPTOR_BYTES] = table
-            .get(offset..offset + SPLIT_RING_DESCRIPTOR_BYTES)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(DeviceError::BadLen)?;
-        let &[
-            a0,
-            a1,
-            a2,
-            a3,
-            a4,
-            a5,
-            a6,
-            a7,
-            l0,
-            l1,
-            l2,
-            l3,
-            f0,
-            f1,
-            n0,
-            n1,
-        ] = bytes;
-        let flags = u16::from_le_bytes([f0, f1]);
-        if flags & !(SPLIT_RING_DESC_F_NEXT | SPLIT_RING_DESC_F_WRITE) != 0 {
-            return Err(DeviceError::BadLen);
-        }
-        let descriptor = SplitRingDescriptor {
-            addr: u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
-            len: u32::from_le_bytes([l0, l1, l2, l3]),
-            flags,
-            next: u16::from_le_bytes([n0, n1]),
-        };
         let has_next = descriptor.flags & SPLIT_RING_DESC_F_NEXT != 0;
         chain.push(descriptor);
         if !has_next {
@@ -469,7 +463,8 @@ const QUEUE_AVAIL_HIGH: u64 = 0x094;
 const QUEUE_USED_LOW: u64 = 0x0a0;
 const QUEUE_USED_HIGH: u64 = 0x0a4;
 const CONFIG_GENERATION: u64 = 0x0fc;
-const CONFIG_BASE: u64 = 0x100;
+/// The register offset where the device's config space starts.
+pub const CONFIG_BASE: u64 = 0x100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
@@ -520,10 +515,6 @@ impl MmioTransport {
     pub fn with_queue_count(mut self, count: u16) -> Self {
         self.queues = vec![QueueRegs::default(); usize::from(count.max(1))];
         self
-    }
-    #[must_use]
-    pub fn negotiated(&self) -> u64 {
-        self.guest_features & self.host_features
     }
     /// Device config space; MMIO writes to it are refused, so writable fields go through here.
     pub fn config_mut(&mut self) -> &mut [u8] {
@@ -738,7 +729,10 @@ impl MmioTransport {
         self.queues.fill(QueueRegs::default());
         self.selected = 0;
         self.guest_features = 0;
-        clear_interrupt();
+        // Withdraws an interrupt the guest has not answered.
+        if cfg!(target_arch = "wasm32") {
+            interrupt::clear();
+        }
     }
 
     /// Interrupts the guest for used-ring entries the caller has already published.
@@ -806,7 +800,7 @@ mod tests {
         let size = 8;
         assert_eq!(
             read_split_ring_available(0, size, &mut next, read),
-            Ok((1, Some(7)))
+            Ok(Some(7))
         );
         complete_split_ring_entry(32, size, 7, 12, read, |address, bytes| {
             writes.borrow_mut().push((address, bytes.len()));
@@ -835,7 +829,7 @@ mod tests {
                 18 => Ok(7),
                 _ => panic!("unexpected available-ring read"),
             });
-            assert_eq!(result, Ok((available, head)));
+            assert_eq!(result, Ok(head));
             assert_eq!(next, expected_next);
         }
     }
@@ -906,13 +900,9 @@ mod tests {
         assert_eq!(bell.poll_wait(&mut context), Poll::Ready(5));
         assert_eq!(bell.poll_wait(&mut context), Poll::Pending);
         let before_close = count.0.load(Ordering::Relaxed);
-        assert!(!bell.close());
+        bell.close();
         assert!(count.0.load(Ordering::Relaxed) > before_close);
         assert_eq!(bell.poll_wait(&mut context), Poll::Ready(0));
-        assert!(bell.close());
-        bell.reset();
-        assert!(!bell.is_closed());
-        assert_eq!(bell.poll_wait(&mut context), Poll::Pending);
     }
 
     /// A reset must not complete while a host copy may still touch the guest's old buffers.

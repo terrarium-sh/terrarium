@@ -270,3 +270,18 @@ async fn exercise_transport(guest: &mut GuestTransport) -> wasmtime::Result<()> 
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_relays_a_local_client_and_stops_on_its_control_byte() {
+        let directory = tempfile::tempdir().unwrap();
+        super::run(
+            &crate::test_fixtures::trusted_artifacts(),
+            &crate::engine::device_engine().unwrap(),
+            directory.path(),
+        )
+        .await
+        .unwrap();
+    }
+}

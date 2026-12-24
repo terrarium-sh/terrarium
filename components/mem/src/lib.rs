@@ -16,38 +16,22 @@ mod bindings {
 }
 use bindings::{exports, terra, wit_stream};
 
-mod mmio {
-    use super::transport;
-
-    terra_device_transport::mmio_device!(
-        |offset, width| transport::DEVICE.mmio_read(offset, width),
-        transport::mmio_write,
-        close
-    );
-
-    #[allow(clippy::unused_async)]
-    async fn close() -> Result<(), DeviceError> {
-        transport::DEVICE.close();
-        Ok(())
-    }
-}
 mod transport;
 
 use exports::terra::host::device_api::Guest;
-use terra_device_transport::{
-    DeviceError,
-    types::{Reply, Request},
-};
+use terra_device_transport::DeviceError;
 
 struct Mem;
 
-impl exports::terra::mmio::device::Guest for Mem {
-    async fn serve(
-        requests: wit_bindgen::rt::async_support::StreamReader<Request>,
-    ) -> wit_bindgen::rt::async_support::StreamReader<Reply> {
-        mmio::serve(requests).await
+terra_device_transport::mmio_device!(
+    Mem,
+    |offset, width| transport::DEVICE.mmio_read(offset, width),
+    transport::mmio_write,
+    async || {
+        transport::DEVICE.close();
+        Ok(())
     }
-}
+);
 
 impl Guest for Mem {
     #[allow(clippy::unused_async_trait_impl)]

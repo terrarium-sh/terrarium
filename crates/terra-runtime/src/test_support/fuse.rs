@@ -412,15 +412,12 @@ impl MountedShare {
     ) -> wasmtime::Result<Self> {
         let ram = GuestRam::new(layout.ram_bytes)
             .ok_or_else(|| wasmtime::Error::msg("share RAM allocation"))?;
-        let host_ram = ram.clone();
-        let create_host = move || {
-            let device = DeviceContext::with_ram(host_ram);
-            Ok(match limits.resources {
-                Some(capacity) => {
-                    ShareHost::with_resource_capacity(device, pool, share_index, capacity)
-                }
-                None => ShareHost::new(device, pool, share_index),
-            })
+        let device = DeviceContext::with_ram(ram.clone());
+        let host = match limits.resources {
+            Some(capacity) => {
+                ShareHost::with_resource_capacity(device, pool, share_index, capacity)
+            }
+            None => ShareHost::new(device, pool, share_index),
         };
         let max_nodes = match limits.nodes {
             Some(max_nodes) => max_nodes,
@@ -431,7 +428,7 @@ impl MountedShare {
         runtime.connect_interrupts(|_| Ok(()))?;
         let channel = register_device_with_linker(
             &mut runtime,
-            create_host,
+            host,
             component,
             tag,
             max_nodes,

@@ -3,11 +3,9 @@
 mod bindings;
 pub(super) mod broker_linker;
 mod config;
-mod host;
-pub(super) mod tcp;
-pub(super) mod udp;
+pub(super) mod host;
+pub(super) mod stream;
 
-pub(crate) use broker_linker::add as add_broker_to_linker;
 pub use config::PortMapping;
 pub(super) use host::DenialDiagnostics;
 pub use host::{NetworkBackend, NetworkHost};

@@ -117,14 +117,10 @@ fn run_vcpu(
             }
             RunExit::IoPortAccess => {
                 let mut memory = |address, write, data: &mut [u8]| {
-                    if machine.contains_guest_memory(address, data.len()) {
-                        machine.access_guest_memory(address, write, data)
-                    } else {
-                        if !write {
-                            data.fill(0);
-                        }
-                        Ok(())
+                    if machine.access_guest_memory(address, write, data).is_none() && !write {
+                        data.fill(0);
                     }
+                    Ok(())
                 };
                 let mut io = |port, write, length, value: &mut u32| -> Result<_, MachineError> {
                     pio_access(handler, port, write, length, value)
@@ -168,8 +164,8 @@ fn access_memory(
     write: bool,
     data: &mut [u8],
 ) -> Result<(), MachineError> {
-    if machine.contains_guest_memory(address, data.len()) {
-        return machine.access_guest_memory(address, write, data);
+    if machine.access_guest_memory(address, write, data).is_some() {
+        return Ok(());
     }
     if (IOAPIC_BASE..IOAPIC_BASE + IOAPIC_SIZE).contains(&address) {
         return ioapic_access(handler, address, write, data);

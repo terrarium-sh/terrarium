@@ -66,27 +66,13 @@ fn encode_pending_invalid_opcode() -> u64 {
 }
 
 impl Machine {
-    pub fn contains_guest_memory(&self, address: u64, len: usize) -> bool {
-        u64::try_from(len).is_ok_and(|len| self.memory.contains_range(address, len))
-    }
-
-    pub fn access_guest_memory(
-        &self,
-        address: u64,
-        write: bool,
-        data: &mut [u8],
-    ) -> Result<(), MachineError> {
+    /// `None` means part of the range is not guest RAM.
+    pub fn access_guest_memory(&self, address: u64, write: bool, data: &mut [u8]) -> Option<()> {
         if write {
-            self.memory
-                .write(address, data)
-                .ok_or(MachineError::InvalidVcpu)
+            self.memory.write(address, data)
         } else {
-            let bytes = self
-                .memory
-                .read(address, data.len())
-                .ok_or(MachineError::InvalidVcpu)?;
-            data.copy_from_slice(&bytes);
-            Ok(())
+            data.copy_from_slice(&self.memory.read(address, data.len())?);
+            Some(())
         }
     }
 

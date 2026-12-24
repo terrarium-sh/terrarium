@@ -9,6 +9,7 @@ use super::share::{
     Access, DirectoryEntry, Disposition, FileError, FileId, Kind, ShareHandle, Stat, Time,
 };
 use crate::filesystem::FilesystemStat;
+use terra_limits::MAX_DIRECTORY_LISTING_BYTES;
 
 /// Host descriptors one operation holds at once: two resolved parents and the next walk step.
 pub const MIN_OPERATION_DESCRIPTORS: usize = 3;
@@ -856,8 +857,8 @@ impl Opened {
         self.file.sync_directory()
     }
 
-    /// Lists the directory through its own cursor; one that takes more than `max_bytes` is refused.
-    pub fn read_directory(&self, max_bytes: usize) -> Result<Vec<DirectoryEntry>, FileError> {
+    /// Lists the directory through its own cursor; one past [`MAX_DIRECTORY_LISTING_BYTES`] is refused.
+    pub fn read_directory(&self) -> Result<Vec<DirectoryEntry>, FileError> {
         if self.descriptor.kind != Kind::Directory {
             return Err(FileError::NotDirectory);
         }
@@ -867,8 +868,8 @@ impl Opened {
         let mut bytes = 0;
         while let Some(entry) = entries.next()? {
             bytes += size_of_val(&entry) + entry.name.len();
-            if bytes > max_bytes {
-                return Err(FileError::OutOfMemory);
+            if bytes > MAX_DIRECTORY_LISTING_BYTES {
+                return Err(FileError::LogicalCapacity);
             }
             listing.push(entry);
         }

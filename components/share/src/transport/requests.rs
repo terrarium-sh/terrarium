@@ -202,7 +202,7 @@ async fn receive_prunes(request: &Request<'_>, reply_capacity: u64) -> Result<Ve
             if !state.is_prune_enabled {
                 return Err(wire::ENODEV);
             }
-            let reply = take_prune_reply(state, crate::wasi::clocks::monotonic_clock::now);
+            let reply = take_prune_reply(state, crate::wasi::clocks::monotonic_clock::now());
             if reply.is_none() {
                 state.prune_receiver = Some(context.waker().clone());
             }

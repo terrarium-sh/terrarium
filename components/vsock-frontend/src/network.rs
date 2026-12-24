@@ -8,10 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU16,
-    sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{LazyLock, Mutex},
     task::{Poll, Waker},
 };
 use terra::network::broker::{self, IpAddress as HostIpAddress, SocketAddress};
@@ -26,45 +23,12 @@ use terra_vsock_device::{ConnectionId, Role, VsockSwitch};
 mod control;
 mod publish;
 mod tcp;
-mod udp;
 
-pub(crate) struct Flow {
-    pub(crate) connection: ConnectionId,
-    pub(crate) task: Option<Task>,
-    finished: Arc<AtomicBool>,
-}
-
-struct Completion(Arc<AtomicBool>);
-
-impl Drop for Completion {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-        wake_worker();
-    }
-}
-
-pub(crate) fn spawn_flow(
-    connection: ConnectionId,
-    future: impl std::future::Future<Output = ()> + 'static,
-) -> Flow {
-    let finished = Arc::new(AtomicBool::new(false));
-    let completion = Completion(finished.clone());
-    let task = spawn_task(async move {
-        let _completion = completion;
-        future.await;
-    });
-    Flow {
-        connection,
-        task: Some(task),
-        finished,
-    }
-}
-
-pub(crate) fn is_flow_drained(flow: &Flow) -> bool {
-    flow.finished.load(Ordering::Acquire)
-        && (!switch().is_current(flow.connection)
-            || (!switch().has_pending_replies_for(flow.connection)
-                && !transport::has_pending_reply_for(flow.connection)))
+/// Whether a reply for `connection` has yet to reach the guest.
+pub(crate) fn has_unsent_reply(connection: ConnectionId) -> bool {
+    // The transport locks its state before the switch, so the switch is released first.
+    let is_queued = switch().has_pending_replies_for(connection);
+    is_queued || transport::has_pending_reply_for(connection)
 }
 
 pub(crate) struct Task(AbortHandle);
@@ -362,12 +326,12 @@ async fn deliver_opening(connection: ConnectionId, bytes: Vec<u8>) -> Result<(),
     deliver_chunk(connection, bytes)
 }
 
-/// Open the flow's socket before the opening deadline and reply with the outcome; `None` means the
-/// flow was shut down or rejected instead.
-async fn open_socket<T>(
+/// Opens the flow's socket before the opening deadline, replies with the outcome, and relays it
+/// unless the flow was shut down or rejected instead.
+async fn serve_socket(
     connection: ConnectionId,
-    open: impl std::future::Future<Output = Result<T, SocketError>>,
-) -> Option<T> {
+    open: impl std::future::Future<Output = Result<GuestStream, SocketError>>,
+) {
     let opening = async {
         let outcome = open.await;
         let reply = HostFrame::Opened(outcome.as_ref().map(|_| ()).map_err(|error| *error));
@@ -376,16 +340,11 @@ async fn open_socket<T>(
         outcome
     };
     match run_before_deadline(OPEN_TIMEOUT_SECS, opening).await {
-        Ok(Ok(socket)) => Some(socket),
-        Ok(Err(_)) => {
-            shutdown_flow(connection);
-            None
-        }
-        Err(error) => {
-            reject_opening(connection, &HostFrame::Opened(Err(error)));
-            None
-        }
+        Ok(Ok(socket)) => relay_flow(connection, socket).await,
+        Ok(Err(_)) => shutdown_flow(connection),
+        Err(error) => reject_opening(connection, &HostFrame::Opened(Err(error))),
     }
+    finish_flow(connection);
 }
 
 async fn relay_flow(connection: ConnectionId, socket: GuestStream) {
@@ -465,13 +424,11 @@ fn broker_error(error: broker::Error) -> SocketError {
         broker::Error::InvalidArgument => SocketError::InvalidArgument,
         broker::Error::InvalidState => SocketError::InvalidState,
         broker::Error::LimitExceeded => SocketError::LimitExceeded,
-        broker::Error::Cancelled => SocketError::Cancelled,
         broker::Error::ConnectionRefused => SocketError::ConnectionRefused,
         broker::Error::ConnectionReset => SocketError::ConnectionReset,
         broker::Error::TimedOut => SocketError::TimedOut,
         broker::Error::NameUnresolvable => SocketError::NameUnresolvable,
         broker::Error::ResolverBusy => SocketError::ResolverBusy,
-        broker::Error::DatagramTooLarge => SocketError::DatagramTooLarge,
         broker::Error::Closed => SocketError::Closed,
         broker::Error::Io => SocketError::Io,
     }
@@ -546,7 +503,12 @@ fn synchronize_flow_tasks() -> bool {
     for connection in connections {
         let task = match connection.role {
             Role::Tcp if state.published_ports.is_some() => spawn_task(tcp::serve(connection)),
-            Role::Udp if state.published_ports.is_some() => spawn_task(udp::serve(connection)),
+            // One guest UDP socket per vsock stream; the broker reads and writes its datagrams.
+            Role::Udp if state.published_ports.is_some() => {
+                spawn_task(serve_socket(connection, async {
+                    broker::open_udp().await.map_err(broker_error)
+                }))
+            }
             Role::Tcp | Role::Udp => {
                 refused.push(connection);
                 continue;
@@ -570,8 +532,7 @@ fn drain_flow_tasks() -> bool {
     let draining: Vec<_> = lock_network().draining.iter().copied().collect();
     let mut progressed = false;
     for connection in draining {
-        let has_queued_reply = switch().has_pending_replies_for(connection);
-        if has_queued_reply || transport::has_pending_reply_for(connection) {
+        if has_unsent_reply(connection) {
             continue;
         }
         let task = {
@@ -590,6 +551,7 @@ fn drain_flow_tasks() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn notifying_one_connection_preserves_other_connections_and_publication_waiters() {
@@ -628,6 +590,59 @@ mod tests {
         notify_admission();
         assert_eq!(wakes[1].0.load(Ordering::Relaxed), 1);
         assert_eq!(wakes[2].0.load(Ordering::Relaxed), 1);
+    }
+
+    /// Resetting while the relay still runs, or before its replies left, would cut the agent's
+    /// output short.
+    #[test]
+    fn agent_connection_is_reset_only_after_its_relay_and_replies_are_gone() {
+        use crate::relay::{Attached, Endpoint};
+        use terra_protocol::vsock::{AGENT_PORT, GUEST_CID, HOST_CID};
+
+        struct Idle;
+        impl Endpoint for Idle {
+            fn write_from_guest(
+                &self,
+                _: terra_device_transport::GuestBytes<'_>,
+            ) -> Result<(), ()> {
+                Ok(())
+            }
+            fn read_into_guest(
+                &self,
+                _: terra_device_transport::GuestBytes<'_>,
+            ) -> Result<u64, ()> {
+                Ok(0)
+            }
+        }
+        let _guard = crate::SWITCH_TEST.lock().unwrap();
+        *switch() = VsockSwitch::new();
+        switch().rx(
+            &terra_vsock_device::VsockHeader {
+                src_cid: GUEST_CID.into(),
+                dst_cid: HOST_CID.into(),
+                src_port: AGENT_PORT,
+                dst_port: AGENT_PORT,
+                len: 0,
+                type_: 1,
+                op: 1,
+                flags: 0,
+                buf_alloc: 1,
+                fwd_cnt: 0,
+            },
+            &[],
+        );
+        let connection = switch().connection(Role::Agent).unwrap();
+        let attached = Attached::new(connection, Idle).unwrap();
+        let mut flow = Some((connection, Task(AbortHandle::new_pair().0)));
+        switch().take_replies();
+        assert!(!crate::agent::service(&mut flow));
+        drop(attached);
+        switch().shutdown(connection).unwrap();
+        assert!(!crate::agent::service(&mut flow));
+        assert!(switch().is_current(connection));
+        switch().take_replies();
+        assert!(crate::agent::service(&mut flow));
+        assert!(flow.is_none() && !switch().is_current(connection));
     }
 
     /// TCP and UDP may publish the same host port.

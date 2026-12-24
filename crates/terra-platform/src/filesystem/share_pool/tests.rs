@@ -348,7 +348,7 @@ fn host_names_holding_a_colon_or_backslash_are_listed_but_refused() {
         .root
         .open_directory()
         .unwrap()
-        .read_directory(usize::MAX)
+        .read_directory()
         .unwrap()
         .into_iter()
         .map(|entry| entry.name)
@@ -425,7 +425,7 @@ fn mutations_work_end_to_end() {
     create_file(&dir, "inside");
     let listing = dir.open_directory().unwrap();
     let names: Vec<_> = listing
-        .read_directory(usize::MAX)
+        .read_directory()
         .unwrap()
         .into_iter()
         .map(|entry| entry.name)
@@ -706,4 +706,16 @@ fn transfers_are_checked_against_rights_and_kind() {
     assert_eq!(err(readable.write_at(0, &[&byte])), Error::BadDescriptor);
     assert_eq!(err(directory.read_at(0, &[&byte])), Error::IsDirectory);
     assert_eq!(err(directory.write_at(0, &[&byte])), Error::BadDescriptor);
+}
+
+#[test]
+fn a_listing_past_the_byte_limit_is_refused() {
+    let mounted = Mounted::new(AccessMode::ReadOnly);
+    let name_bytes = 200;
+    for index in 0..=terra_limits::MAX_DIRECTORY_LISTING_BYTES / name_bytes {
+        let name = format!("{index:0name_bytes$}");
+        std::fs::write(mounted.base.join(name), b"").unwrap();
+    }
+    let directory = mounted.root.open_directory().unwrap();
+    assert_eq!(err(directory.read_directory()), Error::LogicalCapacity);
 }

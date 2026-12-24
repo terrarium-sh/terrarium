@@ -1,6 +1,5 @@
 use std::sync::{Arc, atomic::AtomicU8};
 
-use terra_limits::MAX_DIRECTORY_LISTING_BYTES;
 use terra_platform::filesystem::share::{self as platform, FileError, FileId, Kind, Stat, Time};
 use terra_platform::filesystem::share_pool::{Descriptor, Opened, SharePool};
 use tokio_util::task::AbortOnDropHandle;
@@ -515,7 +514,7 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
         opened: Resource<Arc<Opened>>,
     ) -> Result<Vec<wit::DirectoryEntry>, Error> {
         run_on(accessor, opened, |opened| {
-            let entries = opened.read_directory(MAX_DIRECTORY_LISTING_BYTES)?;
+            let entries = opened.read_directory()?;
             let entry = |entry: platform::DirectoryEntry| wit::DirectoryEntry {
                 name: entry.name,
                 kind: file_kind(entry.kind),

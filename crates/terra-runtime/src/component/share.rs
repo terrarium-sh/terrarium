@@ -41,22 +41,12 @@ pub fn register_device(
     tag: &str,
     max_nodes: u32,
 ) -> wasmtime::Result<MmioDevice> {
-    register_device_with_host_factory(runtime, move || Ok(host), component, tag, max_nodes)
-}
-
-pub fn register_device_with_host_factory(
-    runtime: &mut crate::box_runtime::BoxRuntime,
-    create_host: impl FnOnce() -> wasmtime::Result<ShareHost> + Send + 'static,
-    component: &Component,
-    tag: &str,
-    max_nodes: u32,
-) -> wasmtime::Result<MmioDevice> {
-    register_device_with_linker(runtime, create_host, component, tag, max_nodes, |_| Ok(()))
+    register_device_with_linker(runtime, host, component, tag, max_nodes, |_| Ok(()))
 }
 
 pub(crate) fn register_device_with_linker(
     runtime: &mut crate::box_runtime::BoxRuntime,
-    create_host: impl FnOnce() -> wasmtime::Result<ShareHost> + Send + 'static,
+    host: ShareHost,
     component: &Component,
     tag: &str,
     max_nodes: u32,
@@ -67,7 +57,7 @@ pub(crate) fn register_device_with_linker(
     let component = component.clone();
     let setup = crate::box_runtime::setup::setup(
         async move {
-            let child = child(create_host()?);
+            let child = child(host);
             create_worker(child, &component, tag, max_nodes, extend_linker).await
         },
         runtime.shutdown_receiver(),

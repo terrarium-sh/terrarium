@@ -6,6 +6,10 @@ pub(crate) mod bindings {
         world: "device",
         path: "../../components/vsock-frontend/wit",
         exports: { default: async },
+        imports: {
+            "terra:network/broker.closed": store | trappable,
+            "terra:network/broker.published-tcp": store | trappable,
+        },
         with: {
             "terra:host/interrupt@0.1.0": crate::component::bindings::interrupt,
             "terra:host/memory@0.1.0": crate::component::bindings::memory,
@@ -18,11 +22,11 @@ pub(crate) mod bindings {
 use crate::box_runtime::{BoxRuntime, StoreHost, StoreState};
 use crate::component::context::{DeviceContext, DeviceHost};
 use crate::component::network::{NetworkBackend, NetworkHost, PortMapping};
-use crate::component::vmm::virtualization::RamGrant;
 use crate::component::{MmioDevice, device_loop};
 use crate::machine::DeviceKind;
-use bindings::terra::{network::byte_stream, vsock_frontend::agent};
-pub(crate) use guest_stream::CONNECTION_NUMBER;
+use crate::memory::GuestRam;
+use bindings::terra::network::{broker, byte_stream};
+use bindings::terra::vsock_frontend::agent;
 pub use guest_stream::GuestStream;
 use streams::StreamEndpoint;
 use wasmtime::component::{HasSelf, Resource};
@@ -33,7 +37,7 @@ const TABLE_SLACK_ENTRIES: usize = 256;
 pub struct VsockHost {
     context: DeviceContext,
     agent_frontend: StreamEndpoint,
-    network: NetworkHost,
+    pub(super) network: NetworkHost,
 }
 
 impl VsockHost {
@@ -62,18 +66,6 @@ impl agent::Host for VsockHost {
     }
 }
 
-impl AsMut<NetworkHost> for VsockHost {
-    fn as_mut(&mut self) -> &mut NetworkHost {
-        &mut self.network
-    }
-}
-
-impl AsMut<NetworkHost> for StoreState<VsockHost> {
-    fn as_mut(&mut self) -> &mut NetworkHost {
-        &mut self.network
-    }
-}
-
 impl DeviceHost for VsockHost {
     fn context(&mut self) -> &mut DeviceContext {
         &mut self.context
@@ -97,27 +89,23 @@ pub fn vsock_component_linker(
     engine: &wasmtime::Engine,
 ) -> wasmtime::Result<wasmtime::component::Linker<StoreState<VsockHost>>> {
     let mut linker = wasmtime::component::Linker::new(engine);
-    crate::component::bindings::memory::add_to_linker::<
-        StoreState<VsockHost>,
-        wasmtime::component::HasSelf<DeviceContext>,
-    >(&mut linker, |state| &mut state.context)?;
-    crate::component::bindings::interrupt::add_to_linker::<
-        StoreState<VsockHost>,
-        wasmtime::component::HasSelf<DeviceContext>,
-    >(&mut linker, |state| &mut state.context)?;
+    crate::component::context::add_device_imports(
+        &mut linker,
+        |state: &mut StoreState<VsockHost>| &mut state.context,
+    )?;
     agent::add_to_linker::<StoreState<VsockHost>, HasSelf<VsockHost>>(&mut linker, |state| state)?;
     byte_stream::add_to_linker::<StoreState<VsockHost>, HasSelf<VsockHost>>(
         &mut linker,
         |state| state,
     )?;
+    broker::add_to_linker::<StoreState<VsockHost>, HasSelf<VsockHost>>(&mut linker, |state| state)?;
     crate::component::clocks::add_monotonic_wait_for(&mut linker)?;
-    crate::component::network::add_broker_to_linker(&mut linker)?;
     Ok(linker)
 }
 
 pub fn register_device(
     runtime: &mut BoxRuntime,
-    ram: impl Into<RamGrant> + Send,
+    ram: GuestRam,
     artifact: crate::TrustedArtifact,
     agent_frontend: StreamEndpoint,
     network_backend: Option<NetworkBackend>,
@@ -125,7 +113,6 @@ pub fn register_device(
 ) -> wasmtime::Result<MmioDevice> {
     let component = artifact.deserialize(runtime.store.engine())?;
     let child = runtime.child_factory();
-    let ram = ram.into();
     let published_ports = network_backend.is_some().then(|| {
         port_mappings
             .into_iter()
@@ -134,7 +121,7 @@ pub fn register_device(
     });
     runtime.grant_device_worker(DeviceKind::Vsock, async move {
         let mut child = child(VsockHost::new(
-            DeviceContext::with_ram(ram.resolve()?),
+            DeviceContext::with_ram(ram),
             agent_frontend,
             network_backend,
         ));

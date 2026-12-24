@@ -1,9 +1,6 @@
 //! One guest TCP socket per vsock stream: an opening handshake, then raw bytes both ways.
 
-use super::{
-    broker_error, consume_upstream, finish_flow, host_socket_address, open_socket, relay_flow,
-    wait_upstream,
-};
+use super::{broker_error, consume_upstream, host_socket_address, serve_socket, wait_upstream};
 use crate::terra::network::{broker, byte_stream::GuestStream};
 use std::net::SocketAddr;
 use terra_protocol::application::{self, Frame as _, GuestFrame, HEADER_BYTES, TcpOpenOptions};
@@ -15,10 +12,7 @@ pub(super) async fn serve(connection: ConnectionId) {
         let (peer, options) = read_tcp_open(connection).await?;
         open(peer, options).await
     };
-    if let Some(socket) = open_socket(connection, opening).await {
-        relay_flow(connection, socket).await;
-    }
-    finish_flow(connection);
+    serve_socket(connection, opening).await;
 }
 
 /// Read the guest's `TcpOpen`; a byte already queued behind it is a protocol error, since the

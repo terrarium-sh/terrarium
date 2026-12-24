@@ -67,7 +67,6 @@ impl MmioDevice {
             slot,
             base,
             size,
-            closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             counts: DeviceRequestCounts::default(),
             interrupt: interrupts.connect(irq),
@@ -132,10 +131,7 @@ impl MmioDevice {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match *state {
-            DeviceState::Open => {
-                self.device.closing.store(true, Ordering::Release);
-                *state = DeviceState::Closing;
-            }
+            DeviceState::Open => *state = DeviceState::Closing,
             DeviceState::Closed => return Ok(None),
             DeviceState::Closing => return Err(wasmtime::Error::msg("MMIO device unavailable")),
         }
@@ -253,7 +249,6 @@ mod tests {
                 slot: 0,
                 base: 0,
                 size: DEVICE_SPAN,
-                closing: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 counts: DeviceRequestCounts::default(),
                 interrupt: InterruptLines::new(|_| Ok(())).connect(0),

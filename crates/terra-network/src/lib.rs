@@ -8,7 +8,7 @@ mod mux;
 mod server;
 mod sockets;
 
-pub use client::{Client, TcpDownload, TcpFlow, TcpUpload, UdpFlow};
+pub use client::{Client, TcpFlow, UdpFlow};
 pub use mux::broker_yamux_config;
 pub use server::{Broker, bind_listeners};
 pub use sockets::{OutboundSockets, SocketSource};

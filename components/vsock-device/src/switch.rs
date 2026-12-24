@@ -756,6 +756,13 @@ impl VsockSwitch {
         self.receive(header, payload_len, &[])
     }
 
+    /// Resets the connection of a packet whose payload cannot be taken, because its stream would
+    /// miss those bytes.
+    pub fn refuse(&mut self, header: &VsockHeader) -> Option<ConnectionId> {
+        // No header can claim this length, and a packet that lacks its claimed bytes is rejected.
+        self.receive(header, u64::MAX, &[])
+    }
+
     fn receive(
         &mut self,
         header: &VsockHeader,

@@ -20,23 +20,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use terra::network::types::PublishedPort;
-use terra_device_transport::{
-    DeviceError,
-    types::{Reply, Request},
-};
+use terra_device_transport::DeviceError;
 use terra_vsock_device::VsockSwitch;
 
 mod agent;
-mod mmio {
-    use super::transport;
-
-    terra_device_transport::mmio_device!(transport::mmio_read, transport::mmio_write, close);
-
-    async fn close() -> Result<(), DeviceError> {
-        super::close_device().await;
-        Ok(())
-    }
-}
 mod network;
 mod relay;
 mod transport;
@@ -64,13 +51,15 @@ async fn wait_for_work() {
 
 struct Frontend;
 
-impl exports::terra::mmio::device::Guest for Frontend {
-    async fn serve(
-        requests: wit_bindgen::StreamReader<Request>,
-    ) -> wit_bindgen::StreamReader<Reply> {
-        mmio::serve(requests).await
+terra_device_transport::mmio_device!(
+    Frontend,
+    transport::mmio_read,
+    transport::mmio_write,
+    async || {
+        close_device().await;
+        Ok(())
     }
-}
+);
 
 impl exports::terra::vsock_frontend::api::Guest for Frontend {
     fn configure_device(published_ports: Option<Vec<PublishedPort>>) -> Result<(), DeviceError> {

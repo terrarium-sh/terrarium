@@ -1,23 +1,23 @@
-use crate::{network, relay, switch, terra};
+use crate::network::{self, Task};
+use crate::{relay, switch, terra};
 use terra::vsock_frontend::agent;
-use terra_vsock_device::Role;
+use terra_vsock_device::{ConnectionId, Role};
 
-pub(crate) fn service(relay: &mut Option<network::Flow>) -> bool {
+/// Relays the agent's one connection; `flow` holds the task of the connection last attached.
+pub(crate) fn service(flow: &mut Option<(ConnectionId, Task)>) -> bool {
     let current = switch().connection(Role::Agent);
-    if let Some(previous) = relay {
-        if Some(previous.connection) != current {
-            drop(previous.task.take());
-        }
-        if !network::is_flow_drained(previous) {
-            return false;
-        }
-        let is_current = switch().is_current(previous.connection);
-        let connection = previous.connection;
-        *relay = None;
-        if is_current {
-            network::reset_flow(connection);
+    if let Some((previous, _)) = flow {
+        let previous = *previous;
+        if current == Some(previous) {
+            // The relay's endpoint lives as long as its task still moves payload.
+            if relay::endpoint(previous).is_some() || network::has_unsent_reply(previous) {
+                return false;
+            }
+            *flow = None;
+            network::reset_flow(previous);
             return true;
         }
+        *flow = None;
     }
     let Some(connection) = current else {
         return false;
@@ -29,6 +29,6 @@ pub(crate) fn service(relay: &mut Option<network::Flow>) -> bool {
         network::reset_flow(connection);
         return true;
     };
-    *relay = Some(network::spawn_flow(connection, attached.relay()));
+    *flow = Some((connection, network::spawn_task(attached.relay())));
     true
 }

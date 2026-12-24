@@ -1,23 +1,25 @@
 //! TCP sockets and the relay between one socket and one yamux stream.
 
 use crate::{Error, SocketSource, map_io_error};
+use futures_util::{AsyncRead as _, AsyncWrite as _};
 use socket2::SockRef;
+use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
+use std::pin::Pin;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use terra_protocol::application::TcpOpenOptions;
-use terra_protocol::network::{MAX_NETWORK_CHUNK_BYTES, TcpEvent};
-use tokio::io::{AsyncReadExt, ReadHalf, WriteHalf};
+use terra_protocol::network::{MAX_NETWORK_CHUNK_BYTES, MAX_NETWORK_PAYLOAD_BYTES, TcpEvent};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::Mutex;
-use tokio_util::compat::Compat;
 
-type StreamRead = ReadHalf<Compat<yamux::Stream>>;
-type StreamWrite = WriteHalf<Compat<yamux::Stream>>;
+/// How often a stalled socket write looks whether the client dropped the stream, which yamux
+/// reports to nobody while the stream has unread bytes.
+const DROPPED_STREAM_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Applies the options every outbound TCP socket carries.
 fn configure_outbound(socket: &SockRef<'_>, options: TcpOpenOptions) -> io::Result<()> {
@@ -132,27 +134,71 @@ pub(super) async fn accept(listener: &TcpListener) -> Result<TcpStream, Error> {
     }
 }
 
+/// Where the client's upload stands between two reads; [`TcpEvent`] describes its chunks.
+#[derive(Default)]
+struct UploadChunks {
+    /// The start of a length that a read cut off.
+    length: Vec<u8>,
+    /// Bytes still to come of the current chunk.
+    left: usize,
+}
+
+impl UploadChunks {
+    /// Moves the data of the chunks in `bytes` together, so that one socket write takes all of it.
+    /// Also returns whether the upload ended there.
+    fn join_data<'a>(&mut self, bytes: &'a mut [u8]) -> (&'a [u8], bool) {
+        let mut data = 0..0;
+        let mut offset = 0;
+        let mut is_finished = false;
+        while offset < bytes.len() && !is_finished {
+            if self.left == 0 {
+                self.length.push(bytes[offset]);
+                offset += 1;
+                if let Some(length) = self.length.first_chunk() {
+                    self.left = u32::from_le_bytes(*length) as usize;
+                    self.length.clear();
+                    is_finished = self.left == 0;
+                }
+                continue;
+            }
+            let count = self.left.min(bytes.len() - offset);
+            if data.is_empty() {
+                data = offset..offset;
+            }
+            bytes.copy_within(offset..offset + count, data.end);
+            data.end += count;
+            offset += count;
+            self.left -= count;
+        }
+        (&bytes[data], is_finished)
+    }
+}
+
 struct Relay {
     tcp: TcpStream,
-    events: Mutex<StreamWrite>,
+    stream: Mutex<yamux::Stream>,
+    /// Held while one event is sent, so that no other cuts it in two.
+    sending: tokio::sync::Mutex<()>,
     #[cfg(windows)]
     write_shutdown_started: AtomicBool,
 }
 
 /// Copies bytes both ways until both directions finish or one fails; dropping the stream aborts.
-pub(super) async fn relay(stream: Compat<yamux::Stream>, tcp: TcpStream) {
-    let (upload_read, events) = tokio::io::split(stream);
+pub(super) async fn relay(stream: yamux::Stream, tcp: TcpStream) {
     let relay = Relay {
         tcp,
-        events: Mutex::new(events),
+        stream: Mutex::new(stream),
+        sending: tokio::sync::Mutex::new(()),
         #[cfg(windows)]
         write_shutdown_started: AtomicBool::new(false),
     };
     let download = relay.download();
-    let upload = relay.upload(upload_read);
+    let upload = relay.upload();
     tokio::pin!(download, upload);
-    let (mut is_eof_sent, mut is_upload_done) = (false, false);
-    while !(is_eof_sent && is_upload_done) {
+    let mut is_eof_sent = false;
+    let mut is_upload_finished = false;
+    let mut unexpected = [0];
+    while !(is_eof_sent && is_upload_finished) {
         tokio::select! {
             is_ok = &mut download, if !is_eof_sent => {
                 if !is_ok {
@@ -160,25 +206,48 @@ pub(super) async fn relay(stream: Compat<yamux::Stream>, tcp: TcpStream) {
                 }
                 is_eof_sent = true;
             }
-            is_ok = &mut upload, if !is_upload_done => {
+            is_ok = &mut upload, if !is_upload_finished => {
                 if !is_ok {
                     return;
                 }
-                is_upload_done = true;
+                is_upload_finished = true;
             }
-            error = relay.wait_tcp_error(), if is_eof_sent && !is_upload_done => {
-                relay.send(&TcpEvent::Failed(error)).await;
-                return;
-            }
+            // Nothing follows a finished upload but the end of a dropped stream.
+            _ = relay.receive(&mut unexpected), if is_upload_finished => return,
+            () = relay.report_tcp_error(), if is_eof_sent && !is_upload_finished => return,
         }
     }
 }
 
 impl Relay {
-    async fn send(&self, event: &TcpEvent) -> bool {
-        terra_protocol::write_frame_async(&mut *self.events.lock().await, event)
+    fn stream(&self) -> MutexGuard<'_, yamux::Stream> {
+        self.stream.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns 0 once the client dropped the stream.
+    async fn receive(&self, buffer: &mut [u8]) -> usize {
+        poll_fn(|context| Pin::new(&mut *self.stream()).poll_read(context, buffer))
             .await
-            .is_ok()
+            .unwrap_or(0)
+    }
+
+    /// Sends `event` and the bytes it announces.
+    async fn send(&self, event: TcpEvent, data: &[u8]) -> bool {
+        let Ok(mut frame) = terra_protocol::encode_frame(&event) else {
+            return false;
+        };
+        frame.extend_from_slice(data);
+        let _sending = self.sending.lock().await;
+        let mut left = &frame[..];
+        while !left.is_empty() {
+            let sending =
+                poll_fn(|context| Pin::new(&mut *self.stream()).poll_write(context, left));
+            let Ok(sent) = sending.await else {
+                return false;
+            };
+            left = &left[sent..];
+        }
+        true
     }
 
     async fn read_some(&self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -193,7 +262,14 @@ impl Relay {
 
     async fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
-            self.tcp.writable().await?;
+            let writable = self.tcp.writable();
+            match tokio::time::timeout(DROPPED_STREAM_CHECK_INTERVAL, writable).await {
+                Ok(ready) => ready?,
+                Err(_) if self.stream().is_closed() => {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Err(_) => continue,
+            }
             match self.tcp.try_write(bytes) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(length) => bytes = &bytes[length..],
@@ -208,12 +284,12 @@ impl Relay {
     async fn download(&self) -> bool {
         let mut buffer = vec![0; MAX_NETWORK_CHUNK_BYTES];
         loop {
-            let event = match self.read_some(&mut buffer).await {
-                Ok(0) => TcpEvent::Eof,
-                Ok(length) => TcpEvent::Data(buffer[..length].to_vec()),
-                Err(error) => TcpEvent::Failed(map_io_error(error)),
+            let (event, length) = match self.read_some(&mut buffer).await {
+                Ok(0) => (TcpEvent::Eof, 0),
+                Ok(length) => (TcpEvent::Data(length), length),
+                Err(error) => (TcpEvent::Failed(map_io_error(error)), 0),
             };
-            if !self.send(&event).await {
+            if !self.send(event, &buffer[..length]).await {
                 return false;
             }
             match event {
@@ -225,17 +301,22 @@ impl Relay {
     }
 
     /// Returns whether `WriteShutdown` was sent; `false` means the relay must end.
-    async fn upload(&self, mut stream: StreamRead) -> bool {
-        let mut buffer = vec![0; MAX_NETWORK_CHUNK_BYTES];
+    async fn upload(&self) -> bool {
+        let mut buffer = vec![0; MAX_NETWORK_PAYLOAD_BYTES];
+        let mut chunks = UploadChunks::default();
         loop {
-            let length = stream.read(&mut buffer).await.unwrap_or(0);
+            let length = self.receive(&mut buffer).await;
             if length == 0 {
-                let result = self.shutdown_write().map_err(map_io_error);
-                return self.send(&TcpEvent::WriteShutdown(result)).await;
-            }
-            if let Err(error) = self.write_all(&buffer[..length]).await {
-                self.send(&TcpEvent::Failed(map_io_error(error))).await;
                 return false;
+            }
+            let (data, is_finished) = chunks.join_data(&mut buffer[..length]);
+            if let Err(error) = self.write_all(data).await {
+                self.send(TcpEvent::Failed(map_io_error(error)), &[]).await;
+                return false;
+            }
+            if is_finished {
+                let result = self.shutdown_write().map_err(map_io_error);
+                return self.send(TcpEvent::WriteShutdown(result), &[]).await;
             }
         }
     }
@@ -249,6 +330,11 @@ impl Relay {
             self.write_shutdown_started.store(false, Ordering::SeqCst);
         }
         shutdown
+    }
+
+    async fn report_tcp_error(&self) {
+        let error = self.wait_tcp_error().await;
+        self.send(TcpEvent::Failed(error), &[]).await;
     }
 
     #[cfg(not(windows))]
@@ -328,4 +414,32 @@ fn read_windows_tcp_state(socket: &TcpStream) -> io::Result<i32> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "short TCP info"));
     }
     Ok(info.State)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_chunks_cut_between_any_bytes_join_into_their_data() {
+        let mut stream = Vec::new();
+        for chunk in [&b"a"[..], b"bcd", &[7; 300], b""] {
+            stream.extend(u32::try_from(chunk.len()).unwrap().to_le_bytes());
+            stream.extend(chunk);
+        }
+        stream.extend(b"behind the end");
+        let expected = [&b"abcd"[..], &[7; 300]].concat();
+        for size in 1..=stream.len() {
+            let mut chunks = UploadChunks::default();
+            let mut joined = Vec::new();
+            let is_ended = stream.chunks(size).any(|read| {
+                let mut read = read.to_vec();
+                let (data, is_finished) = chunks.join_data(&mut read);
+                joined.extend_from_slice(data);
+                is_finished
+            });
+            assert!(is_ended);
+            assert_eq!(joined, expected, "reads of {size} bytes");
+        }
+    }
 }

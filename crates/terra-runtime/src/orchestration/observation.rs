@@ -380,10 +380,9 @@ mod tests {
             .unwrap();
         let component =
             wasmtime::component::Component::new(&engine, crate::test_fixtures::wasm::MEM).unwrap();
-        let ram = machine.ram();
-        let channel = crate::component::mem::register_device_with_host_factory(
+        let channel = crate::component::mem::register_device(
             &mut runtime,
-            move || Ok(DeviceContext::with_ram(ram.resolve()?)),
+            DeviceContext::with_ram(machine.ram().unwrap()),
             &component,
         )
         .unwrap();
@@ -407,7 +406,7 @@ mod tests {
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), prepared.run(|| {}))
             .await
             .unwrap();
-        assert!(machine.ram().resolve().is_ok());
+        assert!(machine.ram().is_ok());
         assert!(channel.read(0, 4).is_err());
         outcome
     }

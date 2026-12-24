@@ -27,23 +27,6 @@ const UDP_BURST_DATAGRAMS: usize = terra_protocol::application::MAX_DATAGRAM_SEG
 const UDP_SEGMENT_BYTES: u16 = 1200;
 const UDP_SEGMENT_LENGTHS: [usize; 3] = [1200, 1200, 600];
 
-pub(super) async fn run(
-    artifacts: &TrustedArtifacts,
-    engine: &wasmtime::Engine,
-) -> wasmtime::Result<()> {
-    let servers = TestServers::start()?;
-    let (backend, broker) = create_backend(servers.endpoints)?;
-    let client = backend.client.clone();
-    let result = run_with_backend(artifacts, engine, backend, servers.endpoints).await;
-    let served = servers.finish();
-    client.disconnect();
-    let stopped = tokio::time::timeout(STEP_WAIT, broker).await;
-    result?;
-    served?;
-    require_broker_peer_shutdown(stopped??)?;
-    Ok(())
-}
-
 fn create_backend(
     endpoints: Endpoints,
 ) -> wasmtime::Result<(NetworkBackend, tokio::task::JoinHandle<std::io::Result<()>>)> {

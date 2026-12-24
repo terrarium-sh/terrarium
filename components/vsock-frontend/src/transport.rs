@@ -3,8 +3,10 @@ use std::sync::{LazyLock, Mutex};
 use terra_device_transport::{
     DeviceError, GuestBytes, MmioTransport, SPLIT_RING_DESC_F_WRITE, SPLIT_RING_DESCRIPTOR_BYTES,
     SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome, memory, read, read_guest_bytes,
-    read_u16, resync_pending_queue_entries, split_ring_chain, write, write_guest_bytes,
+    read_u16, resync_pending_queue_entries, ring_address, split_ring_chain, split_ring_descriptor,
+    write, write_guest_bytes,
 };
+use terra_limits::MAX_GUEST_TRANSFER_RANGES;
 use terra_vsock_device::{ConnectionId, Reply, VSOCK_HEADER_BYTES, VsockHeader};
 
 use crate::relay;
@@ -12,7 +14,8 @@ use crate::relay;
 const RX: usize = 0;
 const TX: usize = 1;
 const DESC_BYTES: u64 = SPLIT_RING_DESCRIPTOR_BYTES as u64;
-const MAX_CHAIN: usize = 16;
+/// The packet header and the most payload pieces that the host moves at once.
+const MAX_CHAIN: usize = 1 + MAX_GUEST_TRANSFER_RANGES;
 const MAX_PACKET: usize =
     VSOCK_HEADER_BYTES + terra_protocol::vsock::MAX_PACKET_DATA_BYTES as usize;
 const NO_INTERRUPT: u16 = 1;
@@ -100,10 +103,6 @@ fn state<T>(f: impl FnOnce(&mut State) -> Result<T, DeviceError>) -> Result<T, D
     f(state)
 }
 
-fn at(base: u64, offset: u64) -> Result<u64, DeviceError> {
-    base.checked_add(offset).ok_or(DeviceError::Unmapped)
-}
-
 fn capture_queue_batch(
     mmio: &MmioTransport,
     queue: usize,
@@ -116,18 +115,18 @@ fn capture_queue_batch(
     else {
         return Ok(None);
     };
-    let available = read_index(at(available_ring, 2)?)?;
+    let available = read_index(ring_address(available_ring, 2)?)?;
     let count = resync_pending_queue_entries(next, available, size);
     if count == 0 {
         return Ok(None);
     }
-    let entries = read_memory(at(available_ring, 4)?, u64::from(size) * 2)?;
+    let entries = read_memory(ring_address(available_ring, 4)?, u64::from(size) * 2)?;
     let descriptor_table = match read_memory(descriptor_table, u64::from(size) * DESC_BYTES) {
         Ok(table) => Some(table),
         Err(DeviceError::Unmapped) => None,
         Err(error) => return Err(error),
     };
-    let used_index = read_memory(at(used_ring, 2)?, 2)?;
+    let used_index = read_memory(ring_address(used_ring, 2)?, 2)?;
     let heads = available_heads(&entries, size, *next, usize::from(count).min(max_steps));
     Ok(Some(QueueBatch {
         size,
@@ -176,12 +175,15 @@ fn publish_batch(
             .flat_map(|&(head, len)| [u32::from(head), len])
             .flat_map(u32::to_le_bytes)
             .collect();
-        write_memory(at(batch.used_ring, 4 + u64::from(slot) * 8)?, &entries)?;
+        write_memory(
+            ring_address(batch.used_ring, 4 + u64::from(slot) * 8)?,
+            &entries,
+        )?;
         used_index =
             used_index.wrapping_add(u16::try_from(run.len()).map_err(|_| DeviceError::BadLen)?);
         completions = rest;
     }
-    write_memory(at(batch.used_ring, 2)?, &used_index.to_le_bytes())?;
+    write_memory(ring_address(batch.used_ring, 2)?, &used_index.to_le_bytes())?;
     state.next[queue] = state.next[queue].wrapping_add(used_index.wrapping_sub(batch.used_index));
     let flags = state
         .mmio
@@ -213,60 +215,72 @@ fn rx_used_len(capacity: usize, payload: &[u8]) -> Option<u32> {
     (capacity == VSOCK_HEADER_BYTES && !payload.is_empty()).then_some(0)
 }
 
-/// The header of a guest packet and the descriptors of its payload; `None` for a malformed chain.
+/// The header at the front of a guest packet; `None` when no connection can be named.
 fn read_tx_header(
-    descriptors: &[SplitRingDescriptor],
+    table: &[u8],
+    head: u16,
+    size: u16,
     read_memory: impl FnOnce(u64, u64) -> Result<Vec<u8>, DeviceError>,
-) -> Result<Option<(VsockHeader, GuestBytes<'_>)>, DeviceError> {
-    let Some((first, payload)) = descriptors
-        .split_first()
-        .filter(|(first, _)| first.len as usize == VSOCK_HEADER_BYTES)
-    else {
-        return Ok(None);
-    };
-    if descriptors
-        .iter()
-        .any(|descriptor| descriptor.flags & SPLIT_RING_DESC_F_WRITE != 0)
-    {
-        return Ok(None);
+) -> Option<VsockHeader> {
+    let first = split_ring_descriptor(table, head, size).ok()?;
+    if first.flags & SPLIT_RING_DESC_F_WRITE != 0 || (first.len as usize) < VSOCK_HEADER_BYTES {
+        return None;
     }
-    let header_bytes = read_memory(first.addr, u64::from(first.len))?;
-    let payload = GuestBytes::new(payload);
-    Ok(VsockHeader::parse(&header_bytes)
-        .map(|(header, _)| (header, payload))
-        .filter(|(header, payload)| {
-            header.len <= terra_protocol::vsock::MAX_PACKET_DATA_BYTES
-                && payload.len() == u64::from(header.len)
-        }))
+    let header = read_memory(first.addr, VSOCK_HEADER_BYTES as u64).ok()?;
+    VsockHeader::parse(&header).map(|(header, _)| header)
+}
+
+/// The descriptors behind the packet header; `None` for a malformed chain.
+fn tx_payload(chain: &[SplitRingDescriptor]) -> Option<GuestBytes<'_>> {
+    let (first, payload) = chain.split_first()?;
+    let is_readable = chain
+        .iter()
+        .all(|descriptor| descriptor.flags & SPLIT_RING_DESC_F_WRITE == 0);
+    (first.len as usize == VSOCK_HEADER_BYTES && is_readable).then(|| GuestBytes::new(payload))
 }
 
 /// Returns whether the packet carried payload, as opposed to a header-only control packet.
-fn process_tx(batch: &QueueBatch, head: u16) -> bool {
-    if let Some(table) = batch.descriptor_table.as_deref()
-        && let Ok(descriptors) = split_ring_chain(table, head, batch.size, MAX_CHAIN)
-        && let Ok(Some((header, payload))) = read_tx_header(&descriptors, read)
-        && let Ok(touched) = receive_packet(&header, payload)
-    {
-        if let Some(connection) = touched {
-            super::network::notify_connection(connection);
-        }
-        return !payload.is_empty();
+fn process_tx(
+    batch: &QueueBatch,
+    head: u16,
+    read_memory: impl FnOnce(u64, u64) -> Result<Vec<u8>, DeviceError>,
+    read_payload: impl FnOnce(GuestBytes<'_>) -> Result<Vec<u8>, DeviceError>,
+) -> bool {
+    let Some(table) = batch.descriptor_table.as_deref() else {
+        return false;
+    };
+    let Some(header) = read_tx_header(table, head, batch.size, read_memory) else {
+        return false;
+    };
+    let chain = split_ring_chain(table, head, batch.size, MAX_CHAIN).unwrap_or_default();
+    let payload = tx_payload(&chain);
+    let touched = match payload {
+        Some(payload) => receive_packet(&header, payload, read_payload),
+        None => super::switch().refuse(&header),
+    };
+    if let Some(connection) = touched {
+        super::network::notify_connection(connection);
     }
-    false
+    payload.is_some_and(|payload| !payload.is_empty())
 }
 
 /// Passes the payload to the connection's endpoint, or buffers it while there is none.
 fn receive_packet(
     header: &VsockHeader,
     payload: GuestBytes<'_>,
-) -> Result<Option<ConnectionId>, DeviceError> {
+    read_payload: impl FnOnce(GuestBytes<'_>) -> Result<Vec<u8>, DeviceError>,
+) -> Option<ConnectionId> {
     let connection = super::switch().connection_for(header.src_port, header.dst_port);
     let endpoint = connection
         .filter(|_| !payload.is_empty())
         .and_then(relay::endpoint);
     let Some(endpoint) = endpoint else {
-        let bytes = read_guest_bytes(payload)?;
-        return Ok(super::switch().rx(header, &bytes));
+        let bytes = read_payload(payload);
+        let mut switch = super::switch();
+        return match bytes {
+            Ok(bytes) => switch.rx(header, &bytes),
+            Err(_) => switch.refuse(header),
+        };
     };
     let touched = super::switch().rx_direct(header, payload.len());
     let receiver = touched.filter(|connection| super::switch().is_current(*connection));
@@ -275,7 +289,7 @@ fn receive_packet(
     {
         let _ = super::switch().reset_connection(connection);
     }
-    Ok(touched)
+    touched
 }
 
 /// Fills the buffers behind `head` and returns how many bytes they got; `None` leaves them to the
@@ -408,7 +422,7 @@ fn rearm_tx_notifications(
     {
         return Err(error);
     }
-    let available = read_index(at(available_ring, 2)?)?;
+    let available = read_index(ring_address(available_ring, 2)?)?;
     state.pending[TX] = resync_pending_queue_entries(&mut state.next[TX], available, size) != 0;
     Ok(state.pending[TX])
 }
@@ -468,7 +482,7 @@ pub fn process_pending(max_steps: usize) -> Result<bool, DeviceError> {
             if let Some(batch) = batches[TX].as_mut()
                 && let Some(head) = batch.next_head()
             {
-                has_tx_payload |= process_tx(batch, head);
+                has_tx_payload |= process_tx(batch, head, read, read_guest_bytes);
                 batch.completions.push((head, 0));
                 moved = true;
                 rx_enabled = true;
@@ -560,16 +574,17 @@ pub fn close() {
 
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_tx_descriptors(bytes: &[u8], head: u16, queue_size: u16) {
-    if let Ok(descriptors) = split_ring_chain(bytes, head, queue_size, MAX_CHAIN) {
-        let _ = read_tx_header(&descriptors, |address, len| {
-            let start = usize::try_from(address).map_err(|_| DeviceError::Unmapped)?;
-            let len = usize::try_from(len).map_err(|_| DeviceError::TooLarge)?;
-            let end = start.checked_add(len).ok_or(DeviceError::Unmapped)?;
-            bytes
-                .get(start..end)
-                .map(<[u8]>::to_vec)
-                .ok_or(DeviceError::Unmapped)
-        });
+    let _ = read_tx_header(bytes, head, queue_size, |address, len| {
+        let start = usize::try_from(address).map_err(|_| DeviceError::Unmapped)?;
+        let len = usize::try_from(len).map_err(|_| DeviceError::TooLarge)?;
+        let end = start.checked_add(len).ok_or(DeviceError::Unmapped)?;
+        bytes
+            .get(start..end)
+            .map(<[u8]>::to_vec)
+            .ok_or(DeviceError::Unmapped)
+    });
+    if let Ok(chain) = split_ring_chain(bytes, head, queue_size, MAX_CHAIN) {
+        let _ = tx_payload(&chain);
     }
 }
 
@@ -593,23 +608,6 @@ mod tests {
             buf_alloc: AGENT_UPSTREAM_BYTES,
             fwd_cnt: 0,
         }
-    }
-
-    fn descriptors(len: u32) -> Vec<SplitRingDescriptor> {
-        vec![
-            SplitRingDescriptor {
-                addr: 100,
-                len: u32::try_from(VSOCK_HEADER_BYTES).unwrap(),
-                flags: SPLIT_RING_DESC_F_NEXT,
-                next: 1,
-            },
-            SplitRingDescriptor {
-                addr: 200,
-                len,
-                flags: 0,
-                next: 0,
-            },
-        ]
     }
 
     /// Guest memory of an 8-entry queue whose head `i` is one writable header-sized buffer at
@@ -1301,66 +1299,158 @@ mod tests {
         assert_eq!(reply.payload, b"cde");
     }
 
-    #[test]
-    fn full_payload_is_distinct_from_header_and_packet_capacity() {
-        let descriptors = descriptors(MAX_PACKET_DATA_BYTES);
-        let (parsed, payload) = read_tx_header(&descriptors, |address, len| {
-            assert_eq!((address, len), (100, VSOCK_HEADER_BYTES as u64));
-            Ok(header(MAX_PACKET_DATA_BYTES).encode().to_vec())
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(parsed, header(MAX_PACKET_DATA_BYTES));
-        assert_eq!(
-            payload.ranges(),
-            [GuestRange {
-                offset: 200,
-                len: MAX_PACKET_DATA_BYTES.into()
-            }]
-        );
-    }
+    #[derive(Default)]
+    struct ReceivedRanges(Mutex<Vec<GuestRange>>);
 
-    #[test]
-    fn invalid_tx_descriptors_are_rejected_before_reading_memory() {
-        let mut invalid_chains = vec![Vec::new()];
-        let mut short_header = descriptors(5);
-        short_header[0].len -= 1;
-        invalid_chains.push(short_header);
-        let mut writable_header = descriptors(5);
-        writable_header[0].flags |= SPLIT_RING_DESC_F_WRITE;
-        invalid_chains.push(writable_header);
-        let mut writable_payload = descriptors(5);
-        writable_payload[1].flags |= SPLIT_RING_DESC_F_WRITE;
-        invalid_chains.push(writable_payload);
-        for descriptors in invalid_chains {
-            assert!(
-                read_tx_header(&descriptors, |_, _| panic!("invalid header descriptor"))
-                    .unwrap()
-                    .is_none()
-            );
+    impl relay::Endpoint for std::sync::Arc<ReceivedRanges> {
+        fn write_from_guest(&self, sources: GuestBytes<'_>) -> Result<(), ()> {
+            self.0.lock().unwrap().extend(sources.ranges());
+            Ok(())
+        }
+
+        fn read_into_guest(&self, _: GuestBytes<'_>) -> Result<u64, ()> {
+            panic!("a sent packet reads no output")
         }
     }
 
-    #[test]
-    fn tx_headers_must_match_their_payload_descriptors() {
-        for (claimed_len, payload_len) in [
-            (0, 5),
-            (4, 5),
-            (6, 5),
-            (u32::MAX, 5),
-            (MAX_PACKET_DATA_BYTES + 1, MAX_PACKET_DATA_BYTES + 1),
-        ] {
-            let descriptors = descriptors(payload_len);
-            let parsed = read_tx_header(&descriptors, |_, _| {
+    /// A queue whose only packet is a header at `100` followed by `payload` descriptors, given as
+    /// lengths and extra flags, at multiples of `0x1_0000`.
+    fn tx_batch(payload: &[(u32, u16)]) -> QueueBatch {
+        let header = (100, u32::try_from(VSOCK_HEADER_BYTES).unwrap(), 0);
+        let pieces = (1_u64..).zip(payload);
+        let pieces = pieces.map(|(index, &(len, flags))| (index << 16, len, flags));
+        let mut table = Vec::new();
+        for (index, (address, len, flags)) in (0_u16..).zip(std::iter::once(header).chain(pieces)) {
+            let has_next = usize::from(index) < payload.len();
+            let next_flag = if has_next { SPLIT_RING_DESC_F_NEXT } else { 0 };
+            table.extend(address.to_le_bytes());
+            table.extend(len.to_le_bytes());
+            table.extend((flags | next_flag).to_le_bytes());
+            table.extend((index + 1).to_le_bytes());
+        }
+        QueueBatch {
+            size: u16::try_from(payload.len() + 1).unwrap(),
+            used_ring: 0,
+            used_index: 0,
+            descriptor_table: Some(table),
+            heads: vec![0],
+            completions: Vec::new(),
+            has_more: false,
+        }
+    }
+
+    /// Sends `batch`'s packet with a header that claims `claimed_len` bytes on a new agent
+    /// connection. Returns whether it carried payload, the ranges its endpoint got, and whether the
+    /// connection survived without a reset for the guest.
+    fn send_packet(batch: &QueueBatch, claimed_len: u32) -> (bool, Vec<GuestRange>, bool) {
+        const OP_RST: u16 = 3;
+        *crate::switch() = terra_vsock_device::VsockSwitch::new();
+        let request = VsockHeader { op: 1, ..header(0) };
+        let connection = crate::switch().rx(&request, &[]).unwrap();
+        let received = std::sync::Arc::new(ReceivedRanges::default());
+        let attached = relay::Attached::new(connection, received.clone()).unwrap();
+        let has_payload = process_tx(
+            batch,
+            0,
+            |address, len| {
+                assert_eq!((address, len), (100, VSOCK_HEADER_BYTES as u64));
                 Ok(header(claimed_len).encode().to_vec())
-            });
-            assert!(parsed.unwrap().is_none());
+            },
+            read_guest_bytes,
+        );
+        drop(attached);
+        let is_reset = crate::switch()
+            .take_replies()
+            .iter()
+            .any(|reply| reply.header.op == OP_RST);
+        let is_current = crate::switch().is_current(connection);
+        assert_ne!(
+            is_current, is_reset,
+            "the guest learns that its connection ended"
+        );
+        let ranges = std::mem::take(&mut *received.0.lock().unwrap());
+        (has_payload, ranges, is_current)
+    }
+
+    /// Linux sends 64 KiB from fragmented memory as 16 single pages behind the header.
+    #[test]
+    fn a_full_packet_in_scattered_pages_reaches_its_endpoint() {
+        let _guard = crate::SWITCH_TEST.lock().unwrap();
+        for pieces in [1, 16, MAX_GUEST_TRANSFER_RANGES] {
+            let len = MAX_PACKET_DATA_BYTES / u32::try_from(pieces).unwrap();
+            let expected: Vec<_> = (1..=pieces as u64)
+                .map(|index| GuestRange {
+                    offset: index << 16,
+                    len: len.into(),
+                })
+                .collect();
+            let sent = send_packet(&tx_batch(&vec![(len, 0); pieces]), MAX_PACKET_DATA_BYTES);
+            assert_eq!(sent, (true, expected, true));
         }
-        let descriptors = descriptors(5);
-        let short = read_tx_header(&descriptors, |_, _| Ok(vec![0; VSOCK_HEADER_BYTES - 1]));
-        assert!(short.unwrap().is_none());
-        let unreadable = read_tx_header(&descriptors, |_, _| Err(DeviceError::Unmapped));
-        assert_eq!(unreadable.err(), Some(DeviceError::Unmapped));
+    }
+
+    /// The guest is told that every packet was sent, so a dropped one would leave a silent hole in
+    /// its stream.
+    #[test]
+    fn a_packet_that_cannot_be_taken_resets_its_connection() {
+        let _guard = crate::SWITCH_TEST.lock().unwrap();
+        let too_many = vec![(1, 0); MAX_GUEST_TRANSFER_RANGES + 1];
+        for (payload, claimed_len) in [
+            (too_many.as_slice(), u32::try_from(too_many.len()).unwrap()),
+            (&[(5, SPLIT_RING_DESC_F_WRITE)], 5),
+            (&[(5, 0)], 0),
+            (&[(5, 0)], 4),
+            (&[(5, 0)], 6),
+            (&[], 5),
+            (&[(MAX_PACKET_DATA_BYTES + 1, 0)], MAX_PACKET_DATA_BYTES + 1),
+        ] {
+            let (_, ranges, is_current) = send_packet(&tx_batch(payload), claimed_len);
+            assert!(ranges.is_empty(), "{claimed_len} bytes in {payload:?}");
+            assert!(!is_current, "{claimed_len} bytes in {payload:?}");
+        }
+        let mut long_header = tx_batch(&[(5, 0)]);
+        let table = long_header.descriptor_table.as_mut().unwrap();
+        let len = u32::try_from(VSOCK_HEADER_BYTES).unwrap() + 1;
+        table[8..12].copy_from_slice(&len.to_le_bytes());
+        assert!(!send_packet(&long_header, 5).2);
+    }
+
+    #[test]
+    fn an_unreadable_buffered_payload_resets_its_connection() {
+        let _guard = crate::SWITCH_TEST.lock().unwrap();
+        *crate::switch() = terra_vsock_device::VsockSwitch::new();
+        let request = VsockHeader { op: 1, ..header(0) };
+        let connection = crate::switch().rx(&request, &[]).unwrap();
+        process_tx(
+            &tx_batch(&[(5, 0)]),
+            0,
+            |_, _| Ok(header(5).encode().to_vec()),
+            |_| Err(DeviceError::Unmapped),
+        );
+        assert!(!crate::switch().is_current(connection));
+    }
+
+    #[test]
+    fn a_packet_without_a_readable_header_is_dropped() {
+        let short = u32::try_from(VSOCK_HEADER_BYTES).unwrap() - 1;
+        for (len, flags) in [(short, 0), (short + 1, SPLIT_RING_DESC_F_WRITE)] {
+            let mut batch = tx_batch(&[]);
+            let table = batch.descriptor_table.as_mut().unwrap();
+            table[8..12].copy_from_slice(&len.to_le_bytes());
+            table[12..14].copy_from_slice(&flags.to_le_bytes());
+            assert!(!process_tx(
+                &batch,
+                0,
+                |_, _| panic!("invalid header"),
+                |_| panic!("no packet")
+            ));
+        }
+        assert!(!process_tx(
+            &tx_batch(&[]),
+            0,
+            |_, _| Err(DeviceError::Unmapped),
+            |_| panic!("no packet")
+        ));
     }
 
     #[test]
@@ -1401,7 +1491,7 @@ mod tests {
                 pending: [true, true],
                 held_tx_completions: 0,
             };
-            super::super::WORK.clear();
+            let _ = super::super::WORK.take();
             write_transport(&mut state, 0x70, u8::try_from(bytes.len()).unwrap(), 0).unwrap();
             assert_ne!(super::super::WORK.take(), 0);
             assert_eq!(state.next, [0, 0]);

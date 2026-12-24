@@ -18,7 +18,7 @@ terra-hypervisor = { path = "../terra-hypervisor" }
 terra-platform = { path = "../terra-platform" }
 terra-network = { path = "../terra-network" }
 terra-protocol = { path = "../terra-protocol", features = ["packed-image", "mux"] }
-futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "io", "std"] }
 terra-limits = { path = "../terra-limits" }
 log = "0.4.35"
 target-lexicon = "0.13"
@@ -28,12 +28,6 @@ yamux = "=0.14.1"
 wasmtime = { version = "=51.0.2", default-features = false, features = ["component-model-async", "std"] }
 wasmtime-internal-jit-icache-coherence = "=51.0.2"
 wasmtime-wasi = { version = "=51.0.2", default-features = false, features = ["p3"] }
-
-[target.'cfg(unix)'.dependencies]
-rustix.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
@@ -45,11 +39,8 @@ tempfile = { workspace = true }
 # Core-Wasm spike tests compile WAT and components; release builds do not.
 wasmtime = { version = "=51.0.2", default-features = false, features = ["cranelift", "wat"] }
 
-[target.'cfg(unix)'.dev-dependencies]
-libc.workspace = true
-
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [[example]]
 name = "precompile-component"

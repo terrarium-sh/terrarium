@@ -57,31 +57,28 @@ impl crate::Message for Result<(), Error> {
     const MAX_PAYLOAD_BYTES: usize = 2;
 }
 
-/// Broker frames on a TCP stream; the client's upload is raw bytes ending in FIN.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Broker frames on a TCP stream; the client sends chunks of a little-endian `u32` length and that
+/// many bytes, then a length of 0. That replaces a FIN, after which yamux cannot reset the stream,
+/// so the broker would keep the socket of a client that is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TcpEvent {
-    Data(
-        #[serde(
-            serialize_with = "serde_bytes::serialize",
-            deserialize_with = "crate::bounded::bytes::<_, MAX_NETWORK_CHUNK_BYTES>"
-        )]
-        Vec<u8>,
-    ),
+    /// This many raw bytes follow the frame: at least one, at most [`MAX_NETWORK_CHUNK_BYTES`].
+    Data(usize),
     Eof,
-    /// Result of shutting down the write side after the client's FIN.
+    /// Result of shutting down the write side after the client's last chunk.
     WriteShutdown(Result<(), Error>),
     Failed(Error),
 }
 
 impl crate::Message for TcpEvent {
-    const MAX_PAYLOAD_BYTES: usize = MAX_NETWORK_PAYLOAD_BYTES;
+    /// The variant tag and the longest `usize`.
+    const MAX_PAYLOAD_BYTES: usize = 1 + 10;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frames::frame_bytes;
-    use crate::{Message, encode_frame, read_frame};
+    use crate::{Message, decode_frame, encode_frame, read_frame};
 
     fn roundtrips<T: Message + PartialEq>(message: &T) -> bool {
         read_frame::<T>(&mut encode_frame(message).unwrap().as_slice())
@@ -129,15 +126,6 @@ mod tests {
         assert!(!roundtrips(&Open::Resolve(
             "a".repeat(MAX_NETWORK_NAME_BYTES + 1)
         )));
-        assert!(roundtrips(&TcpEvent::Data(vec![
-            0;
-            MAX_NETWORK_CHUNK_BYTES
-        ])));
-        assert!(!roundtrips(&TcpEvent::Data(vec![
-            0;
-            MAX_NETWORK_CHUNK_BYTES
-                + 1
-        ])));
         assert!(roundtrips(&Ok::<_, Error>(Resolved(vec![
             "1.1.1.1".parse().unwrap();
             MAX_NETWORK_ADDRESSES
@@ -151,12 +139,6 @@ mod tests {
         ]))));
         assert!(roundtrips(&Ok::<(), Error>(())));
         assert!(roundtrips(&Err::<(), _>(Error::Protocol)));
-        let mut malicious = encode_frame(&TcpEvent::Data(vec![])).unwrap();
-        malicious.pop();
-        malicious.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]);
-        let length = u32::try_from(malicious.len() - 4).unwrap();
-        malicious[..4].copy_from_slice(&length.to_le_bytes());
-        assert!(read_frame::<TcpEvent>(&mut malicious.as_slice()).is_err());
     }
 
     #[derive(Serialize)]
@@ -167,16 +149,21 @@ mod tests {
     }
 
     #[test]
-    fn bulk_byte_fields_preserve_the_network_wire_format() {
-        for length in [0, 1, 127, 128, 4096] {
-            let bytes: Vec<u8> = (0..=255).cycle().take(length).collect();
-            let event = TcpEvent::Data(bytes.clone());
-            assert_eq!(encode_frame(&event).unwrap(), frame_bytes(&(0_u32, &bytes)));
-            assert!(roundtrips(&event));
+    fn a_tcp_event_decodes_only_once_its_whole_frame_arrived() {
+        for event in [
+            TcpEvent::Data(1),
+            TcpEvent::Data(usize::MAX),
+            TcpEvent::Eof,
+            TcpEvent::WriteShutdown(Ok(())),
+            TcpEvent::Failed(Error::ConnectionReset),
+        ] {
+            let mut frame = encode_frame(&event).unwrap();
+            for end in 0..frame.len() {
+                assert_eq!(decode_frame::<TcpEvent>(&frame[..end]).unwrap(), None);
+            }
+            frame.push(7);
+            assert_eq!(decode_frame(&frame).unwrap(), Some(event));
         }
-        assert_eq!(
-            encode_frame(&TcpEvent::WriteShutdown(Ok(()))).unwrap(),
-            frame_bytes(&(2_u32, 0_u32))
-        );
+        assert!(decode_frame::<TcpEvent>(&u32::MAX.to_le_bytes()).is_err());
     }
 }

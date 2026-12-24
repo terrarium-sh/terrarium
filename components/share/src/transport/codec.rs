@@ -1,8 +1,5 @@
-use terra_limits::MAX_SHARE_NODES;
-
 use crate::terra::share::host;
 use crate::wire;
-use crate::wire::u32_at;
 
 pub(super) const CACHE_TIMEOUT_SECONDS: u64 = 1;
 const ATTR_BYTES: usize = 88;
@@ -230,20 +227,6 @@ pub(super) fn statfs_out(stat: &host::FilesystemStat) -> Vec<u8> {
     out[44..48].copy_from_slice(&stat.name_max.to_le_bytes());
     out[48..52].copy_from_slice(&stat.block_size.to_le_bytes());
     out
-}
-
-/// The (node, lookup count) pairs of a `FORGET_MULTI` body, which must hold exactly the number of
-/// pairs it declares, at most [`MAX_SHARE_NODES`].
-pub(super) fn forget_batch(body: &[u8]) -> Result<impl Iterator<Item = (u64, u64)> + '_, i32> {
-    let count = usize::try_from(u32_at(body, 0)?).map_err(|_| wire::EINVAL)?;
-    if count > MAX_SHARE_NODES || body.len() != 8 + count.saturating_mul(16) {
-        return Err(wire::EINVAL);
-    }
-    let (pairs, _) = body[8..].as_chunks::<16>();
-    Ok(pairs.iter().map(|pair| {
-        let word = |start: usize| u64::from_le_bytes(std::array::from_fn(|at| pair[start + at]));
-        (word(0), word(8))
-    }))
 }
 
 #[cfg(test)]

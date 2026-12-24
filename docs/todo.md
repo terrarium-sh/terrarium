@@ -4,10 +4,11 @@ The network transport uses [per-socket TCP and UDP vsock streams](../README.dev.
 
 Terra runs on KVM, Hypervisor.framework and WHP with Wasm components for
 boot, block, share, a combined vsock device/network frontend, a separate
-agent store, memory, and the VMM. The production
-transport is a bounded scalar bridge between independent Wasmtime stores; shared
-memory, GPU, DAX, PCI, snapshots, whole-box fuel metering, and host-pressure
-reclamation are deferred unless a measured requirement justifies them.
+agent store, memory, and the VMM. The components run in independent Wasmtime
+stores and name ranges of guest RAM; the host moves the payload bytes itself.
+Shared memory between components, GPU, DAX, PCI, snapshots, whole-box fuel
+metering, and host-pressure reclamation are deferred unless a measured
+requirement justifies them.
 
 This is an implementation and acceptance backlog. An item is complete only
 when its stated acceptance condition has been recorded with the relevant test

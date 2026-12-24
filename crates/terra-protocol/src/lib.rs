@@ -32,7 +32,9 @@ pub use files::{
 };
 #[cfg(feature = "futures-io")]
 pub use frames::read_frame_futures;
-pub use frames::{Message, decode_frame_payload, encode_frame, frame_payload_len, read_frame};
+pub use frames::{
+    Message, decode_frame, decode_frame_payload, encode_frame, frame_payload_len, read_frame,
+};
 #[cfg(feature = "tokio")]
 pub use frames::{read_frame_async, write_frame_async};
 pub use guest_root::{WORKLOAD_HOME, WORKLOAD_ID, WORKLOAD_USER_NAME};

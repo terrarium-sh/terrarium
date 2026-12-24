@@ -4,7 +4,6 @@ use super::*;
 use std::future::poll_fn;
 use std::time::Duration;
 use terra_protocol::application::{TcpKeepalive, TcpOpenOptions};
-use terra_protocol::network::TcpEvent;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -68,43 +67,6 @@ async fn assert_disconnected(client: &Client) {
     bounded(client.wait_closed()).await;
     assert!(!client.is_available());
     assert_eq!(client.open_udp().await.err(), Some(Error::Closed));
-}
-
-#[tokio::test]
-/// The flow validates each event when it reads it, so reading the flow disconnects the client.
-async fn malformed_or_out_of_order_tcp_events_disconnect_the_client() {
-    let oversized = u32::MAX.to_le_bytes().to_vec();
-    let frame = |event: TcpEvent| terra_protocol::encode_frame(&event).unwrap();
-    for events in [
-        vec![frame(TcpEvent::Data(vec![]))],
-        vec![frame(TcpEvent::Eof), frame(TcpEvent::Eof)],
-        vec![frame(TcpEvent::Eof), frame(TcpEvent::Data(vec![1]))],
-        vec![frame(TcpEvent::WriteShutdown(Ok(())))],
-        vec![oversized],
-        vec![vec![1, 0, 0, 0, 0xee]],
-    ] {
-        bounded(async {
-            let (client, mut broker) = fake_broker();
-            let peer: SocketAddr = PEER.parse().unwrap();
-            let (flow, (_, mut stream)) = tokio::join!(
-                async {
-                    client
-                        .open_tcp(peer, TcpOpenOptions::default())
-                        .await
-                        .unwrap()
-                },
-                broker.answer(Ok(()))
-            );
-            let (mut upload, mut download) = flow.split();
-            for bytes in events {
-                stream.write_all(&bytes).await.unwrap();
-            }
-            while download.next().await.is_some_and(|event| event.is_ok()) {}
-            assert_eq!(upload.write(b"x").await, Err(Error::Closed));
-            assert_disconnected(&client).await;
-        })
-        .await;
-    }
 }
 
 /// A reply of another request's shape, or an empty resolution, is a broker fault.

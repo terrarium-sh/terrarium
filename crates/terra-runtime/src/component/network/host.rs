@@ -83,8 +83,12 @@ impl NetworkHost {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{Denial, DenialDiagnostics, MAX_DENIAL_DIAGNOSTICS, Ordering};
+
+    pub(crate) fn emitted_denials(diagnostics: &DenialDiagnostics) -> u8 {
+        diagnostics.emitted.load(Ordering::Relaxed)
+    }
 
     #[test]
     fn denial_diagnostics_escape_targets_and_stop_after_sixty_four_events() {

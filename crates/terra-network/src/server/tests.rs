@@ -5,7 +5,7 @@ use super::peer::to_guest_peer;
 use super::udp::{UDP_PEER_TTL, UdpPeers, UdpResource, receive_datagrams, send_run};
 use super::*;
 use crate::config::{GATEWAY_ADDRESSES, PublishedListener};
-use crate::{Client, TcpDownload, TcpUpload};
+use crate::{Client, TcpFlow};
 use futures_util::FutureExt;
 use socket2::SockRef;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
@@ -15,7 +15,8 @@ use terra_protocol::application::{
     GuestFrame, HostFrame, MAX_DATAGRAM_SEGMENTS, MAX_FRAME_BYTES, MAX_NETWORK_DATAGRAM_BYTES,
     StreamDecoder, TcpKeepalive, TcpOpenOptions, UDP_FRAME_OVERHEAD_BYTES, UdpRun,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use terra_protocol::network::TcpEvent;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::UdpSocket;
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
@@ -64,8 +65,8 @@ async fn finish_session(client: Client, broker: tokio::task::JoinHandle<io::Resu
 }
 
 struct Tcp {
-    upload: TcpUpload,
-    download: TcpDownload,
+    upload: WriteHalf<TcpFlow>,
+    download: ReadHalf<TcpFlow>,
     remote: TcpStream,
 }
 
@@ -82,8 +83,7 @@ async fn connect_tcp(client: &Client, inline_urgent: bool) -> (Tcp, TcpListener)
         ),
         listener.accept()
     );
-    let flow = flow.unwrap();
-    let (upload, download) = flow.split();
+    let (download, upload) = tokio::io::split(flow.unwrap());
     let tcp = Tcp {
         upload,
         download,
@@ -92,12 +92,35 @@ async fn connect_tcp(client: &Client, inline_urgent: bool) -> (Tcp, TcpListener)
     (tcp, listener)
 }
 
-async fn read_download(download: &mut TcpDownload, length: usize) -> Vec<u8> {
+async fn next_event(download: &mut ReadHalf<TcpFlow>) -> TcpEvent {
+    let event = terra_protocol::read_frame_async(download).await;
+    event.unwrap().expect("the flow ended without an event")
+}
+
+async fn read_download(download: &mut ReadHalf<TcpFlow>, length: usize) -> Vec<u8> {
     let mut received = Vec::new();
     while received.len() < length {
-        received.extend(download.next().await.expect("unexpected eof").unwrap());
+        let TcpEvent::Data(count) = next_event(download).await else {
+            panic!("expected data after {} bytes", received.len());
+        };
+        let start = received.len();
+        received.resize(start + count, 0);
+        download.read_exact(&mut received[start..]).await.unwrap();
     }
     received
+}
+
+async fn send_chunk(upload: &mut WriteHalf<TcpFlow>, bytes: &[u8]) -> io::Result<()> {
+    upload.write_u32_le(bytes.len().try_into().unwrap()).await?;
+    upload.write_all(bytes).await
+}
+
+async fn finish_upload(tcp: &mut Tcp) {
+    send_chunk(&mut tcp.upload, &[]).await.unwrap();
+    assert_eq!(
+        next_event(&mut tcp.download).await,
+        TcpEvent::WriteShutdown(Ok(()))
+    );
 }
 
 #[tokio::test]
@@ -172,7 +195,7 @@ async fn tcp_upload_and_download_preserve_order() {
         let ((), (), received) = tokio::join!(
             async {
                 for chunk in upload.chunks(10_000) {
-                    tcp.upload.write(chunk).await.unwrap();
+                    send_chunk(&mut tcp.upload, chunk).await.unwrap();
                 }
             },
             async { remote_write.write_all(&download).await.unwrap() },
@@ -195,16 +218,16 @@ async fn client_half_close_reaches_the_peer_while_the_download_continues() {
     bounded(async {
         let (client, session) = start(&config());
         let (mut tcp, _listener) = connect_tcp(&client, false).await;
-        tcp.upload.write(b"one").await.unwrap();
-        tcp.upload.write(b"two").await.unwrap();
-        tcp.upload.finish().await.unwrap();
+        send_chunk(&mut tcp.upload, b"one").await.unwrap();
+        send_chunk(&mut tcp.upload, b"two").await.unwrap();
+        finish_upload(&mut tcp).await;
         let mut received = Vec::new();
         tcp.remote.read_to_end(&mut received).await.unwrap();
         assert_eq!(received, b"onetwo");
         tcp.remote.write_all(b"after").await.unwrap();
         assert_eq!(read_download(&mut tcp.download, 5).await, b"after");
         tcp.remote.shutdown().await.unwrap();
-        assert_eq!(tcp.download.next().await, None);
+        assert_eq!(next_event(&mut tcp.download).await, TcpEvent::Eof);
         drop(tcp.download);
         finish_session(client, session).await;
     })
@@ -219,12 +242,12 @@ async fn peer_fin_ends_the_download_while_the_upload_continues() {
         tcp.remote.write_all(b"last").await.unwrap();
         tcp.remote.shutdown().await.unwrap();
         assert_eq!(read_download(&mut tcp.download, 4).await, b"last");
-        assert_eq!(tcp.download.next().await, None);
-        tcp.upload.write(b"still").await.unwrap();
+        assert_eq!(next_event(&mut tcp.download).await, TcpEvent::Eof);
+        send_chunk(&mut tcp.upload, b"still").await.unwrap();
         let mut received = [0; 5];
         tcp.remote.read_exact(&mut received).await.unwrap();
         assert_eq!(&received, b"still");
-        tcp.upload.finish().await.unwrap();
+        finish_upload(&mut tcp).await;
         assert_eq!(tcp.remote.read(&mut received).await.unwrap(), 0);
         finish_session(client, session).await;
     })
@@ -238,8 +261,8 @@ async fn reset_after_fin_fails_a_later_upload_write() {
         let (client, session) = start(&config());
         let (mut tcp, _listener) = connect_tcp(&client, false).await;
         tcp.remote.shutdown().await.unwrap();
-        assert_eq!(tcp.download.next().await, None);
-        tcp.upload.write(b"RX").await.unwrap();
+        assert_eq!(next_event(&mut tcp.download).await, TcpEvent::Eof);
+        send_chunk(&mut tcp.upload, b"RX").await.unwrap();
         let mut received = [0];
         tcp.remote.read_exact(&mut received).await.unwrap();
         assert_eq!(received, [b'R']);
@@ -249,13 +272,11 @@ async fn reset_after_fin_fails_a_later_upload_write() {
             .set_linger(Some(Duration::ZERO))
             .unwrap();
         drop(tcp.remote);
-        loop {
-            match tcp.upload.write(b"y").await {
-                Ok(()) => tokio::time::sleep(Duration::from_millis(10)).await,
-                Err(error) => break assert_eq!(error, Error::ConnectionReset),
-            }
-        }
-        assert_eq!(tcp.upload.finish().await, Err(Error::ConnectionReset));
+        let _ = send_chunk(&mut tcp.upload, b"y").await;
+        assert_eq!(
+            next_event(&mut tcp.download).await,
+            TcpEvent::Failed(Error::ConnectionReset)
+        );
         finish_session(client, session).await;
     })
     .await;
@@ -267,8 +288,8 @@ async fn an_idle_upload_learns_of_a_reset_after_fin() {
         let (client, session) = start(&config());
         let (mut tcp, _listener) = connect_tcp(&client, false).await;
         tcp.remote.shutdown().await.unwrap();
-        assert_eq!(tcp.download.next().await, None);
-        tcp.upload.write(b"RX").await.unwrap();
+        assert_eq!(next_event(&mut tcp.download).await, TcpEvent::Eof);
+        send_chunk(&mut tcp.upload, b"RX").await.unwrap();
         let mut received = [0];
         tcp.remote.read_exact(&mut received).await.unwrap();
         tcp.remote.peek(&mut received).await.unwrap();
@@ -276,7 +297,10 @@ async fn an_idle_upload_learns_of_a_reset_after_fin() {
             .set_linger(Some(Duration::ZERO))
             .unwrap();
         drop(tcp.remote);
-        assert_eq!(tcp.upload.wait_failed().await, Error::ConnectionReset);
+        assert_eq!(
+            next_event(&mut tcp.download).await,
+            TcpEvent::Failed(Error::ConnectionReset)
+        );
         finish_session(client, session).await;
     })
     .await;
@@ -288,10 +312,10 @@ async fn orderly_close_does_not_fail_the_flow() {
         let (client, session) = start(&config());
         let (mut tcp, _listener) = connect_tcp(&client, false).await;
         tcp.remote.shutdown().await.unwrap();
-        assert_eq!(tcp.download.next().await, None);
+        assert_eq!(next_event(&mut tcp.download).await, TcpEvent::Eof);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        tcp.upload.write(b"x").await.unwrap();
-        tcp.upload.finish().await.unwrap();
+        send_chunk(&mut tcp.upload, b"x").await.unwrap();
+        finish_upload(&mut tcp).await;
         let mut received = Vec::new();
         tcp.remote.read_to_end(&mut received).await.unwrap();
         assert_eq!(received, b"x");
@@ -309,9 +333,11 @@ async fn reset_is_reported_to_the_download_and_to_finish() {
             .set_linger(Some(Duration::ZERO))
             .unwrap();
         drop(tcp.remote);
-        assert_eq!(tcp.download.next().await, Some(Err(Error::ConnectionReset)));
-        assert_eq!(tcp.download.next().await, None);
-        assert_eq!(tcp.upload.finish().await, Err(Error::ConnectionReset));
+        assert_eq!(
+            next_event(&mut tcp.download).await,
+            TcpEvent::Failed(Error::ConnectionReset)
+        );
+        assert_eq!(tcp.download.read(&mut [0]).await.unwrap(), 0);
         finish_session(client, session).await;
     })
     .await;
@@ -350,23 +376,6 @@ async fn dropping_every_flow_half_closes_the_broker_socket() {
     .await;
 }
 
-#[tokio::test]
-async fn dropping_the_download_keeps_the_upload_working() {
-    bounded(async {
-        let (client, session) = start(&config());
-        let (mut tcp, _listener) = connect_tcp(&client, false).await;
-        drop(tcp.download);
-        tcp.remote.write_all(&vec![1; 600_000]).await.unwrap();
-        tcp.upload.write(b"up").await.unwrap();
-        let mut received = [0; 2];
-        tcp.remote.read_exact(&mut received).await.unwrap();
-        assert_eq!(&received, b"up");
-        tcp.upload.finish().await.unwrap();
-        finish_session(client, session).await;
-    })
-    .await;
-}
-
 /// A client that never reads stalls the peer after the socket buffers and yamux window fill.
 #[tokio::test]
 async fn a_non_reading_client_back_pressures_the_peer() {
@@ -383,11 +392,7 @@ async fn a_non_reading_client_back_pressures_the_peer() {
             sent += written.unwrap();
         }
         assert!(sent > 0 && sent < 3 << 20, "peer sent {sent} bytes");
-        let mut received = 0;
-        while received < sent {
-            received += tcp.download.next().await.unwrap().unwrap().len();
-        }
-        assert_eq!(received, sent);
+        assert_eq!(read_download(&mut tcp.download, sent).await.len(), sent);
         drop((tcp.upload, tcp.download));
         finish_session(client, session).await;
     })
@@ -476,18 +481,106 @@ async fn open_flows_are_limited_and_released_when_dropped() {
         let first = client.open_udp().await.unwrap();
         assert_eq!(client.open_udp().await.err(), Some(Error::LimitExceeded));
         drop(first);
-        loop {
-            match client.open_udp().await {
-                Ok(_) => break,
-                Err(error) => {
-                    assert_eq!(error, Error::LimitExceeded);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        }
+        wait_released(&client).await;
         finish_session(client, session).await;
     })
     .await;
+}
+
+/// Waits until the broker released its only resource.
+async fn wait_released(client: &Client) {
+    while let Err(error) = client.open_udp().await {
+        assert_eq!(error, Error::LimitExceeded);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The peer of a guest that stopped downloading may send forever or stay silent, and the broker
+/// must close its socket either way.
+#[tokio::test]
+async fn a_flow_dropped_after_its_upload_finished_releases_its_socket() {
+    for is_peer_sending in [true, false] {
+        bounded(async {
+            let mut limited = Broker::bind(&config()).unwrap();
+            limited.max_resources = 1;
+            let (client, session) = start_broker(limited);
+            let (mut tcp, _listener) = connect_tcp(&client, false).await;
+            finish_upload(&mut tcp).await;
+            let (mut remote_read, mut remote_write) = tcp.remote.into_split();
+            let flooding = async {
+                while is_peer_sending && remote_write.write_all(&[1; 1000]).await.is_ok() {}
+            };
+            let dropping = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop((tcp.upload, tcp.download));
+                wait_released(&client).await;
+            };
+            tokio::join!(flooding, dropping);
+            let _ = remote_read.read_to_end(&mut Vec::new()).await;
+            finish_session(client, session).await;
+        })
+        .await;
+    }
+}
+
+/// The peer stopped reading, so the broker waits on the socket and not on the stream.
+#[tokio::test]
+async fn a_flow_dropped_during_a_stalled_upload_releases_its_socket() {
+    bounded(async {
+        let mut limited = Broker::bind(&config()).unwrap();
+        limited.max_resources = 1;
+        let (client, session) = start_broker(limited);
+        let (mut tcp, _listener) = connect_tcp(&client, false).await;
+        let stall = Duration::from_millis(500);
+        while let Ok(sent) =
+            tokio::time::timeout(stall, send_chunk(&mut tcp.upload, &[1; 16 << 10])).await
+        {
+            sent.unwrap();
+        }
+        drop((tcp.upload, tcp.download));
+        wait_released(&client).await;
+        drop(tcp.remote);
+        finish_session(client, session).await;
+    })
+    .await;
+}
+
+/// The failed write takes the socket's error, after which a read of it looks like a clean end.
+#[tokio::test]
+async fn a_reset_during_both_directions_never_ends_the_download_cleanly() {
+    for _ in 0..20 {
+        bounded(async {
+            let (client, session) = start(&config());
+            let (mut tcp, _listener) = connect_tcp(&client, false).await;
+            let stall = Duration::from_millis(50);
+            while let Ok(sent) =
+                tokio::time::timeout(stall, tcp.remote.write_all(&[1; 16 << 10])).await
+            {
+                sent.unwrap();
+            }
+            while let Ok(sent) =
+                tokio::time::timeout(stall, send_chunk(&mut tcp.upload, &[2; 16 << 10])).await
+            {
+                sent.unwrap();
+            }
+            SockRef::from(&tcp.remote)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(tcp.remote);
+            let end = loop {
+                match next_event(&mut tcp.download).await {
+                    TcpEvent::Data(count) => {
+                        tcp.download.read_exact(&mut vec![0; count]).await.unwrap();
+                    }
+                    event => break event,
+                }
+            };
+            assert_eq!(end, TcpEvent::Failed(Error::ConnectionReset));
+            drop((tcp.upload, tcp.download));
+            finish_session(client, session).await;
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -521,13 +614,14 @@ async fn accepting_requires_a_loopback_peer_and_queues_accepts_per_grant() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!queued.is_finished());
         let mut second = TcpStream::connect(address).await.unwrap();
-        let (_queued_upload, mut queued_download) = queued.await.unwrap().unwrap().split();
+        let (mut queued_download, _queued_upload) =
+            tokio::io::split(queued.await.unwrap().unwrap());
         second.write_all(b"2").await.unwrap();
         assert_eq!(read_download(&mut queued_download, 1).await, b"2");
-        let (mut upload, mut download) = flow.split();
+        let (mut download, mut upload) = tokio::io::split(flow);
         connected.write_all(b"in").await.unwrap();
         assert_eq!(read_download(&mut download, 2).await, b"in");
-        upload.write(b"out").await.unwrap();
+        send_chunk(&mut upload, b"out").await.unwrap();
         let mut received = [0; 3];
         connected.read_exact(&mut received).await.unwrap();
         assert_eq!(&received, b"out");
@@ -605,11 +699,12 @@ async fn dns_answers_while_many_tcp_flows_are_busy() {
             );
             let mut remote = accepted.unwrap().0;
             remote.write_all(&vec![1; 64 << 10]).await.unwrap();
-            flows.push(flow.unwrap().split());
+            flows.push(flow.unwrap());
             remotes.push(remote);
         }
-        for (upload, _) in &mut flows {
-            upload.write(&[2; 4096]).await.unwrap();
+        for flow in &mut flows {
+            flow.write_u32_le(4096).await.unwrap();
+            flow.write_all(&[2; 4096]).await.unwrap();
         }
         assert_eq!(
             client.resolve("static.test".into()).await,

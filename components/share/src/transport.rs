@@ -14,7 +14,7 @@ use terra_device_transport::{
 };
 use terra_limits::{MAX_GUEST_COPY_BYTES, MAX_SHARE_NODES};
 
-use self::codec::{dirent_size, forget_batch, guest_inode, host_error, push_dirent};
+use self::codec::{dirent_size, guest_inode, host_error, push_dirent};
 use self::nodes::{
     DirectoryListing, NodeKey, NodeRecord, OpenDirectory, OpenHandle, forget, node_key,
 };
@@ -132,21 +132,13 @@ fn with_state<T>(operation: impl FnOnce(&mut State) -> Result<T, i32>) -> Result
     operation(state.as_mut().ok_or(wire::EIO)?)
 }
 
-/// Applies a FORGET or `FORGET_MULTI`, which the guest sends no reply for, and returns whether the
-/// request was one.
+/// Applies a FORGET, which the guest sends no reply for, and returns whether the request was one.
 fn forget_request(state: &mut State, request: &wire::Request<'_>) -> bool {
-    match request.opcode {
-        wire::FORGET => forget(state, request.node, u64_at(request.body, 0).unwrap_or(0)),
-        wire::FORGET_MULTI => {
-            if let Ok(batch) = forget_batch(request.body) {
-                for (id, count) in batch {
-                    forget(state, id, count);
-                }
-            }
-        }
-        _ => return false,
+    let is_forget = request.opcode == wire::FORGET;
+    if is_forget {
+        forget(state, request.node, u64_at(request.body, 0).unwrap_or(0));
     }
-    true
+    is_forget
 }
 
 struct RequestBuffers<'a> {

@@ -84,7 +84,7 @@
     "unproved": "missing proofs: terra-protocol application.rs, terra-policy address.rs and runtime.rs, and terra-network server/peer.rs and server/udp.rs"
   },
   "message:network/Open": {
-    "unproved": "missing proofs: terra-protocol network.rs, terra-policy address.rs and runtime.rs, and terra-network server/peer.rs and server/udp.rs"
+    "unproved": "missing proofs: terra-protocol network.rs, terra-policy address.rs and runtime.rs, and terra-network server/peer.rs, server/tcp.rs and server/udp.rs"
   },
   "message:session/AgentOutput": {
     "unproved": "missing proofs: terra-protocol frames.rs and bounded.rs"
@@ -260,10 +260,10 @@
     "unproved": "missing proofs: component/network/broker_linker.rs; egress is enforced by the network process (message:network/*)"
   },
   "terra:network@0.1.0/byte-stream#[method]guest-stream.close-read": {
-    "trusted": "drops arrived bytes on this stream's own host state; touches no guest memory (closing_an_unread_download_lets_the_upload_finish, dropping_role_input_stops_frontend_input_but_preserves_output)"
+    "trusted": "drops this stream's arrived bytes, on its own pipe or broker stream; touches no guest memory (closing_an_unread_download_lets_the_upload_finish, closing_an_unread_udp_download_lets_the_upload_finish, dropping_role_input_stops_frontend_input_but_preserves_output)"
   },
   "terra:network@0.1.0/byte-stream#[method]guest-stream.finish-write": {
-    "trusted": "ends the guest's bytes on this stream's own host state; touches no guest memory (a_finished_upload_refuses_more_guest_bytes, bounded_streams_preserve_partial_io_half_close_and_connection_numbers)"
+    "trusted": "ends the guest's bytes on this stream's own pipe or broker stream; touches no guest memory (a_finished_upload_refuses_more_guest_bytes, a_finished_udp_stream_refuses_more_guest_bytes, a_finished_udp_stream_has_sent_every_datagram, bounded_streams_preserve_partial_io_half_close_and_connection_numbers)"
   },
   "terra:network@0.1.0/byte-stream#[method]guest-stream.read-into-guest": {
     "proofs": [
@@ -280,10 +280,10 @@
     ]
   },
   "terra:network@0.1.0/byte-stream#[method]guest-stream.wait-readable": {
-    "trusted": "waits on this stream's own host state; touches no guest memory (download_delivers_every_byte_then_ends_on_peer_fin, notification_between_blocked_io_and_wait_is_retained)"
+    "trusted": "waits on this stream's own pipe or broker stream; touches no guest memory (download_delivers_every_byte_then_ends_on_peer_fin, udp_waits_resolve_on_a_later_write_and_close_read, notification_between_blocked_io_and_wait_is_retained)"
   },
   "terra:network@0.1.0/byte-stream#[method]guest-stream.wait-written": {
-    "trusted": "waits on this stream's own host state; touches no guest memory (upload_preserves_order_and_completes_after_finish, waits_resolve_on_data_progress_and_close)"
+    "trusted": "waits on this stream's own pipe or broker stream; touches no guest memory (upload_preserves_order_and_completes_after_finish, udp_waits_resolve_on_a_later_write_and_close_read, waits_resolve_on_data_progress_and_close)"
   },
   "terra:network@0.1.0/byte-stream#[method]guest-stream.write-from-guest": {
     "proofs": [
@@ -300,7 +300,7 @@
     ]
   },
   "terra:network@0.1.0/byte-stream#[resource-drop]guest-stream": {
-    "unproved": "missing proofs: component/vsock/guest_stream.rs; egress is enforced by the network process (message:network/*)"
+    "unproved": "missing proofs: component/vsock/guest_stream.rs and component/network/stream.rs; egress is enforced by the network process (message:network/*)"
   },
   "terra:share@0.1.0/host#[resource-drop]descriptor": {
     "trusted": "releases the guest's reference to a share descriptor off the device worker; acts on nothing else"

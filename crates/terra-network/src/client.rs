@@ -1,8 +1,5 @@
-mod tcp;
 #[cfg(test)]
 mod tests;
-
-pub use self::tcp::{TcpDownload, TcpFlow, TcpUpload};
 
 use crate::Error;
 use std::io;
@@ -15,6 +12,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 use tokio_util::sync::CancellationToken;
+
+/// Carries what [`terra_protocol::network::TcpEvent`] describes. Both sides mark every end in-band,
+/// so a flow that ends without its marks broke.
+pub type TcpFlow = Compat<yamux::Stream>;
 
 /// Carries the guest's [`terra_protocol::application`] frames both ways. The broker ends it after
 /// the last frame once this side has shut down, or earlier when the flow failed.
@@ -68,13 +69,13 @@ impl Client {
         options: TcpOpenOptions,
     ) -> Result<TcpFlow, Error> {
         let (stream, ()) = self.open_stream(&Open::Tcp { peer, options }).await?;
-        Ok(TcpFlow::start(self, stream))
+        Ok(stream)
     }
 
     /// Waits for one connection to the published listener.
     pub async fn accept(&self, grant: ListenerGrant) -> Result<TcpFlow, Error> {
         let (stream, ()) = self.open_stream(&Open::Accept(grant)).await?;
-        Ok(TcpFlow::start(self, stream))
+        Ok(stream)
     }
 
     pub async fn open_udp(&self) -> Result<UdpFlow, Error> {

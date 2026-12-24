@@ -262,7 +262,7 @@
         class="iso"
         viewBox="{viewBox.x.toFixed(1)} {viewBox.y.toFixed(1)} {viewBox.w.toFixed(1)} {viewBox.h.toFixed(1)}"
         role="img"
-        aria-label="Your workload runs in a hardware VM. Its devices, VMM, host agent, and x86 interrupt controller each run inside an individual Wasm enclosure on a thin host API inside an OS-sandboxed VM worker; the vCPU reaches each device directly rather than through the VMM, and network traffic leaves through a separate broker process with one stream per guest socket."
+        aria-label="Your workload runs in a hardware VM. Its devices, VMM, host agent, and, on Windows x86, interrupt controller each run inside an individual Wasm enclosure on a thin host API inside an OS-sandboxed VM worker; the vCPU reaches each device directly rather than through the VMM, and network traffic leaves through a separate broker process with one stream per guest socket."
       >
         <defs>
           <pattern id="iso-api-grid" width="24" height="24" patternUnits="userSpaceOnUse" patternTransform="matrix({ISO_X} 0.5 {-ISO_X} 0.5 0 0)">
@@ -379,7 +379,7 @@
         <span class="iso-boundary-wasm">One Wasm store per component</span>
         <span class="iso-boundary-process">OS sandbox</span>
       </span>
-      <span>Interrupts: Wasm controller on x86 · native IRQ lines on ARM.</span>
+      <span>Interrupts: Wasm controller on Windows x86 · native IRQ lines elsewhere.</span>
       {#if rotation.canAnimate}
         <button class="iso-motion-toggle" type="button" onclick={() => (rotation.isPaused = !rotation.isPaused)}>{rotation.isPaused ? 'Resume motion' : 'Pause motion'}</button>
       {/if}

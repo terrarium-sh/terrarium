@@ -613,14 +613,14 @@ pub(super) async fn read_stream(
 ) -> wasmtime::Result<Vec<u8>> {
     within(&format!("{length} stream bytes"), async {
         let mut bytes = Vec::new();
-        while bytes.len() < length {
-            let chunk = endpoint
-                .read(connection_number, length - bytes.len())
-                .await
-                .map_err(stream_error)?;
-            bytes.extend(chunk);
+        loop {
+            let chunk = endpoint.try_read(connection_number, length - bytes.len());
+            bytes.extend(chunk.map_err(stream_error)?);
+            if bytes.len() == length {
+                return Ok(bytes);
+            }
+            endpoint.wait().await;
         }
-        Ok(bytes)
     })
     .await?
 }

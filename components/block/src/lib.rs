@@ -15,23 +15,19 @@ mod bindings {
 }
 
 use bindings::exports::terra::host::device_api::Guest;
-use bindings::{exports, terra::host::disk, wit_stream};
+use bindings::{terra::host::disk, wit_stream};
 use terra_device_transport::{
     DeviceError, GUEST_COPIES, GuestBytes, MmioTransport, REG_STATUS, RequestDevice,
     SPLIT_RING_DESC_F_WRITE, SplitRingDescriptor, VIRTIO_F_VERSION_1, memory, read,
     read_guest_bytes,
-    types::{Reply, Request},
 };
 
-mod mmio {
-    use super::{DEVICE, close};
-
-    terra_device_transport::mmio_device!(
-        |offset, width| DEVICE.mmio_read(offset, width),
-        |offset, width, value| DEVICE.mmio_write(offset, width, value),
-        close
-    );
-}
+terra_device_transport::mmio_device!(
+    Block,
+    |offset, width| DEVICE.mmio_read(offset, width),
+    |offset, width, value| DEVICE.mmio_write(offset, width, value),
+    close
+);
 
 const SECTOR_BYTES: u64 = 512;
 const STATUS_OK: u8 = 0;
@@ -201,14 +197,6 @@ async fn close() -> Result<(), DeviceError> {
 }
 
 struct Block;
-
-impl exports::terra::mmio::device::Guest for Block {
-    async fn serve(
-        requests: wit_bindgen::rt::async_support::StreamReader<Request>,
-    ) -> wit_bindgen::rt::async_support::StreamReader<Reply> {
-        mmio::serve(requests).await
-    }
-}
 
 impl Guest for Block {
     #[allow(clippy::unused_async_trait_impl)]

@@ -246,10 +246,9 @@ pub(super) fn wake_prune_receiver(state: &mut State) {
 }
 
 /// Marks the next queued prune requests as sent and encodes their node IDs as the
-/// receiver's reply. Reads the clock once, and only when a request is queued.
-pub(super) fn take_prune_reply(state: &mut State, mut now: impl FnMut() -> u64) -> Option<Vec<u8>> {
+/// receiver's reply.
+pub(super) fn take_prune_reply(state: &mut State, now: u64) -> Option<Vec<u8>> {
     let mut ids = Vec::new();
-    let mut sent_at = None;
     while ids.len() < wire::MAX_PRUNE_NODES
         && let Some(id) = state.queued_prunes.pop_front()
     {
@@ -263,9 +262,7 @@ pub(super) fn take_prune_reply(state: &mut State, mut now: impl FnMut() -> u64) 
         {
             continue;
         }
-        record.prune = PruneRequest::Sent {
-            at: *sent_at.get_or_insert_with(&mut now),
-        };
+        record.prune = PruneRequest::Sent { at: now };
         ids.push(id);
     }
     (!ids.is_empty()).then(|| prune_reply(&ids).to_vec())
@@ -359,7 +356,7 @@ pub(super) mod tests {
             state.nodes.insert(id, record);
             state.queued_prunes.push_back(id);
         }
-        let reply = take_prune_reply(&mut state, || 7).unwrap();
+        let reply = take_prune_reply(&mut state, 7).unwrap();
         assert_eq!(u32_at(&reply, 0), Ok(32));
         let ids = reply[8..]
             .as_chunks::<8>()
@@ -376,10 +373,10 @@ pub(super) mod tests {
             };
             assert_eq!(record.prune, expected);
         }
-        let rest = take_prune_reply(&mut state, || 8).unwrap();
+        let rest = take_prune_reply(&mut state, 8).unwrap();
         assert_eq!(u32_at(&rest, 0), Ok(1));
         assert_eq!(u64_at(&rest, 8), Ok(34));
-        assert_eq!(take_prune_reply(&mut state, || unreachable!()), None);
+        assert_eq!(take_prune_reply(&mut state, 10), None);
     }
 
     /// A host inode reused by another kind of file gets its own node: the table here is full, so
@@ -420,11 +417,11 @@ pub(super) mod tests {
         state.nodes.get_mut(&5).unwrap().in_flight = 1;
         state.nodes.get_mut(&6).unwrap().lookups = 0;
 
-        let reply = take_prune_reply(&mut state, || 9).unwrap();
+        let reply = take_prune_reply(&mut state, 9).unwrap();
         assert_eq!(u32_at(&reply, 0), Ok(2));
         assert_eq!(u64_at(&reply, 8), Ok(10));
         assert_eq!(u64_at(&reply, 16), Ok(2));
-        assert_eq!(take_prune_reply(&mut state, || unreachable!()), None);
+        assert_eq!(take_prune_reply(&mut state, 10), None);
     }
 
     #[test]

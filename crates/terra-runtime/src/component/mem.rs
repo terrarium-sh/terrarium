@@ -38,21 +38,13 @@ pub fn register_device(
     host: DeviceContext,
     component: &Component,
 ) -> wasmtime::Result<MmioDevice> {
-    register_device_with_host_factory(runtime, move || Ok(host), component)
-}
-
-pub fn register_device_with_host_factory(
-    runtime: &mut crate::box_runtime::BoxRuntime,
-    create_host: impl FnOnce() -> wasmtime::Result<DeviceContext> + Send + 'static,
-    component: &Component,
-) -> wasmtime::Result<MmioDevice> {
     if runtime.has_component(DeviceKind::Memory) {
         return Err(wasmtime::Error::msg("box already has a memory component"));
     }
     let child = runtime.child_factory();
     let component = component.clone();
     runtime.grant_device_worker(DeviceKind::Memory, async move {
-        create_worker(child(create_host()?), &component).await
+        create_worker(child(host), &component).await
     })
 }
 

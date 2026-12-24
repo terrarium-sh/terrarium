@@ -99,10 +99,9 @@ async fn wasm_vmm_routes_native_exits_and_stops_with_the_box() {
     initialize_vmm(&mut runtime, &engine).await;
     let (mut runtime, machine) = attach_test_machine(runtime, ram.clone()).await;
     runtime.connect_interrupts(|_| Ok(())).expect("interrupts");
-    let ram_grant = machine.ram();
-    let memory = terra_runtime::component::mem::register_device_with_host_factory(
+    let memory = terra_runtime::component::mem::register_device(
         &mut runtime,
-        move || Ok(DeviceContext::with_ram(ram_grant.resolve()?)),
+        DeviceContext::with_ram(machine.ram().expect("guest RAM")),
         &memory(&engine),
     )
     .expect("memory device");
@@ -384,7 +383,7 @@ async fn wasi_requests_cpu_stop_before_publishing_terminal_outcomes() {
             machine.machine().0.address_limit() > 0,
             "native handles retain the VM through cleanup"
         );
-        assert!(machine.ram().resolve().is_ok());
+        assert!(machine.ram().is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(reaped.load(Ordering::SeqCst), 1);
         let teardown = teardown

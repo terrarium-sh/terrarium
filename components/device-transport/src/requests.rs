@@ -50,7 +50,6 @@ impl RequestDevice {
             mmio,
             is_retired: false,
         });
-        self.doorbell.reset();
     }
 
     pub fn mmio<T>(&self, f: impl FnOnce(&mut MmioTransport) -> T) -> Result<T, DeviceError> {
@@ -113,8 +112,7 @@ impl RequestDevice {
         let (table, available_ring, _, size) = registers.mmio.queue_addrs_for(queue)?;
         let next = registers.next.get_mut(queue)?;
         // An unaddressable ring cannot be served; wait for another doorbell.
-        let (_, head) = read_split_ring_available(available_ring, size, next, read_u16).ok()?;
-        let head = head?;
+        let head = read_split_ring_available(available_ring, size, next, read_u16).ok()??;
         *next = next.wrapping_add(1);
         let descriptors = read(table, u64::from(size) * SPLIT_RING_DESCRIPTOR_BYTES as u64)
             .ok()

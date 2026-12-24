@@ -1,51 +1,34 @@
 use super::NetworkHost;
 use super::bindings::broker::{
-    Error as BrokerError, IpAddress, SocketAddress, TcpOpenOptions as BrokerTcpOpenOptions,
+    self, Error as BrokerError, IpAddress, SocketAddress, TcpOpenOptions as BrokerTcpOpenOptions,
 };
 use super::host::Denial;
-use crate::component::context::DeviceHost;
 use crate::component::relay::ResourceStream;
-use crate::component::vsock::GuestStream;
+use crate::component::vsock::{GuestStream, VsockHost};
 use futures_util::stream;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use terra_network::{Client, Error, UdpFlow};
 use terra_protocol::application::{TcpKeepalive, TcpOpenOptions};
 use terra_protocol::network::{ListenerGrant, MAX_NETWORK_NAME_BYTES, ResourceKind};
-use wasmtime::component::{FutureReader, Resource, StreamReader, WasmList};
-use wasmtime::{AsContext, AsContextMut};
-use wasmtime_wasi::WasiView;
+use wasmtime::AsContextMut;
+use wasmtime::component::{Access, Accessor, FutureReader, HasSelf, Resource, StreamReader};
+use wasmtime_wasi::WasiView as _;
 
-const BROKER_INTERFACE: &str = "terra:network/broker@0.1.0";
-
-/// Accepts connections until one fails; no listener ends the stream at once.
-fn accept_connections<D: WasiView + 'static>(
-    store: impl AsContextMut<Data = D>,
-    listener: Option<(Client, ListenerGrant)>,
-) -> wasmtime::Result<StreamReader<Resource<GuestStream>>> {
-    let flows = stream::unfold(listener, |listener| async {
-        let (client, grant) = listener?;
-        let flow = client.accept(grant).await.ok()?;
-        Some((flow, Some((client, grant))))
-    });
-    let push = |host: &mut D, flow| Ok(push_resource(host, GuestStream::tcp(flow)).ok());
-    StreamReader::new(store, ResourceStream::new(flows, push))
-}
-
-fn broker_error(error: Error) -> BrokerError {
-    match error {
-        Error::AccessDenied => BrokerError::AccessDenied,
-        Error::InvalidArgument => BrokerError::InvalidArgument,
-        Error::InvalidState | Error::NotReady => BrokerError::InvalidState,
-        Error::LimitExceeded => BrokerError::LimitExceeded,
-        Error::Cancelled => BrokerError::Cancelled,
-        Error::ConnectionRefused => BrokerError::ConnectionRefused,
-        Error::ConnectionReset => BrokerError::ConnectionReset,
-        Error::TimedOut => BrokerError::TimedOut,
-        Error::NameUnresolvable => BrokerError::NameUnresolvable,
-        Error::ResolverBusy => BrokerError::ResolverBusy,
-        Error::DatagramTooLarge => BrokerError::DatagramTooLarge,
-        Error::Closed => BrokerError::Closed,
-        Error::Io | Error::Protocol => BrokerError::Io,
+impl From<Error> for BrokerError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::AccessDenied => Self::AccessDenied,
+            Error::InvalidArgument => Self::InvalidArgument,
+            Error::InvalidState | Error::NotReady => Self::InvalidState,
+            Error::LimitExceeded => Self::LimitExceeded,
+            Error::ConnectionRefused => Self::ConnectionRefused,
+            Error::ConnectionReset => Self::ConnectionReset,
+            Error::TimedOut => Self::TimedOut,
+            Error::NameUnresolvable => Self::NameUnresolvable,
+            Error::ResolverBusy => Self::ResolverBusy,
+            Error::Closed => Self::Closed,
+            Error::Cancelled | Error::DatagramTooLarge | Error::Io | Error::Protocol => Self::Io,
+        }
     }
 }
 
@@ -67,136 +50,6 @@ fn native_socket_address(address: SocketAddress) -> SocketAddr {
     SocketAddr::new(ip, address.port)
 }
 
-fn published_listener(
-    host: &NetworkHost,
-    host_port: u16,
-    ipv6: bool,
-    transport: ResourceKind,
-) -> Result<(Client, ListenerGrant), Error> {
-    let client = host.clone_broker_client()?;
-    let listener = host.listener_grants.iter().find(|listener| {
-        listener.address.port() == host_port
-            && listener.address.is_ipv6() == ipv6
-            && listener.transport == transport
-    });
-    Ok((client, listener.ok_or(Error::AccessDenied)?.grant))
-}
-
-fn push_resource<T: WasiView, R: Send + 'static>(
-    host: &mut T,
-    resource: R,
-) -> Result<Resource<R>, Error> {
-    host.ctx()
-        .table
-        .push(resource)
-        .map_err(|_| Error::LimitExceeded)
-}
-
-fn push_udp<T: WasiView + AsMut<NetworkHost>>(
-    host: &mut T,
-    flow: UdpFlow,
-) -> Result<Resource<GuestStream>, Error> {
-    let denials = host.as_mut().denial_diagnostics.clone();
-    push_resource(host, GuestStream::udp(flow, denials))
-}
-
-pub(crate) fn add<T: DeviceHost + AsMut<NetworkHost>>(
-    linker: &mut wasmtime::component::Linker<T>,
-) -> wasmtime::Result<()> {
-    let mut interface = linker.instance(BROKER_INTERFACE)?;
-    add_open(&mut interface)?;
-    add_published(&mut interface)?;
-    add_resolve(&mut interface)?;
-    interface.func_wrap("closed", |mut store, (): ()| {
-        let client = store.data_mut().as_mut().clone_broker_client();
-        let closed = FutureReader::new(&mut store, async move {
-            if let Ok(client) = client {
-                client.wait_closed().await;
-            }
-            Ok::<_, wasmtime::Error>(())
-        })?;
-        Ok((closed,))
-    })?;
-    Ok(())
-}
-
-fn add_open<T: WasiView + AsMut<NetworkHost> + 'static>(
-    interface: &mut wasmtime::component::LinkerInstance<'_, T>,
-) -> wasmtime::Result<()> {
-    interface.func_wrap_concurrent(
-        "open-tcp",
-        |access, (peer, options): (SocketAddress, BrokerTcpOpenOptions)| {
-            Box::pin(async move {
-                let client =
-                    match access.with(|mut store| store.get().as_mut().clone_broker_client()) {
-                        Ok(client) => client,
-                        Err(error) => return Ok((Err(broker_error(error)),)),
-                    };
-                let peer = native_socket_address(peer);
-                let result = match forwarded_tcp_options(&options) {
-                    Ok(options) => client.open_tcp(peer, options).await,
-                    Err(error) => Err(error),
-                };
-                if matches!(result, Err(Error::AccessDenied)) {
-                    access.with(|mut store| {
-                        store
-                            .get()
-                            .as_mut()
-                            .denial_diagnostics
-                            .report(&peer.to_string(), Denial::Access);
-                    });
-                }
-                let result = result.and_then(|flow| {
-                    access.with(|mut store| push_resource(store.get(), GuestStream::tcp(flow)))
-                });
-                Ok((result.map_err(broker_error),))
-            })
-        },
-    )?;
-    interface.func_wrap_concurrent("open-udp", |access, (): ()| {
-        Box::pin(async move {
-            let client = match access.with(|mut store| store.get().as_mut().clone_broker_client()) {
-                Ok(client) => client,
-                Err(error) => return Ok((Err(broker_error(error)),)),
-            };
-            let result = client
-                .open_udp()
-                .await
-                .and_then(|flow| access.with(|mut store| push_udp(store.get(), flow)));
-            Ok((result.map_err(broker_error),))
-        })
-    })?;
-    Ok(())
-}
-
-fn add_published<T: WasiView + AsMut<NetworkHost> + 'static>(
-    interface: &mut wasmtime::component::LinkerInstance<'_, T>,
-) -> wasmtime::Result<()> {
-    interface.func_wrap_concurrent("published-udp", |access, (host_port, ipv6): (u16, bool)| {
-        Box::pin(async move {
-            let listener = access.with(|mut store| {
-                published_listener(store.get().as_mut(), host_port, ipv6, ResourceKind::Udp)
-            });
-            let result = match listener {
-                Ok((client, grant)) => client.open_published_udp(grant).await,
-                Err(error) => Err(error),
-            };
-            let result =
-                result.and_then(|flow| access.with(|mut store| push_udp(store.get(), flow)));
-            Ok((result.map_err(broker_error),))
-        })
-    })?;
-    interface.func_wrap(
-        "published-tcp",
-        |mut store, (host_port, ipv6): (u16, bool)| {
-            let host = store.data_mut().as_mut();
-            let listener = published_listener(host, host_port, ipv6, ResourceKind::Tcp).ok();
-            Ok((accept_connections(&mut store, listener)?,))
-        },
-    )?;
-    Ok(())
-}
-
 fn forwarded_tcp_options(options: &BrokerTcpOpenOptions) -> Result<TcpOpenOptions, Error> {
     let keepalive = options
         .keepalive
@@ -215,49 +68,129 @@ fn forwarded_tcp_options(options: &BrokerTcpOpenOptions) -> Result<TcpOpenOption
     })
 }
 
-fn add_resolve<T: WasiView + AsMut<NetworkHost> + 'static>(
-    interface: &mut wasmtime::component::LinkerInstance<'_, T>,
-) -> wasmtime::Result<()> {
-    interface.func_wrap_concurrent("resolve", |access, (name,): (WasmList<u8>,)| {
-        Box::pin(async move {
-            let (client, name) = access.with(|mut store| {
-                let client = store.get().as_mut().clone_broker_client();
-                let name = if name.len() <= MAX_NETWORK_NAME_BYTES {
-                    std::str::from_utf8(name.as_le_slice(store.as_context()))
-                        .map(|name| name.trim_end_matches('.').to_owned())
-                        .map_err(|_| Error::InvalidArgument)
-                } else {
-                    Err(Error::InvalidArgument)
-                };
-                (client, name)
-            });
-            let client = match client {
-                Ok(client) => client,
-                Err(error) => return Ok((Err(broker_error(error)),)),
-            };
-            let result = match name {
-                Ok(name) => {
-                    let result = client
-                        .resolve(name.clone())
-                        .await
-                        .map(|addresses| addresses.into_iter().map(ip_address).collect::<Vec<_>>());
-                    if matches!(result, Err(Error::AccessDenied)) {
-                        access.with(|mut store| {
-                            store
-                                .get()
-                                .as_mut()
-                                .denial_diagnostics
-                                .report(&name, Denial::NameLookup);
-                        });
-                    }
-                    result
-                }
-                Err(error) => Err(error),
-            };
-            Ok((result.map_err(broker_error),))
+fn published_listener(
+    host: &NetworkHost,
+    host_port: u16,
+    ipv6: bool,
+    transport: ResourceKind,
+) -> Result<(Client, ListenerGrant), Error> {
+    let client = host.clone_broker_client()?;
+    let listener = host.listener_grants.iter().find(|listener| {
+        listener.address.port() == host_port
+            && listener.address.is_ipv6() == ipv6
+            && listener.transport == transport
+    });
+    Ok((client, listener.ok_or(Error::AccessDenied)?.grant))
+}
+
+/// Accepts connections until one fails; no listener ends the stream at once.
+fn accept_connections<T: 'static>(
+    store: impl AsContextMut<Data = T>,
+    vsock_host: fn(&mut T) -> &mut VsockHost,
+    listener: Option<(Client, ListenerGrant)>,
+) -> wasmtime::Result<StreamReader<Resource<GuestStream>>> {
+    let flows = stream::unfold(listener, |listener| async {
+        let (client, grant) = listener?;
+        let flow = client.accept(grant).await.ok()?;
+        Some((flow, Some((client, grant))))
+    });
+    let push = move |data: &mut T, flow| Ok(vsock_host(data).push(GuestStream::tcp(flow)).ok());
+    StreamReader::new(store, ResourceStream::new(flows, push))
+}
+
+impl VsockHost {
+    fn push(&mut self, stream: GuestStream) -> Result<Resource<GuestStream>, Error> {
+        let pushed = self.ctx().table.push(stream);
+        pushed.map_err(|_| Error::LimitExceeded)
+    }
+
+    fn push_udp(&mut self, flow: UdpFlow) -> Result<Resource<GuestStream>, Error> {
+        let denials = self.network.denial_diagnostics.clone();
+        self.push(GuestStream::udp(flow, denials))
+    }
+}
+
+impl broker::Host for VsockHost {}
+
+impl<T: Send + 'static> broker::HostWithStore<T> for HasSelf<VsockHost> {
+    fn closed(mut access: Access<'_, T, Self>) -> wasmtime::Result<FutureReader<()>> {
+        let client = access.get().network.clone_broker_client();
+        FutureReader::new(&mut access, async move {
+            if let Ok(client) = client {
+                client.wait_closed().await;
+            }
+            Ok::<_, wasmtime::Error>(())
         })
-    })?;
-    Ok(())
+    }
+
+    async fn open_tcp(
+        accessor: &Accessor<T, Self>,
+        peer: SocketAddress,
+        options: BrokerTcpOpenOptions,
+    ) -> Result<Resource<GuestStream>, BrokerError> {
+        let client = accessor.with(|mut access| access.get().network.clone_broker_client())?;
+        let peer = native_socket_address(peer);
+        let opened = client
+            .open_tcp(peer, forwarded_tcp_options(&options)?)
+            .await;
+        accessor.with(|mut access| {
+            let host = access.get();
+            if matches!(opened, Err(Error::AccessDenied)) {
+                let denials = &host.network.denial_diagnostics;
+                denials.report(&peer.to_string(), Denial::Access);
+            }
+            Ok(host.push(GuestStream::tcp(opened?))?)
+        })
+    }
+
+    async fn open_udp(accessor: &Accessor<T, Self>) -> Result<Resource<GuestStream>, BrokerError> {
+        let client = accessor.with(|mut access| access.get().network.clone_broker_client())?;
+        let flow = client.open_udp().await?;
+        Ok(accessor.with(|mut access| access.get().push_udp(flow))?)
+    }
+
+    fn published_tcp(
+        mut access: Access<'_, T, Self>,
+        host_port: u16,
+        ipv6: bool,
+    ) -> wasmtime::Result<StreamReader<Resource<GuestStream>>> {
+        let network = &access.get().network;
+        let listener = published_listener(network, host_port, ipv6, ResourceKind::Tcp).ok();
+        let vsock_host = access.getter();
+        accept_connections(&mut access, vsock_host, listener)
+    }
+
+    async fn published_udp(
+        accessor: &Accessor<T, Self>,
+        host_port: u16,
+        ipv6: bool,
+    ) -> Result<Resource<GuestStream>, BrokerError> {
+        let (client, grant) = accessor.with(|mut access| {
+            published_listener(&access.get().network, host_port, ipv6, ResourceKind::Udp)
+        })?;
+        let flow = client.open_published_udp(grant).await?;
+        Ok(accessor.with(|mut access| access.get().push_udp(flow))?)
+    }
+
+    async fn resolve(
+        accessor: &Accessor<T, Self>,
+        name: Vec<u8>,
+    ) -> Result<Vec<IpAddress>, BrokerError> {
+        let client = accessor.with(|mut access| access.get().network.clone_broker_client())?;
+        if name.len() > MAX_NETWORK_NAME_BYTES {
+            return Err(BrokerError::InvalidArgument);
+        }
+        let name = String::from_utf8(name).map_err(|_| BrokerError::InvalidArgument)?;
+        let name = name.trim_end_matches('.');
+        let resolved = client.resolve(name.to_owned()).await;
+        if matches!(resolved, Err(Error::AccessDenied)) {
+            accessor.with(|mut access| {
+                let denials = &access.get().network.denial_diagnostics;
+                denials.report(name, Denial::NameLookup);
+            });
+        }
+        Ok(resolved?.into_iter().map(ip_address).collect())
+    }
 }
 
 #[cfg(test)]
@@ -332,14 +265,15 @@ pub(crate) mod tests {
                 address,
                 transport: ResourceKind::Tcp,
             }]);
-            let host = crate::component::vsock::VsockHost::new(
+            let host = VsockHost::new(
                 crate::component::context::DeviceContext::new(4096).unwrap(),
-                crate::component::vsock::streams::StreamEndpoint::new(),
+                crate::component::vsock::streams::StreamEndpoint::pair().1,
                 None,
             );
             let mut store =
                 crate::engine::device_store(&crate::engine::device_engine().unwrap(), host);
-            let input = accept_connections(&mut store, Some((client.clone(), 11))).unwrap();
+            let input =
+                accept_connections(&mut store, |host| host, Some((client.clone(), 11))).unwrap();
             let (unread_sink, _unread) =
                 relay::channel::<Resource<GuestStream>>(std::num::NonZeroUsize::MIN);
             input.pipe(&mut store, unread_sink).unwrap();
@@ -379,12 +313,12 @@ pub(crate) mod tests {
         use wasmtime::StoreContextMut;
         use wasmtime::component::{FutureConsumer, Source};
         struct Closed(Option<oneshot::Sender<()>>);
-        impl FutureConsumer<crate::component::vsock::VsockHost> for Closed {
+        impl FutureConsumer<VsockHost> for Closed {
             type Item = ();
             fn poll_consume(
                 mut self: Pin<&mut Self>,
                 _: &mut Context<'_>,
-                store: StoreContextMut<crate::component::vsock::VsockHost>,
+                store: StoreContextMut<VsockHost>,
                 mut source: Source<'_, ()>,
                 finish: bool,
             ) -> Poll<wasmtime::Result<()>> {
@@ -422,14 +356,15 @@ pub(crate) mod tests {
                 client: client.clone(),
                 listeners: Vec::new(),
             });
-            let host = crate::component::vsock::VsockHost::new(
+            let host = VsockHost::new(
                 crate::component::context::DeviceContext::new(4096).unwrap(),
-                crate::component::vsock::streams::StreamEndpoint::new(),
+                crate::component::vsock::streams::StreamEndpoint::pair().1,
                 backend,
             );
             let mut store = crate::engine::device_store(&engine, host);
             let mut linker = wasmtime::component::Linker::new(&engine);
-            add(&mut linker).unwrap();
+            broker::add_to_linker::<VsockHost, HasSelf<VsockHost>>(&mut linker, |host| host)
+                .unwrap();
             let instance = linker
                 .instantiate_async(&mut store, &component)
                 .await

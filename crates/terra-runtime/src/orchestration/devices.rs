@@ -1,15 +1,16 @@
 use super::VmInput;
 use crate::component::AccessMode;
+use crate::memory::GuestRam;
 use std::path::PathBuf;
 
 pub(crate) fn assemble_devices(
     runtime: &mut crate::box_runtime::BoxRuntime,
     input: &mut VmInput,
-    ram: crate::component::vmm::RamGrant,
+    ram: GuestRam,
     disks: &[(PathBuf, AccessMode)],
 ) -> Result<(), String> {
-    blocks(runtime, ram.clone(), input, disks)?;
-    filesystems(runtime, ram.clone(), input)?;
+    blocks(runtime, &ram, input, disks)?;
+    filesystems(runtime, &ram, input)?;
     memory(runtime, ram.clone(), input)?;
     let (agent_frontend, agent_endpoint) = crate::component::vsock::streams::StreamEndpoint::pair();
     agent(runtime, input, agent_endpoint)?;
@@ -38,7 +39,7 @@ pub(crate) fn box_disks(input: &VmInput) -> Vec<(PathBuf, AccessMode)> {
 
 fn blocks(
     runtime: &mut crate::box_runtime::BoxRuntime,
-    ram: impl Into<crate::component::vmm::RamGrant> + Send,
+    ram: &GuestRam,
     input: &mut VmInput,
     disks: &[(PathBuf, AccessMode)],
 ) -> Result<(), String> {
@@ -58,12 +59,10 @@ fn blocks(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let boot_disk = DiskGrant::Packed(PackedDisk::new(input.boot_disk.clone()));
-    let ram = ram.into();
     for disk in std::iter::once(boot_disk).chain(disks) {
-        let ram = ram.clone();
-        crate::component::block::register_device_with_host_factory(
+        crate::component::block::register_device(
             runtime,
-            move || Ok(BlockHost::new(ram.resolve()?, disk)),
+            BlockHost::new(ram.clone(), disk),
             &component,
         )
         .map_err(|error| error.to_string())?;
@@ -73,7 +72,7 @@ fn blocks(
 
 fn filesystems(
     runtime: &mut crate::box_runtime::BoxRuntime,
-    ram: impl Into<crate::component::vmm::RamGrant> + Send,
+    ram: &GuestRam,
     input: &VmInput,
 ) -> Result<(), String> {
     use crate::component::context::DeviceContext;
@@ -91,19 +90,14 @@ fn filesystems(
     let pool = crate::component::share::SharePool::new(crate::component::share::root_handles(
         &input.shares,
     ))?;
-    let ram = ram.into();
     for index in 0..count {
-        let ram = ram.clone();
-        let pool = Arc::clone(&pool);
-        crate::component::share::register_device_with_host_factory(
+        crate::component::share::register_device(
             runtime,
-            move || {
-                Ok(crate::component::share::ShareHost::new(
-                    DeviceContext::with_ram(ram.resolve()?),
-                    pool,
-                    index,
-                ))
-            },
+            crate::component::share::ShareHost::new(
+                DeviceContext::with_ram(ram.clone()),
+                Arc::clone(&pool),
+                index,
+            ),
             &component,
             &crate::component::share::share_tag(index),
             max_nodes,
@@ -115,7 +109,7 @@ fn filesystems(
 
 fn memory(
     runtime: &mut crate::box_runtime::BoxRuntime,
-    ram: impl Into<crate::component::vmm::RamGrant> + Send,
+    ram: GuestRam,
     input: &VmInput,
 ) -> Result<(), String> {
     use crate::component::context::DeviceContext;
@@ -124,13 +118,8 @@ fn memory(
         .mem
         .deserialize(runtime.store.engine())
         .map_err(|error| error.to_string())?;
-    let ram = ram.into();
-    crate::component::mem::register_device_with_host_factory(
-        runtime,
-        move || Ok(DeviceContext::with_ram(ram.resolve()?)),
-        &component,
-    )
-    .map_err(|error| error.to_string())?;
+    crate::component::mem::register_device(runtime, DeviceContext::with_ram(ram), &component)
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -219,7 +208,7 @@ mod tests {
                 .unwrap();
         super::filesystems(
             &mut runtime,
-            crate::memory::GuestRam::new(4096).unwrap(),
+            &crate::memory::GuestRam::new(4096).unwrap(),
             &input,
         )
         .unwrap();

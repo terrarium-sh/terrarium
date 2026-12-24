@@ -1,5 +1,6 @@
-//! The binary frames the guest kernel's terra sockets exchange with the network frontend, which
-//! UDP publication relays reuse; `kernel/overlay/net/terra/socket.c` implements the same layout.
+//! The binary frames the guest kernel's terra sockets exchange with the host: with the network
+//! frontend for TCP and the broker for UDP. UDP publication relays reuse them, and
+//! `kernel/overlay/net/terra/socket.c` implements the same layout.
 
 use std::{
     fmt,
@@ -449,13 +450,6 @@ impl StreamDecoder {
 
     /// The next whole frame, with a datagram run borrowed from the decoder's buffer.
     pub fn next_frame<'a, F: Frame<'a>>(&'a mut self) -> Result<Option<F>, FrameError> {
-        Ok(self.next_encoded_frame()?.map(|(frame, _)| frame))
-    }
-
-    /// The next whole frame and the bytes that encode it.
-    pub fn next_encoded_frame<'a, F: Frame<'a>>(
-        &'a mut self,
-    ) -> Result<Option<(F, &'a [u8])>, FrameError> {
         let waiting = &self.bytes[self.start..self.end];
         let Some((frame, length)) = F::decode(waiting)? else {
             return Ok(None);
@@ -464,7 +458,7 @@ impl StreamDecoder {
         if self.start == self.end {
             (self.start, self.end) = (0, 0);
         }
-        Ok(Some((frame, &waiting[..length])))
+        Ok(Some(frame))
     }
 
     #[must_use]

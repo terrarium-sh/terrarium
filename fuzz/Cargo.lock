@@ -1885,7 +1885,6 @@ version = "0.0.1"
 dependencies = [
  "futures-util",
  "log",
- "rustix",
  "target-lexicon",
  "terra-hypervisor",
  "terra-limits",
@@ -1897,7 +1896,6 @@ dependencies = [
  "wasmtime",
  "wasmtime-internal-jit-icache-coherence",
  "wasmtime-wasi",
- "windows-sys 0.101.0",
  "yamux",
 ]
 
@@ -1942,6 +1940,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "terra-device-transport",
+ "terra-limits",
  "terra-protocol",
  "terra-vsock-device",
  "wit-bindgen",

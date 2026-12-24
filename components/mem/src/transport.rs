@@ -1,7 +1,7 @@
 use std::ops::Range as ByteRange;
 
 use terra_device_transport::{
-    DeviceError, GuestBytes, MmioTransport, RequestDevice, SPLIT_RING_DESC_F_WRITE,
+    CONFIG_BASE, DeviceError, GuestBytes, MmioTransport, RequestDevice, SPLIT_RING_DESC_F_WRITE,
     SplitRingDescriptor, VIRTIO_F_VERSION_1, memory,
 };
 
@@ -13,7 +13,6 @@ const VIRTIO_BALLOON_F_PAGE_POISON: u64 = 1 << 4;
 const VIRTIO_BALLOON_F_PAGE_REPORTING: u64 = 1 << 5;
 const HOST_FEATURES: u64 =
     VIRTIO_F_VERSION_1 | VIRTIO_BALLOON_F_PAGE_POISON | VIRTIO_BALLOON_F_PAGE_REPORTING;
-const CONFIG_BASE: u64 = 0x100;
 const CONFIG_BYTES: usize = 16;
 const CONFIG_ACTUAL: ByteRange<usize> = 4..8;
 const CONFIG_POISON: ByteRange<usize> = 12..16;

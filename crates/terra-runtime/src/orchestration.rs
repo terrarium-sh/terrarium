@@ -104,7 +104,8 @@ pub async fn prepare(mut input: VmInput) -> Result<PreparedVm, String> {
     )
     .await
     .map_err(|error| error.to_string())?;
-    devices::assemble_devices(&mut runtime, &mut input, machine.ram(), &disks)?;
+    let guest_ram = machine.ram().map_err(|error| error.to_string())?;
+    devices::assemble_devices(&mut runtime, &mut input, guest_ram, &disks)?;
 
     finish_preparation(runtime, ram, input.deadline, move |controls, boot| {
         let handlers = controls

@@ -118,11 +118,11 @@ then owns exit interpretation and lifecycle decisions. Native MMIO routing conne
 device components through bounded request/reply streams.
 `component/interrupts.rs` keeps each device's pending interrupt, answers the two
 registers of the guest's interrupt handler on the vCPU thread, and pulses the
-device's edge-triggered line. A pulse the guest leaves unanswered for 100 ms is
-repeated, so a platform that drops one delays a device instead of hanging it. WHP
-on x86 has no IOAPIC, so one runs there as a component in its own store with no
-imported host functions. Hypervisor operations and authority checks remain
-native. See the
+device's edge-triggered line. A pulse the guest leaves unanswered for
+`REPEAT_AFTER` is repeated, so a platform that drops one delays a device instead
+of hanging it. WHP on x86 has no IOAPIC, so one runs there as a component in its
+own store with no imported host functions. Hypervisor operations and authority
+checks remain native. See the
 [security model](docs/security.md) for trust boundaries and resource limits.
 
 `components/vsock-frontend` owns one stock virtio-vsock device, using
@@ -295,8 +295,8 @@ read-only.
 
 Each mount runs the guest's filesystem requests side by side; the guest kernel
 holds back a request that depends on another until that one is answered. Each
-mount has its own runtime with at most 33 blocking threads, so a stalled mount
-does not starve other mounts or disks, and a disk runs at most
+mount has its own runtime with at most `MAX_BLOCKING_THREADS` blocking threads,
+so a stalled mount does not starve other mounts or disks, and a disk runs at most
 `MAX_ACTIVE_DISK_REQUESTS` at once. A released file closes off the worker and
 keeps its pool slot until it has closed; teardown waits at most one second for
 remaining tasks.

@@ -297,7 +297,7 @@ async fn handle_stream(shared: Arc<Shared>, mut stream: Compat<yamux::Stream>) {
     }
     match prepared {
         Ok(Prepared::Tcp { tcp, permit, .. }) => {
-            tcp::relay(stream, tcp).await;
+            tcp::relay(stream.into_inner(), tcp).await;
             drop(permit);
         }
         Ok(Prepared::Udp { udp, permit, grant }) => {

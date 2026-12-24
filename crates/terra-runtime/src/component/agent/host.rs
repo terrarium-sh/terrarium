@@ -410,7 +410,7 @@ mod tests {
         let mut service = AgentHostService::default();
         let (entry, _peer) = connected_client(&mut service);
         let client_rep = entry.rep();
-        let host = AgentHost::new(StreamEndpoint::new(), service);
+        let host = AgentHost::new(StreamEndpoint::pair().1, service);
         let engine = crate::engine::device_engine().expect("engine");
         let mut store = crate::engine::device_store(&engine, host);
         store

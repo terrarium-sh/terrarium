@@ -1,4 +1,4 @@
-use super::codec::{create_flags, forget_batch, guest_inode, open_flags, prune_reply};
+use super::codec::{create_flags, guest_inode, open_flags, prune_reply};
 use super::{GuestBytes, SplitRingDescriptor, host, wire};
 
 /// Every list of up to 32 node IDs encodes as the kernel's fixed 264-byte prune reply: the
@@ -79,34 +79,6 @@ fn flags_map_exactly_onto_host_access() {
         matches!(expected_create, Ok((_, host::Disposition::Exclusive, _))),
         "an exclusive create is accepted"
     );
-}
-
-/// Every `FORGET_MULTI` body of up to 56 bytes (three pairs) is accepted exactly when its
-/// declared count matches the pairs it holds, and then yields exactly those pairs in order;
-/// anything else is EINVAL.
-#[kani::proof]
-#[kani::unwind(10)]
-fn forget_batches_yield_exactly_their_declared_pairs() {
-    let bytes: [u8; 56] = kani::any();
-    let length = kani::any_where(|length: &usize| *length <= bytes.len());
-    let le64 = |at: usize| u64::from_le_bytes(core::array::from_fn(|index| bytes[at + index]));
-    let declared = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let pairs = length.saturating_sub(8) / 16;
-    let holds = length >= 8 && (length - 8) % 16 == 0 && declared as usize == pairs;
-    match forget_batch(&bytes[..length]) {
-        Ok(batch) => {
-            assert!(holds);
-            let mut yielded = 0;
-            for (index, (id, count)) in batch.enumerate() {
-                assert!(id == le64(8 + 16 * index) && count == le64(16 + 16 * index));
-                yielded += 1;
-            }
-            assert!(yielded == pairs);
-        }
-        Err(error) => assert!(error == wire::EINVAL && !holds),
-    }
-    kani::cover!(holds && pairs == 3, "three pairs are accepted");
-    kani::cover!(length == 56 && !holds, "a miscounted batch is refused");
 }
 
 /// Any part of any chain of up to three descriptors of any address and length is split in order

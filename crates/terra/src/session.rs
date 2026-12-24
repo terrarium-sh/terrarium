@@ -5,8 +5,6 @@ use crate::state::{BoxRef, Holder};
 use crate::sys::{POLL, wait_for_input};
 use anyhow::{Context, Result};
 use std::io::{BufRead, Write};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use terra_platform::local_socket::AsyncLocalStream;
 use terra_protocol::{
@@ -244,24 +242,12 @@ enum Input {
     Detach,
 }
 
-struct InputReader {
-    completed: Arc<AtomicBool>,
-}
-
-impl Drop for InputReader {
-    fn drop(&mut self) {
-        self.completed.store(true, Ordering::SeqCst);
-    }
-}
-
-fn spawn_stdin_reader(escape: Option<u8>, sender: tokio::sync::mpsc::Sender<Input>) -> InputReader {
-    let completed = Arc::new(AtomicBool::new(false));
-    let stopped = completed.clone();
+fn spawn_stdin_reader(escape: Option<u8>, sender: tokio::sync::mpsc::Sender<Input>) {
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
-        while !stopped.load(Ordering::SeqCst) {
-            // Nobody waits for this thread, so it leaves input that arrives after the stop unread.
-            if !wait_for_input(&stdin) || stopped.load(Ordering::SeqCst) {
+        while !sender.is_closed() {
+            // Nobody waits for this thread, so input that arrives after the session stays unread.
+            if !wait_for_input(&stdin) || sender.is_closed() {
                 continue;
             }
             let input = match stdin.fill_buf() {
@@ -289,7 +275,6 @@ fn spawn_stdin_reader(escape: Option<u8>, sender: tokio::sync::mpsc::Sender<Inpu
         }
         let _ = sender.blocking_send(Input::Frame(ClientInput::Eof));
     });
-    InputReader { completed }
 }
 
 enum PumpResult {
@@ -397,7 +382,7 @@ async fn pump_output(
     ctx: &'static str,
 ) -> Result<PumpResult> {
     let (input_sender, input) = tokio::sync::mpsc::channel(16);
-    let _input_reader = spawn_stdin_reader(escape, input_sender);
+    spawn_stdin_reader(escape, input_sender);
     pump_stream(reader, writer, input, report_resizes, out, err, ctx).await
 }
 

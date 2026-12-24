@@ -44,7 +44,6 @@ pub const QUEUE_NOTIFY: u64 = 0x050;
 pub const RELAY_CAPACITY: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(64).expect("nonzero relay capacity");
 pub(super) const COMMAND_CAPACITY: usize = 64;
-pub(super) const CONTROL_CAPACITY: usize = 64;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -53,27 +52,21 @@ enum Command {
     Close(u32),
 }
 
-impl Command {
-    const fn is_control(&self) -> bool {
-        matches!(self, Self::Close(_))
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Queue {
     sender: tokio::sync::mpsc::Sender<Pending>,
     data_permits: Arc<tokio::sync::Semaphore>,
-    control_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl Queue {
     fn new() -> (Self, tokio::sync::mpsc::Receiver<Pending>) {
-        let (sender, receiver) = tokio::sync::mpsc::channel(COMMAND_CAPACITY + CONTROL_CAPACITY);
+        // Every device closes at most once, so a close always fits past a full data queue.
+        let (sender, receiver) =
+            tokio::sync::mpsc::channel(COMMAND_CAPACITY + terra_limits::MAX_DEVICES);
         (
             Self {
                 sender,
                 data_permits: Arc::new(tokio::sync::Semaphore::new(COMMAND_CAPACITY)),
-                control_permits: Arc::new(tokio::sync::Semaphore::new(CONTROL_CAPACITY)),
             },
             receiver,
         )
@@ -86,18 +79,18 @@ impl Queue {
         self.sender.try_send(pending)
     }
 
+    /// `Ok(None)` is a close, which takes no permit.
     fn try_acquire(
         &self,
         command: &Command,
-    ) -> wasmtime::Result<tokio::sync::OwnedSemaphorePermit> {
-        let permits = if command.is_control() {
-            &self.control_permits
-        } else {
-            &self.data_permits
-        };
-        permits
+    ) -> wasmtime::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        if matches!(command, Command::Close(_)) {
+            return Ok(None);
+        }
+        self.data_permits
             .clone()
             .try_acquire_owned()
+            .map(Some)
             .map_err(|error| wasmtime::Error::msg(format!("MMIO bridge unavailable: {error}")))
     }
 }
@@ -129,7 +122,7 @@ impl std::fmt::Display for QueueError {
 pub(crate) struct Pending {
     command: Command,
     reply: ReplyOwner,
-    queue_permit: tokio::sync::OwnedSemaphorePermit,
+    queue_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 #[derive(Default)]
@@ -143,7 +136,6 @@ pub(crate) struct DeviceRegistration {
     pub(crate) slot: u32,
     base: u64,
     size: u64,
-    closing: AtomicBool,
     closed: AtomicBool,
     counts: DeviceRequestCounts,
     pub(crate) interrupt: DeviceInterrupt,

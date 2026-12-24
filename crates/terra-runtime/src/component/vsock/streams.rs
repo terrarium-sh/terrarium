@@ -27,7 +27,7 @@ pub enum StreamError {
 pub const STREAM_BUFFER_BYTES: usize = terra_protocol::vsock::AGENT_UPSTREAM_BYTES as usize;
 
 /// Bytes of the `offered` ones that a queue already holding `queued` may take.
-fn admitted_bytes(queued: usize, offered: usize) -> usize {
+pub(crate) fn admitted_bytes(queued: usize, offered: usize) -> usize {
     offered.min(STREAM_BUFFER_BYTES.saturating_sub(queued))
 }
 
@@ -100,11 +100,6 @@ pub struct StreamEndpoint {
 }
 
 impl StreamEndpoint {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::pair().1
-    }
-
     #[must_use]
     pub fn pair() -> (Self, Self) {
         let (changes, observed) = watch::channel(());
@@ -261,21 +256,6 @@ impl StreamEndpoint {
         .boxed()
     }
 
-    /// Waits for at least one byte; `Err(Closed)` once the peer closed and every byte was read.
-    pub async fn read(
-        &mut self,
-        connection_number: u64,
-        max: usize,
-    ) -> Result<Vec<u8>, StreamError> {
-        loop {
-            let bytes = self.try_read(connection_number, max)?;
-            if !bytes.is_empty() || max == 0 {
-                return Ok(bytes);
-            }
-            self.wait().await;
-        }
-    }
-
     pub async fn write_all(
         &mut self,
         connection_number: u64,
@@ -324,13 +304,6 @@ impl StreamEndpoint {
         Ok(count)
     }
 
-    pub(crate) async fn wait_disconnected(&self, connection_number: u64) {
-        let mut changes = self.changes.clone();
-        while self.current() == Some(connection_number) {
-            let _ = changes.changed().await;
-        }
-    }
-
     /// Resolves with true once the peer wrote bytes, or with false at the end of its output.
     pub(crate) async fn wait_readable(&self, connection_number: u64) -> Result<bool, StreamError> {
         let peer = 1 - self.side;
@@ -355,12 +328,6 @@ impl StreamEndpoint {
             }
             let _ = changes.changed().await;
         }
-    }
-}
-
-impl Default for StreamEndpoint {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
