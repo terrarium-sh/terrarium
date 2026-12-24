@@ -48,7 +48,7 @@
 <p class="docs-notice">Development guide, built from the current repository. Features may differ from {releaseTag ?? 'the published release'}; consult the <a href={resolve('commands/')}>command reference</a> for the binary documented on this site.</p>
 
 {#key data.guide.slug}
-	<article class="prose" use:copyGuideCode>{@html data.guide.html}</article>
+	<article class="prose" {@attach copyGuideCode}>{@html data.guide.html}</article>
 	{#if data.guide.platforms.length}
 		<section class="platform-sections" aria-label="Platforms">
 			{#if isClient}
@@ -66,7 +66,7 @@
 					id={section.platform}
 					class="prose"
 					hidden={isClient && platform !== '' && platform !== section.platform}
-					use:copyGuideCode
+					{@attach copyGuideCode}
 				>
 					{@html section.html}
 				</article>

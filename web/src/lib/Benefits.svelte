@@ -128,7 +128,7 @@
   const benefit = $derived(benefits[rotation.active]);
 </script>
 
-<section {@attach rotation.observeVisibility} {...rotation.holdWhileEngaged} class="benefits-section" class:is-animated={rotation.isAnimated} aria-label="Why Terrarium">
+<section {@attach rotation.observeVisibility} {...rotation.holdWhileEngaged} class={['benefits-section', { 'is-animated': rotation.isAnimated }]} aria-label="Why Terrarium">
   <div class="benefits-intro">{@render children()}</div>
   <div class="benefit-showcase">
     <ol class="benefit-list">
@@ -136,7 +136,7 @@
         <li>
           <button
             type="button"
-            class:active={rotation.active === index}
+            class={{ active: rotation.active === index }}
             aria-pressed={rotation.active === index}
             onclick={() => rotation.select(index)}
             onfocus={() => (rotation.active = index)}
@@ -156,7 +156,7 @@
       </div>
       <div class="benefit-description">
         {#each benefits as item, index (item.title)}
-          <p class="benefit-text" class:active={rotation.active === index} inert={rotation.active !== index}>{item.text} <a href={item.link.href} {...buildNewTabAttributes(item.link.href)}>{item.link.label} <span aria-hidden="true">{item.link.arrow}</span>{#if opensInNewTab(item.link.href)}<span class="sr-only"> (opens in a new tab)</span>{/if}</a></p>
+          <p class={['benefit-text', { active: rotation.active === index }]} inert={rotation.active !== index}>{item.text} <a href={item.link.href} {...buildNewTabAttributes(item.link.href)}>{item.link.label} <span aria-hidden="true">{item.link.arrow}</span>{#if opensInNewTab(item.link.href)}<span class="sr-only"> (opens in a new tab)</span>{/if}</a></p>
         {/each}
       </div>
     </div>

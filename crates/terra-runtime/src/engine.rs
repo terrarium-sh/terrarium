@@ -25,6 +25,7 @@ fn apply_device_settings(config: &mut Config) -> wasmtime::Result<()> {
         .wasm_memory64(false)
         .wasm_component_model_threading(false)
         .wasm_component_model_memory64(false)
+        .wasm_component_model_map(false)
         .wasm_component_model_async(true)
         .concurrency_support(true)
         .with_custom_code_memory(Some(Arc::new(crate::artifacts::CodeProtection)));

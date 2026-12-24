@@ -12,5 +12,5 @@ export function copyGuideCode(article: HTMLElement) {
       props: { text: () => pre.textContent?.trimEnd() ?? '' }
     });
   });
-  return { destroy: () => buttons.forEach((button) => void unmount(button)) };
+  return () => buttons.forEach((button) => void unmount(button));
 }

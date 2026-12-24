@@ -381,10 +381,10 @@ html:has(.home-page) { scroll-padding-block: var(--home-header-height) var(--hom
   a, button, .input-wrap, .reading-grid a, .reference-nav a {
     transition: color 180ms ease, background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease, transform 220ms ease;
   }
-  .wordmark img, a span[aria-hidden] { transition: transform 350ms ease; }
+  .wordmark img, .hero-art img, a span[aria-hidden] { transition: transform 350ms ease; }
   a span[aria-hidden] { display: inline-block; }
   a:hover span[aria-hidden], a:focus-visible span[aria-hidden] { transform: translateX(3px); }
-  .wordmark:hover img { transform: rotate(-5deg) scale(1.08); }
+  .wordmark:hover img, .hero-art:hover img { transform: rotate(-5deg) scale(1.08); }
   .primary-link:hover { transform: translateY(-2px); box-shadow: 0 8px 18px -12px #326b6080; }
   .hero > *, .page-intro, .prose { animation: enter 600ms both; }
   .command { animation: enter 180ms ease-out; }

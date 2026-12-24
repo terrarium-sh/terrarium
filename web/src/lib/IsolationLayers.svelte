@@ -190,8 +190,8 @@
 {/snippet}
 
 {#snippet wasmComponent(component: WasmComponent, index: number)}
-  {@const box = component.box}
-  {@const enclosure: Box = { x: box.x - 5, y: box.y - 5, z: box.z, w: box.w + 10, d: box.d + 10, h: box.h + 16 }}
+  {const box = $derived(component.box)}
+  {const enclosure: Box = $derived({ x: box.x - 5, y: box.y - 5, z: box.z, w: box.w + 10, d: box.d + 10, h: box.h + 16 })}
   <g class="iso-wasm-cell">
     <polygon class="iso-glass iso-glass-back" points={backWall(enclosure)} />
     <polygon class="iso-glass iso-glass-back" points={sideWall(enclosure)} />
@@ -213,7 +213,7 @@
       <polyline class="iso-wire" points={toPoints(path)} />
       <polyline class="iso-packet" points={toPoints(path)} pathLength="100" />
       {#each [path[0], path[path.length - 1]] as endpoint}
-        {@const [cx, cy] = project(endpoint)}
+        {const [cx, cy] = $derived(project(endpoint))}
         <circle class="iso-port" {cx} {cy} r="2" />
       {/each}
     </g>
@@ -223,8 +223,7 @@
 <section
   {@attach rotation.observeVisibility}
   {...rotation.holdWhileEngaged}
-  class="isolation-section"
-  class:is-animated={rotation.isAnimated}
+  class={['isolation-section', { 'is-animated': rotation.isAnimated }]}
   aria-labelledby="isolation-heading"
 >
   <div class="isolation-heading">
@@ -237,7 +236,7 @@
         <li>
           <button
             type="button"
-            class:active={active === index + 1}
+            class={{ active: active === index + 1 }}
             aria-pressed={active === index + 1}
             onclick={() => rotation.select(index)}
             onfocus={() => (rotation.active = index)}
@@ -291,21 +290,21 @@
           <text class="iso-ground-label" transform={textOnLeftFace(ground)} x={ground.w / 2} y={ground.h / 2}>HOST OS &amp; HYPERVISOR</text>
         </g>
 
-        <g class="iso-layer" data-layer="4" class:is-active={active === 4} class:is-dimmed={active !== 4}>
+        <g class={['iso-layer', { 'is-active': active === 4, 'is-dimmed': active !== 4 }]} data-layer="4">
           <polygon class="iso-process-glass" points={backWall(workerCage)} />
           <polygon class="iso-process-glass" points={sideWall(workerCage)} />
           <path class="iso-cage iso-cage-back" d={workerCagePaths.back} />
         </g>
-        <g class="iso-layer" data-layer="5" class:is-active={active === 5} class:is-dimmed={active !== 5}>
+        <g class={['iso-layer', { 'is-active': active === 5, 'is-dimmed': active !== 5 }]} data-layer="5">
           <path class="iso-cage iso-cage-back" d={brokerCagePaths.back} />
         </g>
 
-        <g class="iso-layer iso-slab" data-layer="3" class:is-active={active === 3} class:is-dimmed={active !== 3}>
+        <g class={['iso-layer iso-slab', { 'is-active': active === 3, 'is-dimmed': active !== 3 }]} data-layer="3">
           {@render solid(hostApi)}
           <polygon class="iso-grid" points={topFace(hostApi)} />
         </g>
 
-        <g class="iso-layer iso-vm" data-layer="1" class:is-active={active === 1} class:is-dimmed={active !== 1}>
+        <g class={['iso-layer iso-vm', { 'is-active': active === 1, 'is-dimmed': active !== 1 }]} data-layer="1">
           <polygon class="iso-glass iso-glass-back" points={backWall(vm)} />
           <polygon class="iso-glass iso-glass-back" points={sideWall(vm)} />
           <g class="iso-kernel">
@@ -323,7 +322,7 @@
           <polygon class="iso-glass iso-glass-top" points={topFace(vm)} />
         </g>
 
-        <g class="iso-layer" data-layer="2" class:is-active={active === 2} class:is-dimmed={active !== 2}>
+        <g class={['iso-layer', { 'is-active': active === 2, 'is-dimmed': active !== 2 }]} data-layer="2">
           {@render wires(virtioWires)}
           {@render wires(machineWires)}
           {#each devices as device, index (device.name)}
@@ -334,7 +333,7 @@
           {/each}
         </g>
 
-        <g class="iso-layer" data-layer="5" class:is-active={active === 5} class:is-dimmed={active !== 5}>
+        <g class={['iso-layer', { 'is-active': active === 5, 'is-dimmed': active !== 5 }]} data-layer="5">
           {@render wires(brokerWires)}
           <g class="iso-broker iso-lift">
             {@render solid(broker)}
@@ -349,7 +348,7 @@
           <path class="iso-cage" d={brokerCagePaths.front} />
         </g>
 
-        <g class="iso-layer" data-layer="4" class:is-active={active === 4} class:is-dimmed={active !== 4}>
+        <g class={['iso-layer', { 'is-active': active === 4, 'is-dimmed': active !== 4 }]} data-layer="4">
           <polygon class="iso-process-glass" points={leftFace(workerCage)} />
           <polygon class="iso-process-glass" points={rightFace(workerCage)} />
           <polygon class="iso-process-glass" points={topFace(workerCage)} />
@@ -359,9 +358,7 @@
 
       {#each tags as tag (tag.text)}
         <span
-          class="iso-tag"
-          class:is-active={tag.layer === active}
-          class:is-dimmed={tag.layer !== active}
+          class={['iso-tag', { 'is-active': tag.layer === active, 'is-dimmed': tag.layer !== active }]}
           data-layer={tag.layer}
           data-align={tag.align}
           style={placeLabel(tag.at)}
@@ -370,7 +367,7 @@
         </span>
       {/each}
       {#each wireLabels as label (label.text)}
-        <span class="iso-wire-label" class:is-active={label.layer === active} data-layer={label.layer} data-align={label.align} style={placeLabel(label.at)}>{label.text}</span>
+        <span class={['iso-wire-label', { 'is-active': label.layer === active }]} data-layer={label.layer} data-align={label.align} style={placeLabel(label.at)}>{label.text}</span>
       {/each}
     </div>
     <figcaption class="iso-caption">

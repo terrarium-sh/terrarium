@@ -952,9 +952,6 @@ syscall_proof! {
         kani::cover!(entry.is_some(), "an entry is returned");
         kani::cover!(STATTED_BY_NAME.load(Ordering::Relaxed), "an unknown kind is statted");
         kani::cover!(entry.is_none(), "an entry is skipped");
-        // ponytail: Kani 0.68 can model `"".to_owned()` with a nonzero capacity, which fails
-        // std's drop; remove this forget on the next Kani.
-        std::mem::forget(entry);
     }
 }
 

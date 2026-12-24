@@ -88,7 +88,7 @@
   {@html `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@type': 'WebSite', name: 'Terrarium', url: page.url.origin + page.url.pathname })}</script>`}
 </svelte:head>
 
-<div id="intro" class="home-opening" class:is-combined={canShareFirstViewport} {@attach fitOpening}>
+<div id="intro" class={['home-opening', { 'is-combined': canShareFirstViewport }]} {@attach fitOpening}>
 <div class="home-screen">
 <section class="hero" aria-labelledby="hero-heading">
   <h1 id="hero-heading">Give your agent<br />room to <em>work.</em></h1>
@@ -193,7 +193,7 @@ terra</code></pre><CopyButton text={() => setupCode?.textContent?.trimEnd() ?? '
 </section>
 </div>
 
-<nav class="section-controls" class:is-ready={isClient} aria-label="Page sections" inert={!isClient}>
+<nav class={['section-controls', { 'is-ready': isClient }]} aria-label="Page sections" inert={!isClient}>
   <button type="button" disabled={!previousSection} aria-label={previousSection ? `Previous section: ${previousSection.label}` : 'Previous section'} onclick={() => previousSection && navigateToSection(previousSection.id)}>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
     <span>Previous</span>

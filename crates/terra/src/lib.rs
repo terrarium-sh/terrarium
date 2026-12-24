@@ -124,3 +124,13 @@ pub async fn run() -> Result<ExitCode> {
         Some(Cmd::Completions(a)) => cmd::completions::run(a),
     }
 }
+
+#[cfg(all(test, target_os = "linux", target_env = "musl"))]
+mod tests {
+    /// mimalloc keeps the `MIMALLOC_DEFINES` of `.cargo/config.toml`: at 0 it disables huge pages
+    /// for the process, and at its default of 2 it holds freed memory in 2 MiB pieces.
+    #[test]
+    fn mimalloc_leaves_huge_pages_to_guest_ram() {
+        assert_eq!(mimalloc::option_get(mimalloc::sys::mi_option_allow_thp), 1);
+    }
+}

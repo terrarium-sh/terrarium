@@ -26,6 +26,8 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = { value = "scripts/toolchain/zi
 # zig supplies musl's CRT, so rust must not also link its self-contained one —
 # otherwise `_start` is defined twice.
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = "-C link-self-contained=no"
+# No huge-page advice from mimalloc and page-size purging, without disabling huge pages for the process.
+MIMALLOC_DEFINES = "MI_NO_THP=1 MI_DEFAULT_ALLOW_THP=1"
 # The embedded kernel, chunked LZ4, decoded into guest memory on each boot.
 TERRA_KERNEL_IMAGE = { value = "build/vmlinux.tlz4", relative = true }
 # Read-only ext4 containing the guest agent and filesystem resize helper, chunked LZ4.
