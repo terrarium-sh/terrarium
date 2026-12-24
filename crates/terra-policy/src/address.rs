@@ -83,7 +83,11 @@ pub fn is_floored(ip: IpAddr) -> bool {
     }
 }
 
-fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+/// The IPv4 address in a mapped `::ffff:a.b.c.d`, compatible `::a.b.c.d` or translated
+/// `::ffff:0:a.b.c.d` form, which a host may route to that address. `::` and `::1` count as
+/// compatible forms.
+#[must_use]
+pub fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     ip.to_ipv4().or_else(|| {
         matches!(ip.segments(), [0, 0, 0, 0, 0xffff, 0, ..]).then(|| {
             let [.., a, b, c, d] = ip.octets();

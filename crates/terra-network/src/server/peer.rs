@@ -3,6 +3,7 @@
 use crate::Error;
 use crate::config::GATEWAY_ADDRESSES;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use terra_policy::embedded_ipv4;
 
 const LOOPBACK_ADDRESSES: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -23,19 +24,10 @@ fn translate(peer: SocketAddr, from: [IpAddr; 2], to: [IpAddr; 2]) -> SocketAddr
     translated.map_or(peer, |(_, to)| SocketAddr::new(to, peer.port()))
 }
 
-/// Mapped `::ffff:a.b.c.d`, compatible `::a.b.c.d` and translated `::ffff:0:a.b.c.d` forms: a host
-/// that routes one to its IPv4 address would bypass the policy's checks of that address.
-fn embeds_ipv4(address: Ipv6Addr) -> bool {
-    let prefix = &address.segments()[..6];
-    address.to_ipv4_mapped().is_some()
-        || prefix == [0, 0, 0, 0, 0xffff, 0]
-        || (prefix == [0; 6] && !address.is_unspecified() && !address.is_loopback())
-}
-
 pub(super) fn validate_peer(address: SocketAddr) -> Result<(), Error> {
     if address.port() == 0
         || address.ip().is_unspecified()
-        || matches!(address.ip(), IpAddr::V6(ip) if embeds_ipv4(ip))
+        || matches!(address.ip(), IpAddr::V6(ip) if embedded_ipv4(ip).is_some() && !ip.is_loopback())
         || matches!(address, SocketAddr::V6(address) if address.scope_id() != 0 || address.flowinfo() != 0)
     {
         return Err(Error::InvalidArgument);

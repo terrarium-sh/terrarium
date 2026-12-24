@@ -363,8 +363,7 @@ fn local_only_rejects_network_without_consuming_agent_capacity() {
     }
     assert_eq!(switch.pending_reply_count(), 32);
     switch.rx(&guest(1, AGENT_PORT, AGENT_PORT, 0, 0), &[]);
-    let replies = switch.take_replies_up_to(1, 0);
-    assert_eq!(replies[0].header.op, 2);
+    assert_eq!(switch.take_reply().unwrap().header.op, 2);
     assert!(switch.connection(Role::Agent).is_some());
     assert!(switch.connection(Role::Control).is_none());
 }
@@ -388,7 +387,7 @@ fn network_queue_pressure_preserves_agent_admission_and_round_robin_output() {
     switch.rx(&guest(1, AGENT_PORT, AGENT_PORT, 0, 0), &[]);
     let agent = agent(&switch);
     switch.deliver(agent, b"a".to_vec()).unwrap();
-    let replies = switch.take_replies_up_to(4, 10);
+    let replies = [(); 4].map(|()| switch.take_reply().unwrap());
     assert_eq!(
         replies
             .iter()
@@ -514,7 +513,7 @@ fn host_fin_follows_accepted_bytes_without_invalidating_a_pending_reply() {
     connect(&mut switch, AGENT_PORT);
     let connection = agent(&switch);
     switch.deliver(connection, b"accepted".to_vec()).unwrap();
-    let pending = switch.take_replies_up_to(1, 100).pop().unwrap();
+    let pending = switch.take_reply().unwrap();
     switch.shutdown(connection).unwrap();
     assert!(switch.is_reply_current(&pending));
     let fin = switch.take_replies().pop().unwrap();
@@ -529,7 +528,7 @@ fn guest_receive_shutdown_discards_output_and_keeps_input_open() {
     connect(&mut switch, AGENT_PORT);
     let connection = agent(&switch);
     switch.deliver(connection, b"pending".to_vec()).unwrap();
-    let pending = switch.take_replies_up_to(1, 100).pop().unwrap();
+    let pending = switch.take_reply().unwrap();
     switch.deliver(connection, b"queued".to_vec()).unwrap();
     let mut shutdown = guest(4, AGENT_PORT, AGENT_PORT, 0, 0);
     shutdown.flags = 1;
@@ -681,9 +680,9 @@ fn tcp_flow_buffers_fill_the_protocol_aggregate_and_preserve_fixed_reserves() {
     assert!(switch.connection_for(20000, TCP_PORT).is_none());
     connect(&mut switch, AGENT_PORT);
     switch.deliver(agent(&switch), b"control".to_vec()).unwrap();
-    let replies = switch.take_replies_up_to(4, 64 * 1024);
     assert!(
-        replies
+        switch
+            .take_replies()
             .iter()
             .any(|reply| reply.header.src_port == AGENT_PORT)
     );
@@ -757,8 +756,7 @@ fn output_rotates_tcp_flows_and_reserves_agent_and_control_service() {
             switch.deliver(connection, b"x".to_vec()).unwrap();
         }
     }
-    let first = switch.take_replies_up_to(9, 9);
-    assert_eq!(first.len(), 9);
+    let first = [(); 9].map(|()| switch.take_reply().unwrap());
     assert_eq!(
         first
             .iter()

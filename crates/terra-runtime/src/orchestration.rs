@@ -104,7 +104,7 @@ pub async fn prepare(mut input: VmInput) -> Result<PreparedVm, String> {
     )
     .await
     .map_err(|error| error.to_string())?;
-    let guest_ram = machine.ram().map_err(|error| error.to_string())?;
+    let guest_ram = machine.ram();
     devices::assemble_devices(&mut runtime, &mut input, guest_ram, &disks)?;
 
     finish_preparation(runtime, ram, input.deadline, move |controls, boot| {
@@ -300,7 +300,7 @@ async fn boot_prepared<M: crate::component::vmm::VirtualMachine>(
         .boot_prepared_machine(
             &boot,
             prepared.config(),
-            prepared.ram()?,
+            prepared.ram(),
             input.kernel.clone(),
             &kernel_cmdline,
         )

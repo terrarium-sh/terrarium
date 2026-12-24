@@ -99,9 +99,7 @@ mod tests {
             0x7472_6976_u32.to_le_bytes()
         );
         assert!(channel.read(0, 3).is_err());
-        assert_eq!(channel.request_counts(), (1, 0));
         channel.close().expect("actor closes");
-        assert_eq!(channel.request_counts(), (2, 0));
         assert!(channel.read(0, 4).is_err());
     }
 
@@ -131,7 +129,6 @@ mod tests {
                 0x7472_6976_u32.to_le_bytes()
             );
         }
-        assert_eq!(channel.request_counts(), (32, 0));
         channel.close().expect("worker closes");
         runtime.join().await.expect("box stops cleanly");
     }

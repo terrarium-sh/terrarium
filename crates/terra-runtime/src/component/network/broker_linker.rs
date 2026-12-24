@@ -19,7 +19,6 @@ impl From<Error> for BrokerError {
         match error {
             Error::AccessDenied => Self::AccessDenied,
             Error::InvalidArgument => Self::InvalidArgument,
-            Error::InvalidState | Error::NotReady => Self::InvalidState,
             Error::LimitExceeded => Self::LimitExceeded,
             Error::ConnectionRefused => Self::ConnectionRefused,
             Error::ConnectionReset => Self::ConnectionReset,
@@ -27,7 +26,12 @@ impl From<Error> for BrokerError {
             Error::NameUnresolvable => Self::NameUnresolvable,
             Error::ResolverBusy => Self::ResolverBusy,
             Error::Closed => Self::Closed,
-            Error::Cancelled | Error::DatagramTooLarge | Error::Io | Error::Protocol => Self::Io,
+            Error::Cancelled
+            | Error::DatagramTooLarge
+            | Error::InvalidState
+            | Error::Io
+            | Error::NotReady
+            | Error::Protocol => Self::Io,
         }
     }
 }

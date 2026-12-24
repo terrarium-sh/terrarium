@@ -132,15 +132,6 @@ fn with_state<T>(operation: impl FnOnce(&mut State) -> Result<T, i32>) -> Result
     operation(state.as_mut().ok_or(wire::EIO)?)
 }
 
-/// Applies a FORGET, which the guest sends no reply for, and returns whether the request was one.
-fn forget_request(state: &mut State, request: &wire::Request<'_>) -> bool {
-    let is_forget = request.opcode == wire::FORGET;
-    if is_forget {
-        forget(state, request.node, u64_at(request.body, 0).unwrap_or(0));
-    }
-    is_forget
-}
-
 struct RequestBuffers<'a> {
     /// The request up to a WRITE's payload, or up to a length no other served request reaches.
     bytes: Vec<u8>,
@@ -188,10 +179,17 @@ async fn answer(_queue: usize, chain: Vec<SplitRingDescriptor>) -> u32 {
         return 0;
     };
     let parsed = wire::request(&bytes, usize::try_from(input.len()).unwrap_or(usize::MAX));
-    let is_forget = parsed
-        .as_ref()
-        .is_ok_and(|request| with_state(|state| Ok(forget_request(state, request))) == Ok(true));
-    if is_forget || output.is_empty() {
+    // The guest sends no buffer for a reply to a FORGET.
+    if let Ok(request) = &parsed
+        && request.opcode == wire::FORGET
+    {
+        let _ = with_state(|state| {
+            forget(state, request.node, u64_at(request.body, 0).unwrap_or(0));
+            Ok(())
+        });
+        return 0;
+    }
+    if output.is_empty() {
         return 0;
     }
     let unique = parsed.as_ref().map_or(0, |request| request.unique);

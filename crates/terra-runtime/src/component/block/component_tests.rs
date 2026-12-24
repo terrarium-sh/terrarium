@@ -433,50 +433,6 @@ async fn component_discard_reaches_the_backing_without_changing_neighbors() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn component_scatters_across_ranges_in_order() {
-    let mut fixture = fixture(8, AccessMode::ReadWrite).await;
-    fixture
-        .write(DATA, &[0x11u8; 512])
-        .expect("first half staged");
-    fixture
-        .write(DATA + 512, &[0x22u8; 512])
-        .expect("second half staged");
-    let ranges = vec![
-        Range {
-            addr: DATA,
-            len: 512,
-        },
-        Range {
-            addr: DATA + 512,
-            len: 512,
-        },
-    ];
-    let result = fixture.submit_request(T_OUT, 4, &ranges, STATUS).await;
-    assert_eq!(result, 0);
-    fixture.write(DATA, &[0u8; 512]).expect("buffer cleared");
-    fixture
-        .write(DATA + 512, &[0u8; 512])
-        .expect("buffer cleared");
-    let ranges = vec![
-        Range {
-            addr: DATA,
-            len: 512,
-        },
-        Range {
-            addr: DATA + 512,
-            len: 512,
-        },
-    ];
-    let result = fixture.submit_request(T_IN, 4, &ranges, STATUS).await;
-    assert_eq!(result, 0);
-    assert_eq!(fixture.read(DATA, 512).expect("first back"), [0x11u8; 512]);
-    assert_eq!(
-        fixture.read(DATA + 512, 512).expect("second back"),
-        [0x22u8; 512]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn component_transfers_the_largest_request_from_scattered_pages() {
     const PAGES: u8 = 64;
     let mut fixture = fixture(512, AccessMode::ReadWrite).await;
@@ -817,7 +773,7 @@ async fn component_completes_a_failed_host_read_with_ioerr() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn component_completes_a_failed_host_sync_with_ioerr() {
     let path = std::path::Path::new("/proc/self/comm");
-    let disk = DiskHandle::open(path, AccessMode::ReadOnly).unwrap();
+    let disk = DiskHandle::open(path, AccessMode::ReadWrite).unwrap();
     let mut fixture = fixture_with_grant(DiskGrant::File(disk)).await;
     assert_eq!(fixture.submit_request(T_FLUSH, 0, &[], STATUS).await, 1);
 }

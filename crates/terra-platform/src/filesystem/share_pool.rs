@@ -399,15 +399,28 @@ pub struct Opened {
 impl Descriptor {
     pub fn lookup(self: &Arc<Self>, name: &str) -> Result<(Arc<Self>, Stat), FileError> {
         let directory = self.resolve_directory()?;
-        let stat = directory.stat_at(name)?;
+        let stat = self.size_link(&directory, name, directory.stat_at(name)?);
         Ok((self.intern_child(&stat, name)?, stat))
     }
 
     pub fn stat(self: &Arc<Self>) -> Result<Stat, FileError> {
-        match self.held_file() {
-            Some(file) => file.stat(),
-            None => self.locate().map(|(_, _, stat)| stat),
+        if let Some(file) = self.held_file() {
+            return file.stat();
         }
+        let (directory, name, stat) = self.locate()?;
+        Ok(self.size_link(&directory, &name, stat))
+    }
+
+    /// Windows reports links without a size; the guest sizes readlink buffers from it, and Git
+    /// takes a link of size 0 for an empty one. A link whose target cannot be read keeps size 0.
+    fn size_link(&self, directory: &ShareHandle, name: &str, mut stat: Stat) -> Stat {
+        if stat.kind == Kind::SymbolicLink
+            && stat.size == 0
+            && let Ok(target) = self.share.root.readlink_at(directory, name)
+        {
+            stat.size = target.len() as u64;
+        }
+        stat
     }
 
     pub fn identity_at(self: &Arc<Self>, name: &str) -> Result<FileId, FileError> {
@@ -559,14 +572,11 @@ impl Descriptor {
     ) -> Result<(Arc<Self>, Stat), FileError> {
         let directory = self.resolve_directory()?;
         self.share.root.symlink_at(&directory, name, target)?;
-        let mut stat = directory.stat_at(name).map_err(map_record_error)?;
+        let stat = directory.stat_at(name).map_err(map_record_error)?;
         if stat.kind != Kind::SymbolicLink {
             return Err(FileError::Stale);
         }
-        // Windows reports links without a size; the guest sizes readlink buffers from it.
-        if stat.size == 0 {
-            stat.size = target.len() as u64;
-        }
+        let stat = self.size_link(&directory, name, stat);
         Ok((self.intern_child(&stat, name)?, stat))
     }
 
@@ -581,7 +591,7 @@ impl Descriptor {
         let stat = directory.stat_at(name).map_err(map_record_error)?;
         self.verify(&stat)?;
         lock(&self.share.descriptors).relocate(self.identity, parent, name);
-        Ok(stat)
+        Ok(self.size_link(&directory, name, stat))
     }
 
     pub fn rename(

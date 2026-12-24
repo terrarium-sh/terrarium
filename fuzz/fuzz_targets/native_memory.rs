@@ -17,8 +17,8 @@ struct Input {
 struct Machine(GuestRam);
 
 impl VirtualMachine for Machine {
-    fn memory(&self) -> wasmtime::Result<GuestRam> {
-        Ok(self.0.clone())
+    fn memory(&self) -> GuestRam {
+        self.0.clone()
     }
 }
 

@@ -15,7 +15,7 @@ use terra_protocol::application::{
     GuestFrame, HostFrame, MAX_NETWORK_DATAGRAM_BYTES, StreamDecoder, UDP_FRAME_OVERHEAD_BYTES,
     UdpRun, encode_udp_datagram_header, max_guest_run_bytes,
 };
-use terra_protocol::network::{ListenerGrant, MAX_NETWORK_CHUNK_BYTES};
+use terra_protocol::network::MAX_NETWORK_CHUNK_BYTES;
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadHalf, WriteHalf,
 };
@@ -93,7 +93,7 @@ pub(super) struct UdpResource {
     pub(super) ipv4: Option<Arc<OffloadSocket>>,
     pub(super) ipv6: Option<Arc<OffloadSocket>>,
     pub(super) peers: Mutex<UdpPeers>,
-    pub(super) publication_grant: Option<ListenerGrant>,
+    pub(super) is_published: bool,
 }
 
 pub(super) struct UdpPeers {
@@ -131,7 +131,7 @@ impl UdpResource {
     }
 
     pub(super) fn authorize_send(&self, policy: &BoxPolicy, peer: SocketAddr) -> bool {
-        if self.publication_grant.is_some() {
+        if self.is_published {
             self.knows_peer(peer)
         } else {
             self.authorize(policy, peer)
@@ -347,7 +347,7 @@ pub(super) async fn send_run(
     run: UdpRun<&[u8]>,
 ) -> Result<(), Error> {
     let UdpRun { segment, bytes, .. } = run;
-    let peer = if udp.publication_grant.is_some() {
+    let peer = if udp.is_published {
         run.peer
     } else {
         to_host_peer(run.peer)
@@ -372,7 +372,7 @@ pub(super) async fn send_run(
         }
         match send_pending(socket, peer, bytes, stride, &mut sent) {
             Ok(()) => {
-                if udp.publication_grant.is_none() {
+                if !udp.is_published {
                     udp.remember_peer(peer);
                 }
                 return Ok(());
@@ -385,7 +385,7 @@ pub(super) async fn send_run(
 
 /// Publication sockets learn loopback senders; other sockets accept only recent authorized peers.
 fn accept_datagram_from(udp: &UdpResource, policy: &BoxPolicy, peer: SocketAddr) -> bool {
-    if udp.publication_grant.is_some() {
+    if udp.is_published {
         if !peer.ip().is_loopback() {
             return false;
         }
@@ -467,20 +467,17 @@ pub(super) fn open(sockets: &SocketSource) -> Result<UdpResource, Error> {
         ipv4,
         ipv6,
         peers: UdpPeers::new(crate::MAX_UDP_OUTBOUND_PEERS),
-        publication_grant: None,
+        is_published: false,
     })
 }
 
-pub(super) fn open_published(
-    socket: Arc<OffloadSocket>,
-    grant: ListenerGrant,
-) -> Result<UdpResource, Error> {
+pub(super) fn open_published(socket: Arc<OffloadSocket>) -> Result<UdpResource, Error> {
     let is_ipv4 = socket.local_addr().map_err(map_io_error)?.is_ipv4();
     Ok(UdpResource {
         ipv4: is_ipv4.then(|| socket.clone()),
         ipv6: (!is_ipv4).then_some(socket),
         peers: UdpPeers::new(terra_protocol::network::MAX_UDP_PUBLICATION_PEERS),
-        publication_grant: Some(grant),
+        is_published: true,
     })
 }
 
@@ -541,7 +538,7 @@ pub(super) async fn receive_datagrams<S: AsyncWrite>(
             tokio::task::yield_now().await;
             continue;
         };
-        let peer = if udp.publication_grant.is_some() {
+        let peer = if udp.is_published {
             run.peer
         } else {
             to_guest_peer(run.peer)

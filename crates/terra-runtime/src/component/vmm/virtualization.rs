@@ -20,18 +20,18 @@ pub(crate) type InitializeMachine = wasmtime::component::TypedFunc<
 const MACHINE_INITIALIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub trait VirtualMachine: Send + Sync + 'static {
-    fn memory(&self) -> wasmtime::Result<GuestRam>;
+    fn memory(&self) -> GuestRam;
 }
 
 impl<T: VirtualMachine> VirtualMachine for Arc<T> {
-    fn memory(&self) -> wasmtime::Result<GuestRam> {
+    fn memory(&self) -> GuestRam {
         self.as_ref().memory()
     }
 }
 
 impl VirtualMachine for terra_hypervisor::vm::VmHandle {
-    fn memory(&self) -> wasmtime::Result<GuestRam> {
-        Ok(GuestRam::from_memory(self.memory()))
+    fn memory(&self) -> GuestRam {
+        GuestRam::from_memory(self.memory())
     }
 }
 
@@ -49,7 +49,8 @@ impl<M: VirtualMachine> MachineHandle<M> {
         Arc::clone(&self.0)
     }
 
-    pub fn ram(&self) -> wasmtime::Result<GuestRam> {
+    #[must_use]
+    pub fn ram(&self) -> GuestRam {
         self.0.memory()
     }
 }
@@ -77,7 +78,8 @@ impl<M> PreparedMachine<M> {
 }
 
 impl<M: VirtualMachine> PreparedMachine<M> {
-    pub fn ram(&self) -> wasmtime::Result<GuestRam> {
+    #[must_use]
+    pub fn ram(&self) -> GuestRam {
         self.backend.memory()
     }
 
@@ -102,7 +104,7 @@ impl<M: VirtualMachine> PreparedMachine<M> {
                 );
             }
         }
-        let ram = self.ram()?;
+        let ram = self.ram();
         let memory = ram.memory();
         wasmtime::ensure!(
             memory.contains_range(entry.entry, 1),
@@ -291,7 +293,7 @@ impl BoxRuntime {
         );
         let machine = Arc::new(backend);
         let retained_backend: Arc<dyn VirtualMachine> = machine.clone();
-        let ram = machine.memory()?;
+        let ram = machine.memory();
         wasmtime::ensure!(
             ram.mapped_bytes() == config.ram_bytes(),
             "backend RAM differs from machine configuration"
@@ -341,8 +343,8 @@ mod tests {
     struct TestVm(GuestRam);
 
     impl VirtualMachine for TestVm {
-        fn memory(&self) -> wasmtime::Result<GuestRam> {
-            Ok(self.0.clone())
+        fn memory(&self) -> GuestRam {
+            self.0.clone()
         }
     }
 
@@ -503,7 +505,7 @@ mod tests {
                 .boot_prepared_machine(
                     &boot,
                     prepared.config(),
-                    prepared.ram().unwrap(),
+                    prepared.ram(),
                     terra_protocol::packed_image::pack_fast_leaked(
                         &kernel,
                         terra_protocol::guest_image::GuestImage::Kernel,

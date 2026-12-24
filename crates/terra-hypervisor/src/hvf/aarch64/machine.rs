@@ -6,15 +6,13 @@ use std::ffi::c_void;
 use std::fmt;
 
 use crate::memory::GuestMemory;
-use crate::vm::{GicConfig as NativeGicConfig, VmConfig};
+use crate::vm::{GicConfig as NativeGicConfig, VmConfig, gic_interrupt_id};
 use applevisor::prelude::{
     ExitReason, GicConfig as HvGicConfig, GicEnabled, HypervisorError, MemPerms, PAGE_SIZE, Reg,
     SysReg, Vcpu, VcpuExit, VcpuHandle, VirtualMachine, VirtualMachineConfig,
     VirtualMachineInstance,
 };
 use applevisor_sys::{hv_vm_map, hv_vm_unmap};
-
-const GIC_SPI_OFFSET: u32 = 32;
 
 #[derive(Debug)]
 pub enum HvError {
@@ -124,9 +122,7 @@ impl Machine {
     }
 
     pub fn set_interrupt_line(&self, irq: u32, level: bool) -> Result<(), String> {
-        let intid = GIC_SPI_OFFSET
-            .checked_add(irq)
-            .ok_or_else(|| HvError::GicLayout.to_string())?;
+        let intid = gic_interrupt_id(irq)?;
         self.vm
             .gic_set_spi(intid, level)
             .map_err(|error| HvError::from(error).to_string())

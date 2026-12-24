@@ -135,14 +135,9 @@ fuzz_target!(|bytes: &[u8]| {
             switch.pending_reply_count()
                 <= (2 + MAX_NETWORK_SOCKETS) * MAX_QUEUED_REPLIES + MAX_REJECTED_RESETS
         );
-        let replies = switch.take_replies_up_to(3, usize::from(selector));
-        assert!(
-            replies
-                .iter()
-                .map(|reply| reply.payload.len())
-                .sum::<usize>()
-                <= usize::from(selector)
-        );
+        for _ in 0..selector % 4 {
+            switch.take_reply();
+        }
         for connection in switch.retirements().collect::<Vec<_>>() {
             let _ = switch.retire_connection(connection);
         }

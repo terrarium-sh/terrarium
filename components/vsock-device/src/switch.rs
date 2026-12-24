@@ -449,11 +449,6 @@ impl StreamConnection {
         };
         let len = u32::try_from(payload_len).map_err(|_| VsockError::Backpressure)?;
         if payload_len > self.send_capacity() as u64 {
-            if payload_len <= self.max_tx_bytes as u64
-                && payload_len > self.available_send_credit() as u64
-            {
-                self.request_credit();
-            }
             return Err(VsockError::Backpressure);
         }
         self.connection = Some(Connection {
@@ -525,38 +520,12 @@ impl StreamConnection {
         }
     }
 
-    fn take_reply(&mut self, max_bytes: usize) -> Option<Reply> {
-        if self
-            .replies
-            .front()
-            .is_none_or(|reply| reply.payload.len() > max_bytes)
-        {
-            return None;
-        }
+    fn take_reply(&mut self) -> Option<Reply> {
         let reply = self.replies.pop_front()?;
         self.reply_bytes -= reply.payload.len();
         Some(reply)
     }
 
-    #[cfg(test)]
-    pub fn take_replies_up_to(&mut self, max_items: usize, max_bytes: usize) -> Vec<Reply> {
-        let mut drained = Vec::new();
-        let mut bytes = 0;
-        while drained.len() < max_items
-            && self
-                .replies
-                .front()
-                .is_some_and(|reply| reply.payload.len() <= max_bytes.saturating_sub(bytes))
-        {
-            let Some(reply) = self.replies.pop_front() else {
-                break;
-            };
-            bytes += reply.payload.len();
-            self.reply_bytes -= reply.payload.len();
-            drained.push(reply);
-        }
-        drained
-    }
     fn consume_upstream(&mut self, max_bytes: usize) {
         let unconsumed = self.connection.as_ref().map_or(0, queued_bytes);
         let count = max_bytes.min(unconsumed as usize);
@@ -1132,22 +1101,20 @@ impl VsockSwitch {
             + self.rejected.len()
     }
 
-    fn take_reply_from(&mut self, index: usize, max_bytes: usize) -> Option<Reply> {
-        self.endpoints[index]
-            .stream
-            .take_reply(max_bytes)
-            .map(|reply| Reply {
-                connection_number: self.endpoints[index].connection_number,
-                ..reply
-            })
+    fn take_reply_from(&mut self, index: usize) -> Option<Reply> {
+        let endpoint = &mut self.endpoints[index];
+        endpoint.stream.take_reply().map(|reply| Reply {
+            connection_number: endpoint.connection_number,
+            ..reply
+        })
     }
 
-    fn take_flow_reply(&mut self, max_bytes: usize) -> Option<Reply> {
+    fn take_flow_reply(&mut self) -> Option<Reply> {
         let count = self.network_socket_count();
         // ponytail: scans at most MAX_NETWORK_SOCKETS flows; use an active queue if throughput needs it.
         for offset in 0..count {
             let index = FIXED_ENDPOINTS + (self.next_flow_reply + offset) % count;
-            if let Some(reply) = self.take_reply_from(index, max_bytes) {
+            if let Some(reply) = self.take_reply_from(index) {
                 self.next_flow_reply = (index - FIXED_ENDPOINTS + 1) % count;
                 return Some(reply);
             }
@@ -1155,13 +1122,13 @@ impl VsockSwitch {
         None
     }
 
-    pub fn take_reply(&mut self, max_bytes: usize) -> Option<Reply> {
+    pub fn take_reply(&mut self) -> Option<Reply> {
         for offset in 0..REPLY_CLASSES {
             let class = (self.next_reply + offset) % REPLY_CLASSES;
             let reply = if class < FIXED_ENDPOINTS {
-                self.take_reply_from(class, max_bytes)
+                self.take_reply_from(class)
             } else {
-                self.take_flow_reply(max_bytes)
+                self.take_flow_reply()
             };
             if let Some(reply) = reply {
                 self.next_reply = (class + 1) % REPLY_CLASSES;
@@ -1171,21 +1138,8 @@ impl VsockSwitch {
         self.rejected.pop_front()
     }
 
-    pub fn take_replies_up_to(&mut self, max_items: usize, max_bytes: usize) -> Vec<Reply> {
-        let mut replies = Vec::new();
-        let mut remaining = max_bytes;
-        while replies.len() < max_items {
-            let Some(reply) = self.take_reply(remaining) else {
-                break;
-            };
-            remaining -= reply.payload.len();
-            replies.push(reply);
-        }
-        replies
-    }
-
     pub fn take_replies(&mut self) -> Vec<Reply> {
-        self.take_replies_up_to(usize::MAX, usize::MAX)
+        std::iter::from_fn(|| self.take_reply()).collect()
     }
 }
 
@@ -1228,8 +1182,8 @@ mod tests {
     use super::{
         CONTROL_PORT, FLOW_UPSTREAM_BYTES, GUEST_CID, HOST_CID, MAX_QUEUED_REPLIES,
         OP_CREDIT_REQUEST, OP_CREDIT_UPDATE, OP_REQUEST, OP_RW, OP_SHUTDOWN,
-        PUBLICATION_HOST_PORTS, StreamConnection, TCP_PORT, TYPE_STREAM, UDP_PORT, VsockError,
-        VsockHeader, VsockSwitch, ack_ahead, unacked_bytes,
+        PUBLICATION_HOST_PORTS, Reply, StreamConnection, TCP_PORT, TYPE_STREAM, UDP_PORT,
+        VsockError, VsockHeader, VsockSwitch, ack_ahead, unacked_bytes,
     };
 
     #[test]
@@ -1282,6 +1236,10 @@ mod tests {
         );
     }
 
+    fn take_replies(stream: &mut StreamConnection) -> Vec<Reply> {
+        std::iter::from_fn(|| stream.take_reply()).collect()
+    }
+
     fn credit_test_stream(host_port: u32) -> (StreamConnection, VsockHeader) {
         let mut stream = StreamConnection::new(12345, host_port, 8, 16);
         let opening = VsockHeader {
@@ -1294,7 +1252,7 @@ mod tests {
             ..StreamConnection::host_header(host_port, 12345)
         };
         stream.rx(&opening, &[]);
-        stream.take_replies_up_to(usize::MAX, usize::MAX);
+        take_replies(&mut stream);
         (stream, opening)
     }
 
@@ -1329,7 +1287,7 @@ mod tests {
                 },
                 &[],
             );
-            let replies = stream.take_replies_up_to(usize::MAX, usize::MAX);
+            let replies = take_replies(&mut stream);
             assert_eq!(
                 replies
                     .iter()
@@ -1348,12 +1306,12 @@ mod tests {
             stream.consume_upstream(1);
             assert_eq!(stream.replies[0].header.fwd_cnt, 4);
             assert!(stream.connection.unwrap().is_receive_credit_requested);
-            stream.take_replies_up_to(usize::MAX, usize::MAX);
+            take_replies(&mut stream);
             stream.consume_upstream(3);
             assert_eq!(stream.replies.len(), 1);
             assert_eq!(stream.replies[0].header.fwd_cnt, 7);
             assert!(stream.connection.unwrap().is_receive_credit_requested);
-            stream.take_replies_up_to(usize::MAX, usize::MAX);
+            take_replies(&mut stream);
             stream.consume_upstream(1);
             assert_eq!(stream.replies.len(), 1);
             assert_eq!(stream.replies[0].header.fwd_cnt, 8);
@@ -1386,15 +1344,15 @@ mod tests {
             &[],
         );
         assert_eq!(stream.replies[0].header.fwd_cnt, start);
-        stream.take_replies_up_to(usize::MAX, usize::MAX);
+        take_replies(&mut stream);
         stream.consume_upstream(1);
         assert_eq!(stream.replies[0].header.fwd_cnt, u32::MAX);
         assert!(stream.connection.unwrap().is_receive_credit_requested);
-        stream.take_replies_up_to(usize::MAX, usize::MAX);
+        take_replies(&mut stream);
         stream.consume_upstream(2);
         assert_eq!(stream.replies[0].header.fwd_cnt, 1);
         assert!(!stream.connection.unwrap().is_receive_credit_requested);
-        stream.take_replies_up_to(usize::MAX, usize::MAX);
+        take_replies(&mut stream);
         stream.rx(
             &VsockHeader {
                 op: OP_RW,
@@ -1434,7 +1392,7 @@ mod tests {
             };
             if consume_after_request {
                 stream.rx(&request, &[]);
-                stream.take_replies_up_to(usize::MAX, usize::MAX);
+                take_replies(&mut stream);
             }
             for _ in 0..MAX_QUEUED_REPLIES {
                 assert!(stream.rst(opening.src_port, opening.dst_port));
@@ -1447,7 +1405,7 @@ mod tests {
             assert!(stream.connection.is_none());
             assert_eq!(stream.upstream, VecDeque::new());
             assert_eq!(stream.replies.len(), MAX_QUEUED_REPLIES);
-            stream.take_replies_up_to(usize::MAX, usize::MAX);
+            take_replies(&mut stream);
             stream.rx(&opening, &[]);
             assert!(!stream.connection.unwrap().is_receive_credit_requested);
         }
@@ -1481,7 +1439,7 @@ mod tests {
         stream.consume_upstream(1);
         assert_eq!(stream.replies[0].header.op, OP_CREDIT_UPDATE);
         assert_eq!(stream.replies[0].header.fwd_cnt, 4);
-        stream.take_replies_up_to(usize::MAX, usize::MAX);
+        take_replies(&mut stream);
         stream.rx(
             &VsockHeader {
                 op: OP_RW,
@@ -1515,7 +1473,7 @@ mod tests {
         stream.consume_upstream(4);
         stream.deliver(b"reply".to_vec()).unwrap();
         stream.consume_upstream(4);
-        let replies = stream.take_replies_up_to(usize::MAX, usize::MAX);
+        let replies = take_replies(&mut stream);
         assert_eq!(
             replies
                 .iter()
@@ -1558,7 +1516,7 @@ mod tests {
         assert_eq!(stream.replies.len(), 1);
         assert_eq!(stream.replies[0].header.fwd_cnt, 3);
         assert_eq!(stream.connection.unwrap().rx_credit_update_fwd_cnt, 3);
-        stream.take_replies_up_to(usize::MAX, usize::MAX);
+        take_replies(&mut stream);
         stream.rx(
             &VsockHeader {
                 op: OP_RW,
@@ -1680,7 +1638,6 @@ mod tests {
         assert_eq!(stream.available_send_credit(), 0);
         assert_eq!(stream.replies, VecDeque::new());
         assert_eq!(stream.claim_data_packet(1), Err(VsockError::Backpressure));
-        assert_eq!(stream.replies[0].header.op, OP_CREDIT_REQUEST);
     }
 
     #[test]

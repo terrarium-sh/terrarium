@@ -379,13 +379,18 @@ fn write_wsl_symlink(parent: &File, name: RelativeName<'_>, target: &str) -> std
 fn read_wsl_symlink_at(directory: &File, path: &str) -> std::io::Result<Option<String>> {
     let (parent, leaf) = open_parent(directory, path)?;
     let link = nt_open_child(&parent, Some(leaf), NtOpen::read_attributes())?;
-    let tag = attribute_tag(&link)?;
-    if !is_wsl_symlink(tag.FileAttributes, tag.ReparseTag) {
+    if !is_wsl_symlink_file(&link)? {
         return Ok(None);
     }
     parse_reparse_target(&read_reparse_data(&link)?)
         .map(Some)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed WSL symlink"))
+}
+
+/// Whether `link`, opened without following it, is a symlink stored for a guest.
+pub fn is_wsl_symlink_file(link: &File) -> std::io::Result<bool> {
+    let tag = attribute_tag(link)?;
+    Ok(is_wsl_symlink(tag.FileAttributes, tag.ReparseTag))
 }
 
 fn win32_error_code(error: &std::io::Error) -> Option<u32> {
@@ -522,20 +527,12 @@ pub(super) fn stat_file(file: &File) -> Result<Stat, FileError> {
     let tag = attribute_tag(file).map_err(map_io)?;
     let identity = file_identity(file).map_err(map_io)?;
     let kind = classify_kind(tag.FileAttributes, tag.ReparseTag, standard.Directory != 0);
-    let mut size = u64::try_from(standard.EndOfFile).unwrap_or(0);
-    if kind == Kind::SymbolicLink
-        && size == 0
-        && let Ok(data) = read_reparse_data(file)
-        && let Ok(target) = parse_reparse_target(&data)
-    {
-        size = u64::try_from(target.len()).unwrap_or(0);
-    }
     Ok(Stat {
         identity,
         kind,
         mode: mode_of(kind, tag.FileAttributes),
         link_count: u64::from(standard.NumberOfLinks),
-        size,
+        size: u64::try_from(standard.EndOfFile).unwrap_or(0),
         accessed: Some(time_from_filetime(basic.LastAccessTime)),
         modified: Some(time_from_filetime(basic.LastWriteTime)),
         changed: Some(time_from_filetime(basic.ChangeTime)),
@@ -1267,7 +1264,6 @@ mod tests {
         symlink_at(&root, &root, "link", "target").unwrap();
         let link_stat = stat_at(&root, "link").unwrap();
         assert_eq!(link_stat.kind, Kind::SymbolicLink);
-        assert_eq!(link_stat.size, 6);
         assert_eq!(readlink_at(&root, &root, "link").unwrap(), "target");
         assert!(matches!(
             open_at(&root, "link", Access::Read),

@@ -289,6 +289,11 @@ async fn big_write_crosses_guest_pages_and_survives_fsync() {
     expected.extend_from_slice(&payload);
     expected[4093..4093 + overwrite.len()].copy_from_slice(overwrite);
     assert_eq!(std::fs::read(&path).expect("host readback"), expected);
+    let truncated = mounted
+        .request(SETATTR, inode, &fuse::setattr_body(None, Some(7)), 0)
+        .await;
+    assert_eq!(fuse::reply_u64(&truncated, 40), 7);
+    assert_eq!(std::fs::read(&path).expect("host truncate"), expected[..7]);
     mounted.close();
 }
 
@@ -345,6 +350,9 @@ async fn wasm_filesystem_component_serves_files_through_terra_share() {
         b"new"
     );
     assert!(!root.path().join("written").exists());
+    let reopened = mounted.open(inode, O_RDONLY).await;
+    assert_eq!(mounted.read(inode, reopened, 3).await, b"new");
+    assert_eq!(mounted.lookup(ROOT, "renamed").await, inode);
     mounted
         .request(UNLINK, ROOT, &fuse::name_body("renamed"), 0)
         .await;
@@ -426,6 +434,21 @@ async fn wasm_filesystem_component_creates_guest_symlinks() {
             EPERM,
         )
         .await;
+    mounted
+        .request(MKDIR, ROOT, &fuse::mkdir_body("directory"), 0)
+        .await;
+    assert!(root.path().join("directory").is_dir());
+    let handle = mounted.open_directory(ROOT).await;
+    let page = mounted
+        .request(READDIR, ROOT, &fuse::io_body(handle, 0, 4096), 0)
+        .await;
+    let mut names: Vec<_> = fuse::dirents(&page)
+        .expect("directory page")
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["directory", "guest-link", "visible"]);
     mounted.close();
     let host_link = root.path().join("guest-link");
     assert!(
@@ -1155,8 +1178,10 @@ async fn wasm_filesystem_component_refuses_names_past_the_kernel_limits() {
 mod unix_hosts {
     use super::*;
 
+    /// A guest kernel that sends OPEN for a FIFO node must not block a host thread awaiting a
+    /// writer.
     #[tokio::test(flavor = "multi_thread")]
-    async fn wasm_filesystem_component_create_rejects_existing_fifo() {
+    async fn wasm_filesystem_component_refuses_to_create_or_open_a_fifo() {
         let root = tempfile::tempdir().expect("tempdir");
         let fifo = root.path().join("fifo");
         terra_runtime::test_support::create_fifo(&fifo).expect("create fifo");
@@ -1165,6 +1190,14 @@ mod unix_hosts {
         mounted
             .request(CREATE, ROOT, &fuse::create_body("fifo"), EOPNOTSUPP)
             .await;
+        let node = mounted.lookup(ROOT, "fifo").await;
+        mounted
+            .request(OPEN, node, &fuse::open_body(O_RDONLY), EOPNOTSUPP)
+            .await;
+        mounted
+            .request(UNLINK, ROOT, &fuse::name_body("fifo"), 0)
+            .await;
+        assert!(!fifo.exists());
         mounted.close();
     }
 

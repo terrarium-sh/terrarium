@@ -58,9 +58,9 @@ impl VsockHost {
 }
 
 impl agent::Host for VsockHost {
-    fn connect(&mut self, connection_number: u64) -> Result<Resource<GuestStream>, ()> {
+    fn connect(&mut self) -> Result<Resource<GuestStream>, ()> {
         let mut endpoint = self.agent_frontend.clone();
-        endpoint.connect(connection_number).map_err(drop)?;
+        let connection_number = endpoint.connect().map_err(drop)?;
         let stream = GuestStream::agent(endpoint, connection_number);
         self.ctx().table.push(stream).map_err(drop)
     }

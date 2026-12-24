@@ -8,7 +8,7 @@ use wasmtime::component::Component;
 use crate::box_runtime::BoxRuntime;
 #[cfg(test)]
 use crate::box_runtime::store::BoxHost;
-use crate::machine::{Architecture, DeviceKind, MachineConfig};
+use crate::machine::{Architecture, MachineConfig};
 use crate::memory::GuestRam;
 use terra_limits::{
     MAX_BOOT_COMMAND_LINE_BYTES, MAX_BOOT_KERNEL_BYTES, MAX_BOOT_KERNEL_PREFIX_BYTES,
@@ -43,12 +43,6 @@ fn render_machine_config(config: &MachineConfig) -> exports::terra::boot::boot::
             .devices()
             .iter()
             .map(|device| exports::terra::boot::boot::Device {
-                kind: match device.kind {
-                    DeviceKind::Block => exports::terra::boot::boot::DeviceKind::Block,
-                    DeviceKind::Vsock => exports::terra::boot::boot::DeviceKind::Vsock,
-                    DeviceKind::Fs => exports::terra::boot::boot::DeviceKind::Fs,
-                    DeviceKind::Memory => exports::terra::boot::boot::DeviceKind::Memory,
-                },
                 mmio_base: device.mmio_base,
                 irq: device.irq,
             })
@@ -221,8 +215,7 @@ mod tests {
                 r#"
                 (component
                     (type $architecture (enum "x86" "arm"))
-                    (type $device-kind (enum "block" "vsock" "fs" "memory"))
-                    (type $device (record (field "kind" $device-kind) (field "mmio-base" u64) (field "irq" u32)))
+                    (type $device (record (field "mmio-base" u64) (field "irq" u32)))
                     (type $devices (list $device))
                     (type $machine (record (field "architecture" $architecture) (field "ram-bytes" u64) (field "vcpus" u8) (field "devices" $devices)))
                     (type $segment (record (field "source-offset" u64) (field "guest-address" u64) (field "file-length" u64) (field "memory-length" u64)))
@@ -230,7 +223,7 @@ mod tests {
                     (type $write (record (field "address" u64) (field "bytes" (list u8))))
                     (type $writes (list $write))
                     (type $plan (record (field "entry" u64) (field "boot-argument" u64) (field "kernel-segments" $segments) (field "writes" $writes)))
-                    (type $error (enum "invalid-ram" "invalid-vcpus" "invalid-device" "command-line-too-long" "invalid-kernel" "kernel-architecture" "kernel-layout" "kernel-too-large" "boot-data-too-large"))
+                    (type $error (enum "invalid-ram" "invalid-vcpus" "command-line-too-long" "invalid-kernel" "kernel-architecture" "kernel-layout" "kernel-too-large" "boot-data-too-large"))
                     (type $stage-type (func (param "machine" $machine) (param "kernel-prefix" (list u8)) (param "kernel-size" u64) (param "kernel-command-line" string) (result (result $plan (error $error)))))
                     (core module $module
                         (memory (export "memory") 1)
@@ -245,7 +238,6 @@ mod tests {
                         (canon lift (core func $stage-core) (memory $memory) (realloc $realloc)))
                     (instance $boot
                         (export "architecture" (type $architecture))
-                        (export "device-kind" (type $device-kind))
                         (export "device" (type $device))
                         (export "machine" (type $machine))
                         (export "kernel-segment" (type $segment))

@@ -11,7 +11,7 @@ interface api {
 interface agent {
     use terra:network/byte-stream@0.1.0.{guest-stream};
     /// Joins the guest's agent connection to the host's agent component.
-    connect: func(connection-number: u64) -> result<guest-stream>;
+    connect: func() -> result<guest-stream>;
 }
 
 world device {

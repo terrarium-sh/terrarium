@@ -24,10 +24,9 @@ use wit_bindgen::StreamReader;
 const MAX_HOST_PORT_ATTEMPTS: usize = MAX_NETWORK_SOCKETS + 1;
 static NEXT_HOST_PORT: AtomicU32 = AtomicU32::new(PUBLICATION_HOST_PORTS.start);
 
-/// A published port with both ports nonzero.
 #[derive(Clone, Copy)]
 pub(super) struct PublishedPort {
-    pub(super) host_port: NonZeroU16,
+    pub(super) host_port: u16,
     pub(super) guest_port: NonZeroU16,
     pub(super) transport: Transport,
 }
@@ -37,7 +36,7 @@ pub(super) fn start_listeners(ports: &[PublishedPort]) -> Vec<Task> {
     for port in ports {
         let guest_port = port.guest_port;
         for ipv6 in [false, true] {
-            let host_port = port.host_port.get();
+            let host_port = port.host_port;
             match port.transport {
                 Transport::Tcp => {
                     let connections = broker::published_tcp(host_port, ipv6);
@@ -232,7 +231,7 @@ mod tests {
         assert!(!synchronize_flow_tasks());
         assert!(!registration.handle().is_aborted());
 
-        let request = switch().take_reply(usize::MAX).unwrap();
+        let request = switch().take_reply().unwrap();
         let response = VsockHeader {
             src_cid: request.header.dst_cid,
             dst_cid: request.header.src_cid,
@@ -245,7 +244,7 @@ mod tests {
         shutdown_flow(connection);
         finish_flow(connection);
         assert!(!drain_flow_tasks());
-        let shutdown = switch().take_reply(usize::MAX).unwrap();
+        let shutdown = switch().take_reply().unwrap();
         transport::set_test_pending_reply(Some(shutdown));
         assert!(!drain_flow_tasks());
         assert!(!registration.handle().is_aborted());

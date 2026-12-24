@@ -1,8 +1,8 @@
 //! Native device handles for host-issued MMIO and lifecycle requests.
 
 use super::{
-    Arc, Command, DEVICE_SPAN, DevicePlan, DeviceRegistration, DeviceRequestCounts, Mutex,
-    Ordering, Queue, QueueError, enqueue, recorded_failure, submit, submit_async, wait_for_reply,
+    Arc, Command, DEVICE_SPAN, DevicePlan, DeviceRegistration, Mutex, Ordering, Queue, QueueError,
+    enqueue, recorded_failure, submit, submit_async, wait_for_reply,
 };
 use crate::box_runtime::BoxRuntime;
 use crate::machine::{Architecture, DeviceKind};
@@ -68,7 +68,6 @@ impl MmioDevice {
             base,
             size,
             closed: AtomicBool::new(false),
-            counts: DeviceRequestCounts::default(),
             interrupt: interrupts.connect(irq),
         });
         let channel = Self {
@@ -171,13 +170,6 @@ impl MmioDevice {
         .map_err(QueueError::into_error)
     }
     #[must_use]
-    pub fn request_counts(&self) -> (u64, u64) {
-        (
-            self.device.counts.completed.load(Ordering::Relaxed),
-            self.device.counts.failed.load(Ordering::Relaxed),
-        )
-    }
-    #[must_use]
     pub fn failure(&self) -> Option<String> {
         recorded_failure(&self.failure)
     }
@@ -208,7 +200,9 @@ impl MmioDevice {
         let command = Command::Access(address, width, value, write);
         let response = enqueue(&self.sender, &self.admission, command)?;
         drop(state);
-        Ok(wait_for_reply(&self.failure, &response)?.reply.value)
+        wait_for_reply(&self.failure, &response)
+            .map(|routed| routed.reply.value)
+            .map_err(QueueError::into_error)
     }
 }
 
@@ -242,7 +236,7 @@ mod tests {
     use super::*;
 
     fn test_device() -> (MmioDevice, tokio::sync::mpsc::Receiver<Pending>) {
-        let (sender, controls) = Queue::new();
+        let (sender, commands) = super::super::create_queue();
         let device = MmioDevice {
             device: Arc::new(DeviceRegistration {
                 kind: DeviceKind::Block,
@@ -250,7 +244,6 @@ mod tests {
                 base: 0,
                 size: DEVICE_SPAN,
                 closed: AtomicBool::new(false),
-                counts: DeviceRequestCounts::default(),
                 interrupt: InterruptLines::new(|_| Ok(())).connect(0),
             }),
             sender,
@@ -258,7 +251,7 @@ mod tests {
             admission: Arc::new(Mutex::new(None)),
             failure: Arc::new(Mutex::new(None)),
         };
-        (device, controls)
+        (device, commands)
     }
 
     #[test]
@@ -266,7 +259,7 @@ mod tests {
         use super::super::{Reply, ReplySender, RoutedReply, enqueue_reply};
 
         for resolution in [Some(true), Some(false), None] {
-            let (device, mut controls) = test_device();
+            let (device, mut commands) = test_device();
             let closing = device.begin_close().unwrap().unwrap();
             let (reply, response) = std::sync::mpsc::sync_channel(1);
             enqueue_reply(
@@ -280,7 +273,7 @@ mod tests {
             drop(response);
             assert!(device.close().is_err());
             assert!(device.read(0, 4).is_err());
-            let pending = controls.try_recv().unwrap();
+            let pending = commands.try_recv().unwrap();
             match resolution {
                 Some(true) => pending.reply.send(Ok(RoutedReply {
                     slot: 0,
@@ -305,7 +298,7 @@ mod tests {
 
     #[test]
     fn a_rejected_close_closes_the_device() {
-        let (device, _controls) = test_device();
+        let (device, _commands) = test_device();
         *device.admission.lock().unwrap() = Some("stopped".to_owned());
         assert!(device.close().is_err());
         assert!(*device.state.lock().unwrap() == DeviceState::Closed);
@@ -314,13 +307,13 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_close_stays_in_flight_until_the_bridge_resolves_it() {
-        let (device, mut controls) = test_device();
+        let (device, mut commands) = test_device();
         let pending = {
             let close = device.close_async();
             tokio::pin!(close);
             tokio::select! {
                 result = &mut close => panic!("close completed before reply: {result:?}"),
-                pending = controls.recv() => pending.unwrap(),
+                pending = commands.recv() => pending.unwrap(),
             }
         };
         assert!(*device.state.lock().unwrap() == DeviceState::Closing);

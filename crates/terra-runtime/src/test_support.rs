@@ -1,7 +1,7 @@
 //! Fixtures that exercise the production device runtime without starting a virtual machine.
 
-#[cfg(test)]
-mod agent;
+use crate::component::vsock::streams::{StreamEndpoint, StreamError};
+
 #[cfg(test)]
 mod boot;
 mod filesystem;
@@ -22,6 +22,16 @@ pub mod yamux;
 const FIXTURE_STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 #[cfg(test)]
 const STEP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl StreamEndpoint {
+    /// Takes up to `max` bytes the peer wrote; empty when none are queued yet.
+    pub fn try_read(&mut self, connection_number: u64, max: usize) -> Result<Vec<u8>, StreamError> {
+        let mut bytes = vec![0; max];
+        let count = self.read_into(connection_number, &mut bytes)?;
+        bytes.truncate(count);
+        Ok(bytes)
+    }
+}
 
 fn write_memory(ram: &crate::memory::GuestRam, address: u64, bytes: &[u8]) -> wasmtime::Result<()> {
     ram.memory()

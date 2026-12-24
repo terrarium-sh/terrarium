@@ -18,7 +18,8 @@ pub use grant::{ShareGrant, root_handles, share_tag};
 pub use host::ShareHost;
 pub use terra_platform::filesystem::share_pool::SharePool;
 
-const MAX_BLOCKING_THREADS: usize = 33;
+/// The host file calls one mount runs at once; the guest can queue far more, and those wait.
+const MAX_BLOCKING_THREADS: usize = 32;
 
 pub(crate) type ShareLinker =
     wasmtime::component::Linker<crate::box_runtime::store::StoreState<ShareHost>>;

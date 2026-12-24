@@ -443,7 +443,7 @@ mod tests {
             root: false,
             mode,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         }
     }
 }

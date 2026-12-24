@@ -1762,7 +1762,6 @@ dependencies = [
  "futures-channel",
  "futures-io",
  "futures-util",
- "serde",
  "terra-device-transport",
  "terra-protocol",
  "wit-bindgen",
@@ -1860,7 +1859,6 @@ dependencies = [
  "terra-policy",
  "terra-protocol",
  "terra-runtime",
- "terra-share-component",
  "terra-vsock-device",
  "terra-vsock-frontend-component",
  "wasmtime",
@@ -1915,16 +1913,6 @@ dependencies = [
  "terra-build",
  "terra-platform",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "terra-share-component"
-version = "0.1.0"
-dependencies = [
- "futures",
- "terra-device-transport",
- "terra-limits",
- "wit-bindgen",
 ]
 
 [[package]]

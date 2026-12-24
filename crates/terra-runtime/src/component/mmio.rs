@@ -10,7 +10,7 @@ use crate::machine::DeviceKind;
 pub use device::MmioDevice;
 
 use crate::box_runtime::BoxRuntime;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use wasmtime::component::{StreamReader, TypedFunc};
 
@@ -43,7 +43,8 @@ pub const QUEUE_NOTIFY: u64 = 0x050;
 /// Requests or replies in flight between the MMIO bridge and one device store.
 pub const RELAY_CAPACITY: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(64).expect("nonzero relay capacity");
-pub(super) const COMMAND_CAPACITY: usize = 64;
+/// Room for the one access each vCPU waits for and the one close of each device.
+const QUEUE_CAPACITY: usize = terra_limits::MAX_VCPUS as usize + terra_limits::MAX_DEVICES;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -52,47 +53,10 @@ enum Command {
     Close(u32),
 }
 
-#[derive(Clone)]
-pub(crate) struct Queue {
-    sender: tokio::sync::mpsc::Sender<Pending>,
-    data_permits: Arc<tokio::sync::Semaphore>,
-}
+pub(crate) type Queue = tokio::sync::mpsc::Sender<Pending>;
 
-impl Queue {
-    fn new() -> (Self, tokio::sync::mpsc::Receiver<Pending>) {
-        // Every device closes at most once, so a close always fits past a full data queue.
-        let (sender, receiver) =
-            tokio::sync::mpsc::channel(COMMAND_CAPACITY + terra_limits::MAX_DEVICES);
-        (
-            Self {
-                sender,
-                data_permits: Arc::new(tokio::sync::Semaphore::new(COMMAND_CAPACITY)),
-            },
-            receiver,
-        )
-    }
-
-    fn try_send(
-        &self,
-        pending: Pending,
-    ) -> Result<(), tokio::sync::mpsc::error::TrySendError<Pending>> {
-        self.sender.try_send(pending)
-    }
-
-    /// `Ok(None)` is a close, which takes no permit.
-    fn try_acquire(
-        &self,
-        command: &Command,
-    ) -> wasmtime::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
-        if matches!(command, Command::Close(_)) {
-            return Ok(None);
-        }
-        self.data_permits
-            .clone()
-            .try_acquire_owned()
-            .map(Some)
-            .map_err(|error| wasmtime::Error::msg(format!("MMIO bridge unavailable: {error}")))
-    }
+fn create_queue() -> (Queue, tokio::sync::mpsc::Receiver<Pending>) {
+    tokio::sync::mpsc::channel(QUEUE_CAPACITY)
 }
 
 #[derive(Debug)]
@@ -122,13 +86,6 @@ impl std::fmt::Display for QueueError {
 pub(crate) struct Pending {
     command: Command,
     reply: ReplyOwner,
-    queue_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-}
-
-#[derive(Default)]
-struct DeviceRequestCounts {
-    completed: AtomicU64,
-    failed: AtomicU64,
 }
 
 pub(crate) struct DeviceRegistration {
@@ -137,7 +94,6 @@ pub(crate) struct DeviceRegistration {
     base: u64,
     size: u64,
     closed: AtomicBool,
-    counts: DeviceRequestCounts,
     pub(crate) interrupt: DeviceInterrupt,
 }
 
@@ -277,35 +233,23 @@ impl Client {
         Some((device, address - device.base))
     }
 
+    /// An access no device owns reads as zero and drops its write.
     fn await_value(
         &self,
         response: &mpsc::Receiver<Result<RoutedReply, QueueError>>,
     ) -> wasmtime::Result<u64> {
-        let result = response
-            .recv_timeout(RESPONSE_TIMEOUT)
-            .map_err(|error| wasmtime::Error::msg(format!("MMIO response: {error}")))?
-            .map(|reply| reply.reply.value)
-            .map_err(|error| match recorded_failure(&self.failure) {
-                Some(failure) => QueueError::Failure(wasmtime::Error::msg(failure)),
-                None => error,
-            });
-        guest_access_value(result)
-    }
-}
-
-/// An access no device owns reads as zero and drops its write; only a bridge failure is an error.
-fn guest_access_value(result: Result<u64, QueueError>) -> wasmtime::Result<u64> {
-    match result {
-        Ok(value) => Ok(value),
-        Err(QueueError::Router(_)) => Ok(0),
-        Err(QueueError::Failure(error)) => Err(error),
+        match wait_for_reply(&self.failure, response) {
+            Ok(routed) => Ok(routed.reply.value),
+            Err(QueueError::Router(_)) => Ok(0),
+            Err(QueueError::Failure(error)) => Err(error),
+        }
     }
 }
 
 impl BoxRuntime {
     pub fn initialize_mmio(&mut self) -> wasmtime::Result<()> {
         wasmtime::ensure!(self.mmio.is_none(), "MMIO already initialized");
-        let (sender, receiver) = Queue::new();
+        let (sender, receiver) = create_queue();
         self.mmio = Some(MmioInstance {
             receiver,
             channels: Vec::new(),
@@ -348,7 +292,7 @@ fn submit(
     admission: &Arc<Mutex<Option<String>>>,
     failure: &Mutex<Option<String>>,
     command: Command,
-    control: Option<device::CloseGuard>,
+    closing: Option<device::CloseGuard>,
 ) -> wasmtime::Result<RoutedReply> {
     if let Some(failure) = recorded_failure(failure) {
         return Err(wasmtime::Error::msg(failure));
@@ -359,20 +303,29 @@ fn submit(
         admission,
         command,
         ReplySender::Sync(reply),
-        control,
+        closing,
     )?;
-    wait_for_reply(failure, &response)
+    wait_for_reply(failure, &response).map_err(QueueError::into_error)
 }
 
 fn wait_for_reply(
     failure: &Mutex<Option<String>>,
     response: &mpsc::Receiver<Result<RoutedReply, QueueError>>,
-) -> wasmtime::Result<RoutedReply> {
-    response
-        .recv_timeout(RESPONSE_TIMEOUT)
-        .map_err(|error| wasmtime::Error::msg(format!("MMIO response: {error}")))?
-        .map_err(QueueError::into_error)
-        .map_err(|error| recorded_failure(failure).map_or(error, wasmtime::Error::msg))
+) -> Result<RoutedReply, QueueError> {
+    let outcome = response.recv_timeout(RESPONSE_TIMEOUT);
+    resolve_reply(failure, outcome.map_err(|error| error.to_string()))
+}
+
+/// `outcome` is `Err` when no reply came. A failure recorded for the whole box explains a failed
+/// request better than the request's own error.
+fn resolve_reply(
+    failure: &Mutex<Option<String>>,
+    outcome: Result<Result<RoutedReply, QueueError>, String>,
+) -> Result<RoutedReply, QueueError> {
+    let fail = |reason| QueueError::Failure(wasmtime::Error::msg(reason));
+    outcome
+        .map_err(|error| fail(format!("MMIO response: {error}")))?
+        .map_err(|error| recorded_failure(failure).map_or(error, fail))
 }
 
 fn enqueue(
@@ -392,7 +345,7 @@ enum ReplySender {
 
 struct ReplyOwner {
     sender: Option<ReplySender>,
-    control: Option<device::CloseGuard>,
+    closing: Option<device::CloseGuard>,
     admission: Arc<Mutex<Option<String>>>,
 }
 
@@ -402,7 +355,7 @@ impl ReplyOwner {
     }
 
     fn complete(&mut self, result: Result<RoutedReply, QueueError>) {
-        drop(self.control.take());
+        drop(self.closing.take());
         match self.sender.take() {
             Some(ReplySender::Sync(sender)) => {
                 let _ = sender.send(result);
@@ -430,17 +383,15 @@ fn enqueue_reply(
     admission: &Arc<Mutex<Option<String>>>,
     command: Command,
     reply: ReplySender,
-    control: Option<device::CloseGuard>,
+    closing: Option<device::CloseGuard>,
 ) -> wasmtime::Result<()> {
-    let queue_permit = sender.try_acquire(&command)?;
     let pending = Pending {
         command,
         reply: ReplyOwner {
             sender: Some(reply),
-            control,
+            closing,
             admission: Arc::clone(admission),
         },
-        queue_permit,
     };
     let stopped = admission
         .lock()
@@ -459,7 +410,7 @@ async fn submit_async(
     admission: &Arc<Mutex<Option<String>>>,
     failure: &Mutex<Option<String>>,
     command: Command,
-    control: Option<device::CloseGuard>,
+    closing: Option<device::CloseGuard>,
 ) -> Result<RoutedReply, QueueError> {
     if let Some(failure) = recorded_failure(failure) {
         return Err(QueueError::Failure(wasmtime::Error::msg(failure)));
@@ -470,21 +421,14 @@ async fn submit_async(
         admission,
         command,
         ReplySender::Async(reply),
-        control,
+        closing,
     )
     .map_err(QueueError::Failure)?;
-    tokio::time::timeout(RESPONSE_TIMEOUT, response)
-        .await
-        .map_err(|error| {
-            QueueError::Failure(wasmtime::Error::msg(format!("MMIO response: {error}")))
-        })?
-        .map_err(|error| {
-            QueueError::Failure(wasmtime::Error::msg(format!("MMIO response: {error}")))
-        })?
-        .map_err(|error| match recorded_failure(failure) {
-            Some(failure) => QueueError::Failure(wasmtime::Error::msg(failure)),
-            None => error,
-        })
+    let outcome = match tokio::time::timeout(RESPONSE_TIMEOUT, response).await {
+        Ok(received) => received.map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    resolve_reply(failure, outcome)
 }
 
 pub(crate) fn router_error(error: Error) -> wasmtime::Error {

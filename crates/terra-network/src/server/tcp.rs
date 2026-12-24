@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use terra_protocol::application::TcpOpenOptions;
-use terra_protocol::network::{MAX_NETWORK_CHUNK_BYTES, MAX_NETWORK_PAYLOAD_BYTES, TcpEvent};
+use terra_protocol::network::{MAX_NETWORK_CHUNK_BYTES, MAX_NETWORK_FRAME_BYTES, TcpEvent};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 /// How often a stalled socket write looks whether the client dropped the stream, which yamux
@@ -214,7 +214,7 @@ pub(super) async fn relay(stream: yamux::Stream, tcp: TcpStream) {
             }
             // Nothing follows a finished upload but the end of a dropped stream.
             _ = relay.receive(&mut unexpected), if is_upload_finished => return,
-            () = relay.report_tcp_error(), if is_eof_sent && !is_upload_finished => return,
+            () = relay.wait_tcp_error(), if is_eof_sent && !is_upload_finished => return,
         }
     }
 }
@@ -284,25 +284,21 @@ impl Relay {
     async fn download(&self) -> bool {
         let mut buffer = vec![0; MAX_NETWORK_CHUNK_BYTES];
         loop {
-            let (event, length) = match self.read_some(&mut buffer).await {
-                Ok(0) => (TcpEvent::Eof, 0),
-                Ok(length) => (TcpEvent::Data(length), length),
-                Err(error) => (TcpEvent::Failed(map_io_error(error)), 0),
-            };
-            if !self.send(event, &buffer[..length]).await {
+            let Ok(length) = self.read_some(&mut buffer).await else {
                 return false;
+            };
+            if length == 0 {
+                return self.send(TcpEvent::Eof, &[]).await;
             }
-            match event {
-                TcpEvent::Data(_) => {}
-                TcpEvent::Eof => return true,
-                TcpEvent::WriteShutdown(_) | TcpEvent::Failed(_) => return false,
+            if !self.send(TcpEvent::Data(length), &buffer[..length]).await {
+                return false;
             }
         }
     }
 
     /// Returns whether `WriteShutdown` was sent; `false` means the relay must end.
     async fn upload(&self) -> bool {
-        let mut buffer = vec![0; MAX_NETWORK_PAYLOAD_BYTES];
+        let mut buffer = vec![0; MAX_NETWORK_FRAME_BYTES];
         let mut chunks = UploadChunks::default();
         loop {
             let length = self.receive(&mut buffer).await;
@@ -310,13 +306,12 @@ impl Relay {
                 return false;
             }
             let (data, is_finished) = chunks.join_data(&mut buffer[..length]);
-            if let Err(error) = self.write_all(data).await {
-                self.send(TcpEvent::Failed(map_io_error(error)), &[]).await;
+            if self.write_all(data).await.is_err() {
                 return false;
             }
             if is_finished {
-                let result = self.shutdown_write().map_err(map_io_error);
-                return self.send(TcpEvent::WriteShutdown(result), &[]).await;
+                return self.shutdown_write().is_ok()
+                    && self.send(TcpEvent::WriteShutdown, &[]).await;
             }
         }
     }
@@ -332,47 +327,27 @@ impl Relay {
         shutdown
     }
 
-    async fn report_tcp_error(&self) {
-        let error = self.wait_tcp_error().await;
-        self.send(TcpEvent::Failed(error), &[]).await;
-    }
-
     #[cfg(not(windows))]
-    async fn wait_tcp_error(&self) -> Error {
-        if let Err(error) = self.tcp.ready(tokio::io::Interest::ERROR).await {
-            return map_io_error(error);
-        }
-        match self.tcp.take_error() {
-            Ok(None) => Error::ConnectionReset,
-            Ok(Some(error)) | Err(error) => map_io_error(error),
-        }
+    async fn wait_tcp_error(&self) {
+        let _ = self.tcp.ready(tokio::io::Interest::ERROR).await;
     }
 
     #[cfg(windows)]
-    async fn wait_tcp_error(&self) -> Error {
+    async fn wait_tcp_error(&self) {
+        use windows_sys::Win32::Networking::WinSock::TCPSTATE_CLOSED;
         loop {
             tokio::select! {
-                ready = self.tcp.ready(tokio::io::Interest::ERROR) => {
-                    if let Err(error) = ready {
-                        return map_io_error(error);
-                    }
-                    return match self.tcp.take_error() {
-                        Ok(None) => Error::ConnectionReset,
-                        Ok(Some(error)) | Err(error) => map_io_error(error),
-                    };
+                _ = self.tcp.ready(tokio::io::Interest::ERROR) => return,
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            let is_failed = match read_windows_tcp_state(&self.tcp) {
+                Ok(state) => {
+                    state == TCPSTATE_CLOSED && !self.write_shutdown_started.load(Ordering::SeqCst)
                 }
-                () = tokio::time::sleep(Duration::from_millis(50)) => {
-                    match self.tcp.take_error() {
-                        Ok(None) => {}
-                        Ok(Some(error)) | Err(error) => return map_io_error(error),
-                    }
-                    match read_windows_tcp_state(&self.tcp) {
-                        Ok(windows_sys::Win32::Networking::WinSock::TCPSTATE_CLOSED)
-                            if !self.write_shutdown_started.load(Ordering::SeqCst) => return Error::ConnectionReset,
-                        Ok(_) => {}
-                        Err(error) => return map_io_error(error),
-                    }
-                }
+                Err(_) => true,
+            };
+            if is_failed || !matches!(self.tcp.take_error(), Ok(None)) {
+                return;
             }
         }
     }

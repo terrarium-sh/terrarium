@@ -10,7 +10,6 @@ mod agent_worker;
 mod all_device_lifecycle;
 mod component_grants;
 mod component_imports;
-mod component_streams;
 mod filesystem_component;
 mod native_boundary;
 mod runtime_lifecycle;

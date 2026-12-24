@@ -523,7 +523,6 @@ dependencies = [
  "futures-channel",
  "futures-io",
  "futures-util",
- "serde",
  "terra-device-transport",
  "terra-protocol",
  "wit-bindgen",

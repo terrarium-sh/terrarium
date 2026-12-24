@@ -313,8 +313,8 @@ mod tests {
 
         struct TestVm(crate::memory::GuestRam);
         impl VirtualMachine for TestVm {
-            fn memory(&self) -> wasmtime::Result<crate::memory::GuestRam> {
-                Ok(self.0.clone())
+            fn memory(&self) -> crate::memory::GuestRam {
+                self.0.clone()
             }
         }
         let engine = crate::engine::device_engine().unwrap();
@@ -361,7 +361,7 @@ mod tests {
             .boot_prepared_machine(
                 &boot,
                 machine.config(),
-                machine.ram().unwrap(),
+                machine.ram(),
                 terra_protocol::packed_image::pack_fast_leaked(
                     &kernel,
                     terra_protocol::guest_image::GuestImage::Kernel,
@@ -382,7 +382,7 @@ mod tests {
             wasmtime::component::Component::new(&engine, crate::test_fixtures::wasm::MEM).unwrap();
         let channel = crate::component::mem::register_device(
             &mut runtime,
-            DeviceContext::with_ram(machine.ram().unwrap()),
+            DeviceContext::with_ram(machine.ram()),
             &component,
         )
         .unwrap();
@@ -406,7 +406,6 @@ mod tests {
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), prepared.run(|| {}))
             .await
             .unwrap();
-        assert!(machine.ram().is_ok());
         assert!(channel.read(0, 4).is_err());
         outcome
     }

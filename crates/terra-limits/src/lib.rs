@@ -1,8 +1,8 @@
 #![no_std]
 
-pub const X86_MAX_DEVICES: usize = 37;
+pub const X86_MAX_DEVICES: usize = 36;
 pub const X86_MAX_VCPUS: u8 = 32;
-pub const ARM_MAX_DEVICES: usize = 16;
+pub const ARM_MAX_DEVICES: usize = 15;
 pub const ARM_MAX_VCPUS: u8 = 8;
 pub const MAX_DEVICES: usize = if X86_MAX_DEVICES > ARM_MAX_DEVICES {
     X86_MAX_DEVICES

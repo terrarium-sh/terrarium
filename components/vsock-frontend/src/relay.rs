@@ -190,7 +190,7 @@ impl Attached<GuestStream> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use terra_device_transport::SplitRingDescriptor;
@@ -198,7 +198,7 @@ mod tests {
     use terra_vsock_device::VsockSwitch;
 
     /// Output that is only counted; `u64::MAX` fails every read.
-    struct Counted(AtomicU64);
+    pub(crate) struct Counted(AtomicU64);
 
     impl Endpoint for Arc<Counted> {
         fn write_from_guest(&self, _: GuestBytes<'_>) -> Result<(), ()> {
@@ -231,14 +231,17 @@ mod tests {
         }
     }
 
-    fn connect(guest_port: u32, host_port: u32) -> ConnectionId {
+    pub(crate) fn connect(guest_port: u32, host_port: u32) -> ConnectionId {
         switch().rx(&request(guest_port, host_port), &[]);
         let connection = switch().connection_for(guest_port, host_port).unwrap();
         switch().take_replies();
         connection
     }
 
-    fn attach(connection: ConnectionId, output: u64) -> (Attached<Arc<Counted>>, Arc<Counted>) {
+    pub(crate) fn attach(
+        connection: ConnectionId,
+        output: u64,
+    ) -> (Attached<Arc<Counted>>, Arc<Counted>) {
         let counted = Arc::new(Counted(output.into()));
         let attached = Attached::new(connection, counted.clone()).unwrap();
         flows().offer(connection);

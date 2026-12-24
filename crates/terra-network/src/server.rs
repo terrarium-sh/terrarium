@@ -357,12 +357,12 @@ impl Shared {
                 let owner = self.grant_owners.claim(grant).await;
                 Ok(Prepared::Udp {
                     permit: self.claim_resource()?,
-                    udp: udp::open_published(socket.clone(), grant)?,
+                    udp: udp::open_published(socket.clone())?,
                     grant: Some(owner),
                 })
             }
             // handle_stream answers a resolve itself: it has no flow to prepare.
-            Open::Resolve(_) => Err(Error::InvalidState),
+            Open::Resolve(_) => Err(Error::Protocol),
         }
     }
 

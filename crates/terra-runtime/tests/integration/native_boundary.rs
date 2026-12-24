@@ -83,8 +83,8 @@ fn boot_results_require_mapped_aligned_addresses_and_one_acceptance() {
     use terra_runtime::machine::{Architecture, MachineConfig};
     struct Machine(terra_runtime::memory::GuestRam);
     impl VirtualMachine for Machine {
-        fn memory(&self) -> wasmtime::Result<terra_runtime::memory::GuestRam> {
-            Ok(self.0.clone())
+        fn memory(&self) -> terra_runtime::memory::GuestRam {
+            self.0.clone()
         }
     }
     let config = MachineConfig::new(Architecture::Arm, 4096, 1, Vec::new()).unwrap();

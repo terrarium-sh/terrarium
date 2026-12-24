@@ -23,8 +23,7 @@ pub(crate) fn service(flow: &mut Option<(ConnectionId, Task)>) -> bool {
         return false;
     };
     // Attaching before the guest sees its connection accepted leaves no payload behind.
-    let attached = agent::connect(connection.number)
-        .and_then(|stream| relay::Attached::new(connection, stream));
+    let attached = agent::connect().and_then(|stream| relay::Attached::new(connection, stream));
     let Ok(attached) = attached else {
         network::reset_flow(connection);
         return true;

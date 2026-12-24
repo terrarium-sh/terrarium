@@ -1,4 +1,4 @@
-use super::boot::{self, BootSpec, BrokerMetadata, LaunchedVm};
+use super::boot::{self, BootSpec, LaunchedVm};
 use crate::process::SupervisedChild;
 use crate::state::{self, BoxRef};
 use crate::sys;
@@ -31,7 +31,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) fn spawn(bx: &BoxRef, spec: &BootSpec, lock: &File, exe: &Path) -> Result<LaunchedVm> {
     super::resources::prepare_volumes(spec, bx)?;
     ensure!(
-        spec.network_broker.is_none(),
+        spec.broker_listeners.is_none(),
         "broker metadata must be supplied by the supervisor"
     );
     let bytes = boot::encode_boot_spec(spec)?;
@@ -169,7 +169,7 @@ fn start_optional_broker(
     boot: &mut BootSpec,
 ) -> Result<Option<(SupervisedChild, LocalStream)>> {
     ensure!(
-        boot.network_broker.is_none(),
+        boot.broker_listeners.is_none(),
         "broker metadata must be supplied by the supervisor"
     );
     if !boot.active_network().enabled {
@@ -180,7 +180,7 @@ fn start_optional_broker(
     let listeners = config.listeners.clone();
     let (endpoint, broker_endpoint) = create_local_pair()?;
     let broker = start_broker(executable, &config, host_listeners, broker_endpoint)?;
-    boot.network_broker = Some(BrokerMetadata { listeners });
+    boot.broker_listeners = Some(listeners);
     Ok(Some((broker, endpoint)))
 }
 
@@ -607,7 +607,7 @@ mod tests {
             root: false,
             mode: terra_protocol::PlanMode::Setup,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         for mode in [
             terra_protocol::PlanMode::Setup,
@@ -640,7 +640,7 @@ mod tests {
             root: false,
             mode: terra_protocol::PlanMode::Run,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         let expected = sys::host_addresses().unwrap();
         assert!(!expected.is_empty(), "host reports no interface addresses");
@@ -667,14 +667,14 @@ mod tests {
             root: false,
             mode: terra_protocol::PlanMode::Run,
             foreground: false,
-            network_broker: None,
+            broker_listeners: None,
         };
         assert!(
             start_optional_broker(Path::new("missing-broker-executable"), &mut boot)
                 .unwrap()
                 .is_none()
         );
-        assert!(boot.network_broker.is_none());
+        assert!(boot.broker_listeners.is_none());
     }
 
     #[test]

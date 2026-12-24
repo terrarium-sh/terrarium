@@ -18,8 +18,8 @@ use wasmtime::component::Component;
 struct TestVm(GuestRam);
 
 impl VirtualMachine for TestVm {
-    fn memory(&self) -> wasmtime::Result<GuestRam> {
-        Ok(self.0.clone())
+    fn memory(&self) -> GuestRam {
+        self.0.clone()
     }
 }
 
@@ -101,7 +101,7 @@ async fn wasm_vmm_routes_native_exits_and_stops_with_the_box() {
     runtime.connect_interrupts(|_| Ok(())).expect("interrupts");
     let memory = terra_runtime::component::mem::register_device(
         &mut runtime,
-        DeviceContext::with_ram(machine.ram().expect("guest RAM")),
+        DeviceContext::with_ram(machine.ram()),
         &memory(&engine),
     )
     .expect("memory device");
@@ -383,7 +383,6 @@ async fn wasi_requests_cpu_stop_before_publishing_terminal_outcomes() {
             machine.machine().0.address_limit() > 0,
             "native handles retain the VM through cleanup"
         );
-        assert!(machine.ram().is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(reaped.load(Ordering::SeqCst), 1);
         let teardown = teardown

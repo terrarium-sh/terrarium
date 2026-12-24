@@ -206,7 +206,8 @@ a port never selects a host capability. Local-only mode
 admits only the agent stream and runs no broker.
 
 The frontend reads headers, credits and control frames. Payload bytes move
-between guest RAM and the host's queue for their flow without entering Wasm; see
+between guest RAM and the host's queue for their flow without entering Wasm,
+except for what the guest sends before its flow has a host peer; see
 [the authority inventory](docs/component-authority.md).
 
 Frames are an 8-byte header (opcode, reserved, payload length) plus payload; the

@@ -241,7 +241,7 @@ pub(crate) fn create_dns_fallback_backend() -> (
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<wasmtime::Result<()>>,
 ) {
-    let (worker, endpoint) = tokio::io::duplex(terra_protocol::network::MAX_NETWORK_PAYLOAD_BYTES);
+    let (worker, endpoint) = tokio::io::duplex(terra_protocol::network::MAX_NETWORK_FRAME_BYTES);
     let backend = NetworkBackend {
         client: terra_network::Client::new(worker),
         listeners: Vec::new(),

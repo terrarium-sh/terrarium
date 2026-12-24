@@ -1,18 +1,27 @@
 //! One guest TCP socket per vsock stream: an opening handshake, then raw bytes both ways.
 
-use super::{broker_error, consume_upstream, host_socket_address, serve_socket, wait_upstream};
+use super::{broker_error, consume_upstream, host_socket_address, wait_upstream};
 use crate::terra::network::{broker, byte_stream::GuestStream};
 use std::net::SocketAddr;
 use terra_protocol::application::{self, Frame as _, GuestFrame, HEADER_BYTES, TcpOpenOptions};
 use terra_protocol::socket::Error as SocketError;
 use terra_vsock_device::ConnectionId;
 
-pub(super) async fn serve(connection: ConnectionId) {
-    let opening = async {
-        let (peer, options) = read_tcp_open(connection).await?;
-        open(peer, options).await
-    };
-    serve_socket(connection, opening).await;
+pub(super) async fn open(connection: ConnectionId) -> Result<GuestStream, SocketError> {
+    let (peer, options) = read_tcp_open(connection).await?;
+    broker::open_tcp(
+        host_socket_address(peer),
+        broker::TcpOpenOptions {
+            inline_urgent: options.inline_urgent,
+            keepalive: options.keepalive.map(|keepalive| broker::TcpKeepalive {
+                idle_secs: keepalive.idle_secs(),
+                interval_secs: keepalive.interval_secs(),
+                probe_count: keepalive.probe_count(),
+            }),
+        },
+    )
+    .await
+    .map_err(broker_error)
 }
 
 /// Read the guest's `TcpOpen`; a byte already queued behind it is a protocol error, since the
@@ -39,20 +48,4 @@ async fn read_tcp_open(
     };
     consume_upstream(connection, frame_bytes).map_err(|()| SocketError::Cancelled)?;
     Ok((peer, options))
-}
-
-async fn open(peer: SocketAddr, options: TcpOpenOptions) -> Result<GuestStream, SocketError> {
-    broker::open_tcp(
-        host_socket_address(peer),
-        broker::TcpOpenOptions {
-            inline_urgent: options.inline_urgent,
-            keepalive: options.keepalive.map(|keepalive| broker::TcpKeepalive {
-                idle_secs: keepalive.idle_secs(),
-                interval_secs: keepalive.interval_secs(),
-                probe_count: keepalive.probe_count(),
-            }),
-        },
-    )
-    .await
-    .map_err(broker_error)
 }

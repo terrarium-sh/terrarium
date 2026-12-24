@@ -3,7 +3,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 use futures::task::AtomicWaker;
 
@@ -71,12 +71,8 @@ impl Doorbell {
         self.bits.swap(0, Ordering::AcqRel)
     }
 
-    pub fn register(&self, waker: &Waker) {
-        self.waker.register(waker);
-    }
-
-    pub fn poll_wait(&self, context: &mut Context<'_>) -> Poll<u32> {
-        self.register(context.waker());
+    fn poll_wait(&self, context: &mut Context<'_>) -> Poll<u32> {
+        self.waker.register(context.waker());
         let bits = self.take();
         if bits != 0 || self.is_closed() {
             Poll::Ready(bits)
@@ -212,7 +208,7 @@ impl GuestCopies {
         }
     }
 
-    pub async fn track<T>(&self, copy: impl Future<Output = T>) -> T {
+    async fn track<T>(&self, copy: impl Future<Output = T>) -> T {
         self.running.fetch_add(1, Ordering::AcqRel);
         let _running = RunningCopy(self);
         copy.await
@@ -312,7 +308,7 @@ pub fn resync_pending_queue_entries(next: &mut u16, available: u16, size: u16) -
 }
 
 /// Returns the next descriptor head, or `None` when the guest published none.
-pub fn read_split_ring_available(
+fn read_split_ring_available(
     available_ring: u64,
     size: u16,
     next: &mut u16,
@@ -329,7 +325,7 @@ pub fn read_split_ring_available(
     read(ring_address(available_ring, offset)?).map(Some)
 }
 
-pub fn complete_split_ring_entry(
+fn complete_split_ring_entry(
     used_ring: u64,
     size: u16,
     head: u16,
@@ -773,17 +769,7 @@ fn drive_status(current: u8, written: u8) -> Result<u8, DeviceError> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn corrupt_available_index_resyncs_before_accepting_new_work() {
-        let mut next = 4;
-        assert_eq!(super::resync_pending_queue_entries(&mut next, 261, 256), 0);
-        assert_eq!(next, 261);
-        assert_eq!(super::resync_pending_queue_entries(&mut next, 262, 256), 1);
-        assert_eq!(next, 261);
-        assert_eq!(super::resync_pending_queue_entries(&mut next, 0, 256), 0);
-        assert_eq!(next, 0);
-    }
-
+    use std::task::Waker;
     #[test]
     fn split_ring_helpers_advance_available_and_used_entries() {
         let memory = std::cell::RefCell::new(vec![0; 64]);

@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::support::STREAM_CONSUMER;
@@ -41,7 +40,7 @@ async fn stalled_io_loop_does_not_delay_another_loop_in_the_same_box() {
         .get_typed_func::<(StreamReader<u8>,), (u32,)>(&mut runtime.store, "consume")
         .expect("consume export");
     let (slow_release, slow_wait) = tokio::sync::oneshot::channel();
-    let input = StreamReader::new(&mut runtime.store, delayed_bytes(slow_wait, Arc::default()))
+    let input = StreamReader::new(&mut runtime.store, delayed_bytes(slow_wait))
         .expect("stalled input stream");
     let (fast_started, fast_ready) = tokio::sync::oneshot::channel();
     runtime

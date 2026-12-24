@@ -160,13 +160,12 @@ impl Flow {
                             events.data_left = length;
                         }
                         TcpEvent::Eof if !self.has_download_ended => self.has_download_ended = true,
-                        TcpEvent::WriteShutdown(Ok(())) if self.upload == Upload::Ended => {
+                        TcpEvent::WriteShutdown if self.upload == Upload::Ended => {
                             self.upload = Upload::Delivered;
                         }
-                        TcpEvent::Data(_)
-                        | TcpEvent::Eof
-                        | TcpEvent::WriteShutdown(_)
-                        | TcpEvent::Failed(_) => return Err(()),
+                        TcpEvent::Data(_) | TcpEvent::Eof | TcpEvent::WriteShutdown => {
+                            return Err(());
+                        }
                     }
                 }
             }

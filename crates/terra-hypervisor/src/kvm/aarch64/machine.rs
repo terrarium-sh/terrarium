@@ -4,7 +4,7 @@
 
 use super::super::KvmError;
 use crate::memory::GuestMemory;
-use crate::vm::VmConfig;
+use crate::vm::{VmConfig, gic_interrupt_id};
 use kvm_bindings::{
     KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_TYPE_SPI, KVM_ARM_VCPU_POWER_OFF, KVM_ARM_VCPU_PSCI_0_2,
     KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR, KVM_DEV_ARM_VGIC_GRP_CTRL,
@@ -16,7 +16,6 @@ use kvm_ioctls::{DeviceFd, Kvm, VcpuFd, VmFd};
 use std::sync::Arc;
 use terra_limits::ARM_MAX_VCPUS;
 
-const GIC_SPI_OFFSET: u32 = 32;
 const VGIC_IRQS: u32 = 128;
 
 pub(crate) struct Machine {
@@ -116,9 +115,7 @@ impl Machine {
     }
 
     pub(crate) fn set_interrupt_line(&self, irq: u32, level: bool) -> Result<(), String> {
-        let spi = GIC_SPI_OFFSET
-            .checked_add(irq)
-            .ok_or_else(|| format!("IRQ {irq} is outside the interrupt controller"))?;
+        let spi = gic_interrupt_id(irq)?;
         self.vm
             .set_irq_line(
                 (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | spi,

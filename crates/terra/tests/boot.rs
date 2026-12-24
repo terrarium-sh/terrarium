@@ -373,9 +373,26 @@ fn select_socket_probe_flags() -> &'static [&'static str] {
     }
 }
 
-fn render_socket_probe_workload(arguments: &[String]) -> String {
+/// Boots a box that runs the socket probe with `arguments` under the `network` policy.
+fn boot_socket_probe(
+    suite: &Suite,
+    probe: &Path,
+    name: &str,
+    network: &str,
+    arguments: &str,
+) -> String {
+    let recipe = suite.get_work_dir().join(format!("{name}.yaml"));
+    let text = format!(
+        "{}  network: {{ {network} }}\n  mounts:\n    - {}:/work:ro\n",
+        render_socket_probe_workload(arguments),
+        probe.parent().unwrap().display()
+    );
+    std::fs::write(&recipe, text).unwrap();
+    suite.boot_recipe(&recipe, name, select_socket_probe_flags())
+}
+
+fn render_socket_probe_workload(arguments: &str) -> String {
     let collect_kernel_log = !select_socket_probe_flags().is_empty();
-    let arguments = arguments.join(" ");
     let run = if collect_kernel_log {
         format!(
             "mknod /dev/kmsg c 1 11 2>/dev/null || true; /work/kmsg-reader & kernel_log_reader=$!; /work/terra-socket-probe {arguments}; status=$?; kill \"$kernel_log_reader\"; wait \"$kernel_log_reader\" || true; dmesg; exit \"$status\""
@@ -540,17 +557,8 @@ fn static_socket_selection_preserves_local_and_namespace_routes() {
         ("socket-routes", true, "--routes", "SOCKET_ROUTES_OK"),
         ("socket-errors", true, "--errors", "SOCKET_ERRORS_OK"),
     ] {
-        let recipe = suite.get_work_dir().join(format!("{name}.yaml"));
-        std::fs::write(
-            &recipe,
-            format!(
-                "{}  network:\n    enabled: {enabled}\n  mounts:\n    - {}:/work:ro\n",
-                render_socket_probe_workload(&[mode.into()]),
-                probe.parent().unwrap().display()
-            ),
-        )
-        .unwrap();
-        let output = suite.boot_recipe(&recipe, name, select_socket_probe_flags());
+        let network = format!("enabled: {enabled}");
+        let output = boot_socket_probe(&suite, &probe, name, &network, mode);
         assert!(output.contains("SOCKET_LOCAL_OK"), "{name}: {output}");
         assert!(output.contains(marker), "{name}: {output}");
     }
@@ -704,7 +712,7 @@ fn static_tcp_send_limits_preserve_user_overrides_and_queued_fin() {
         let recipe = suite.get_work_dir().join("socket-send-limits.yaml");
         std::fs::write(&recipe, format!(
             "{}  network:\n    allow: [HOST_LOOPBACK:{port}, HOST_LOOPBACK:{refused_port}]\n  mounts:\n    - {}:/work:rw\n",
-            render_socket_probe_workload(&["--send-limits".into(), "100.96.0.1".into(), port.to_string(), refused_port.to_string()]),
+            render_socket_probe_workload(&format!("--send-limits 100.96.0.1 {port} {refused_port}")),
             directory.display()
         )).unwrap();
         let mut flags = select_socket_probe_flags().to_vec();
@@ -733,24 +741,12 @@ fn static_udp_error_queue_consumption_resumes_buffered_reply() {
     let stop = std::sync::atomic::AtomicBool::new(false);
     let output = std::thread::scope(|threads| {
         threads.spawn(|| serve_socket_probe_udp(&socket, &stop, &reply_marker));
-        let recipe = suite.get_work_dir().join("socket-udp-error-budget.yaml");
-        std::fs::write(
-            &recipe,
-            format!(
-                "{}  network:\n    allow: [HOST_LOOPBACK:{port}]\n  mounts:\n    - {}:/work:ro\n",
-                render_socket_probe_workload(&[
-                    "--udp-error-budget".into(),
-                    "100.96.0.1".into(),
-                    port.to_string()
-                ]),
-                probe.parent().unwrap().display()
-            ),
-        )
-        .unwrap();
-        let output = suite.boot_recipe(
-            &recipe,
+        let output = boot_socket_probe(
+            &suite,
+            &probe,
             "socket-udp-error-budget",
-            select_socket_probe_flags(),
+            &format!("allow: [HOST_LOOPBACK:{port}]"),
+            &format!("--udp-error-budget 100.96.0.1 {port}"),
         );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         output
@@ -778,21 +774,13 @@ fn static_quic_socket_options_and_gso_preserve_udp_boundaries() {
     let output = std::thread::scope(|threads| {
         let ipv4_server = threads.spawn(|| serve_socket_probe_udp(&ipv4, &stop, &reply_marker));
         let ipv6_server = threads.spawn(|| serve_socket_probe_udp(&ipv6, &stop, &reply_marker));
-        let recipe = suite.get_work_dir().join("socket-quic.yaml");
-        std::fs::write(
-            &recipe,
-            format!(
-                "{}  network:\n    allow: [HOST_LOOPBACK:{port}]\n  mounts:\n    - {}:/work:ro\n",
-                render_socket_probe_workload(&[
-                    "--quic-socket".into(),
-                    "100.96.0.1".into(),
-                    port.to_string()
-                ]),
-                probe.parent().unwrap().display()
-            ),
-        )
-        .unwrap();
-        let output = suite.boot_recipe(&recipe, "socket-quic", select_socket_probe_flags());
+        let output = boot_socket_probe(
+            &suite,
+            &probe,
+            "socket-quic",
+            &format!("allow: [HOST_LOOPBACK:{port}]"),
+            &format!("--quic-socket 100.96.0.1 {port}"),
+        );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
             ipv4_server.join().unwrap(),
@@ -864,21 +852,13 @@ fn static_quic_gso_requests_credit_for_an_atomic_batch() {
             }
             datagrams
         });
-        let recipe = suite.get_work_dir().join("socket-quic-credit.yaml");
-        std::fs::write(
-            &recipe,
-            format!(
-                "{}  network:\n    allow: [HOST_LOOPBACK:{port}]\n  mounts:\n    - {}:/work:ro\n",
-                render_socket_probe_workload(&[
-                    "--quic-credit".into(),
-                    "100.96.0.1".into(),
-                    port.to_string()
-                ]),
-                directory.display()
-            ),
-        )
-        .unwrap();
-        let output = suite.boot_recipe(&recipe, "socket-quic-credit", select_socket_probe_flags());
+        let output = boot_socket_probe(
+            &suite,
+            &probe,
+            "socket-quic-credit",
+            &format!("allow: [HOST_LOOPBACK:{port}]"),
+            &format!("--quic-credit 100.96.0.1 {port}"),
+        );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(sink.join().unwrap(), 41, "{output}");
         output
@@ -907,14 +887,16 @@ fn static_socket_calls_forward_tcp_and_udp_through_authorized_broker() {
         threads.spawn(|| serve_socket_probe_udp(&first_udp, &stop, &reply_marker));
         threads.spawn(|| serve_socket_probe_udp(&second_udp, &stop, &reply_marker));
         threads.spawn(|| serve_socket_probe_udp(&ipv6_udp, &stop, &reply_marker));
-        let recipe = suite.get_work_dir().join("socket-external.yaml");
-        std::fs::write(&recipe, format!(
-            "{}  network:\n    allow: [HOST_LOOPBACK:{}, HOST_LOOPBACK:{}, HOST_LOOPBACK:{}]\n  mounts:\n    - {}:/work:ro\n",
-            render_socket_probe_workload(&["--external".into(), "100.96.0.1".into(), ports[0].to_string(), ports[1].to_string(), ports[2].to_string()]),
-            ports[0], ports[1], ports[2],
-            probe.parent().unwrap().display()
-        )).unwrap();
-        let output = suite.boot_recipe(&recipe, "socket-external", select_socket_probe_flags());
+        let [tcp_port, first_port, second_port] = ports;
+        let output = boot_socket_probe(
+            &suite,
+            &probe,
+            "socket-external",
+            &format!(
+                "allow: [HOST_LOOPBACK:{tcp_port}, HOST_LOOPBACK:{first_port}, HOST_LOOPBACK:{second_port}]"
+            ),
+            &format!("--external 100.96.0.1 {tcp_port} {first_port} {second_port}"),
+        );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         output
     });
@@ -1167,19 +1149,12 @@ fn native_tcp_reset_after_fin_preserves_the_socket_error() {
         assert_eq!(&observed_fin, b"R");
         rustix::net::sockopt::set_socket_linger(&stream, Some(Duration::ZERO)).unwrap();
     });
-    let recipe = suite.get_work_dir().join("socket-reset-after-fin.yaml");
-    let recipe_json = serde_json::json!({
-        "workload": {
-            "network": {"allow": [format!("HOST_LOOPBACK:{port}")]},
-            "mounts": [format!("{}:/work:ro", probe.parent().unwrap().display())],
-            "run": format!("exec /work/terra-socket-probe --reset-after-fin 100.96.0.1 {port}"),
-        },
-    });
-    std::fs::write(&recipe, serde_json::to_vec(&recipe_json).unwrap()).unwrap();
-    let output = suite.boot_recipe(
-        &recipe,
+    let output = boot_socket_probe(
+        &suite,
+        &probe,
         "socket-reset-after-fin",
-        select_socket_probe_flags(),
+        &format!("allow: [HOST_LOOPBACK:{port}]"),
+        &format!("--reset-after-fin 100.96.0.1 {port}"),
     );
     server.join().unwrap();
     assert!(output.contains("SOCKET_RESET_AFTER_FIN_OK"), "{output}");
@@ -1838,7 +1813,15 @@ fn run_boot_suite() {
         "--project",
         server.to_str().unwrap(),
     ]);
-    let (namespace_probe, status) = s.exec(false, &["/tmp/terra-namespace-probe"]);
+    // A file sent from Windows arrives without the executable bit.
+    let (namespace_probe, status) = s.exec(
+        false,
+        &[
+            "sh",
+            "-ec",
+            "chmod 755 /tmp/terra-namespace-probe; exec /tmp/terra-namespace-probe",
+        ],
+    );
     assert_eq!(
         status, 0,
         "unprivileged namespace creation: {namespace_probe}"

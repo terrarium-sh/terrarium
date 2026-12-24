@@ -44,10 +44,11 @@ resource handles.
   `memory.read` and `memory.write` copy headers, descriptors and control
   messages, and `memory.read-u16` reads a ring index in order with the device's
   own writes.
-- **Payloads.** Disk, file, socket and agent bytes never enter a device
-  component: the host moves them between the named ranges and the component's
-  own grant. A device reset waits for its running host I/O, so none of it
-  touches RAM the guest has taken back.
+- **Payloads.** Disk, file, socket and agent bytes bypass the device
+  components: the host moves them between the named ranges and the component's
+  own grant. Only what a guest sends on a socket before its stream has a host
+  peer waits inside the vsock frontend. A device reset waits for its running
+  host I/O, so none of it touches RAM the guest has taken back.
 - **Interrupts.** The host keeps each device's pending interrupt, pulses its line
   and answers the guest's status and acknowledge registers. A component can only
   raise or clear its own device's interrupt.
@@ -73,7 +74,7 @@ resource handles.
   the CLI and broker.
 
 The native linkers and their negative tests sit with the capability they grant:
-`component/share.rs`, `component/network/broker_linker.rs`, and
+`component/share.rs`, `component/vsock.rs`, and
 `tests/integration/component_imports.rs` and `component_grants.rs`.
 
 ## What this does not stop

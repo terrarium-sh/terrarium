@@ -9,7 +9,8 @@ use std::net::{IpAddr, SocketAddr};
 pub const MAX_NETWORK_CHUNK_BYTES: usize = crate::vsock::MAX_PACKET_DATA_BYTES as usize;
 pub const MAX_NETWORK_NAME_BYTES: usize = 256;
 pub const MAX_NETWORK_ADDRESSES: usize = 32;
-pub const MAX_NETWORK_PAYLOAD_BYTES: usize = MAX_NETWORK_CHUNK_BYTES + 128;
+/// A chunk and whatever announces it: an event, a length or a datagram header.
+pub const MAX_NETWORK_FRAME_BYTES: usize = MAX_NETWORK_CHUNK_BYTES + 128;
 pub const MAX_UDP_PUBLICATION_PEERS: usize = 16;
 pub const UDP_PEER_TTL_SECS: u64 = 60;
 
@@ -38,7 +39,8 @@ pub enum Open {
 }
 
 impl crate::Message for Open {
-    const MAX_PAYLOAD_BYTES: usize = MAX_NETWORK_PAYLOAD_BYTES;
+    /// The variant tag, the name's length and the longest name.
+    const MAX_PAYLOAD_BYTES: usize = 1 + 2 + MAX_NETWORK_NAME_BYTES;
 }
 
 /// Broker reply to [`Open::Resolve`], sent as `Result<Resolved, Error>`; every other [`Open`] is
@@ -50,7 +52,8 @@ pub struct Resolved(
 );
 
 impl crate::Message for Result<Resolved, Error> {
-    const MAX_PAYLOAD_BYTES: usize = MAX_NETWORK_PAYLOAD_BYTES;
+    /// The variant tag, the address count and that many tagged IPv6 addresses.
+    const MAX_PAYLOAD_BYTES: usize = 1 + 1 + MAX_NETWORK_ADDRESSES * (1 + 16);
 }
 
 impl crate::Message for Result<(), Error> {
@@ -59,15 +62,15 @@ impl crate::Message for Result<(), Error> {
 
 /// Broker frames on a TCP stream; the client sends chunks of a little-endian `u32` length and that
 /// many bytes, then a length of 0. That replaces a FIN, after which yamux cannot reset the stream,
-/// so the broker would keep the socket of a client that is gone.
+/// so the broker would keep the socket of a client that is gone. The broker drops the stream when
+/// the socket fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TcpEvent {
     /// This many raw bytes follow the frame: at least one, at most [`MAX_NETWORK_CHUNK_BYTES`].
     Data(usize),
     Eof,
-    /// Result of shutting down the write side after the client's last chunk.
-    WriteShutdown(Result<(), Error>),
-    Failed(Error),
+    /// The write side was shut down after the client's last chunk.
+    WriteShutdown,
 }
 
 impl crate::Message for TcpEvent {
@@ -81,10 +84,9 @@ mod tests {
     use crate::{Message, decode_frame, encode_frame, read_frame};
 
     fn roundtrips<T: Message + PartialEq>(message: &T) -> bool {
-        read_frame::<T>(&mut encode_frame(message).unwrap().as_slice())
-            .ok()
-            .flatten()
-            .is_some_and(|decoded| decoded == *message)
+        encode_frame(message)
+            .and_then(|frame| read_frame::<T>(&mut frame.as_slice()))
+            .is_ok_and(|decoded| decoded.as_ref() == Some(message))
     }
 
     #[test]
@@ -126,17 +128,10 @@ mod tests {
         assert!(!roundtrips(&Open::Resolve(
             "a".repeat(MAX_NETWORK_NAME_BYTES + 1)
         )));
-        assert!(roundtrips(&Ok::<_, Error>(Resolved(vec![
-            "1.1.1.1".parse().unwrap();
-            MAX_NETWORK_ADDRESSES
-        ]))));
-        assert!(!roundtrips(&Ok::<_, Error>(Resolved(vec![
-            "1.1.1.1"
-                .parse()
-                .unwrap();
-            MAX_NETWORK_ADDRESSES
-                + 1
-        ]))));
+        let resolved =
+            |address: &str, count| Ok::<_, Error>(Resolved(vec![address.parse().unwrap(); count]));
+        assert!(roundtrips(&resolved("2001:db8::1", MAX_NETWORK_ADDRESSES)));
+        assert!(!roundtrips(&resolved("1.1.1.1", MAX_NETWORK_ADDRESSES + 1)));
         assert!(roundtrips(&Ok::<(), Error>(())));
         assert!(roundtrips(&Err::<(), _>(Error::Protocol)));
     }
@@ -154,8 +149,7 @@ mod tests {
             TcpEvent::Data(1),
             TcpEvent::Data(usize::MAX),
             TcpEvent::Eof,
-            TcpEvent::WriteShutdown(Ok(())),
-            TcpEvent::Failed(Error::ConnectionReset),
+            TcpEvent::WriteShutdown,
         ] {
             let mut frame = encode_frame(&event).unwrap();
             for end in 0..frame.len() {

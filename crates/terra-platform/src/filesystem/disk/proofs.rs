@@ -11,6 +11,7 @@ static CAPACITY: AtomicU64 = AtomicU64::new(0);
 static READS: AtomicUsize = AtomicUsize::new(0);
 static WRITES: AtomicUsize = AtomicUsize::new(0);
 static DISCARDS: AtomicUsize = AtomicUsize::new(0);
+static SYNCS: AtomicUsize = AtomicUsize::new(0);
 static NATIVE_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn close_model(_descriptor: &mut OwnedFd) {}
@@ -68,6 +69,7 @@ fn discard_model(file: &File, offset: u64, len: u64) -> io::Result<()> {
 }
 
 fn sync_data_model(_file: &File) -> io::Result<()> {
+    SYNCS.fetch_add(1, Ordering::Relaxed);
     native_result()
 }
 
@@ -202,28 +204,21 @@ fn discard_reaches_the_native_only_for_writable_handles_inside_capacity() {
     kani::cover!(!writable, "a read-only handle refuses");
 }
 
-/// A read-only handle reports its access and capacity, reaches neither mutating native for any
-/// offset and length, and `sync` reports `Io` exactly when the file's sync fails.
+/// `sync` succeeds on a read-only handle without reaching the native; on a writable one it reports
+/// `Io` exactly when the native fails.
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(1)]
 #[kani::stub(std::os::fd::OwnedFd::drop, close_model)]
-#[kani::stub(positional::write_all_at, write_all_at_model)]
-#[kani::stub(discard_file, discard_model)]
 #[kani::stub(std::fs::File::sync_data, sync_data_model)]
-fn read_only_handle_reaches_no_mutating_native() {
-    let mut disk = handle(AccessMode::ReadOnly);
-    assert!(disk.access() == AccessMode::ReadOnly);
-    assert!(disk.capacity() == CAPACITY.load(Ordering::Relaxed));
-    let (offset, len) = (kani::any(), kani::any());
-    let guest = [const { AtomicU8::new(0) }; LONGEST_BUFFER];
-    let write_len = kani::any_where(|len: &usize| *len <= LONGEST_BUFFER);
-    assert!(disk.write_at(offset, &any_runs(&guest[..write_len])) == Err(DiskError::ReadOnly));
-    assert!(disk.discard(offset, len) == Err(DiskError::ReadOnly));
-    assert!(WRITES.load(Ordering::Relaxed) == 0 && DISCARDS.load(Ordering::Relaxed) == 0);
+fn sync_reaches_the_native_only_for_writable_handles() {
+    let disk = handle(any_access());
+    let writable = !disk.access.is_read_only();
     let synced = disk.sync();
+    assert!(SYNCS.load(Ordering::Relaxed) == usize::from(writable));
     assert_io_means_native_failure(synced);
-    kani::cover!(synced.is_ok(), "a sync succeeds");
-    kani::cover!(synced == Err(DiskError::Io), "a sync fails");
+    kani::cover!(writable && synced.is_ok(), "a writable handle syncs");
+    kani::cover!(synced == Err(DiskError::Io), "a native sync fails");
+    kani::cover!(!writable, "a read-only handle skips the native");
 }
 
 /// A native punch the filesystem does not support counts as done; every other failure stays as

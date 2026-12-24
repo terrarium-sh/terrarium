@@ -3,10 +3,10 @@
     "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus HVF exit decoding"
   },
   "exit-decode:kvm/aarch64": {
-    "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus kvm/aarch64 exit decoding"
+    "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus kvm.rs and kvm/aarch64 exit decoding"
   },
   "exit-decode:kvm/x86_64": {
-    "unproved": "missing proofs: kvm/x86_64/machine.rs and kvm/x86_64.rs exit decoding"
+    "unproved": "missing proofs: kvm.rs, kvm/x86_64/machine.rs and kvm/x86_64.rs exit decoding"
   },
   "exit-decode:whp/aarch64": {
     "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus WHP aarch64 exit loop"
@@ -132,7 +132,6 @@
     "proofs": [
       "check_range_admits_exactly_the_ranges_inside_capacity",
       "discard_reaches_the_native_only_for_writable_handles_inside_capacity",
-      "read_only_handle_reaches_no_mutating_native",
       "discards_reach_the_disk_only_inside_the_grant",
       "an_unsupported_punch_counts_as_done"
     ]
@@ -160,7 +159,7 @@
   },
   "terra:host@0.1.0/disk#sync": {
     "proofs": [
-      "read_only_handle_reaches_no_mutating_native",
+      "sync_reaches_the_native_only_for_writable_handles",
       "a_sync_reaches_the_disk_only_as_a_sync"
     ]
   },
@@ -168,7 +167,6 @@
     "proofs": [
       "check_range_admits_exactly_the_ranges_inside_capacity",
       "write_at_reaches_the_native_only_for_writable_handles_inside_capacity",
-      "read_only_handle_reaches_no_mutating_native",
       "writes_reach_the_disk_only_inside_the_grant",
       "dma_resolves_only_mapped_ranges_within_the_byte_limit",
       "dma_with_too_many_ranges_is_refused_whole",
@@ -263,7 +261,7 @@
     "trusted": "drops this stream's arrived bytes, on its own pipe or broker stream; touches no guest memory (closing_an_unread_download_lets_the_upload_finish, closing_an_unread_udp_download_lets_the_upload_finish, dropping_role_input_stops_frontend_input_but_preserves_output)"
   },
   "terra:network@0.1.0/byte-stream#[method]guest-stream.finish-write": {
-    "trusted": "ends the guest's bytes on this stream's own pipe or broker stream; touches no guest memory (a_finished_upload_refuses_more_guest_bytes, a_finished_udp_stream_refuses_more_guest_bytes, a_finished_udp_stream_has_sent_every_datagram, bounded_streams_preserve_partial_io_half_close_and_connection_numbers)"
+    "trusted": "ends the guest's bytes on this stream's own pipe or broker stream; touches no guest memory (a_finished_upload_refuses_more_guest_bytes, a_finished_udp_stream_has_sent_every_datagram, bounded_streams_preserve_partial_io_half_close_and_connection_numbers)"
   },
   "terra:network@0.1.0/byte-stream#[method]guest-stream.read-into-guest": {
     "proofs": [
@@ -280,7 +278,7 @@
     ]
   },
   "terra:network@0.1.0/byte-stream#[method]guest-stream.wait-readable": {
-    "trusted": "waits on this stream's own pipe or broker stream; touches no guest memory (download_delivers_every_byte_then_ends_on_peer_fin, udp_waits_resolve_on_a_later_write_and_close_read, notification_between_blocked_io_and_wait_is_retained)"
+    "trusted": "waits on this stream's own pipe or broker stream; touches no guest memory (download_delivers_every_byte_then_ends_on_peer_fin, udp_waits_resolve_on_a_later_write_and_close_read, waits_resolve_on_data_progress_and_close)"
   },
   "terra:network@0.1.0/byte-stream#[method]guest-stream.wait-written": {
     "trusted": "waits on this stream's own pipe or broker stream; touches no guest memory (upload_preserves_order_and_completes_after_finish, udp_waits_resolve_on_a_later_write_and_close_read, waits_resolve_on_data_progress_and_close)"

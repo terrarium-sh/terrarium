@@ -121,11 +121,7 @@ fn capture_queue_batch(
         return Ok(None);
     }
     let entries = read_memory(ring_address(available_ring, 4)?, u64::from(size) * 2)?;
-    let descriptor_table = match read_memory(descriptor_table, u64::from(size) * DESC_BYTES) {
-        Ok(table) => Some(table),
-        Err(DeviceError::Unmapped) => None,
-        Err(error) => return Err(error),
-    };
+    let descriptor_table = read_memory(descriptor_table, u64::from(size) * DESC_BYTES).ok();
     let used_index = read_memory(ring_address(used_ring, 2)?, 2)?;
     let heads = available_heads(&entries, size, *next, usize::from(count).min(max_steps));
     Ok(Some(QueueBatch {
@@ -327,7 +323,7 @@ fn process_rx(
 }
 
 fn take_queued_reply() -> Option<Reply> {
-    let reply = super::switch().take_reply(MAX_PACKET)?;
+    let reply = super::switch().take_reply()?;
     let connection = super::switch().connection_for(reply.header.dst_port, reply.header.src_port);
     if let Some(connection) = connection {
         super::network::notify_connection(connection);

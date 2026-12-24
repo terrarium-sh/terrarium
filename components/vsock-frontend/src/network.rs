@@ -44,7 +44,6 @@ struct State {
     /// `None` without a network.
     published_ports: Option<Vec<publish::PublishedPort>>,
     control: Option<(ConnectionId, Task)>,
-    is_control_ready: bool,
     flow_tasks: BTreeMap<ConnectionId, Task>,
     draining: BTreeSet<ConnectionId>,
     listeners: Vec<Task>,
@@ -118,30 +117,16 @@ pub fn configure(ports: Vec<PublishedPort>) -> Result<(), DeviceError> {
 fn parse_published_ports(
     ports: Vec<PublishedPort>,
 ) -> Result<Vec<publish::PublishedPort>, DeviceError> {
-    if ports.len() > terra_protocol::MAX_PUBLISHED_PORTS {
-        return Err(DeviceError::BadLen);
-    }
-    let mut published_ports = Vec::<publish::PublishedPort>::new();
-    for port in ports {
-        let (Some(host_port), Some(guest_port)) = (
-            NonZeroU16::new(port.host_port),
-            NonZeroU16::new(port.guest_port),
-        ) else {
-            return Err(DeviceError::BadLen);
-        };
-        if published_ports
-            .iter()
-            .any(|other| other.host_port == host_port && other.transport == port.transport)
-        {
-            return Err(DeviceError::BadLen);
-        }
-        published_ports.push(publish::PublishedPort {
-            host_port,
-            guest_port,
-            transport: port.transport,
-        });
-    }
-    Ok(published_ports)
+    ports
+        .into_iter()
+        .map(|port| {
+            Ok(publish::PublishedPort {
+                host_port: port.host_port,
+                guest_port: NonZeroU16::new(port.guest_port).ok_or(DeviceError::BadLen)?,
+                transport: port.transport,
+            })
+        })
+        .collect()
 }
 
 pub fn reset() {
@@ -422,7 +407,6 @@ fn broker_error(error: broker::Error) -> SocketError {
     match error {
         broker::Error::AccessDenied => SocketError::AccessDenied,
         broker::Error::InvalidArgument => SocketError::InvalidArgument,
-        broker::Error::InvalidState => SocketError::InvalidState,
         broker::Error::LimitExceeded => SocketError::LimitExceeded,
         broker::Error::ConnectionRefused => SocketError::ConnectionRefused,
         broker::Error::ConnectionReset => SocketError::ConnectionReset,
@@ -456,16 +440,10 @@ fn synchronize_control() -> bool {
     true
 }
 
-fn mark_control_ready() {
-    let mut state = lock_network();
-    if state.is_control_ready {
-        return;
-    }
-    state.is_control_ready = true;
-    let Some(published_ports) = state.published_ports.clone() else {
+fn publish_ports() {
+    let Some(published_ports) = lock_network().published_ports.clone() else {
         return;
     };
-    drop(state);
     let listeners = publish::start_listeners(&published_ports);
     lock_network().listeners = listeners;
 }
@@ -502,7 +480,9 @@ fn synchronize_flow_tasks() -> bool {
     let mut progressed = !retired.is_empty();
     for connection in connections {
         let task = match connection.role {
-            Role::Tcp if state.published_ports.is_some() => spawn_task(tcp::serve(connection)),
+            Role::Tcp if state.published_ports.is_some() => {
+                spawn_task(serve_socket(connection, tcp::open(connection)))
+            }
             // One guest UDP socket per vsock stream; the broker reads and writes its datagrams.
             Role::Udp if state.published_ports.is_some() => {
                 spawn_task(serve_socket(connection, async {
@@ -596,45 +576,14 @@ mod tests {
     /// output short.
     #[test]
     fn agent_connection_is_reset_only_after_its_relay_and_replies_are_gone() {
-        use crate::relay::{Attached, Endpoint};
-        use terra_protocol::vsock::{AGENT_PORT, GUEST_CID, HOST_CID};
+        use crate::relay::tests::{attach, connect};
+        use terra_protocol::vsock::AGENT_PORT;
 
-        struct Idle;
-        impl Endpoint for Idle {
-            fn write_from_guest(
-                &self,
-                _: terra_device_transport::GuestBytes<'_>,
-            ) -> Result<(), ()> {
-                Ok(())
-            }
-            fn read_into_guest(
-                &self,
-                _: terra_device_transport::GuestBytes<'_>,
-            ) -> Result<u64, ()> {
-                Ok(0)
-            }
-        }
         let _guard = crate::SWITCH_TEST.lock().unwrap();
         *switch() = VsockSwitch::new();
-        switch().rx(
-            &terra_vsock_device::VsockHeader {
-                src_cid: GUEST_CID.into(),
-                dst_cid: HOST_CID.into(),
-                src_port: AGENT_PORT,
-                dst_port: AGENT_PORT,
-                len: 0,
-                type_: 1,
-                op: 1,
-                flags: 0,
-                buf_alloc: 1,
-                fwd_cnt: 0,
-            },
-            &[],
-        );
-        let connection = switch().connection(Role::Agent).unwrap();
-        let attached = Attached::new(connection, Idle).unwrap();
+        let connection = connect(AGENT_PORT, AGENT_PORT);
+        let attached = attach(connection, 0);
         let mut flow = Some((connection, Task(AbortHandle::new_pair().0)));
-        switch().take_replies();
         assert!(!crate::agent::service(&mut flow));
         drop(attached);
         switch().shutdown(connection).unwrap();
@@ -643,25 +592,6 @@ mod tests {
         switch().take_replies();
         assert!(crate::agent::service(&mut flow));
         assert!(flow.is_none() && !switch().is_current(connection));
-    }
-
-    /// TCP and UDP may publish the same host port.
-    #[test]
-    fn published_ports_are_nonzero_and_unique_per_transport() {
-        use crate::terra::network::types::Transport;
-        let port = |host_port, guest_port, transport| PublishedPort {
-            host_port,
-            guest_port,
-            transport,
-        };
-        let udp = port(5353, 53, Transport::Udp);
-        let tcp = port(5353, 53, Transport::Tcp);
-        let is_valid = |ports: &[PublishedPort]| parse_published_ports(ports.to_vec()).is_ok();
-        assert!(is_valid(&[]));
-        assert!(is_valid(&[udp, tcp]));
-        assert!(!is_valid(&[udp, tcp, udp]));
-        assert!(!is_valid(&[port(0, 53, Transport::Tcp)]));
-        assert!(!is_valid(&[port(5354, 0, Transport::Tcp)]));
     }
 
     #[test]

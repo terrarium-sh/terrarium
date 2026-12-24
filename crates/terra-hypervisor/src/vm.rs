@@ -115,6 +115,13 @@ pub trait VcpuHandler: Send {
     fn failed(&mut self, _error: &str) {}
 }
 
+/// The GIC's number for device interrupt `irq`: the numbers below 32 belong to single CPUs.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn gic_interrupt_id(irq: u32) -> Result<u32, String> {
+    irq.checked_add(32)
+        .ok_or_else(|| format!("IRQ {irq} is outside the interrupt controller"))
+}
+
 pub(crate) fn report_vcpu_failure<T, E: std::fmt::Display>(
     id: impl std::fmt::Display,
     handler: &mut dyn VcpuHandler,

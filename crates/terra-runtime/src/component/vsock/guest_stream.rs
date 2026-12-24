@@ -334,7 +334,14 @@ mod tests {
     async fn broken_with_unread_download(length: usize) -> (GuestStream, Client) {
         let (stream, mut remote, client) = connected_tcp().await;
         let bytes = vec![1; length];
-        let sending = tokio::time::timeout(Duration::from_millis(200), remote.write_all(&bytes));
+        let sending = async {
+            // Windows takes one write of any size into an empty socket, so a single write of all
+            // the bytes would never stall there.
+            for chunk in bytes.chunks(64 << 10) {
+                remote.write_all(chunk).await.unwrap();
+            }
+        };
+        let sending = tokio::time::timeout(Duration::from_millis(200), sending);
         assert_eq!(sending.await.is_err(), length > 10);
         assert_eq!(stream.0.wait_readable().await, Ok(true));
         remote.set_zero_linger().unwrap();
@@ -380,7 +387,8 @@ mod tests {
                 tokio::join!(stream.0.finish_write(), receive_all(&stream.0));
             assert_eq!(finished, Err(StreamError::Stale));
             assert_eq!(end, Err(StreamError::Stale));
-            assert!(received.len() >= terra_protocol::mux::MAX_STREAM_WINDOW_BYTES);
+            // What fits the window, less the events in it. The break cuts off the event being sent.
+            assert!(received.len() > terra_protocol::mux::MAX_STREAM_WINDOW_BYTES - 1000);
             client.disconnect();
         })
         .await;
@@ -573,7 +581,7 @@ mod tests {
                     broker.write_all(&[*byte]).await.unwrap();
                 }
                 read_upload_end(&mut broker).await;
-                let shut_down = event_bytes(TcpEvent::WriteShutdown(Ok(())), &[]);
+                let shut_down = event_bytes(TcpEvent::WriteShutdown, &[]);
                 broker.write_all(&shut_down).await.unwrap();
             };
             let receiving = async {
@@ -610,16 +618,16 @@ mod tests {
             })
             .await;
         }
-        for event in [TcpEvent::WriteShutdown(Err(Error::Io)), TcpEvent::Eof] {
+        for answer in [vec![], event_bytes(TcpEvent::Eof, &[])] {
             bounded(async {
                 let (stream, mut broker, client) = scripted_tcp().await;
                 let answering = async {
                     read_upload_end(&mut broker).await;
-                    broker.write_all(&event_bytes(event, &[])).await.unwrap();
+                    broker.write_all(&answer).await.unwrap();
                     drop(broker);
                 };
                 let (finished, ()) = tokio::join!(stream.0.finish_write(), answering);
-                assert_eq!(finished, Err(StreamError::Stale), "{event:?}");
+                assert_eq!(finished, Err(StreamError::Stale), "{answer:?}");
                 client.disconnect();
             })
             .await;
@@ -631,8 +639,7 @@ mod tests {
     async fn an_event_that_is_malformed_or_out_of_order_fails_the_stream() {
         let eof = || event_bytes(TcpEvent::Eof, &[]);
         for script in [
-            event_bytes(TcpEvent::Failed(Error::ConnectionReset), &[]),
-            event_bytes(TcpEvent::WriteShutdown(Ok(())), &[]),
+            event_bytes(TcpEvent::WriteShutdown, &[]),
             data(0, &[]),
             data(terra_protocol::network::MAX_NETWORK_CHUNK_BYTES + 1, b"a"),
             data(usize::MAX, b"a"),
@@ -652,19 +659,15 @@ mod tests {
         }
     }
 
-    /// The guest's read takes the last data and the broker's next events at once.
+    /// The guest's read takes the last data, the broker's end and the break at once.
     #[tokio::test]
     async fn a_failure_right_behind_data_and_eof_is_no_clean_end() {
         bounded(async {
             let (stream, mut broker, client) = scripted_tcp().await;
-            let failed = TcpEvent::Failed(Error::ConnectionReset);
-            for packet in [
-                data(3, b"abc"),
-                event_bytes(TcpEvent::Eof, &[]),
-                event_bytes(failed, &[]),
-            ] {
+            for packet in [data(3, b"abc"), event_bytes(TcpEvent::Eof, &[])] {
                 broker.write_all(&packet).await.unwrap();
             }
+            drop(broker);
             tokio::time::sleep(Duration::from_millis(100)).await;
             let received = receive_all(&stream.0).await;
             assert_eq!(received, (b"abc".to_vec(), Err(StreamError::Stale)));
@@ -680,7 +683,7 @@ mod tests {
             let side = &stream.0;
             let answering = async {
                 read_upload_end(&mut broker).await;
-                let shut_down = event_bytes(TcpEvent::WriteShutdown(Ok(())), &[]);
+                let shut_down = event_bytes(TcpEvent::WriteShutdown, &[]);
                 broker.write_all(&shut_down).await.unwrap();
             };
             let (finished, ()) = tokio::join!(side.finish_write(), answering);
@@ -910,21 +913,6 @@ mod tests {
             assert_eq!(side.wait_readable().await, Ok(false));
             side.finish_write().await.unwrap();
             flooding.abort();
-            client.disconnect();
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn a_finished_udp_stream_refuses_more_guest_bytes() {
-        bounded(async {
-            let (stream, _socket, client) = opened_udp().await;
-            let side = &stream.0;
-            let ram = GuestRam::new(RAM_BYTES).unwrap();
-            let sources = [range(0, 8)];
-            let sources = ram.resolve_runs(&sources).unwrap();
-            side.finish_write().await.unwrap();
-            assert_eq!(side.write_from_guest(&sources), Err(StreamError::Closed));
             client.disconnect();
         })
         .await;

@@ -708,6 +708,21 @@ fn transfers_are_checked_against_rights_and_kind() {
     assert_eq!(err(directory.write_at(0, &[&byte])), Error::BadDescriptor);
 }
 
+/// A link's size is its target's length in every reply that carries one, not only in the reply
+/// that created it.
+#[test]
+fn every_stat_of_a_link_reports_its_target_length() {
+    let mounted = Mounted::new(AccessMode::ReadWrite);
+    let target = "a/longer/target";
+    let (link, created) = mounted.root.symlink("link", target).unwrap();
+    let hard_linked = link.link(&mounted.root, "same-link").unwrap();
+    let looked_up = mounted.root.lookup("link").unwrap().1;
+    for stat in [created, hard_linked, looked_up, link.stat().unwrap()] {
+        assert_eq!(stat.kind, Kind::SymbolicLink);
+        assert_eq!(stat.size, target.len() as u64);
+    }
+}
+
 #[test]
 fn a_listing_past_the_byte_limit_is_refused() {
     let mounted = Mounted::new(AccessMode::ReadOnly);

@@ -17,7 +17,7 @@ use bindings::{exports, terra, wasi, wit_stream};
 use terra_device_transport::DeviceError;
 
 mod transport;
-pub mod wire;
+mod wire;
 
 struct Share;
 

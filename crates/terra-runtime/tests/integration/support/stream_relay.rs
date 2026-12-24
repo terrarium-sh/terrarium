@@ -1,8 +1,4 @@
 use std::pin::Pin;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use std::task::{Context, Poll};
 
 use futures_util::FutureExt as _;
@@ -10,28 +6,14 @@ use tokio::sync::oneshot;
 use wasmtime::StoreContextMut;
 use wasmtime::component::{Destination, StreamProducer, StreamResult, VecBuffer};
 
-/// Sets its flag when dropped, so a test sees when a stream released its source.
-struct DropFlag(Arc<AtomicBool>);
-
-impl Drop for DropFlag {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 pub struct DelayedBytes {
     receiver: Option<oneshot::Receiver<Vec<u8>>>,
-    _dropped: DropFlag,
 }
 
-/// Yields the bytes once `receiver` delivers them, then ends; `dropped` is set when the stream is dropped.
-pub fn delayed_bytes(
-    receiver: oneshot::Receiver<Vec<u8>>,
-    dropped: Arc<AtomicBool>,
-) -> DelayedBytes {
+/// Yields the bytes once `receiver` delivers them, then ends.
+pub fn delayed_bytes(receiver: oneshot::Receiver<Vec<u8>>) -> DelayedBytes {
     DelayedBytes {
         receiver: Some(receiver),
-        _dropped: DropFlag(dropped),
     }
 }
 
