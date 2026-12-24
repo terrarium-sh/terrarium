@@ -256,7 +256,11 @@ impl Broker {
                         handlers.spawn(handle_stream(shared.clone(), stream.compat()));
                     }
                     None | Some(Err(yamux::ConnectionError::Closed)) => return Ok(()),
-                    Some(Err(yamux::ConnectionError::Io(error))) if is_channel_gone(&error) => return Ok(()),
+                    // yamux reports a failed write as `Io` and a failed read as `Decode`.
+                    Some(Err(
+                        yamux::ConnectionError::Io(error)
+                        | yamux::ConnectionError::Decode(yamux::FrameDecodeError::Io(error)),
+                    )) if is_channel_gone(&error) => return Ok(()),
                     Some(Err(error)) => return Err(io::Error::other(error)),
                 },
                 Some(_) = handlers.join_next(), if !handlers.is_empty() => {}

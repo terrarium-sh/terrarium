@@ -1856,7 +1856,6 @@ version = "0.0.1"
 dependencies = [
  "serde_json",
  "syscalls",
- "tempfile",
 ]
 
 [[package]]
@@ -1903,6 +1902,7 @@ version = "0.0.1"
 dependencies = [
  "async-io",
  "libc",
+ "log",
  "rustix",
  "serde_json",
  "tempfile",

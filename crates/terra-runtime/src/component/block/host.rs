@@ -229,6 +229,15 @@ mod tests {
         .expect("the requests start");
     }
 
+    /// Asks for one read more than may run at once, and waits until the others run.
+    async fn overfill(disk: &Arc<DiskGrant>, fixture: &mut Fixture) {
+        for _ in 0..=MAX_ACTIVE_DISK_REQUESTS {
+            fixture.stage_request(T_IN, 0, &one(DATA, 512), STATUS);
+        }
+        ring_doorbell(fixture);
+        wait_for_running_requests(disk, MAX_ACTIVE_DISK_REQUESTS).await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn a_request_is_answered_while_an_earlier_one_stalls() {
@@ -244,6 +253,24 @@ mod tests {
         assert_eq!(fixture.read(STATUS, 1).unwrap(), [0]);
     }
 
+    /// The guest rings no doorbell again for a request that found every slot taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_waiting_request_starts_once_another_finishes() {
+        let (disk, mut fixture) = packed_fixture().await;
+        let held_reads = hold_reads(&disk);
+        overfill(&disk, &mut fixture).await;
+        drop(held_reads);
+        let all = u16::try_from(MAX_ACTIVE_DISK_REQUESTS + 1).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.read(USED + 2, 2).unwrap() != all.to_le_bytes() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("every request is answered");
+    }
+
     /// The host moves bytes into guest buffers itself, so a reset that returned earlier would let
     /// a running read land in memory that the guest has reused. The running reads never complete,
     /// and one that was still in the ring never starts.
@@ -253,11 +280,7 @@ mod tests {
         const LATE_DATA: u64 = DATA + 512;
         let (disk, mut fixture) = packed_fixture().await;
         let held_reads = hold_reads(&disk);
-        for _ in 0..=MAX_ACTIVE_DISK_REQUESTS {
-            fixture.stage_request(T_IN, 0, &one(DATA, 512), STATUS);
-        }
-        ring_doorbell(&fixture);
-        wait_for_running_requests(&disk, MAX_ACTIVE_DISK_REQUESTS).await;
+        overfill(&disk, &mut fixture).await;
         // A request's descriptors are read when it starts, so only a late read would land here.
         fixture
             .write(DATA_DESCRIPTOR, &LATE_DATA.to_le_bytes())

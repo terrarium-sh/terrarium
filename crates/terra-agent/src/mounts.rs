@@ -57,15 +57,15 @@ pub(crate) fn unmount_shares(plan: &terra_protocol::Plan) -> Result<()> {
     cleanup
 }
 
-/// Mounts all volumes at once: each mount mostly waits for its own disk. Nested mount points
-/// mount in plan order instead, so that the same volume stays on top at every boot.
+/// Mounts all volumes at once: each mount mostly waits for its own disk. Mount points that may
+/// nest mount in plan order instead, so that the same volume stays on top at every boot.
 fn mount_volumes(plan: &terra_protocol::Plan) -> Result<()> {
     let owner = GuestUser::from_plan(plan);
     for volume in &plan.volumes {
         // `mount_volume` reports a failure; only an existing path shows its symlinks.
         let _ = prepare_mount_point(&volume.guest);
     }
-    if has_nested_mount_point(plan.volumes.iter().map(|volume| volume.guest.as_str())) {
+    if mount_points_may_nest(plan.volumes.iter().map(|volume| volume.guest.as_str())) {
         return plan
             .volumes
             .iter()
@@ -88,11 +88,15 @@ fn mount_volumes(plan: &terra_protocol::Plan) -> Result<()> {
     })
 }
 
-/// Whether any mount point is, or lies inside, another once symlinks are followed.
-fn has_nested_mount_point<'a>(mount_points: impl Iterator<Item = &'a str>) -> bool {
-    let mut resolved: Vec<_> = mount_points
-        .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into()))
-        .collect();
+/// Whether any mount point is, or lies inside, another once symlinks are followed. One that does
+/// not resolve may lead into a volume that is still to be mounted.
+fn mount_points_may_nest<'a>(mount_points: impl Iterator<Item = &'a str>) -> bool {
+    let Ok(mut resolved) = mount_points
+        .map(std::fs::canonicalize)
+        .collect::<std::io::Result<Vec<_>>>()
+    else {
+        return true;
+    };
     // Component-wise order puts a path right before the paths inside it.
     resolved.sort();
     resolved
@@ -175,19 +179,21 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(directory.join("data/sub")).unwrap();
         fs::create_dir(directory.join("data-2")).unwrap();
-        std::os::unix::fs::symlink(directory.join("data"), directory.join("link")).unwrap();
+        for (link, target) in [("link", "data"), ("dangling", "data/later")] {
+            std::os::unix::fs::symlink(directory.join(target), directory.join(link)).unwrap();
+        }
         let nests = |names: &[&str]| {
             let paths: Vec<_> = names
                 .iter()
                 .map(|name| directory.join(name).to_str().unwrap().to_owned())
                 .collect();
-            has_nested_mount_point(paths.iter().map(String::as_str))
+            mount_points_may_nest(paths.iter().map(String::as_str))
         };
 
         assert!(nests(&["link/sub", "data-2", "data"]));
         assert!(nests(&["data", "link"]));
         assert!(!nests(&["data/sub", "data-2"]));
-        assert!(nests(&["missing/sub", "missing"]));
+        assert!(nests(&["data-2", "dangling"]));
         fs::remove_dir_all(directory).unwrap();
     }
 

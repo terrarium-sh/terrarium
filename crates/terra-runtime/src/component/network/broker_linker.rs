@@ -7,12 +7,15 @@ use crate::component::relay::ResourceStream;
 use crate::component::vsock::{GuestStream, VsockHost};
 use futures_util::stream;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use terra_network::{Client, Error, UdpFlow};
+use std::time::Duration;
+use terra_network::{Client, Error, TcpFlow, UdpFlow};
 use terra_protocol::application::{TcpKeepalive, TcpOpenOptions};
 use terra_protocol::network::{ListenerGrant, MAX_NETWORK_NAME_BYTES, ResourceKind};
 use wasmtime::AsContextMut;
 use wasmtime::component::{Access, Accessor, FutureReader, HasSelf, Resource, StreamReader};
 use wasmtime_wasi::WasiView as _;
+
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 impl From<Error> for BrokerError {
     fn from(error: Error) -> Self {
@@ -87,7 +90,26 @@ fn published_listener(
     Ok((client, listener.ok_or(Error::AccessDenied)?.grant))
 }
 
-/// Accepts connections until one fails; no listener ends the stream at once.
+/// Waits for one connection. The guest never reopens a published port, so a failure, such as a host
+/// out of sockets, is retried; `None` once the broker is gone.
+async fn accept_next(client: &Client, grant: ListenerGrant) -> Option<TcpFlow> {
+    let mut has_failed = false;
+    loop {
+        match client.accept(grant).await {
+            Ok(flow) => return Some(flow),
+            Err(Error::Closed) => return None,
+            Err(error) => {
+                if !has_failed {
+                    log::warn!("terra: a published port cannot accept, retrying: {error:?}");
+                }
+                has_failed = true;
+                tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
+/// Accepts connections until the broker is gone; no listener ends the stream at once.
 fn accept_connections<T: 'static>(
     store: impl AsContextMut<Data = T>,
     vsock_host: fn(&mut T) -> &mut VsockHost,
@@ -95,7 +117,7 @@ fn accept_connections<T: 'static>(
 ) -> wasmtime::Result<StreamReader<Resource<GuestStream>>> {
     let flows = stream::unfold(listener, |listener| async {
         let (client, grant) = listener?;
-        let flow = client.accept(grant).await.ok()?;
+        let flow = accept_next(&client, grant).await?;
         Some((flow, Some((client, grant))))
     });
     let push = move |data: &mut T, flow| Ok(vsock_host(data).push(GuestStream::tcp(flow)).ok());
@@ -201,7 +223,6 @@ impl<T: Send + 'static> broker::HostWithStore<T> for HasSelf<VsockHost> {
 pub(crate) mod tests {
     use super::*;
     use crate::component::relay;
-    use std::time::Duration;
     use terra_network::config::{Config, Network, PublishedListener};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
@@ -256,6 +277,18 @@ pub(crate) mod tests {
             assert_eq!(listener.map(|(_, grant)| grant), expected);
         }
         client.disconnect();
+    }
+
+    #[tokio::test]
+    async fn a_failed_accept_is_retried_until_the_broker_is_gone() {
+        const UNKNOWN_GRANT: ListenerGrant = 11;
+        let client = broker_client(vec![]);
+        assert!(client.accept(UNKNOWN_GRANT).await.is_err());
+        let mut accepting = std::pin::pin!(accept_next(&client, UNKNOWN_GRANT));
+        let retries = tokio::time::timeout(3 * ACCEPT_RETRY_DELAY, &mut accepting);
+        assert!(retries.await.is_err());
+        client.disconnect();
+        assert!(bounded(accepting).await.is_none());
     }
 
     #[tokio::test]

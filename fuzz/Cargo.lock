@@ -1828,6 +1828,7 @@ version = "0.0.1"
 dependencies = [
  "async-io",
  "libc",
+ "log",
  "rustix",
  "tempfile",
  "terra-limits",

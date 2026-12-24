@@ -310,11 +310,13 @@ mod tests {
 
     #[test]
     fn resource_limits_apply_per_independent_store() {
-        let host = BoxHost::new();
+        let mut host = BoxHost::new();
 
         assert_eq!(ResourceLimiter::instances(&host), 16);
         assert_eq!(ResourceLimiter::memories(&host), 4);
         assert_eq!(ResourceLimiter::tables(&host), 8);
+        assert!(host.table_growing(0, 1024, None).unwrap());
+        assert!(!host.table_growing(0, 1025, None).unwrap());
     }
 
     #[test]

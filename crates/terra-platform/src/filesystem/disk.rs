@@ -1,7 +1,7 @@
 //! A block backing file that the guest reaches only through range- and access-checked calls.
 
 use core::sync::atomic::AtomicU8;
-use std::{fs::File, io, path::Path};
+use std::{fs::File, io, path::Path, sync::Once};
 
 use super::{AccessMode, positional};
 use crate::guest_runs::total_len;
@@ -57,20 +57,22 @@ impl DiskHandle {
         check_range(self.capacity, offset, len as u64)?;
         match positional::read_at(&self.file, offset, guest) {
             Ok(read) if read == len => Ok(()),
-            Ok(_) | Err(_) => Err(DiskError::Io),
+            Ok(_) => Err(log_failure("read", &io::ErrorKind::UnexpectedEof.into())),
+            Err(error) => Err(log_failure("read", &error)),
         }
     }
 
     pub fn write_at(&self, offset: u64, guest: &[&[AtomicU8]]) -> Result<(), DiskError> {
         self.ensure_writable()?;
         check_range(self.capacity, offset, total_len(guest) as u64)?;
-        positional::write_all_at(&self.file, offset, guest).map_err(|_| DiskError::Io)
+        positional::write_all_at(&self.file, offset, guest)
+            .map_err(|error| log_failure("write", &error))
     }
 
     pub fn discard(&self, offset: u64, len: u64) -> Result<(), DiskError> {
         self.ensure_writable()?;
         check_range(self.capacity, offset, len)?;
-        discard(&self.file, offset, len).map_err(|_| DiskError::Io)
+        discard(&self.file, offset, len).map_err(|error| log_failure("discard", &error))
     }
 
     /// A read-only disk has nothing to sync, and Windows refuses to flush its handle.
@@ -78,7 +80,9 @@ impl DiskHandle {
         if self.access.is_read_only() {
             return Ok(());
         }
-        self.file.sync_data().map_err(|_| DiskError::Io)
+        self.file
+            .sync_data()
+            .map_err(|error| log_failure("sync", &error))
     }
 
     const fn ensure_writable(&self) -> Result<(), DiskError> {
@@ -87,6 +91,14 @@ impl DiskHandle {
         }
         Ok(())
     }
+}
+
+/// The guest learns only that its request failed, and may repeat it without end, so the log names
+/// the first cause.
+fn log_failure(operation: &str, error: &io::Error) -> DiskError {
+    static FIRST_FAILURE: Once = Once::new();
+    FIRST_FAILURE.call_once(|| log::warn!("a disk {operation} failed on the host: {error}"));
+    DiskError::Io
 }
 
 fn discard(file: &File, offset: u64, len: u64) -> io::Result<()> {

@@ -28,6 +28,10 @@ fn assert_inside_capacity(file: &File, offset: u64, len: u64) {
     );
 }
 
+fn log_failure_model(_operation: &str, _error: &io::Error) -> DiskError {
+    DiskError::Io
+}
+
 fn native_result() -> io::Result<()> {
     if kani::any() {
         Ok(())
@@ -126,6 +130,7 @@ fn check_range_admits_exactly_the_ranges_inside_capacity() {
 #[kani::unwind(5)]
 #[kani::stub(std::os::fd::OwnedFd::drop, close_model)]
 #[kani::stub(positional::read_at, read_at_model)]
+#[kani::stub(log_failure, log_failure_model)]
 fn read_at_reaches_the_native_only_inside_capacity() {
     let disk = handle(any_access());
     let offset = kani::any();
@@ -148,6 +153,7 @@ fn read_at_reaches_the_native_only_inside_capacity() {
 #[kani::unwind(5)]
 #[kani::stub(std::os::fd::OwnedFd::drop, close_model)]
 #[kani::stub(positional::write_all_at, write_all_at_model)]
+#[kani::stub(log_failure, log_failure_model)]
 fn write_at_reaches_the_native_only_for_writable_handles_inside_capacity() {
     let mut disk = handle(any_access());
     let offset = kani::any();
@@ -176,6 +182,7 @@ fn write_at_reaches_the_native_only_for_writable_handles_inside_capacity() {
 #[kani::unwind(1)]
 #[kani::stub(std::os::fd::OwnedFd::drop, close_model)]
 #[kani::stub(discard_file, discard_model)]
+#[kani::stub(log_failure, log_failure_model)]
 fn discard_reaches_the_native_only_for_writable_handles_inside_capacity() {
     let mut disk = handle(any_access());
     let (offset, len) = (kani::any(), kani::any());
@@ -210,6 +217,7 @@ fn discard_reaches_the_native_only_for_writable_handles_inside_capacity() {
 #[kani::unwind(1)]
 #[kani::stub(std::os::fd::OwnedFd::drop, close_model)]
 #[kani::stub(std::fs::File::sync_data, sync_data_model)]
+#[kani::stub(log_failure, log_failure_model)]
 fn sync_reaches_the_native_only_for_writable_handles() {
     let disk = handle(any_access());
     let writable = !disk.access.is_read_only();

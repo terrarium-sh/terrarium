@@ -25,6 +25,10 @@ use tokio::time::Instant;
 pub(super) const UDP_PEER_TTL: Duration =
     Duration::from_secs(terra_protocol::network::UDP_PEER_TTL_SECS);
 
+/// How long an error report waits for a guest that reads no replies. A guest that closed looks the
+/// same, and its published port cannot reopen before the wait ends.
+const ERROR_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// One receive buffer holds the largest run the kernel coalesces (GRO) into a single read.
 const RECEIVE_BUFFER_BYTES: usize = MAX_NETWORK_CHUNK_BYTES;
 
@@ -515,7 +519,10 @@ async fn send_datagrams<S: AsyncRead + AsyncWrite>(
                 let peer = run.peer;
                 let report = HostFrame::UdpError { peer, error };
                 let report = report.encode().map_err(io::Error::other)?;
-                replies.lock().await.write_all(&report).await?;
+                tokio::time::timeout(ERROR_REPORT_TIMEOUT, async {
+                    replies.lock().await.write_all(&report).await
+                })
+                .await??;
             }
         }
         match stream.read(frames.read_buffer()).await? {

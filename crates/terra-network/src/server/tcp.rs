@@ -107,7 +107,7 @@ async fn open_stream(
 }
 
 /// Skips connections their client already reset, which fail accept or its socket options on some
-/// hosts; an error here would close the published port for good.
+/// hosts.
 pub(super) async fn accept(listener: &TcpListener) -> Result<TcpStream, Error> {
     loop {
         let (stream, peer) = match listener.accept().await {

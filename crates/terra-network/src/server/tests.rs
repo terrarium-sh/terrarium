@@ -85,6 +85,53 @@ async fn finish_session(client: Client, broker: tokio::task::JoinHandle<io::Resu
     broker.await.unwrap().unwrap();
 }
 
+/// A channel whose peer closed it with data still unread, which resets the next read.
+struct ResetChannel;
+
+impl tokio::io::AsyncRead for ResetChannel {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+    }
+}
+
+impl tokio::io::AsyncWrite for ResetChannel {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A VM that exits mid-transfer is a normal end; a broker error would hide the VM's own status.
+#[tokio::test]
+async fn a_channel_reset_while_reading_ends_the_session_normally() {
+    bounded(async {
+        let broker = Broker::bind(&config()).unwrap();
+        broker.serve(ResetChannel).await.unwrap();
+    })
+    .await;
+}
+
 struct Tcp {
     upload: WriteHalf<TcpFlow>,
     download: ReadHalf<TcpFlow>,
@@ -433,7 +480,7 @@ async fn policy_denials_and_invalid_peers_fail_before_any_connect() {
 /// The guest names host loopback by its gateway address, and only a granted port reaches it, even
 /// when the recipe allows every address.
 #[tokio::test]
-async fn tcp_gateway_peers_reach_only_granted_host_loopback_ports() {
+async fn gateway_peers_reach_only_granted_host_loopback_ports() {
     bounded(async {
         let loopbacks: [IpAddr; 2] = [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
         for (loopback, gateway) in loopbacks.into_iter().zip(GATEWAY_ADDRESSES) {
@@ -453,14 +500,18 @@ async fn tcp_gateway_peers_reach_only_granted_host_loopback_ports() {
             );
             flow.unwrap();
             accepted.unwrap();
-            let denied = (gateway, ungranted.local_addr().unwrap().port()).into();
+            let refused = (gateway, ungranted.local_addr().unwrap().port()).into();
             assert_eq!(
                 client
-                    .open_tcp(denied, TcpOpenOptions::default())
+                    .open_tcp(refused, TcpOpenOptions::default())
                     .await
                     .err(),
                 Some(Error::AccessDenied)
             );
+            let mut guest = GuestSocket::new(client.open_udp().await.unwrap());
+            guest.send(refused, &[1]).await;
+            assert_eq!(guest.next_frame().await, denied(refused));
+            drop(guest);
             finish_session(client, session).await;
         }
     })
@@ -845,6 +896,34 @@ async fn udp_sends_everything_queued_before_the_guest_closed() {
         finish_session(client, session).await;
     })
     .await;
+}
+
+/// Closing does not wake a reply that waits for space, so the broker would keep the socket of a
+/// guest that closed with its replies unread.
+#[tokio::test(start_paused = true)]
+async fn udp_a_guest_that_closes_with_unread_replies_frees_its_socket() {
+    const PIPE_BYTES: usize = 128;
+    let udp = UdpResource {
+        ipv4: None,
+        ipv6: None,
+        peers: UdpPeers::new(1),
+        is_published: false,
+    };
+    let (guest, host) = tokio::io::duplex(PIPE_BYTES);
+    let serving = tokio::spawn(async move { super::udp::serve(host, &udp, &test_policy()).await });
+    let mut guest = GuestSocket::new(guest);
+    let mut sent = 0;
+    // The broker takes no more datagrams once an error report waits.
+    let peer = "192.0.2.1:9".parse().unwrap();
+    while tokio::time::timeout(Duration::from_secs(1), guest.send(peer, &[1]))
+        .await
+        .is_ok()
+    {
+        sent += 1;
+    }
+    assert!(sent > 0);
+    guest.stream.shutdown().await.unwrap();
+    bounded(serving).await.unwrap();
 }
 
 /// The guest writes these bytes, so anything but a datagram frame ends its own flow only.
