@@ -189,8 +189,8 @@ importers:
   .:
     devDependencies:
       '@alis-is/starlight':
-        specifier: https://codeload.github.com/alis-is/starlight/tar.gz/3e5052d96fed1d751871d9df9717c274015365ca
-        version: https://codeload.github.com/alis-is/starlight/tar.gz/3e5052d96fed1d751871d9df9717c274015365ca(svelte@5.63.0)
+        specifier: ^0.5.0
+        version: 0.5.0(@xterm/addon-fit@0.11.0)(@xterm/xterm@6.0.0)(svelte@5.63.0)
       '@sveltejs/adapter-static':
         specifier: ^4.0.2
         version: 4.0.2(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0)(vite@8.4.5(@types/node@26.6.12)(sass@1.109.0)))(svelte@5.63.0)(typescript@7.1.2)(vite@8.4.5(@types/node@26.6.12)(sass@1.109.0)))
@@ -227,19 +227,13 @@ importers:
 
 packages:
 
-  '@alis-is/starlight@https://codeload.github.com/alis-is/starlight/tar.gz/3e5052d96fed1d751871d9df9717c274015365ca':
-    resolution: {gitHosted: true, integrity: sha512-su+HXB9+98IaCRCZvcWeMBNwELYmv2hGE8b7kyDMX+Fh4fp4k5z2cyOGyvRdpI5mNqM4fopV9BOaxBAv0D2HoA==, tarball: https://codeload.github.com/alis-is/starlight/tar.gz/3e5052d96fed1d751871d9df9717c274015365ca}
-    version: 0.5.0
+  '@alis-is/starlight@0.5.0':
+    resolution: {integrity: sha512-UmcdX8D90cSnd7ro0pUjHeG8tyPUTdALyRu5yS2ZVno6Xe9Vxnn6ewgLAGSXzv4AEEu7xp68yrgiyMnCjytw0A==, tarball: https://npm.pkg.github.com/download/@alis-is/starlight/0.5.0/acb90426b4817138ef25cc08fde4e3701d695641}
     engines: {node: '>=20', pnpm: '>=10'}
     peerDependencies:
       '@xterm/addon-fit': ^0.11.0
       '@xterm/xterm': ^6.0.0
       svelte: ^5.0.0
-    peerDependenciesMeta:
-      '@xterm/addon-fit':
-        optional: true
-      '@xterm/xterm':
-        optional: true
 
   '@jridgewell/gen-mapping@0.3.13':
     resolution: {integrity: sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA==}
@@ -624,6 +618,12 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  '@xterm/addon-fit@0.11.0':
+    resolution: {integrity: sha512-jYcgT6xtVYhnhgxh3QgYDnnNMYTcf8ElbxxFzX0IZo+vabQqSPAjC3c1wJrKB5E19VwQei89QCiZZP86DCPF7g==}
+
+  '@xterm/xterm@6.0.0':
+    resolution: {integrity: sha512-TQwDdQGtwwDt+2cgKDLn0IRaSxYu1tSUjgKarSDkUM0ZNiSRXFpjxEsvc/Zgc5kq5omJ+V0a8/kIM2WD3sMOYg==}
+
   acorn@8.19.2:
     resolution: {integrity: sha512-UlXz1bm+5jr58+6wbIbp2doUeFW8j+aQzLQjdP5o3jymYJ4GzQcYgqEKrMXG+4GSaQ3UB6pF6TmtxQwLmLq6gA==}
     engines: {node: '>=0.4.0'}
@@ -951,8 +951,10 @@ packages:
 
 snapshots:
 
-  '@alis-is/starlight@https://codeload.github.com/alis-is/starlight/tar.gz/3e5052d96fed1d751871d9df9717c274015365ca(svelte@5.63.0)':
+  '@alis-is/starlight@0.5.0(@xterm/addon-fit@0.11.0)(@xterm/xterm@6.0.0)(svelte@5.63.0)':
     dependencies:
+      '@xterm/addon-fit': 0.11.0
+      '@xterm/xterm': 6.0.0
       svelte: 5.63.0
 
   '@jridgewell/gen-mapping@0.3.13':
@@ -1200,6 +1202,10 @@ snapshots:
 
   '@typescript/typescript-win32-x64@7.1.2':
     optional: true
+
+  '@xterm/addon-fit@0.11.0': {}
+
+  '@xterm/xterm@6.0.0': {}
 
   acorn@8.19.2: {}
 

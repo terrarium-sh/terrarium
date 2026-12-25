@@ -3,6 +3,14 @@
 Static SvelteKit, TypeScript, and [Starlight](https://github.com/alis-is/starlight).
 Requires Node 22.17+ and pnpm (the version is pinned in `package.json`).
 
+Starlight comes from GitHub Packages, which needs a token even for public
+packages. Put a classic token with the `read:packages` scope in `web/.npmrc`,
+which Git ignores:
+
+```ini
+//npm.pkg.github.com/:_authToken=TOKEN
+```
+
 ```sh
 cd web
 pnpm install --frozen-lockfile
@@ -55,8 +63,12 @@ The Pages workflow rebuilds on website/documentation changes and releases.
 It downloads the latest stable Linux release, verifies its checksum, and
 generates the reference from that binary. Guides track the repository;
 the command reference tracks the displayed release version. Each guide labels
-this distinction so unreleased features are not mistaken for released commands. A successful
-Release workflow also triggers Pages, including releases created by
+this distinction so unreleased features are not mistaken for released commands.
+Prereleases stay off the site, as they do for the installers, until they are
+promoted to the latest release. Publishing or editing a release starts a second
+Pages run on `main`, which deploys: GitHub silently drops a deployment made from
+the release event itself when `main` already deployed that commit. A successful
+Release workflow also triggers Pages, which covers stable releases created by
 `GITHUB_TOKEN`. Pull requests build and check the site without deploying.
 GitHub's Pages configuration supplies the deployment base path and origin.
 
@@ -75,10 +87,9 @@ The examples and isolation diagram have pause controls and stop advancing while
 hovered or focused. All motion respects reduced-motion settings. With JavaScript
 disabled, the examples appear as a static list and both installers stay visible.
 
-Starlight is pinned to a public GitHub source commit because its package
-registry requires authentication. pnpm packages that source using its upstream
-`prepack` script; `pnpm-workspace.yaml` explicitly permits that step. No GitHub
-registry token is needed. Update the pinned URL and lockfile together.
+`pnpm-workspace.yaml` points the `@alis-is` scope at GitHub Packages. The Pages workflow
+installs with its own `GITHUB_TOKEN` (`packages: read`), so no secret is stored.
+Update Starlight with `pnpm update --latest @alis-is/starlight`.
 
 The footer fetches the current star count from GitHub’s public API when opened.
 It keeps the GitHub link without a count while loading, when JavaScript is disabled,
