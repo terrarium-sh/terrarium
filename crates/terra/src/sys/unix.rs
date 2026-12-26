@@ -461,6 +461,27 @@ pub fn is_host_root() -> bool {
     rustix::process::getuid().as_raw() == 0
 }
 
+/// The terminal in raw mode; dropping it restores the earlier mode.
+pub struct RawTerminal(());
+
+impl RawTerminal {
+    pub fn enable() -> Result<Self> {
+        crossterm::terminal::enable_raw_mode()?;
+        Ok(Self(()))
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// Reads what `stdin` holds; empty at its end.
+pub fn read_input(stdin: &mut std::io::StdinLock<'_>) -> Result<Vec<u8>> {
+    super::read_buffered_input(stdin)
+}
+
 /// Waits up to [`POLL`](super::POLL) for a read on `fd` to return without blocking.
 pub fn wait_for_input(fd: impl std::os::fd::AsFd) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};

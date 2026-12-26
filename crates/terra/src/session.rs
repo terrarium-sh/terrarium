@@ -2,9 +2,9 @@
 //! bytes between that port and the user's terminal.
 
 use crate::state::{BoxRef, Holder};
-use crate::sys::{POLL, wait_for_input};
+use crate::sys::{POLL, RawTerminal, read_input, wait_for_input};
 use anyhow::{Context, Result};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::time::{Duration, Instant};
 use terra_platform::local_socket::AsyncLocalStream;
 use terra_protocol::{
@@ -250,17 +250,14 @@ fn spawn_stdin_reader(escape: Option<u8>, sender: tokio::sync::mpsc::Sender<Inpu
             if !wait_for_input(&stdin) || sender.is_closed() {
                 continue;
             }
-            let input = match stdin.fill_buf() {
-                Ok([]) => break,
+            let mut keys = match read_input(&mut stdin) {
+                Ok(input) if input.is_empty() => break,
                 Ok(input) => input,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             };
-            let escape_at = escape.and_then(|key| input.iter().position(|byte| *byte == key));
-            let keys = input[..escape_at.unwrap_or(input.len())].to_vec();
-            // `wait_for_input` cannot see bytes left in the buffer.
-            let buffered = input.len();
-            stdin.consume(buffered);
+            let escape_at = escape.and_then(|key| keys.iter().position(|byte| *byte == key));
+            keys.truncate(escape_at.unwrap_or(keys.len()));
             if !keys.is_empty()
                 && sender
                     .blocking_send(Input::Frame(ClientInput::Keys(keys)))
@@ -475,7 +472,7 @@ const TERMINAL_RESET: &[u8] = concat!(
 
 /// The host terminal while it shows a box: reset when dropped.
 pub(crate) struct HostTerminal {
-    is_raw: bool,
+    raw_mode: Option<RawTerminal>,
     can_reset_stdout: bool,
 }
 
@@ -483,7 +480,7 @@ impl HostTerminal {
     #[must_use]
     fn raw() -> Self {
         let mut terminal = Self::stdio();
-        terminal.is_raw = crossterm::terminal::enable_raw_mode().is_ok();
+        terminal.raw_mode = RawTerminal::enable().ok();
         terminal
     }
 
@@ -492,7 +489,7 @@ impl HostTerminal {
     #[must_use]
     pub(crate) fn stdio() -> Self {
         Self {
-            is_raw: false,
+            raw_mode: None,
             can_reset_stdout: interprets_escape_sequences(&std::io::stdout()),
         }
     }
@@ -500,9 +497,8 @@ impl HostTerminal {
 
 impl Drop for HostTerminal {
     fn drop(&mut self) {
-        if self.is_raw {
-            let _ = crossterm::terminal::disable_raw_mode();
-        }
+        // Left to itself, the field would drop only after the reset below.
+        drop(self.raw_mode.take());
         if self.can_reset_stdout {
             let mut stdout = std::io::stdout();
             let _ = stdout

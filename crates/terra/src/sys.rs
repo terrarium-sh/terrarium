@@ -16,9 +16,10 @@ mod imp;
 
 pub use imp::is_host_root;
 pub use imp::{
-    MAX_SOCK_PATH, allocated_size, claim_inherited_lock, find_terminating_signal, holds_run_lock,
-    host_addresses, install_stop_signal_handlers, make_sparse, pass_lock, read_process_start_time,
-    restrict_new_files, set_open_file_mode, terminate_process, try_lock_run, wait_for_input,
+    MAX_SOCK_PATH, RawTerminal, allocated_size, claim_inherited_lock, find_terminating_signal,
+    holds_run_lock, host_addresses, install_stop_signal_handlers, make_sparse, pass_lock,
+    read_input, read_process_start_time, restrict_new_files, set_open_file_mode, terminate_process,
+    try_lock_run, wait_for_input,
 };
 pub(crate) use imp::{is_executable, open_regular_file_for_read_no_follow, person_umask};
 pub use terra_platform::filesystem::{open_regular_file, set_owner_only};
@@ -114,6 +115,13 @@ pub fn resolve_absolute_path(path: &Path, cwd: &Path) -> anyhow::Result<PathBuf>
     use anyhow::Context as _;
     let joined = cwd.join(path);
     std::path::absolute(&joined).with_context(|| format!("resolving path {:?}", joined.display()))
+}
+
+fn read_buffered_input(input: &mut impl std::io::BufRead) -> std::io::Result<Vec<u8>> {
+    let bytes = input.fill_buf()?.to_vec();
+    // `wait_for_input` cannot see bytes left in the buffer.
+    input.consume(bytes.len());
+    Ok(bytes)
 }
 
 /// Read once and passed down, so a test can drive either side without a

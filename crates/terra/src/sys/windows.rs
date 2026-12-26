@@ -443,6 +443,65 @@ pub(crate) const fn is_executable(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 
+/// The console in raw mode; dropping it restores the earlier mode.
+pub struct RawTerminal {
+    console: File,
+    earlier_mode: u32,
+}
+
+impl RawTerminal {
+    pub fn enable() -> Result<Self> {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_INPUT,
+        };
+
+        let console = open_console_input()?;
+        let earlier_mode = read_console_mode(console.as_raw_handle())?;
+        let terminal = Self {
+            console,
+            earlier_mode,
+        };
+        set_console_mode_with_optional_flag(
+            terminal.console.as_raw_handle(),
+            earlier_mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT),
+            ENABLE_VIRTUAL_TERMINAL_INPUT,
+        )?;
+        Ok(terminal)
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        let _ = set_console_mode(self.console.as_raw_handle(), self.earlier_mode);
+    }
+}
+
+/// Windows can apply a mode it reports as refused, so a refused flag is always taken back.
+fn set_console_mode_with_optional_flag(console: HANDLE, mode: u32, flag: u32) -> Result<()> {
+    set_console_mode(console, mode | flag).or_else(|_| set_console_mode(console, mode))
+}
+
+fn open_console_input() -> Result<File> {
+    File::options().read(true).write(true).open("CONIN$")
+}
+
+fn read_console_mode(console: HANDLE) -> Result<u32> {
+    use windows_sys::Win32::System::Console::GetConsoleMode;
+
+    let mut mode = 0;
+    // SAFETY: `mode` is a writable local, and Windows refuses a handle that is not a console.
+    win_ok(unsafe { GetConsoleMode(console, &raw mut mode) })?;
+    Ok(mode)
+}
+
+fn set_console_mode(console: HANDLE, mode: u32) -> Result<()> {
+    use windows_sys::Win32::System::Console::SetConsoleMode;
+
+    // SAFETY: the call takes no pointers, and Windows refuses a handle that is not a console.
+    win_ok(unsafe { SetConsoleMode(console, mode) })
+}
+
 /// Waits for a read on `input` to return without blocking, and answers whether it would. The wait
 /// takes at most [`POLL`](super::POLL), except on a pipe: Windows has no timed wait for those.
 pub fn wait_for_input(input: &(impl AsHandle + AsRawHandle)) -> bool {
@@ -520,7 +579,7 @@ fn input_is_ready(input: &impl AsRawHandle) -> bool {
     }
 }
 
-const CONSOLE_PEEK_RECORDS: u32 = 128;
+const CONSOLE_BATCH_RECORDS: u32 = 128;
 
 /// Discards the leading records a console read skips, then answers whether the read returns
 /// without waiting for more keys; a blocked read would take keys typed after the session ended.
@@ -530,7 +589,7 @@ fn console_read_would_return(handle: HANDLE) -> bool {
     };
 
     let mut mode = 0;
-    let mut records = [INPUT_RECORD::default(); CONSOLE_PEEK_RECORDS as usize];
+    let mut records = [INPUT_RECORD::default(); CONSOLE_BATCH_RECORDS as usize];
     let mut peeked = 0;
     // SAFETY: the mode and count are writable locals, and the record buffer holds the length
     // reported to Windows.
@@ -539,7 +598,7 @@ fn console_read_would_return(handle: HANDLE) -> bool {
             || PeekConsoleInputW(
                 handle,
                 records.as_mut_ptr(),
-                CONSOLE_PEEK_RECORDS,
+                CONSOLE_BATCH_RECORDS,
                 &raw mut peeked,
             ) == 0
         {
@@ -553,7 +612,7 @@ fn console_read_would_return(handle: HANDLE) -> bool {
         .count();
     if let Ok(skipped @ 1..) = u32::try_from(skipped) {
         let mut discarded = 0;
-        let mut scratch = [INPUT_RECORD::default(); CONSOLE_PEEK_RECORDS as usize];
+        let mut scratch = [INPUT_RECORD::default(); CONSOLE_BATCH_RECORDS as usize];
         // SAFETY: the scratch buffer holds `skipped` records, which are the leading records
         // the peek just returned and which a console read would skip.
         unsafe {
@@ -563,19 +622,70 @@ fn console_read_would_return(handle: HANDLE) -> bool {
     console_records_complete_a_read(&records[skipped..], mode & ENABLE_LINE_INPUT != 0)
 }
 
-/// `None` for every record a console read skips.
+/// Reads what `stdin` holds; empty at its end, which a raw console never reaches: see
+/// `a_raw_console_read_returns_every_typed_character`.
+pub fn read_input(stdin: &mut std::io::StdinLock<'_>) -> Result<Vec<u8>> {
+    use windows_sys::Win32::System::Console::ENABLE_LINE_INPUT;
+
+    let handle = stdin.as_raw_handle();
+    match read_console_mode(handle) {
+        Ok(mode) if mode & ENABLE_LINE_INPUT == 0 => read_raw_console(handle),
+        _ => super::read_buffered_input(stdin),
+    }
+}
+
+fn read_raw_console(console: HANDLE) -> Result<Vec<u8>> {
+    use windows_sys::Win32::System::Console::{INPUT_RECORD, ReadConsoleInputW};
+
+    const HIGH_SURROGATES: std::ops::Range<u16> = 0xD800..0xDC00;
+    let mut characters = Vec::new();
+    while characters
+        .last()
+        .is_none_or(|last| HIGH_SURROGATES.contains(last))
+    {
+        let mut records = [INPUT_RECORD::default(); CONSOLE_BATCH_RECORDS as usize];
+        let mut read = 0;
+        // SAFETY: the record buffer holds the length reported to Windows, and the count is a
+        // writable local.
+        win_ok(unsafe {
+            ReadConsoleInputW(
+                console,
+                records.as_mut_ptr(),
+                CONSOLE_BATCH_RECORDS,
+                &raw mut read,
+            )
+        })?;
+        for record in &records[..read as usize] {
+            if let Some(character) = typed_character(record) {
+                // SAFETY: only a KEY_EVENT record, which carries a KEY_EVENT_RECORD, types.
+                let presses = unsafe { record.Event.KeyEvent.wRepeatCount }.max(1);
+                characters.extend(std::iter::repeat_n(character, presses.into()));
+            }
+        }
+    }
+    Ok(String::from_utf16_lossy(&characters).into_bytes())
+}
+
+/// `None` for every record that types nothing.
 fn typed_character(record: &windows_sys::Win32::System::Console::INPUT_RECORD) -> Option<u16> {
-    use windows_sys::Win32::System::Console::KEY_EVENT;
+    use windows_sys::Win32::System::Console::{KEY_EVENT, LEFT_CTRL_PRESSED, RIGHT_CTRL_PRESSED};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_MENU, VK_SHIFT};
 
     if u32::from(record.EventType) != KEY_EVENT {
         return None;
     }
     // SAFETY: a KEY_EVENT record carries a KEY_EVENT_RECORD, whose character is a UTF-16 unit.
-    let (is_down, character) = unsafe {
+    let (key, character) = unsafe {
         let key = record.Event.KeyEvent;
-        (key.bKeyDown != 0, key.uChar.UnicodeChar)
+        (key, key.uChar.UnicodeChar)
     };
-    (is_down && character != 0).then_some(character)
+    // The console queues Ctrl+Space as a NUL on a made-up key, which has no scan code.
+    let is_nul = key.wVirtualScanCode == 0
+        && key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0
+        && !(VK_SHIFT..=VK_MENU).contains(&key.wVirtualKeyCode);
+    // Releasing Alt types the character composed on the numeric keypad (Alt+64 for `@`).
+    let can_type = key.bKeyDown != 0 || key.wVirtualKeyCode == VK_MENU;
+    (can_type && (character != 0 || is_nul)).then_some(character)
 }
 
 fn console_records_complete_a_read(
@@ -623,19 +733,36 @@ mod tests {
     /// takes keys typed after `terra exec` ended.
     #[test]
     fn console_input_is_readable_only_when_a_read_would_return() {
-        use windows_sys::Win32::System::Console::{FOCUS_EVENT, KEY_EVENT, MOUSE_EVENT};
+        use windows_sys::Win32::System::Console::{
+            FOCUS_EVENT, KEY_EVENT, LEFT_CTRL_PRESSED, MOUSE_EVENT,
+        };
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_UP};
 
         let focus = console_record(FOCUS_EVENT, false, 0);
         let mouse = console_record(MOUSE_EVENT, false, 0);
         let typed = console_record(KEY_EVENT, true, u16::from(b'a'));
         let released = console_record(KEY_EVENT, false, u16::from(b'\r'));
         let shift = console_record(KEY_EVENT, true, 0);
+        let mut ctrl = shift;
+        ctrl.Event.KeyEvent.wVirtualKeyCode = VK_CONTROL;
+        ctrl.Event.KeyEvent.dwControlKeyState = LEFT_CTRL_PRESSED;
+        let mut ctrl_up = ctrl;
+        ctrl_up.Event.KeyEvent.wVirtualKeyCode = VK_UP;
+        ctrl_up.Event.KeyEvent.wVirtualScanCode = 0x48;
+        let mut alt_released = console_record(KEY_EVENT, false, 0);
+        alt_released.Event.KeyEvent.wVirtualKeyCode = VK_MENU;
+        let mut alt_numpad_enter = console_record(KEY_EVENT, false, u16::from(b'\r'));
+        alt_numpad_enter.Event.KeyEvent.wVirtualKeyCode = VK_MENU;
         let enter = console_record(KEY_EVENT, true, u16::from(b'\r'));
 
         for is_line_input in [true, false] {
             assert!(!console_records_complete_a_read(&[], is_line_input));
             assert!(!console_records_complete_a_read(
-                &[focus, mouse, released, shift],
+                &[focus, mouse, released, shift, ctrl, ctrl_up, alt_released],
+                is_line_input
+            ));
+            assert!(console_records_complete_a_read(
+                &[alt_numpad_enter],
                 is_line_input
             ));
             assert!(console_records_complete_a_read(
@@ -712,58 +839,71 @@ mod tests {
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
     }
 
-    /// Runs in a child with its own console, so its keys reach no other test.
-    #[test]
-    fn waiting_for_console_input_ends_when_a_key_arrives() {
+    /// Reruns the named test in a child with its own console, so its keys and modes reach no other
+    /// test. Answers whether this process is that child.
+    fn runs_in_its_own_console(test_name: &str) -> bool {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Console::{
-            FOCUS_EVENT, KEY_EVENT, SetConsoleMode, WriteConsoleInputW,
-        };
         use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
 
+        if std::env::var_os("TERRA_TEST_CONSOLE_INPUT").is_some() {
+            return true;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("sys::imp::tests::{test_name}"),
+                "--nocapture",
+            ])
+            .env("TERRA_TEST_CONSOLE_INPUT", "1")
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed;"));
+        false
+    }
+
+    fn write_console_records(
+        console: &File,
+        records: &[windows_sys::Win32::System::Console::INPUT_RECORD],
+    ) {
+        use windows_sys::Win32::System::Console::WriteConsoleInputW;
+
+        let mut written = 0;
+        // SAFETY: the buffer holds the number of records reported to Windows.
+        let result = unsafe {
+            WriteConsoleInputW(
+                console.as_raw_handle(),
+                records.as_ptr(),
+                u32::try_from(records.len()).unwrap(),
+                &raw mut written,
+            )
+        };
+        assert_ne!(result, 0);
+    }
+
+    #[test]
+    fn waiting_for_console_input_ends_when_a_key_arrives() {
+        use windows_sys::Win32::System::Console::{FOCUS_EVENT, KEY_EVENT};
+
         const ROUNDS: u32 = 10;
-        if std::env::var_os("TERRA_TEST_CONSOLE_INPUT").is_none() {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "sys::imp::tests::waiting_for_console_input_ends_when_a_key_arrives",
-                    "--nocapture",
-                ])
-                .env("TERRA_TEST_CONSOLE_INPUT", "1")
-                .creation_flags(CREATE_NEW_CONSOLE)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed;"));
+        if !runs_in_its_own_console("waiting_for_console_input_ends_when_a_key_arrives") {
             return;
         }
-        let console = File::options()
-            .read(true)
-            .write(true)
-            .open("CONIN$")
-            .unwrap();
-        // SAFETY: this process owns the console.
-        assert_ne!(unsafe { SetConsoleMode(console.as_raw_handle(), 0) }, 0);
+        let console = open_console_input().unwrap();
+        set_console_mode(console.as_raw_handle(), 0).unwrap();
         let keyboard = console.try_clone().unwrap();
         let (request_key, requests) = std::sync::mpsc::channel();
         let typing = std::thread::spawn(move || {
             for () in requests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
-                let records = [
-                    console_record(FOCUS_EVENT, true, 0),
-                    console_record(KEY_EVENT, true, u16::from(b'a')),
-                ];
-                let mut written = 0;
-                // SAFETY: the buffer holds the two records reported to Windows.
-                let result = unsafe {
-                    WriteConsoleInputW(
-                        keyboard.as_raw_handle(),
-                        records.as_ptr(),
-                        2,
-                        &raw mut written,
-                    )
-                };
-                assert_ne!(result, 0);
+                write_console_records(
+                    &keyboard,
+                    &[
+                        console_record(FOCUS_EVENT, true, 0),
+                        console_record(KEY_EVENT, true, u16::from(b'a')),
+                    ],
+                );
             }
         });
         let started = std::time::Instant::now();
@@ -788,6 +928,145 @@ mod tests {
         assert!(elapsed < crate::sys::POLL * ROUNDS, "{elapsed:?}");
         drop(request_key);
         typing.join().unwrap();
+    }
+
+    #[test]
+    fn raw_mode_asks_for_key_sequences_and_restores_the_exact_earlier_mode() {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_INPUT,
+        };
+
+        const COOKED: u32 = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT;
+        if !runs_in_its_own_console(
+            "raw_mode_asks_for_key_sequences_and_restores_the_exact_earlier_mode",
+        ) {
+            return;
+        }
+        let console = open_console_input().unwrap();
+        let console = console.as_raw_handle();
+        let default_mode = read_console_mode(console).unwrap();
+        assert_eq!(default_mode & COOKED, COOKED);
+        for earlier_mode in [
+            default_mode & !ENABLE_VIRTUAL_TERMINAL_INPUT,
+            default_mode | ENABLE_VIRTUAL_TERMINAL_INPUT,
+            default_mode & !COOKED,
+        ] {
+            set_console_mode(console, earlier_mode).unwrap();
+            let terminal = RawTerminal::enable().unwrap();
+            assert_eq!(
+                read_console_mode(console).unwrap(),
+                earlier_mode & !COOKED | ENABLE_VIRTUAL_TERMINAL_INPUT
+            );
+            drop(terminal);
+            assert_eq!(read_console_mode(console).unwrap(), earlier_mode);
+        }
+    }
+
+    /// A legacy console refuses the flag for key sequences the way every console refuses an unknown
+    /// one.
+    #[test]
+    fn a_refused_console_flag_leaves_the_mode_without_it() {
+        const UNKNOWN_FLAG: u32 = 1 << 30;
+        if !runs_in_its_own_console("a_refused_console_flag_leaves_the_mode_without_it") {
+            return;
+        }
+        let console = open_console_input().unwrap();
+        let console = console.as_raw_handle();
+        assert!(set_console_mode(console, UNKNOWN_FLAG).is_err());
+        set_console_mode_with_optional_flag(console, 0, UNKNOWN_FLAG).unwrap();
+        assert_eq!(read_console_mode(console).unwrap(), 0);
+    }
+
+    /// Reads `length` bytes the way a session does, from a console that already holds the keys.
+    fn read_typed_bytes(console: &File, length: usize) -> Vec<u8> {
+        use windows_sys::Win32::System::Console::{STD_INPUT_HANDLE, SetStdHandle};
+
+        // SAFETY: the console outlives every use of standard input in this child process.
+        assert_ne!(
+            unsafe { SetStdHandle(STD_INPUT_HANDLE, console.as_raw_handle()) },
+            0
+        );
+        let mut stdin = std::io::stdin().lock();
+        let deadline = crate::sys::deadline_after(std::time::Duration::from_secs(5));
+        let mut typed = Vec::new();
+        while typed.len() < length {
+            assert!(std::time::Instant::now() < deadline, "only read {typed:?}");
+            if wait_for_input(&stdin) {
+                let input = read_input(&mut stdin).unwrap();
+                assert!(!input.is_empty(), "input ended after {typed:?}");
+                typed.extend(input);
+            }
+        }
+        typed
+    }
+
+    /// Backspace would read as Ctrl+H, which deletes a word in the box, and Up would never be read.
+    #[test]
+    fn raw_mode_reads_special_keys_as_terminal_sequences() {
+        use windows_sys::Win32::System::Console::KEY_EVENT;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_UP};
+
+        if !runs_in_its_own_console("raw_mode_reads_special_keys_as_terminal_sequences") {
+            return;
+        }
+        let console = open_console_input().unwrap();
+        let _terminal = RawTerminal::enable().unwrap();
+        for (virtual_key, character, sequence) in
+            [(VK_BACK, 0x08, &b"\x7f"[..]), (VK_UP, 0, b"\x1b[A")]
+        {
+            let mut key = console_record(KEY_EVENT, true, character);
+            key.Event.KeyEvent.wVirtualKeyCode = virtual_key;
+            write_console_records(&console, &[key]);
+            assert_eq!(read_typed_bytes(&console, sequence.len()), sequence);
+        }
+    }
+
+    fn typed_records(text: &str) -> Vec<windows_sys::Win32::System::Console::INPUT_RECORD> {
+        use windows_sys::Win32::System::Console::{KEY_EVENT, LEFT_CTRL_PRESSED};
+
+        text.encode_utf16()
+            .map(|unit| {
+                let mut key = console_record(KEY_EVENT, true, unit);
+                if unit == 0 {
+                    key.Event.KeyEvent.wVirtualKeyCode = u16::from(b'2');
+                    key.Event.KeyEvent.dwControlKeyState = LEFT_CTRL_PRESSED;
+                }
+                key
+            })
+            .collect()
+    }
+
+    /// std takes a Ctrl+Z that ends a console read as the end of the input, which would end all
+    /// typing for the session, and drops one that follows other keys. A character composed on the
+    /// numeric keypad comes with the release of Alt.
+    #[test]
+    fn a_raw_console_read_returns_every_typed_character() {
+        use windows_sys::Win32::System::Console::KEY_EVENT;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
+
+        if !runs_in_its_own_console("a_raw_console_read_returns_every_typed_character") {
+            return;
+        }
+        let console = open_console_input().unwrap();
+        set_console_mode(console.as_raw_handle(), 0).unwrap();
+        let pair_split_by_the_record_limit =
+            "x".repeat(CONSOLE_BATCH_RECORDS as usize - 1) + "\u{1f600}";
+        for typed in [
+            "\x1a",
+            "a\x1a",
+            "\0",
+            "\u{20ac}\u{1f600}",
+            &pair_split_by_the_record_limit,
+        ] {
+            write_console_records(&console, &typed_records(typed));
+            let read = read_typed_bytes(&console, typed.len());
+            assert_eq!(String::from_utf8(read).unwrap(), typed);
+        }
+        let mut alt_released = console_record(KEY_EVENT, false, u16::from(b'@'));
+        alt_released.Event.KeyEvent.wVirtualKeyCode = VK_MENU;
+        write_console_records(&console, &[alt_released]);
+        assert_eq!(read_typed_bytes(&console, 1), b"@");
     }
 
     #[test]
