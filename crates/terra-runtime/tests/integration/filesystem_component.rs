@@ -12,11 +12,11 @@ use terra_runtime::component::AccessMode;
 use terra_runtime::component::share::{ShareGrant, SharePool, root_handles};
 use terra_runtime::engine::device_engine;
 use terra_runtime::test_support::fuse::{
-    self, CREATE, EINVAL, EMFILE, ENAMETOOLONG, ENFILE, ENOENT, ENOSYS, EOPNOTSUPP, EPERM, ESTALE,
-    FORGET, FSYNC, GETATTR, LINK, LOOKUP, MKDIR, MountedShare, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
-    OPEN, OPENDIR, PendingRequest, READ, READDIR, READLINK, RECEIVE_PRUNE, RELEASE, RELEASEDIR,
-    RENAME, RMDIR, ROOT, SETATTR, SETXATTR, STATFS, SYMLINK, ShareLayout, ShareLimits, UNLINK,
-    USED, WRITE,
+    self, CANCEL_PRUNE, CREATE, EBADF, EINVAL, EMFILE, ENAMETOOLONG, ENFILE, ENODEV, ENOENT,
+    ENOSYS, EOPNOTSUPP, EPERM, ESTALE, FORGET, FSYNC, GETATTR, LINK, LOOKUP, MKDIR, MountedShare,
+    O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, OPEN, OPENDIR, PendingRequest, READ, READDIR, READLINK,
+    RECEIVE_PRUNE, RELEASE, RELEASEDIR, RENAME, RMDIR, ROOT, SETATTR, SETXATTR, STATFS, SYMLINK,
+    ShareLayout, ShareLimits, UNLINK, USED, WRITE,
 };
 use terra_runtime::test_support::virtio;
 use wasmtime::component::Component;
@@ -606,6 +606,35 @@ async fn wasm_filesystem_component_serves_an_unlinked_open_file() {
     mounted.close();
 }
 
+/// A truncated release leaves the handle usable. An eight-byte release names and removes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn release_requires_a_complete_file_or_directory_handle() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("file"), b"data").expect("fixture");
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let file_node = mounted.lookup(ROOT, "file").await;
+    let file = mounted.open(file_node, O_RDONLY).await;
+    let directory = mounted.open_directory(ROOT).await;
+
+    for (release, read, node, handle, closed_handle_error) in [
+        (RELEASE, READ, file_node, file, EBADF),
+        (RELEASEDIR, READDIR, ROOT, directory, ENOENT),
+    ] {
+        let release_body = handle.to_le_bytes();
+        let read_body = fuse::io_body(handle, 0, 4096);
+        mounted
+            .request(release, node, &release_body[..7], EINVAL)
+            .await;
+        assert!(mounted.request(read, node, &read_body, 0).await.len() > 16);
+        mounted.request(release, node, &release_body, 0).await;
+        mounted
+            .request(read, node, &read_body, closed_handle_error)
+            .await;
+    }
+    mounted.close();
+}
+
 /// A share whose store resource table is full answers EMFILE, a local limit rather than the
 /// host pool's ENFILE. Releasing one held file frees its resource so the same node opens again.
 #[tokio::test(flavor = "multi_thread")]
@@ -974,6 +1003,27 @@ async fn wasm_filesystem_component_rejects_unsupported_opcodes_without_parsing()
         };
         mounted.request(opcode, u64::MAX, &[], error).await;
     }
+    mounted.close();
+}
+
+/// INIT completes the old prune receiver and leaves the new mount free to park its own receiver.
+#[tokio::test(flavor = "multi_thread")]
+async fn init_cancels_the_previous_mounts_prune_receiver() {
+    const EBUSY: i32 = -16;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize_prune().await;
+    mounted.post(2, RECEIVE_PRUNE, ROOT, &[]);
+    mounted.request(RECEIVE_PRUNE, ROOT, &[], EBUSY).await;
+
+    mounted.initialize_prune().await;
+    assert_eq!(fuse::reply_error(&mounted.reply(2).await), ENODEV);
+
+    mounted.post(2, RECEIVE_PRUNE, ROOT, &[]);
+    mounted.request(RECEIVE_PRUNE, ROOT, &[], EBUSY).await;
+    mounted.request(CANCEL_PRUNE, ROOT, &[], 0).await;
+    assert_eq!(fuse::reply_error(&mounted.reply(2).await), ENODEV);
     mounted.close();
 }
 

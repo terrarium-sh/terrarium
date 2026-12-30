@@ -1,9 +1,6 @@
 # Vendored sources
 
-This directory holds source checked into the tree. Every other build input is
-downloaded and verified from the pins in [`pins.mk`](../pins.mk).
-
-Create the source checkout with:
+Initialize the submodules before building from a Git checkout.
 
 ```sh
 git submodule update --init --recursive
@@ -15,22 +12,20 @@ git submodule update --init --recursive
 Linux builds compile the embedded launcher directly from this checkout with
 static libcap and the Zig musl toolchain.
 
-When updating it, change the submodule pointer, `BUBBLEWRAP_VERSION`, and
-`BUBBLEWRAP_COMMIT` in [`pins.mk`](../pins.mk) together. `make check-bubblewrap`
-verifies the version and checkout commit; extracted release sources also build
-without Git metadata. `make source-dist` includes the submodule's complete
-source tree.
+Update the submodule pointer and its `BUBBLEWRAP_VERSION` and `BUBBLEWRAP_COMMIT`
+pins together. Run `make check-bubblewrap` to verify the version and checkout
+commit. `make source-dist` includes the full submodule source tree so the
+extracted releases can build without Git metadata. See [pins.mk](../pins.mk).
 
 ## Downloaded sources
 
-The build downloads the Linux source tarball pinned in `pins.mk`, checks its
-SHA-256, applies Terra's patches and configuration, then embeds `vmlinux`.
-Downloaded kernel and filesystem build inputs are pinned and
-checksum-verified by the build scripts. The musl C toolchain comes from Zig
-through `scripts/toolchain/zig-musl-*`.
+The build scripts download pinned kernel and filesystem inputs and verify
+their SHA-256 checksums. The kernel build applies Terra's patches and
+configuration and packages `vmlinux` for embedding. The
+`scripts/toolchain/zig-musl-*` wrappers use Zig as the musl C toolchain.
 
-For a kernel update, update `KERNEL_VERSION`, `KERNEL_URL`, and
-`KERNEL_SHA256` in `pins.mk` together, keep the kernel configuration checks
-passing, and rebuild the embedded assets. Then run `make verify`,
-`make test-component-boot`, and `make test-component-vmm` on a host with
-`/dev/kvm`.
+To update Linux, change `KERNEL_VERSION` and `KERNEL_SHA256` in `pins.mk` and
+check that `KERNEL_URL` points to the pinned tarball. Run `make guest-assets`
+to rebuild the images and check the resolved kernel configuration. Then run
+`make verify`. On a host with `/dev/kvm`, run `make test-component-boot` and
+`make test-component-vmm`.

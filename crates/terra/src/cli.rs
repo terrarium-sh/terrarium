@@ -22,7 +22,7 @@ use terra_protocol::DEFAULT_STOP_GRACE_SECS;
                        terra dev logs -f           Follow the box's log"
 )]
 pub struct Cli {
-    /// Box name. Default: this directory's only box.
+    /// Box name, or a recipe path for setup, reconfigure or show. Defaults to this directory's only box.
     #[arg(value_name = "BOX")]
     pub name: Option<String>,
     #[command(subcommand)]
@@ -52,18 +52,17 @@ impl Cli {
             return Ok(());
         };
         let verb = cmd.verb();
-        let boot_hint = if cmd.takes_the_box() {
-            format!(
-                "or run the box first (`terra {box_name} -d`) and then `terra {box_name} {verb}`",
-                box_name = self.name.as_deref().unwrap_or("<box>"),
-            )
-        } else {
-            format!("or run `terra {verb}` without a box")
-        };
-        anyhow::ensure!(
-            !self.has_boot_flags(),
-            "the boot flags shape a boot, and `{verb}` is not one - drop them, {boot_hint}",
-        );
+        if self.has_boot_flags() {
+            let hint = if cmd.takes_the_box() {
+                let name = self.name.as_deref().unwrap_or("<box>");
+                let box_name = crate::recipe::resolve::BoxArg::parse(name)
+                    .map_or_else(|_| "<box>".to_string(), |arg| arg.box_name());
+                format!("drop them and use `terra {box_name} -d` to start the box separately")
+            } else {
+                format!("run `terra {verb}` without them")
+            };
+            anyhow::bail!("boot flags cannot be used with `{verb}` - {hint}");
+        }
         anyhow::ensure!(
             cmd.takes_the_box() || self.name.is_none(),
             "`{verb}` takes no box before it - write `terra {verb}`",
@@ -146,23 +145,34 @@ pub fn parse_or_exit() -> Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Set up a box: apply its recipe, build the guest filesystem and run
-    /// `setup.run`. Safe to run again.
+    /// Build a fresh root filesystem and run `setup.run`.
     ///
-    /// A changed recipe rebuilds the filesystem and reruns setup, keeping
-    /// volumes; a change only to run-time fields (`workload.run`,
-    /// `workload.daemons`, …) applies without a rebuild. Comments, formatting
-    /// and default-valued fields are not changes. Each build checks the host
-    /// targets in `setup.mounts`, as does a dry run that would build.
+    /// Every setup replaces the root and empties `lifetime: setup` volumes.
+    /// It asks before replacing a finished root, even for an unchanged recipe.
+    /// `lifetime: box` volumes keep their data and can grow but cannot shrink.
+    /// To keep the root too, try `terra <box> reconfigure` first.
     ///
-    /// With a readable `terra.yaml`, a box name applies its entry and a recipe
-    /// path is refused. Without one, a recipe path names the box by its file
-    /// stem; a box name reuses the applied recipe, so pass the path again to
-    /// apply edits.
+    /// With `terra.yaml`, pass the box name to apply its entry. Without a
+    /// manifest, pass the recipe path to apply edits. A name without an
+    /// entry reuses the saved recipe.
     #[command(after_long_help = "EXAMPLES:\n    \
                            terra dev setup              Apply the box's terra.yaml entry\n    \
                            terra ./example.yaml setup   Apply a recipe file, without a terra.yaml")]
     Setup(SetupArgs),
+    /// Apply recipe changes while keeping the root filesystem and volumes.
+    ///
+    /// Stop the box first. Changes take effect at the next boot. You can
+    /// update CPU, memory, components, root mode, workload commands, network
+    /// rules and mount sources or modes. Existing images can grow. If a
+    /// change needs a fresh root, Terra names the field and the setup command.
+    ///
+    /// As with `setup`, pass the box name for a `terra.yaml` entry or the
+    /// recipe path for a standalone file. A name without an entry reuses
+    /// the saved recipe. Terra asks again if a workload host path has moved.
+    #[command(after_long_help = "EXAMPLES:\n    \
+                           terra dev reconfigure              Apply the box's terra.yaml entry\n    \
+                           terra ./example.yaml reconfigure   Apply a recipe file, without a terra.yaml")]
+    Reconfigure(TrustRecipeArg),
     /// Run a command in a running box, as a new process beside the workload.
     ///
     /// Runs as the workload's user; `--root` grants root to this one command,
@@ -212,12 +222,13 @@ pub enum Cmd {
     /// Detach one client from the box's session, or all, as if it pressed the
     /// detach key.
     Detach(DetachArgs),
-    /// Print the box's applied recipe - or, for a new box or a recipe path,
-    /// the one setup would apply - with its review hash.
+    /// Show a recipe and its review hash.
     ///
-    /// Shows inline `env:` values, normalized guest paths and host paths as
-    /// written, with notes for symlinks. Omits `env_file` contents. Use
-    /// `setup --dry-run` to check a pending manifest change or setup mounts.
+    /// A box name shows its applied recipe, or its manifest entry for a new
+    /// box. A recipe path shows the file. Includes inline `env:` values,
+    /// normalized guest paths and host paths as written, with notes for
+    /// symlinks. Omits `env_file` contents. Use
+    /// `setup --dry-run` to check whether setup accepts a recipe.
     Show(ShowArgs),
     /// List this directory's boxes and their states, or every box with `--all`.
     #[command(
@@ -254,6 +265,7 @@ impl Cmd {
     fn verb(&self) -> &'static str {
         match self {
             Self::Setup(_) => "setup",
+            Self::Reconfigure(_) => "reconfigure",
             Self::Exec(_) => "exec",
             Self::Put(_) => "put",
             Self::Get(_) => "get",
@@ -275,6 +287,7 @@ impl Cmd {
     fn takes_the_box(&self) -> bool {
         match self {
             Cmd::Setup(_)
+            | Cmd::Reconfigure(_)
             | Cmd::Exec(_)
             | Cmd::Put(_)
             | Cmd::Get(_)
@@ -294,7 +307,7 @@ impl Cmd {
 pub struct TrustRecipeArg {
     /// Apply without asking. =HASH requires a matching recipe review.
     ///
-    /// Required for a new or changed recipe without a terminal. Use =HASH
+    /// Required without a terminal wherever terra would ask. Use =HASH
     /// from the refusal or `terra <box> show` to require a match, even for
     /// an already applied recipe. The hash covers the recipe and the symlink
     /// redirects shown in its notes. Other host paths can change without
@@ -313,21 +326,28 @@ pub struct TrustRecipeArg {
 pub struct SetupArgs {
     #[command(flatten)]
     pub trust: TrustRecipeArg,
-    /// Rebuild the guest filesystem even when the recipe is unchanged, keeping
-    /// volumes.
-    ///
-    /// Use after changing files setup consumes or retargeting a setup mount
-    /// source symlink. To drop volumes the recipe no longer names, run
-    /// `terra <box> storage prune`; to start them empty, `terra <box> rm` first.
-    #[arg(long)]
-    pub rebuild: bool,
     /// Check setup without applying the recipe or building a filesystem.
     ///
     /// Exits 0 when setup checks pass and prints the review hash.
-    /// Without a terminal, an unapproved change exits non-zero.
-    /// Pass the same `--trust-recipe` and `--rebuild` as the setup it checks.
+    /// Without a terminal, a setup that would ask exits non-zero.
+    /// Pass the same `--trust-recipe` as the setup it checks.
     #[arg(long)]
     pub dry_run: bool,
+    /// Limit setup VM runtime. Defaults to no limit.
+    ///
+    /// Use a positive duration such as `30s`, `10m` or `1h`. The timer covers VM boot
+    /// and all of `setup.run`. It starts after approval.
+    /// The next setup starts over with a fresh root filesystem.
+    #[arg(long, value_name = "DURATION", value_parser = parse_setup_timeout)]
+    pub timeout: Option<std::time::Duration>,
+}
+
+fn parse_setup_timeout(value: &str) -> Result<std::time::Duration, String> {
+    let timeout = humantime::parse_duration(value).map_err(|error| error.to_string())?;
+    if timeout.is_zero() {
+        return Err("use a positive duration or omit --timeout for no limit".into());
+    }
+    Ok(timeout)
 }
 
 #[derive(Args, Debug)]
@@ -920,6 +940,7 @@ mod tests {
         // both what was typed and what `word` has to answer.
         let typed: &[&[&str]] = &[
             &["setup"],
+            &["reconfigure"],
             &["exec", "--", "ls"],
             &["put", "./a", "/b"],
             &["get", "/b", "./a"],
@@ -998,25 +1019,25 @@ mod tests {
         );
     }
 
-    /// `--rebuild` rebuilds the filesystem; `--trust-recipe` applies a changed
-    /// recipe without asking. One flag must never mean both.
     #[test]
-    fn rebuilding_and_trusting_are_separate_flags() {
-        let Some(Cmd::Setup(args)) =
-            Cli::parse_from(["terra", "dev", "setup", "--trust-recipe"]).cmd
-        else {
-            panic!("expected setup")
+    fn a_setup_timeout_names_its_unit_and_defaults_to_no_limit() {
+        let parse = |flags: &[&str]| match Cli::try_parse_from(
+            ["terra", "dev", "setup"].iter().chain(flags),
+        )?
+        .cmd
+        {
+            Some(Cmd::Setup(args)) => {
+                Ok::<_, clap::Error>(args.timeout.map(|limit| limit.as_secs()))
+            }
+            cmd => panic!("expected setup, got {cmd:?}"),
         };
-        assert!(args.trust.trust_recipe == Some(None) && !args.rebuild);
-
-        let Some(Cmd::Setup(args)) = Cli::parse_from(["terra", "dev", "setup", "--rebuild"]).cmd
-        else {
-            panic!("expected setup")
-        };
-        assert!(args.rebuild && args.trust.trust_recipe.is_none());
-
-        // A dry run checks a rebuild too: `--rebuild` changes what is approved.
-        assert!(Cli::try_parse_from(["terra", "dev", "setup", "--dry-run", "--rebuild"]).is_ok());
+        assert_eq!(parse(&[]).unwrap(), None);
+        for (text, secs) in [("30s", 30), ("10m", 600), ("1h", 3600), ("1h30m", 5400)] {
+            assert_eq!(parse(&["--timeout", text]).unwrap(), Some(secs), "{text}");
+        }
+        for malformed in ["0", "0s", "30", "s", "-1s", "1x"] {
+            assert!(parse(&["--timeout", malformed]).is_err(), "{malformed}");
+        }
     }
 
     /// A space leaves the next word for a positional argument, such as the import archive.

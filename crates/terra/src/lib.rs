@@ -23,8 +23,6 @@ mod process;
 pub mod recipe;
 
 pub use render::render_error;
-#[doc(hidden)]
-pub use state::digest_setup_boot_inputs;
 mod render;
 #[doc(hidden)]
 pub mod role;
@@ -93,10 +91,23 @@ pub async fn run() -> Result<ExitCode> {
     // so it is read here rather than eight times over.
     let name = args.name.as_deref();
     match &args.cmd {
-        None => cmd::start::run(name, &args.boot, &resolve_project_dir()?, is_at_a_terminal).await,
+        None => {
+            cmd::start::run(
+                name,
+                &args.boot,
+                &resolve_project_dir()?,
+                &read_cwd()?,
+                is_at_a_terminal,
+            )
+            .await
+        }
         Some(Cmd::Setup(a)) => {
             let project_dir = resolve_project_dir()?;
             cmd::setup::run(a, name, &project_dir, &read_cwd()?, is_at_a_terminal).await
+        }
+        Some(Cmd::Reconfigure(a)) => {
+            let project_dir = resolve_project_dir()?;
+            cmd::reconfigure::run(a, name, &project_dir, &read_cwd()?, is_at_a_terminal)
         }
         Some(Cmd::Exec(a)) => {
             cmd::exec::run(a, name, &resolve_project_dir()?, is_at_a_terminal).await

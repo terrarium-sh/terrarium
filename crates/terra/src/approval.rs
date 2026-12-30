@@ -1,11 +1,11 @@
-//! Review and approve a recipe and its host paths before setup or import.
+//! Review and approve a recipe and its host paths.
 
 use crate::policy::mount;
 use crate::recipe::resolve::{self, ResolvedRecipe};
-use crate::recipe::{Recipe, build_review_value, merge_env_file};
+use crate::recipe::{MANIFEST_FILE, Recipe, build_review_value, merge_env_file};
 use crate::render::{Note, build_review_notes, escape_printable_path, render_review_yaml};
 use crate::state::{self, BoxRef};
-use crate::vm::boot;
+use crate::vm::{boot, image};
 use anyhow::{Context, Result};
 use sha2::{Digest as _, Sha256};
 use std::fmt::Write as _;
@@ -56,8 +56,14 @@ pub(crate) struct ApprovedRecipe {
 }
 
 impl ApprovedRecipe {
-    /// Write the applied recipe files this approval changes into `dir`, and name them.
-    pub(crate) fn write_applied_recipe(&self, dir: &Path) -> Result<Vec<&'static str>> {
+    pub(crate) fn apply(&self, growth: &[image::ImageGrowth]) -> Result<()> {
+        self.bx.replace_files(growth, |incoming| {
+            self.write_applied_recipe(incoming.get_dir())
+        })
+    }
+
+    /// Write the applied recipe files this approval changes into `dir`.
+    pub(crate) fn write_applied_recipe(&self, dir: &Path) -> Result<()> {
         state::write_applied_recipe(
             dir,
             self.changed_recipe.as_ref().map(|file| file.text.as_str()),
@@ -77,11 +83,21 @@ pub(crate) struct RecipeReview {
 }
 
 pub(crate) fn review_recipe(target: ResolvedRecipe) -> Result<RecipeReview> {
-    let written = target.read_written_recipe()?;
+    if matches!(target.source, resolve::Source::Applied) {
+        let bx = &target.bx;
+        let edit_hint = if target.manifest.is_some() {
+            &format!("add an entry to {MANIFEST_FILE}")
+        } else {
+            "pass the recipe path"
+        };
+        eprintln!("terra: using {bx}'s saved recipe - {edit_hint} to apply edits");
+    }
+    let mut written = target.read_written_recipe()?;
     let recipe = target.resolve_workload_paths(written.clone())?;
+    crate::recipe::normalize_guest_settings(&mut written)?;
     let ResolvedRecipe { bx, source, .. } = target;
     let previous_paths = bx.load_pinned_paths()?;
-    let changed_recipe = find_changed_recipe(&bx, source);
+    let changed_recipe = find_changed_recipe(&bx, source, &written);
     Ok(RecipeReview {
         bx,
         written,
@@ -96,10 +112,8 @@ impl RecipeReview {
         &self.bx
     }
 
-    pub(crate) fn get_changed_text(&self) -> Option<&str> {
-        self.changed_recipe
-            .as_ref()
-            .map(|changed| changed.file.text.as_str())
+    pub(crate) fn get_written_recipe(&self) -> &Recipe {
+        &self.written
     }
 
     pub(crate) fn approve(
@@ -123,7 +137,7 @@ impl RecipeReview {
         }
         let paths = match effect {
             ApplyEffect::Create | ApplyEffect::Rebuild => state::PinnedPaths::for_setup(&recipe),
-            ApplyEffect::Update | ApplyEffect::PinPaths => {
+            ApplyEffect::Update => {
                 state::PinnedPaths::for_kept_root(&recipe, previous_paths.as_ref())
             }
             ApplyEffect::Import => state::PinnedPaths::new(&recipe, None),
@@ -132,7 +146,12 @@ impl RecipeReview {
         let mut warnings = describe_path_warnings(&bx, &paths, previous_paths.as_ref());
         let mut shown = ShownRecipe::new(&written, &recipe, bx.get_project_dir())?;
         let action = decide_review_action(approval, &shown.review_hash, is_at_a_terminal);
-        if changed_recipe.is_some() || !warnings.is_empty() {
+        let needs_review =
+            changed_recipe.is_some() || !warnings.is_empty() || effect == ApplyEffect::Rebuild;
+        if needs_review || effect == ApplyEffect::Create {
+            append_apply_warnings(&mut warnings, &bx, changed_recipe.as_ref(), &recipe, effect);
+        }
+        if needs_review {
             if !is_at_a_terminal
                 && matches!(
                     action,
@@ -142,7 +161,6 @@ impl RecipeReview {
                 shown.hide_inline_env();
             }
             shown.notes.extend(describe_skipped_setup(&bx, effect));
-            append_apply_warnings(&mut warnings, changed_recipe.as_ref(), &recipe, effect);
             let page = ApprovalPage {
                 bx: &bx,
                 effect,
@@ -161,6 +179,8 @@ impl RecipeReview {
                  --trust-recipe={review_hash} matches it.",
                 bx.get_name()
             );
+        } else if !warnings.is_empty() {
+            eprintln!("terra: {}", warnings.join("\n"));
         }
         let pinned_paths = (previous_paths.as_ref() != Some(&paths)).then_some(paths);
         merge_env_file(&mut recipe)?;
@@ -178,7 +198,7 @@ impl RecipeReview {
 fn describe_skipped_setup(bx: &BoxRef, effect: ApplyEffect) -> Option<Note> {
     let text = match effect {
         ApplyEffect::Create | ApplyEffect::Rebuild => return None,
-        ApplyEffect::Update | ApplyEffect::PinPaths => {
+        ApplyEffect::Update => {
             format!("setup does not run: {bx} keeps its root filesystem")
         }
         ApplyEffect::Import => {
@@ -248,19 +268,17 @@ fn describe_path_change(at: &str, old: Option<&PathBuf>, new: Option<&PathBuf>) 
     let display =
         |path: Option<&PathBuf>| path.map_or_else(|| "(none)".to_string(), |p| format!("{p:?}"));
     format!(
-        "WARNING: {at} target changed since the last setup: {} -> {}",
+        "WARNING: {at} target changed since the last approval: {} -> {}",
         display(old),
         display(new)
     )
 }
 
-/// A recipe that differs from the applied recipe, and what brought it to setup.
 struct ChangedRecipe {
     file: resolve::RecipeFile,
     carrier: RecipeCarrier,
 }
 
-/// What brought a recipe to setup, which the page names.
 #[derive(Clone, Copy)]
 enum RecipeCarrier {
     File,
@@ -268,14 +286,18 @@ enum RecipeCarrier {
     StorageArtifact,
 }
 
-fn find_changed_recipe(bx: &BoxRef, source: resolve::Source) -> Option<ChangedRecipe> {
+fn find_changed_recipe(
+    bx: &BoxRef,
+    source: resolve::Source,
+    written: &Recipe,
+) -> Option<ChangedRecipe> {
     let (file, carrier) = match source {
         resolve::Source::Applied => return None,
         resolve::Source::File(file) => (file, RecipeCarrier::File),
         resolve::Source::Manifest(file) => (file, RecipeCarrier::Manifest),
         resolve::Source::Artifact(file) => (file, RecipeCarrier::StorageArtifact),
     };
-    is_recipe_changed(carrier, bx.is_recipe_applied(&file.text))
+    is_recipe_changed(carrier, bx.matches_applied_recipe(written))
         .then_some(ChangedRecipe { file, carrier })
 }
 
@@ -345,11 +367,7 @@ fn hash_review(review: &yaml_serde::Value, detours: &[mount::Detour]) -> Result<
     Ok(hex)
 }
 
-fn build_apply_lead(
-    bx: &BoxRef,
-    changed_recipe: Option<&ChangedRecipe>,
-    effect: ApplyEffect,
-) -> String {
+fn build_apply_lead(bx: &BoxRef, changed_recipe: Option<&ChangedRecipe>) -> String {
     if let Some(changed) = changed_recipe {
         let from = &changed.file.from;
         let source = match changed.carrier {
@@ -358,22 +376,30 @@ fn build_apply_lead(
         };
         return format!("applying {source} to {bx}");
     }
-    match effect {
-        ApplyEffect::PinPaths => format!("updating {bx}'s share and env_file paths"),
-        ApplyEffect::Create | ApplyEffect::Rebuild | ApplyEffect::Update | ApplyEffect::Import => {
-            format!("applying {bx}'s recipe again")
-        }
-    }
+    format!("applying {bx}'s recipe again")
 }
 
 fn append_apply_warnings(
     warnings: &mut Vec<String>,
+    bx: &BoxRef,
     changed_recipe: Option<&ChangedRecipe>,
     recipe: &Recipe,
     effect: ApplyEffect,
 ) {
     for sensitive in mount::find_sensitive_mounts(recipe, effect.grant_phases()) {
         warnings.push(format!("WARNING: {}.", sensitive.warning()));
+    }
+    let emptied_volumes = match effect {
+        ApplyEffect::Create | ApplyEffect::Rebuild => {
+            bx.list_volumes_setup_empties(&recipe.volumes)
+        }
+        ApplyEffect::Update | ApplyEffect::Import => Vec::new(),
+    };
+    if !emptied_volumes.is_empty() {
+        warnings.push(format!(
+            "WARNING: setup deletes the data in these volumes: {}.",
+            emptied_volumes.join(", ")
+        ));
     }
     if let Some(ChangedRecipe {
         file,
@@ -391,10 +417,11 @@ fn append_apply_warnings(
 /// What a yes does to the box, which the question names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApplyEffect {
+    /// Setup of a box with no finished root.
     Create,
+    /// Setup over a finished root, which it always asks about.
     Rebuild,
     Update,
-    PinPaths,
     Import,
 }
 
@@ -402,7 +429,16 @@ impl ApplyEffect {
     fn grant_phases(self) -> mount::GrantPhases {
         match self {
             Self::Create | Self::Rebuild => mount::GrantPhases::SetupAndWorkload,
-            Self::Update | Self::PinPaths | Self::Import => mount::GrantPhases::Workload,
+            Self::Update | Self::Import => mount::GrantPhases::Workload,
+        }
+    }
+
+    pub(crate) fn describe(self, bx: &BoxRef) -> String {
+        match self {
+            Self::Create => format!("create {bx} with this recipe"),
+            Self::Rebuild => format!("rebuild {bx} with this recipe"),
+            Self::Update => format!("apply this recipe to {bx} and keep its root"),
+            Self::Import => format!("import this recipe into {bx}"),
         }
     }
 }
@@ -417,7 +453,7 @@ struct ApprovalPage<'a> {
 
 impl ApprovalPage<'_> {
     fn render(&self) -> String {
-        let lead = build_apply_lead(self.bx, self.changed_recipe, self.effect);
+        let lead = build_apply_lead(self.bx, self.changed_recipe);
         let mut page = format!("{lead}:\n");
         for line in self.review.render_yaml().lines() {
             let _ = writeln!(page, "    {line}");
@@ -428,8 +464,8 @@ impl ApprovalPage<'_> {
         if self.effect == ApplyEffect::Rebuild {
             let _ = writeln!(
                 page,
-                "Rebuilding replaces {}'s root filesystem and runs setup commands again; \
-                 box volumes are kept.",
+                "Rebuilding replaces {}'s root filesystem and runs setup commands again. \
+                 `lifetime: box` volumes are kept. To keep the root, try `reconfigure` instead.",
                 self.bx
             );
         }
@@ -442,23 +478,12 @@ impl ApprovalPage<'_> {
         format!(
             "{}Terra needs approval to {}.\n",
             self.render(),
-            self.describe_action()
+            self.effect.describe(self.bx)
         )
     }
 
-    fn describe_action(&self) -> String {
-        let bx = self.bx;
-        match self.effect {
-            ApplyEffect::Create => format!("create {bx} with this recipe"),
-            ApplyEffect::Rebuild => format!("rebuild {bx} with this recipe"),
-            ApplyEffect::Update => format!("apply this recipe to {bx}"),
-            ApplyEffect::PinPaths => format!("use the new paths for {bx}"),
-            ApplyEffect::Import => format!("import this recipe into {bx}"),
-        }
-    }
-
     fn question(&self) -> String {
-        format!("terra: {}? [y/N] ", self.describe_action())
+        format!("terra: {}? [y/N] ", self.effect.describe(self.bx))
     }
 }
 
@@ -502,7 +527,7 @@ fn handle_review(action: ApplyAction, page: &ApprovalPage<'_>) -> Result<()> {
             if action == ApplyAction::WarnAndApply {
                 eprintln!(
                     "terra: --trust-recipe approves this run without asking: it will {}.",
-                    page.describe_action()
+                    page.effect.describe(page.bx)
                 );
             }
             Ok(())
@@ -584,7 +609,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::recipe::{MANIFEST_FILE, MAX_RECIPE_BYTES};
 
-    /// Review and approve a recipe as `terra setup --rebuild` does, as tests drive it.
+    /// Review and approve a recipe as `terra setup` does over a finished root.
     pub(crate) fn approve_as_rebuild(
         target: ResolvedRecipe,
         trust_recipe: bool,
@@ -627,7 +652,7 @@ pub(crate) mod tests {
         );
         assert!(
             warning.contains(
-                r#"workload.mounts[0] target changed since the last setup: "/srv/a" -> "/srv/b""#
+                r#"workload.mounts[0] target changed since the last approval: "/srv/a" -> "/srv/b""#
             ),
             "{warning}"
         );
@@ -662,7 +687,6 @@ pub(crate) mod tests {
         for effect in [
             ApplyEffect::Create,
             ApplyEffect::Update,
-            ApplyEffect::PinPaths,
             ApplyEffect::Import,
         ] {
             let page = page(effect);
@@ -693,7 +717,6 @@ pub(crate) mod tests {
         for (effect, source) in [
             (ApplyEffect::Rebuild, resolve::Source::File(file.clone())),
             (ApplyEffect::Update, resolve::Source::File(file.clone())),
-            (ApplyEffect::PinPaths, resolve::Source::File(file.clone())),
             (ApplyEffect::Import, resolve::Source::Artifact(file.clone())),
         ] {
             let target = ResolvedRecipe {
@@ -748,7 +771,7 @@ pub(crate) mod tests {
             },
             carrier,
         };
-        let lead = |carrier| build_apply_lead(&bx, Some(&changed(carrier)), ApplyEffect::Update);
+        let lead = |carrier| build_apply_lead(&bx, Some(&changed(carrier)));
         assert!(
             lead(RecipeCarrier::Manifest).starts_with("applying terra.yaml's dev entry ("),
             "{}",
@@ -856,8 +879,14 @@ pub(crate) mod tests {
         let approved = approve_reviewed(&bx, reviewed, ApplyEffect::Rebuild, &hash).unwrap();
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         approved.write_applied_recipe(bx.get_dir()).unwrap();
-        approve_as_rebuild(target(reviewed), false, false)
-            .expect("an applied recipe should not be asked about again");
+        let approve_applied = |effect| {
+            let trust = RecipeTrust::Absent;
+            review_recipe(target(reviewed))?.approve(&Approval::Apply { trust }, effect, false)
+        };
+        for effect in [ApplyEffect::Create, ApplyEffect::Update] {
+            approve_applied(effect).expect("an applied recipe should not be asked about again");
+        }
+        approve_applied(ApplyEffect::Rebuild).expect_err("replacing a finished root must ask");
         approve_as_rebuild(target("env:\n  TOKEN: unreviewed\n"), true, false)
             .expect("bare --trust-recipe applies whatever recipe is there");
     }
@@ -939,7 +968,7 @@ pub(crate) mod tests {
                 &Approval::DryRun {
                     trust: RecipeTrust::Reviewed(hash.to_string()),
                 },
-                ApplyEffect::PinPaths,
+                ApplyEffect::Update,
                 false,
             )
         };

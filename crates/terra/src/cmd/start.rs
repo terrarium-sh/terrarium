@@ -74,6 +74,7 @@ pub async fn run(
     name: Option<&str>,
     args: &BootArgs,
     project_dir: &Path,
+    cwd: &Path,
     is_at_a_terminal: bool,
 ) -> Result<ExitCode> {
     let target = resolve::resolve_recipe(name, project_dir, resolve::Purpose::Boot)?;
@@ -102,20 +103,13 @@ pub async fn run(
     let mode = choose_boot_mode(args, is_at_a_terminal)?;
     // Locked before the applied recipe is read - a setup finishing in between would
     // otherwise boot the old recipe on the root it set up for the new one.
-    let lock = target.bx.lock_finished()?;
-    let manifest_divergence = target.find_manifest_divergence();
+    let command = target.bx.build_box_command(None, cwd);
+    let lock = target.bx.lock_finished(&command)?;
+    target.report_manifest_change(&command);
     let (bx, recipe) = target.load_applied_recipe()?;
     let project_dir = bx.get_project_dir().to_path_buf();
     let spec = boot::BootSpec::resolve(recipe, args, project_dir, mode);
     crate::vm::encode_boot_plan(&spec, bx.get_name())?;
-    if let Some(resolve::ManifestDivergence::Changed(from)) = manifest_divergence {
-        let entry = resolve::describe_manifest_entry(bx.get_name(), &from);
-        eprintln!(
-            "terra: note: {entry} now gives a different recipe; this boot runs the applied one \
-             (`terra {box_name} setup` applies the change)",
-            box_name = bx.get_name()
-        );
-    }
     boot::start(&spec, &bx, mode, lock, args.agent.agent_timeout).await
 }
 
@@ -133,7 +127,9 @@ mod tests {
         std::fs::write(dir.path().join("dev.yaml"), "{}").unwrap();
         let args = build_boot_args(&["--foreground"]);
         for name in ["./dev.yaml", "dev"] {
-            let error = run(Some(name), &args, dir.path(), false).await.unwrap_err();
+            let error = run(Some(name), &args, dir.path(), dir.path(), false)
+                .await
+                .unwrap_err();
             assert!(format!("{error:#}").contains("setup"), "{name}: {error:#}");
         }
         assert!(
@@ -220,7 +216,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (bx, lock, _home) = create_box_in(dir.path(), true);
 
-        let setting_up = BoxRef::mark_setting_up(lock.as_ref().unwrap()).unwrap();
+        // An ordinary held box: with no terminal to attach from, this is the
+        // 125 a script reads as "already running".
+        assert_eq!(bx.get_holder().unwrap(), Holder::Running);
+        assert_eq!(
+            build_start_plan(&bx, &build_boot_args(&[]), false).unwrap(),
+            StartPlan::NothingToDo
+        );
+
+        BoxRef::mark_setting_up(lock.as_ref().unwrap()).unwrap();
         assert_eq!(bx.get_holder().unwrap(), Holder::SettingUp);
         let err = build_start_plan(&bx, &build_boot_args(&[]), false)
             .expect_err("a box mid-setup must not be offered as a session to join")
@@ -229,16 +233,6 @@ mod tests {
         // …and `-d`, which used to answer plain success about a box that is
         // not up: a script cannot tell that from a box it can now use.
         assert!(build_start_plan(&bx, &build_boot_args(&["-d"]), false).is_err());
-
-        // The mark goes with the setup, and what is left is an ordinary held
-        // box: with no terminal to attach from, this is the 125 a script reads
-        // as "already running".
-        drop(setting_up);
-        assert_eq!(bx.get_holder().unwrap(), Holder::Running);
-        assert_eq!(
-            build_start_plan(&bx, &build_boot_args(&[]), false).unwrap(),
-            StartPlan::NothingToDo
-        );
     }
 
     /// `--root` and `--foreground` each shape a boot, and a box that is already

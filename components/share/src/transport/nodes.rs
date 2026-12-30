@@ -14,16 +14,13 @@ use crate::wire;
 const PRUNE_FORGET_TIMEOUT: u64 = 1_000_000_000;
 const PRUNE_RESEND_INTERVAL: u64 = 10_000_000_000;
 
-pub(super) type IdentityKey = (u64, u64, u64);
-
-fn identity_key(identity: &host::Identity) -> IdentityKey {
-    (identity.volume, identity.high, identity.low)
-}
-
-pub(super) type NodeKey = (IdentityKey, u32);
+pub(super) type NodeKey = ((u64, u64, u64), u32);
 
 pub(super) fn node_key(identity: &host::Identity, kind: host::FileKind) -> NodeKey {
-    (identity_key(identity), kind_mode(kind) >> 12)
+    (
+        (identity.volume, identity.high, identity.low),
+        kind_mode(kind) >> 12,
+    )
 }
 
 pub(super) struct NodeRecord {
@@ -76,6 +73,7 @@ pub(super) struct OpenHandle {
     pub opened: Arc<host::Opened>,
 }
 
+#[derive(Clone)]
 pub(super) struct OpenDirectory {
     pub node: u64,
     pub opened: Arc<host::Opened>,
@@ -285,11 +283,16 @@ pub(super) fn choose_entry_timeout(state: &State) -> u64 {
 }
 
 pub(super) fn clear_runtime(state: &mut State) {
+    wake_prune_receiver(state);
     let max_nodes = state.max_nodes;
     let root = state.nodes.remove(&1);
     *state = State::new(max_nodes);
     if let Some(root) = root {
-        state.set_root(root);
+        state.set_root(NodeRecord::new(
+            root.key,
+            root.descriptor,
+            crate::wasi::clocks::monotonic_clock::now(),
+        ));
     }
 }
 

@@ -117,13 +117,13 @@ fn vm_pid(running: &RunningBox) -> u32 {
         .lines()
         .find_map(|line| line.split('\t').nth(3))
         .unwrap_or_else(|| panic!("`terra ls --tsv` did not report box files:\n{listing}"));
-    std::fs::read_to_string(Path::new(files).join("terra.pid"))
-        .unwrap_or_else(|error| panic!("reading {files}/terra.pid: {error}"))
+    std::fs::read_to_string(Path::new(files).join("host.pid"))
+        .unwrap_or_else(|error| panic!("reading {files}/host.pid: {error}"))
         .split_whitespace()
         .next()
         .expect("pid field")
         .parse()
-        .unwrap_or_else(|error| panic!("parsing {files}/terra.pid: {error}"))
+        .unwrap_or_else(|error| panic!("parsing {files}/host.pid: {error}"))
 }
 
 /// The VM process's host memory. On macOS, guest-touched pages show in

@@ -580,7 +580,7 @@ mod tests {
             .verify_workload_pins(&changed)
             .expect_err("a changed target must not be granted")
             .to_string();
-        assert!(error.contains("moved since the last setup"), "{error}");
+        assert!(error.contains("moved since the last approval"), "{error}");
     }
 
     /// A guest that can write the terra binary picks what the next run does, as

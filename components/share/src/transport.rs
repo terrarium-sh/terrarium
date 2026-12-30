@@ -3,7 +3,7 @@ mod nodes;
 mod requests;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Waker;
 
 use futures::future::{Either, select};
@@ -42,7 +42,6 @@ enum ReplyBody {
 async fn readdir(
     snapshot: &mut Option<DirectoryListing>,
     opened: &host::Opened,
-    parent: &host::Descriptor,
     cookie: u64,
     max_bytes: usize,
 ) -> Result<Vec<u8>, i32> {
@@ -67,7 +66,7 @@ async fn readdir(
             return Err(wire::EINVAL);
         }
         let names = page.iter().map(|(_, entry)| entry.name.clone()).collect();
-        let identities = host::identities_at(parent, names)
+        let identities = host::identities_at(opened, names)
             .await
             .map_err(host_error)?;
         for ((index, entry), identity) in page.into_iter().zip(identities) {
@@ -87,6 +86,7 @@ async fn readdir(
 
 #[derive(Default)]
 struct State {
+    mount: MountIdentity,
     /// The guest's one request that waits for nodes to forget.
     prune_receiver: Option<Waker>,
     is_prune_enabled: bool,
@@ -124,12 +124,32 @@ impl State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 pub static DEVICE: RequestDevice = RequestDevice::new();
 
+fn lock_state() -> MutexGuard<'static, Option<State>> {
+    STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Runs `operation` on the live state; fails once the device closed.
 fn with_state<T>(operation: impl FnOnce(&mut State) -> Result<T, i32>) -> Result<T, i32> {
-    let mut state = STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    operation(state.as_mut().ok_or(wire::EIO)?)
+    operation(lock_state().as_mut().ok_or(wire::EIO)?)
+}
+
+#[derive(Clone, Default)]
+struct MountIdentity(Arc<()>);
+
+impl MountIdentity {
+    fn with_state<T>(
+        &self,
+        operation: impl FnOnce(&mut State) -> Result<T, i32>,
+    ) -> Result<T, i32> {
+        with_state(|state| {
+            if !Arc::ptr_eq(&self.0, &state.mount.0) {
+                return Err(wire::ENODEV);
+            }
+            operation(state)
+        })
+    }
 }
 
 struct RequestBuffers<'a> {
@@ -233,9 +253,7 @@ pub async fn configure(tag: &str, max_nodes: u32) -> Result<(), DeviceError> {
     );
     let mut state = State::new(max_nodes);
     state.set_root(root);
-    *STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+    *lock_state() = Some(state);
     let limit = memory::address_limit();
     DEVICE.configure(
         MmioTransport::new(limit, DEVICE_ID, VIRTIO_F_VERSION_1, config).with_queue_count(2),
@@ -251,11 +269,7 @@ pub async fn run() {
 pub async fn close() -> Result<(), DeviceError> {
     DEVICE.close();
     let flush = async {
-        let Some(state) = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
+        let Some(state) = lock_state().take() else {
             return Ok(());
         };
         let results = futures::future::join_all(
@@ -301,13 +315,12 @@ mod tests {
                 })
                 .into(),
         ));
-        let parent = nodes::tests::placeholder_descriptor();
         // SAFETY: the handle is never used, and the value is forgotten so its drop never runs.
         let opened = std::mem::ManuallyDrop::new(unsafe { host::Opened::from_handle(1) });
-        let result = futures::executor::block_on(readdir(&mut snapshot, &opened, &parent, 1, 8));
+        let result = futures::executor::block_on(readdir(&mut snapshot, &opened, 1, 8));
         assert_eq!(result, Err(wire::EINVAL));
         snapshot = Some(DirectoryListing::default());
-        let result = futures::executor::block_on(readdir(&mut snapshot, &opened, &parent, 1, 8));
+        let result = futures::executor::block_on(readdir(&mut snapshot, &opened, 1, 8));
         assert_eq!(result, Ok(Vec::new()));
     }
 }

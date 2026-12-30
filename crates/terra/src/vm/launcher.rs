@@ -77,7 +77,7 @@ fn build_sandbox_grants(spec: &BootSpec, bx: &BoxRef) -> Result<Vec<Grant>> {
         grants.push(grant);
     }
     // The box directory itself stays ungranted: it holds stale volumes the recipe no longer names
-    // and entries the host CLI trusts, such as an import journal.
+    // and entries the host CLI trusts, such as the setup stamp.
     grants.push(Grant::new(
         bx.get_dir().join(state::RUNTIME_LOG_DIR),
         Access::ReadWrite,
@@ -258,8 +258,8 @@ mod tests {
                 "message:session/SessionControlReply",
                 "host:terminal",
             ],
-            "show" => &["host:recipe", "host:terminal"],
-            "storage import" => &[
+            "show" => &["host:recipe", "host:images", "host:terminal"],
+            "reconfigure" | "storage import" => &[
                 "host:recipe",
                 "host:run-lock",
                 "host:images",

@@ -7,10 +7,11 @@ use std::num::TryFromIntError;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    Access, Disposition, FileError, FileId, Kind, LeafRules, MAX_TARGET_BYTES, Time,
-    validate_leaf_for, validate_target,
+    Access, Disposition, FileError, FileId, Kind, LeafRules, Time, validate_leaf_for,
+    validate_target,
 };
 use crate::filesystem::AccessMode;
+use terra_limits::MAX_LINK_TARGET_BYTES;
 
 #[cfg(kani)]
 mod proofs;
@@ -599,7 +600,7 @@ fn parse_wsl_symlink_data(data: &[u8]) -> Result<String, FileError> {
     let (version, target) = data.split_first_chunk::<4>().ok_or(FileError::Invalid)?;
     if u32::from_le_bytes(*version) != WSL_SYMLINK_VERSION
         || target.is_empty()
-        || target.len() > MAX_TARGET_BYTES
+        || target.len() > MAX_LINK_TARGET_BYTES
     {
         return Err(FileError::Invalid);
     }

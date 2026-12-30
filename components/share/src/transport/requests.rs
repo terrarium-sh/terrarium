@@ -3,13 +3,13 @@ use super::codec::{
     split_name, statfs_out, timestamp, write_out,
 };
 use super::nodes::{
-    OpenDirectory, OpenHandle, choose_entry_timeout, clear_runtime, increment_lookup, intern_node,
-    node_key, queue_pressure_prunes, release_node, take_id, take_prune_reply, unpin_node,
-    wake_prune_receiver,
+    NodeRecord, OpenDirectory, OpenHandle, choose_entry_timeout, clear_runtime, increment_lookup,
+    intern_node, node_key, queue_pressure_prunes, release_node, take_id, take_prune_reply,
+    unpin_node, wake_prune_receiver,
 };
 use super::{
-    DEVICE, MAX_DIRECTORIES, MAX_HANDLES, PRESSURE_RETRIES, PRESSURE_RETRY_INTERVAL, ReplyBody,
-    State, readdir, wire, with_state,
+    DEVICE, MAX_DIRECTORIES, MAX_HANDLES, MountIdentity, PRESSURE_RETRIES, PRESSURE_RETRY_INTERVAL,
+    ReplyBody, State, readdir, wire, with_state,
 };
 use crate::terra::share::host;
 use crate::wire::{u32_at, u64_at};
@@ -21,26 +21,32 @@ use wire::Request;
 
 /// Table slots held for a request that mutates the host before it can insert its results, so a
 /// full table refuses it before the host changes.
-struct Reservation {
+struct Reservation<'a> {
+    mount: &'a MountIdentity,
     nodes: usize,
     handles: usize,
 }
 
-impl Reservation {
+impl Reservation<'_> {
+    fn commit<T>(mut self, operation: impl FnOnce(&mut State) -> Result<T, i32>) -> Result<T, i32> {
+        self.mount.with_state(|state| {
+            self.release(state);
+            operation(state)
+        })
+    }
+
     fn release(&mut self, state: &mut State) {
-        // An INIT in between already dropped every reservation.
-        state.reserved_nodes = state
-            .reserved_nodes
-            .saturating_sub(std::mem::take(&mut self.nodes));
-        state.reserved_handles = state
-            .reserved_handles
-            .saturating_sub(std::mem::take(&mut self.handles));
+        state.reserved_nodes -= std::mem::take(&mut self.nodes);
+        state.reserved_handles -= std::mem::take(&mut self.handles);
     }
 }
 
-impl Drop for Reservation {
+impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        let _ = with_state(|state| {
+        if self.nodes == 0 && self.handles == 0 {
+            return;
+        }
+        let _ = self.mount.with_state(|state| {
             self.release(state);
             Ok(())
         });
@@ -50,15 +56,16 @@ impl Drop for Reservation {
 /// Runs `attempt` until it yields a value, waiting for pruning to free room while it yields
 /// `None`. Gives up with `EMFILE` once no prune is on its way or the retries are spent.
 async fn with_room<T>(
+    mount: &MountIdentity,
     mut attempt: impl FnMut(&mut State) -> Result<Option<T>, i32>,
 ) -> Result<T, i32> {
     let mut retries = 0;
     loop {
-        if let Some(value) = with_state(&mut attempt)? {
+        if let Some(value) = mount.with_state(&mut attempt)? {
             return Ok(value);
         }
         if retries == PRESSURE_RETRIES
-            || !with_state(|state| {
+            || !mount.with_state(|state| {
                 Ok(queue_pressure_prunes(
                     state,
                     crate::wasi::clocks::monotonic_clock::now(),
@@ -72,8 +79,12 @@ async fn with_room<T>(
     }
 }
 
-async fn reserve(nodes: usize, handles: usize) -> Result<Reservation, i32> {
-    with_room(|state| {
+async fn reserve(
+    mount: &MountIdentity,
+    nodes: usize,
+    handles: usize,
+) -> Result<Reservation<'_>, i32> {
+    with_room(mount, |state| {
         if state.handles.len() + state.reserved_handles + handles > MAX_HANDLES {
             return Err(wire::EMFILE);
         }
@@ -85,15 +96,14 @@ async fn reserve(nodes: usize, handles: usize) -> Result<Reservation, i32> {
         Ok(Some(()))
     })
     .await?;
-    Ok(Reservation { nodes, handles })
+    Ok(Reservation {
+        mount,
+        nodes,
+        handles,
+    })
 }
 
-fn insert_entry(
-    state: &mut State,
-    reservation: &mut Reservation,
-    entry: host::Entry,
-) -> Result<(u64, Vec<u8>), i32> {
-    reservation.release(state);
+fn insert_entry(state: &mut State, entry: host::Entry) -> Result<(u64, Vec<u8>), i32> {
     let host::Entry { descriptor, stat } = entry;
     let inode = intern_node(
         state,
@@ -133,12 +143,8 @@ pub(super) async fn execute(
             Vec::new()
         }
         wire::FSYNCDIR => {
-            let id = u64_at(request.body, 0)?;
-            let directory = with_state(|state| {
-                let directory = state.directories.get(&id).ok_or(wire::EBADF)?;
-                Ok(Arc::clone(&directory.opened))
-            })?;
-            host::sync_directory(&directory).await.map_err(host_error)?;
+            let opened = with_state(|state| clone_directory_handle(state, request))?;
+            host::sync_directory(&opened).await.map_err(host_error)?;
             Vec::new()
         }
         wire::INIT => with_state(|state| {
@@ -147,8 +153,7 @@ pub(super) async fn execute(
             state.is_prune_enabled = u32_at(&reply, 32).unwrap_or(0) & wire::INIT_PRUNE != 0;
             Ok(reply)
         })?,
-        wire::RELEASE => with_state(|state| Ok(release_file(state, request)))?,
-        wire::RELEASEDIR => with_state(|state| Ok(release_directory(state, request)))?,
+        wire::RELEASE | wire::RELEASEDIR => with_state(|state| release(state, request))?,
         wire::FLUSH => {
             flush_body(request.body)?;
             Vec::new()
@@ -183,7 +188,7 @@ pub(super) async fn execute(
 
 /// Waits until nodes are queued for pruning and returns the reply that names them.
 async fn receive_prunes(request: &Request<'_>, reply_capacity: u64) -> Result<Vec<u8>, i32> {
-    with_state(|state| {
+    let mount = with_state(|state| {
         if !state.is_prune_enabled {
             Err(wire::ENODEV)
         } else if state.prune_receiver.is_some() {
@@ -194,11 +199,11 @@ async fn receive_prunes(request: &Request<'_>, reply_capacity: u64) -> Result<Ve
         {
             Err(wire::EINVAL)
         } else {
-            Ok(())
+            Ok(state.mount.clone())
         }
     })?;
     poll_fn(|context| {
-        let taken = with_state(|state| {
+        let taken = mount.with_state(|state| {
             if !state.is_prune_enabled {
                 return Err(wire::ENODEV);
             }
@@ -213,23 +218,32 @@ async fn receive_prunes(request: &Request<'_>, reply_capacity: u64) -> Result<Ve
     .await
 }
 
+fn touch_record(state: &mut State, id: u64) -> Result<&mut NodeRecord, i32> {
+    let record = state.nodes.get_mut(&id).ok_or(wire::ENOENT)?;
+    record.touch(crate::wasi::clocks::monotonic_clock::now());
+    Ok(record)
+}
+
 fn touch_node(id: u64) -> Result<Arc<host::Descriptor>, i32> {
+    with_state(|state| Ok(Arc::clone(&touch_record(state, id)?.descriptor)))
+}
+
+fn touch_node_on_mount(id: u64) -> Result<(Arc<host::Descriptor>, MountIdentity), i32> {
     with_state(|state| {
-        let now = crate::wasi::clocks::monotonic_clock::now();
-        let record = state.nodes.get_mut(&id).ok_or(wire::ENOENT)?;
-        record.touch(now);
-        Ok(Arc::clone(&record.descriptor))
+        let descriptor = Arc::clone(&touch_record(state, id)?.descriptor);
+        Ok((descriptor, state.mount.clone()))
     })
 }
 
 /// Keeps a node in `State::nodes` while an async request re-references its ID after awaiting.
 struct NodePin {
+    mount: MountIdentity,
     node: u64,
 }
 
 impl Drop for NodePin {
     fn drop(&mut self) {
-        let _ = with_state(|state| {
+        let _ = self.mount.with_state(|state| {
             unpin_node(state, self.node);
             Ok(())
         });
@@ -237,14 +251,16 @@ impl Drop for NodePin {
 }
 
 fn pin_node(id: u64) -> Result<(Arc<host::Descriptor>, NodePin), i32> {
-    let descriptor = with_state(|state| {
-        let now = crate::wasi::clocks::monotonic_clock::now();
-        let record = state.nodes.get_mut(&id).ok_or(wire::ENOENT)?;
-        record.touch(now);
+    with_state(|state| {
+        let record = touch_record(state, id)?;
         record.in_flight = record.in_flight.checked_add(1).ok_or(wire::EOVERFLOW)?;
-        Ok(Arc::clone(&record.descriptor))
-    })?;
-    Ok((descriptor, NodePin { node: id }))
+        let descriptor = Arc::clone(&record.descriptor);
+        let pin = NodePin {
+            mount: state.mount.clone(),
+            node: id,
+        };
+        Ok((descriptor, pin))
+    })
 }
 
 async fn get_attributes(request: &Request<'_>) -> Result<Vec<u8>, i32> {
@@ -255,19 +271,19 @@ async fn get_attributes(request: &Request<'_>) -> Result<Vec<u8>, i32> {
 
 async fn lookup_entry(request: &Request<'_>) -> Result<Vec<u8>, i32> {
     let (name, _) = split_name(request.body)?;
-    let directory = touch_node(request.node)?;
+    let (directory, mount) = touch_node_on_mount(request.node)?;
     let host::Entry { descriptor, stat } =
         host::lookup(&directory, name).await.map_err(host_error)?;
     let descriptor = Arc::new(descriptor);
-    let inode = with_room(|state| {
-        Ok(intern_node(
+    with_room(&mount, |state| {
+        let inode = intern_node(
             state,
             node_key(&stat.identity, stat.kind),
             Arc::clone(&descriptor),
-        ))
+        );
+        Ok(inode.map(|id| entry_out(&stat, id, choose_entry_timeout(state))))
     })
-    .await?;
-    with_state(|state| Ok(entry_out(&stat, inode, choose_entry_timeout(state))))
+    .await
 }
 
 async fn read_link(request: &Request<'_>) -> Result<Vec<u8>, i32> {
@@ -306,12 +322,12 @@ async fn set_attributes(request: &Request<'_>) -> Result<Vec<u8>, i32> {
 async fn create_directory(request: &Request<'_>) -> Result<Vec<u8>, i32> {
     let mode = u32_at(request.body, 0)?;
     let (name, _) = split_name(request.body.get(8..).unwrap_or_default())?;
-    let directory = touch_node(request.node)?;
-    let mut reservation = reserve(1, 0).await?;
+    let (directory, mount) = touch_node_on_mount(request.node)?;
+    let reservation = reserve(&mount, 1, 0).await?;
     let entry = host::mkdir(&directory, name, mode)
         .await
         .map_err(host_error)?;
-    with_state(|state| Ok(insert_entry(state, &mut reservation, entry)?.1))
+    reservation.commit(|state| Ok(insert_entry(state, entry)?.1))
 }
 
 async fn create_file(request: &Request<'_>) -> Result<Vec<u8>, i32> {
@@ -319,14 +335,14 @@ async fn create_file(request: &Request<'_>) -> Result<Vec<u8>, i32> {
     let mode = u32_at(request.body, 4)?;
     let (name, _) = split_name(request.body.get(16..).unwrap_or_default())?;
     let (access, disposition, truncate) = create_flags(flags)?;
-    let directory = touch_node(request.node)?;
-    let mut reservation = reserve(1, 1).await?;
+    let (directory, mount) = touch_node_on_mount(request.node)?;
+    let reservation = reserve(&mount, 1, 1).await?;
     let (entry, opened) = host::create(&directory, name, access, disposition, truncate, mode)
         .await
         .map_err(host_error)?;
     let is_writable = !matches!(access, host::Access::Read);
-    with_state(|state| {
-        let (inode, mut out) = insert_entry(state, &mut reservation, entry)?;
+    reservation.commit(|state| {
+        let (inode, mut out) = insert_entry(state, entry)?;
         let handle = insert_handle(state, inode, opened, is_writable);
         out.extend_from_slice(&open_out(handle));
         Ok(out)
@@ -371,12 +387,12 @@ async fn rename_entry(request: &Request<'_>) -> Result<Vec<u8>, i32> {
 async fn link_entry(request: &Request<'_>) -> Result<Vec<u8>, i32> {
     let old_inode = u64_at(request.body, 0)?;
     let (name, _) = split_name(request.body.get(8..).unwrap_or_default())?;
-    let (source, _source_pin) = pin_node(old_inode)?;
+    let (source, source_pin) = pin_node(old_inode)?;
     let parent = touch_node(request.node)?;
     let stat = host::link(&source, &parent, name)
         .await
         .map_err(host_error)?;
-    with_state(|state| {
+    source_pin.mount.with_state(|state| {
         increment_lookup(state, old_inode);
         Ok(entry_out(&stat, old_inode, choose_entry_timeout(state)))
     })
@@ -385,43 +401,39 @@ async fn link_entry(request: &Request<'_>) -> Result<Vec<u8>, i32> {
 async fn create_symlink(request: &Request<'_>) -> Result<Vec<u8>, i32> {
     let (name, rest) = split_name(request.body)?;
     let target = rest.strip_suffix(&[0]).ok_or(wire::EINVAL)?;
-    if target.len() > wire::MAX_LINK_TARGET_BYTES {
+    if target.len() > terra_limits::MAX_LINK_TARGET_BYTES {
         return Err(wire::ENAMETOOLONG);
     }
     let target = core::str::from_utf8(target)
         .map_err(|_| wire::EILSEQ)?
         .to_owned();
-    let directory = touch_node(request.node)?;
-    let mut reservation = reserve(1, 0).await?;
+    let (directory, mount) = touch_node_on_mount(request.node)?;
+    let reservation = reserve(&mount, 1, 0).await?;
     let entry = host::symlink(&directory, name, target)
         .await
         .map_err(host_error)?;
-    with_state(|state| Ok(insert_entry(state, &mut reservation, entry)?.1))
+    reservation.commit(|state| Ok(insert_entry(state, entry)?.1))
 }
 
 async fn open_file(request: &Request<'_>) -> Result<Vec<u8>, i32> {
     let (access, truncate) = open_flags(u32_at(request.body, 0)?)?;
-    let (descriptor, _pin) = pin_node(request.node)?;
-    let mut reservation = reserve(0, 1).await?;
+    let (descriptor, pin) = pin_node(request.node)?;
+    let reservation = reserve(&pin.mount, 0, 1).await?;
     let opened = host::open(&descriptor, access, truncate)
         .await
         .map_err(host_error)?;
     let is_writable = !matches!(access, host::Access::Read);
-    let handle = with_state(|state| {
-        reservation.release(state);
-        Ok(insert_handle(state, request.node, opened, is_writable))
-    })?;
+    let handle =
+        reservation.commit(|state| Ok(insert_handle(state, request.node, opened, is_writable)))?;
     Ok(open_out(handle))
 }
 
 async fn open_directory(request: &Request<'_>) -> Result<Vec<u8>, i32> {
-    let (descriptor, _pin) = pin_node(request.node)?;
-    let opened = Arc::new(
-        host::open_directory(&descriptor)
-            .await
-            .map_err(host_error)?,
-    );
-    let handle = with_state(|state| {
+    let (descriptor, pin) = pin_node(request.node)?;
+    let opened = host::open_directory(&descriptor)
+        .await
+        .map_err(host_error)?;
+    let handle = pin.mount.with_state(|state| {
         if state.directories.len() >= MAX_DIRECTORIES {
             return Err(wire::EMFILE);
         }
@@ -430,7 +442,7 @@ async fn open_directory(request: &Request<'_>) -> Result<Vec<u8>, i32> {
             handle,
             OpenDirectory {
                 node: request.node,
-                opened,
+                opened: Arc::new(opened),
                 snapshot: Arc::new(futures::lock::Mutex::new(None)),
             },
         );
@@ -445,46 +457,42 @@ async fn get_filesystem_statistics(request: &Request<'_>) -> Result<Vec<u8>, i32
     Ok(statfs_out(&stat))
 }
 
-fn release_file(state: &mut State, request: &Request<'_>) -> Vec<u8> {
-    if let Ok(id) = u64_at(request.body, 0)
-        && let Some(released) = state.handles.remove(&id)
-    {
-        release_node(state, released.node);
+fn release(state: &mut State, request: &Request<'_>) -> Result<Vec<u8>, i32> {
+    let handle = u64_at(request.body, 0)?;
+    let node = if request.opcode == wire::RELEASEDIR {
+        state
+            .directories
+            .remove(&handle)
+            .map(|directory| directory.node)
+    } else {
+        state.handles.remove(&handle).map(|handle| handle.node)
+    };
+    if let Some(node) = node {
+        release_node(state, node);
     }
-    Vec::new()
-}
-
-fn release_directory(state: &mut State, request: &Request<'_>) -> Vec<u8> {
-    if let Ok(handle) = u64_at(request.body, 0)
-        && let Some(released) = state.directories.remove(&handle)
-    {
-        release_node(state, released.node);
-    }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 async fn read_directory(request: &Request<'_>) -> Result<Vec<u8>, i32> {
     let handle = u64_at(request.body, 0)?;
     let cookie = u64_at(request.body, 8)?;
     let size = u32_at(request.body, 16)?;
-    let (opened, snapshot, parent) = with_state(|state| {
-        let directory = state.directories.get(&handle).ok_or(wire::ENOENT)?;
-        let node = state.nodes.get(&directory.node).ok_or(wire::EIO)?;
-        Ok((
-            Arc::clone(&directory.opened),
-            Arc::clone(&directory.snapshot),
-            Arc::clone(&node.descriptor),
-        ))
-    })?;
+    let directory =
+        with_state(|state| state.directories.get(&handle).cloned().ok_or(wire::ENOENT))?;
     let max_bytes = usize::try_from(size).map_err(|_| wire::EINVAL)?;
     readdir(
-        &mut *snapshot.lock().await,
-        &opened,
-        &parent,
+        &mut *directory.snapshot.lock().await,
+        &directory.opened,
         cookie,
         max_bytes,
     )
     .await
+}
+
+fn clone_directory_handle(state: &State, request: &Request<'_>) -> Result<Arc<host::Opened>, i32> {
+    let handle = u64_at(request.body, 0)?;
+    let directory = state.directories.get(&handle).ok_or(wire::EBADF)?;
+    Ok(Arc::clone(&directory.opened))
 }
 
 fn find_handle<'a>(state: &'a State, request: &Request<'_>) -> Result<&'a OpenHandle, i32> {
@@ -543,3 +551,47 @@ fn write_size(request: &Request<'_>) -> Result<u32, i32> {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::super::DirectoryListing;
+    use super::*;
+
+    /// Releasing a directory returns its listing budget even while a sync holds the open handle.
+    #[allow(unsafe_code)]
+    #[test]
+    fn directory_sync_only_keeps_the_open_handle() {
+        let mut state = State::new(1);
+        // SAFETY: the dummy handle is only cloned and the last reference is never dropped.
+        let opened = std::mem::ManuallyDrop::new(Arc::new(unsafe { host::Opened::from_handle(1) }));
+        let snapshot = Arc::new(futures::lock::Mutex::new(Some(DirectoryListing::default())));
+        let cached = Arc::downgrade(&snapshot);
+        let handle = 2_u64;
+        state.directories.insert(
+            handle,
+            OpenDirectory {
+                node: 1,
+                opened: Arc::clone(&opened),
+                snapshot,
+            },
+        );
+        let request = Request {
+            opcode: wire::FSYNCDIR,
+            unique: 1,
+            node: 1,
+            body: &handle.to_le_bytes(),
+            payload_len: 0,
+        };
+        let sync = clone_directory_handle(&state, &request).unwrap();
+        release(
+            &mut state,
+            &Request {
+                opcode: wire::RELEASEDIR,
+                ..request
+            },
+        )
+        .unwrap();
+        assert!(cached.upgrade().is_none());
+        assert!(Arc::ptr_eq(&sync, &opened));
+    }
+}

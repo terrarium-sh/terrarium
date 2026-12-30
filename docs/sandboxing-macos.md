@@ -1,14 +1,14 @@
 # macOS sandboxing
 
-Each worker runs under a Seatbelt profile that a trusted launcher applies before
-the worker's code runs; the supervisor stays unconfined. [Host process
-sandboxing](sandboxing.md) covers what each role holds.
+A trusted launcher applies a Seatbelt profile before it starts each worker.
+The supervisor runs without a profile. See
+[Host process sandboxing](sandboxing.md) for what each role can access.
 
 ## Process layout
 
 ```text
 terra (CLI)                 your user, unconfined
-└─ terra __supervisor       unconfined; prebinds the agent, stop and
+└─ terra __supervisor       unconfined; prebinds the agent, control and
    │                        published listeners
    ├─ __sandbox_launcher    trusted; applies the VM profile, then execs:
    │  └→ __vm               Hypervisor.framework, granted files and
@@ -21,74 +21,72 @@ terra (CLI)                 your user, unconfined
 
 __vm ◄── socket pair ──► __network
 __supervisor ── startup channel ──► __network
-__supervisor ── agent and stop listeners, run lock ──► __vm
+__supervisor ── agent and control listeners, run lock ──► __vm
 terra (CLI) ── agent and control sockets ──► __vm
 ```
 
 ## Profiles
 
-Every profile denies by default, imports Apple's `system.sb` baseline and is
-built into terra. A role adds these rules to the shared base, which also lets
-the worker exec its own executable.
+Terra builds in a default-deny profile for each worker. The profiles import
+Apple's `system.sb` baseline and allow each worker to execute its own binary.
+Neither worker can launch child processes.
 
-| Worker | Allowed on top of the base |
+| Worker | Profile-specific access |
 | --- | --- |
-| VM | Its granted files and shares; no network, no child processes |
-| Broker | Name resolution through mDNSResponder, outbound connections to any IP (including host loopback), UDP binds and inbound UDP, socket creation, granted resolver files; no TCP binds, so it cannot open TCP listeners; no disks, shares or child processes |
+| VM worker | Granted files and shares, including read access to `/etc/localtime` if present |
+| Network broker | Resolver files, name resolution through mDNSResponder, socket creation, outbound IP connections including host loopback, UDP binds and UDP receives |
 
-The broker accepts on listeners the supervisor binds and hands over, which
-needs no network rule.
+The VM worker has no host network access. The broker can accept TCP
+connections on sockets passed by the supervisor. The profile denies TCP binds.
 
 ## Launcher
 
-The supervisor writes an owner-only spec (role, canonical grants) under
-`~/.terra`. The launcher renders the profile with the executable and every
-grant passed as parameters, so no path from the spec enters the profile text.
-It applies the profile with `sandbox_init_with_parameters` and execs the
-worker. There is no per-launch signing. The shipped executable is signed once
-with Hardened Runtime and `packaging/macos.entitlements`, so both workers carry
-the hypervisor and unsigned-executable-memory entitlements. Hypervisor.framework
-is not gated by Seatbelt, so no profile keeps the broker from creating a VM.
+The supervisor writes an owner-only spec under `~/.terra` with the worker's role
+and canonical grant paths. The launcher passes the executable path and grants
+as parameters to `sandbox_init_with_parameters` to keep paths out of the
+profile text. It then executes the worker in the same process.
+
+Terra signs the release executable once with Hardened Runtime and
+`packaging/macos.entitlements`. Both workers therefore carry the hypervisor
+and unsigned-executable-memory entitlements.
 
 ## Activation check
 
-Before initializing, each worker must fail to open a private canary file (the
-launch spec) outside its grants, and the VM must fail IPv4 and IPv6 loopback
-TCP connects and listens. Any other outcome fails startup and reaps the worker;
-a successful profile call alone is not trusted.
+Before initializing, each worker checks that opening the launch spec returns a
+permission error. The VM worker also checks that connecting to or binding
+IPv4 and IPv6 loopback TCP sockets returns a permission error. The worker
+acknowledges successful checks to the supervisor, which aborts startup and
+reaps the worker if activation fails.
 
 ## Files
 
-Grants are profile rules on canonical paths: Seatbelt matches resolved paths, so
-`/tmp` grants become `/private/tmp`. A read-only grant inside a writable grant
-is still rejected; no caller needs it. The VM gets the box directory read-only
-plus writable disks and `runtime-logs/`. File rules do not grant Unix-socket
-authority, so the supervisor prebinds the agent and stop listeners and passes
-them to the VM as descriptors.
+Seatbelt matches resolved paths, so a grant for `/tmp` uses `/private/tmp`.
+Terra rejects a read-only grant nested inside a writable grant. The VM worker
+gets grants for its disks, `runtime-logs/`, read-only box metadata and any
+approved shares. File grants do not authorize Unix sockets. The supervisor
+binds the agent and control listeners and passes their descriptors to the VM
+worker.
 
 ## Limits
 
-- Both profiles include Apple's `system.sb` baseline. There are no namespaces,
-  seccomp filters or mount remapping.
-- The broker keeps outbound network access, including host loopback, and can
-  reach mDNSResponder. It cannot bind TCP sockets, so it cannot open TCP
-  listeners; UDP binds work.
-- Both workers are the same signed binary and carry the hypervisor
-  entitlement, and Seatbelt does not gate Hypervisor.framework, so a
-  compromised broker could create a VM.
+- The profiles provide file and network rules without namespaces, seccomp
+  filters or mount remapping.
+- Seatbelt does not restrict Hypervisor.framework. A compromised broker could
+  use its hypervisor entitlement to create a VM.
 - Seatbelt's profile interface is private and deprecated, so a macOS update could
   change it.
-- Boxes start over SSH: Seatbelt needs no GUI login session.
+- Seatbelt needs no GUI login session, so boxes can start over SSH.
 
 ## Validation
 
-Native acceptance on Apple Silicon macOS 15+, from an SSH session:
+Run the native acceptance checks from an SSH session on Apple Silicon with
+macOS 15 or later.
 
 ```sh
 make TERRA_TARGET=aarch64-apple-darwin host-dist
 codesign --force --sign - --options runtime --entitlements packaging/macos.entitlements dist/terra
 TERRA_BIN=$PWD/dist/terra CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="sh $PWD/scripts/toolchain/run-macos-vm-test" \
-  cargo test -p terra-sandbox --lib macos -- --ignored --test-threads=1 --nocapture
+  cargo test --target aarch64-apple-darwin -p terra-sandbox --lib macos -- --ignored --test-threads=1 --nocapture
 ```
 
 Then run the packaged VM tests and exercise guest TCP, UDP, DNS, published

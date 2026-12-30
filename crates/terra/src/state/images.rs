@@ -1,5 +1,6 @@
 //! A box's disk images: the root filesystem and its volumes.
 use super::BoxRef;
+use crate::recipe::Volume;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
@@ -49,13 +50,13 @@ impl BoxRef {
             .collect::<Vec<_>>())
     }
 
-    pub fn list_unused_volume_images(&self, recipe_volumes: &[String]) -> Result<Vec<PathBuf>> {
+    pub fn list_unused_volume_images(&self, recipe_volumes: &[Volume]) -> Result<Vec<PathBuf>> {
         let images = self.list_volume_images()?;
         // see case_only_volume_rename_keeps_the_existing_image
         let kept: Vec<&PathBuf> = recipe_volumes
             .iter()
-            .filter_map(|name| {
-                let image = self.get_volume_image_path(name);
+            .filter_map(|volume| {
+                let image = self.get_volume_image_path(&volume.name);
                 images.iter().find(|path| **path == image).or_else(|| {
                     images
                         .iter()
@@ -68,6 +69,16 @@ impl BoxRef {
             .filter(|path| !kept.contains(path))
             .cloned()
             .collect())
+    }
+
+    /// The volumes whose data a setup discards.
+    pub(crate) fn list_volumes_setup_empties<'a>(&self, volumes: &'a [Volume]) -> Vec<&'a str> {
+        volumes
+            .iter()
+            .filter(|volume| !volume.lifetime.survives_a_setup())
+            .map(|volume| volume.name.as_str())
+            .filter(|name| self.get_volume_image_path(name).exists())
+            .collect()
     }
 
     /// The image `name` addresses in this box, or `None` for a name that is
@@ -91,6 +102,10 @@ mod tests {
     use crate::state::resolve_box_ref;
     use crate::state::{LOG_FILE, PID_FILE, RECIPE_FILE};
     use crate::sys::TestHome;
+
+    fn declare_volume(name: &str) -> Volume {
+        yaml_serde::from_str(&format!("{{name: {name}, guest: /data, size_mib: 8}}")).unwrap()
+    }
 
     /// The names in a storage artifact were written on another machine, so an
     /// image is addressed by matching what this box would have called one of
@@ -141,9 +156,8 @@ mod tests {
     /// A renamed or dropped volume leaves its image behind, and this walk is
     /// what finds them: only `vol-*.img` answers - everything else in the
     /// state directory is the box itself - and never an image the recipe
-    /// still names. What to *do* with one is the caller's question
-    /// (`setup::tests` pins that a boot keeps them and only `--rebuild`
-    /// sweeps).
+    /// still names. What to *do* with one is the caller's question: setup
+    /// reports them and `storage prune` deletes them.
     #[test]
     fn list_unused_volume_images_dropped_by_the_recipe() {
         let _home = TestHome::new();
@@ -164,7 +178,9 @@ mod tests {
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         std::fs::write(log, b"output").unwrap();
 
-        let mut unused = b.list_unused_volume_images(&["data".to_string()]).unwrap();
+        let mut unused = b
+            .list_unused_volume_images(&[declare_volume("data")])
+            .unwrap();
         unused.sort();
         assert_eq!(
             unused,
@@ -199,7 +215,7 @@ mod tests {
         let b = resolve_box_ref(dir.path());
         std::fs::create_dir_all(b.get_dir()).unwrap();
         std::fs::write(b.get_volume_image_path("Data"), b"image").unwrap();
-        let recipe_volumes = ["data".to_string()];
+        let recipe_volumes = [declare_volume("data")];
         assert_eq!(
             b.list_unused_volume_images(&recipe_volumes).unwrap(),
             Vec::<PathBuf>::new()

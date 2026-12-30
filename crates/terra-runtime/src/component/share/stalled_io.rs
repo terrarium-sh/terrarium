@@ -9,7 +9,7 @@ use wasmtime::component::{HasSelf, LinkerInstance, Resource, ResourceType};
 
 use super::ShareHost;
 use super::ShareLinker;
-use super::bindings::wit::share::host::{GuestRange, HostWithStore as _};
+use super::bindings::wit::share::host::{Access, GuestRange, HostWithStore as _};
 use super::bindings::{DescriptorEntry, OpenedEntry};
 use crate::box_runtime::store::StoreState;
 
@@ -46,6 +46,7 @@ impl Drop for DropBlocker {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
+    Open,
     Read,
     Write,
     Sync,
@@ -101,6 +102,13 @@ fn install_io_gate(
         GateMode::Stall(operation) => operation,
     };
     match operation {
+        Operation::Open => stall_after!(
+            host,
+            gate,
+            "open",
+            open,
+            (descriptor: Resource<DescriptorEntry>, access: Access, truncate: bool)
+        ),
         Operation::Read => stall_after!(
             host,
             gate,
@@ -297,9 +305,9 @@ mod tests {
     use crate::engine::{device_engine, device_store};
     use crate::memory::GuestRam;
     use crate::test_support::fuse::{
-        self, CANCEL_PRUNE, CREATE, ENFILE, ENODEV, FSYNC, GETATTR, LOOKUP, MountedShare, O_RDWR,
-        OPEN, OPENDIR, PendingRequest, READ, READDIR, RECEIVE_PRUNE, RELEASEDIR, RMDIR, ROOT,
-        ShareLayout, ShareLimits, WRITE,
+        self, CANCEL_PRUNE, CREATE, ENFILE, ENODEV, FORGET, FSYNC, GETATTR, LOOKUP, MountedShare,
+        O_RDWR, OPEN, OPENDIR, PendingRequest, READ, READDIR, RECEIVE_PRUNE, RELEASEDIR, RMDIR,
+        ROOT, ShareLayout, ShareLimits, WRITE,
     };
     use terra_platform::filesystem::share_pool::MIN_OPERATION_DESCRIPTORS;
 
@@ -630,6 +638,39 @@ mod tests {
             mounted.share.abort_and_join().await;
             assert_eq!(ram.memory().read(pending.output, 16).unwrap(), vec![0; 16]);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stalled_open_cannot_change_the_new_mount_after_init() {
+        let (_root, mut mounted, gate) = mount_gated(Operation::Open).await;
+        let slow_node = mounted.lookup("slow").await;
+        let open = fuse::open_body(fuse::O_RDONLY);
+        gate.arm(1);
+        let old_open = mounted.submit(0, OPEN, slow_node, &open);
+        gate.wait_started(1).await;
+
+        mounted.initialize_prune().await;
+        let fast_node = mounted.lookup("fast").await;
+        assert_eq!(fast_node, slow_node);
+        gate.arm(1);
+        let new_open = mounted.submit(2, OPEN, fast_node, &open);
+        gate.wait_started(1).await;
+
+        gate.release.notify_one();
+        assert_eq!(fuse::reply_error(&mounted.receive(old_open).await), ENODEV);
+        let forget = mounted.submit(3, FORGET, fast_node, &1_u64.to_le_bytes());
+        assert_eq!(mounted.receive(forget).await, b"");
+        mounted.request(GETATTR, fast_node, &[]).await;
+        gate.release.notify_one();
+        let reply = mounted.receive(new_open).await;
+        assert_eq!(fuse::reply_error(&reply), 0);
+        let handle = fuse::reply_u64(&reply, 16);
+        let read = mounted
+            .request(READ, fast_node, &read_body(handle, 0))
+            .await;
+        assert_eq!(&read[16..], b"f");
+        mounted.share.channel().close().unwrap();
+        mounted.share.abort_and_join().await;
     }
 
     /// The component counts a listing only once all of it arrived, so several at once would run it

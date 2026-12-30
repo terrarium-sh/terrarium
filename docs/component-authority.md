@@ -1,85 +1,82 @@
 # Component authority
 
-Each Wasm component can call only the host functions it is given. This page
-lists what each component imports and why.
+Each Wasm component can call only the host functions its world imports and
+its native linker provides.
 
 ## How the list is checked
 
 [`check-component-authority.py`](../scripts/checks/check-component-authority.py)
 reads the imports from each built production component and compares them with
 [`component-authority.json`](../scripts/checks/component-authority.json). The
-list is exact, down to resource destructors and empty type interfaces. A new
-import or component fails `make verify` until the list and its reason are
-reviewed. The `component_grants` test also proves that boot and the interrupt
-controller link with an empty linker.
+inventory includes resource destructors and interfaces that contain only
+types. `make verify` fails when a component or its imports differ from the
+inventory. Review each new import's scope before updating the inventory and
+this guide. The `component_grants` tests also check that the boot and
+interrupt controller components link with an empty linker.
 
-Components target `wasm32-unknown-unknown`. The agent targets `wasm32-wasip3`
-so upstream Yamux can use the standard monotonic clock.
+The agent targets `wasm32-wasip3` so Yamux can use the standard monotonic clock.
+The other components target `wasm32-unknown-unknown`.
 
 ## Imports
 
-| Component | Imports | Why, and what bounds it |
+| Component | Imports | Scope and validation |
 | --- | --- | --- |
-| Interrupt controller (Windows x86 only) | None | Gets its operations through exports. Native code validates every vector and destination it returns. |
+| Interrupt controller (Windows x86 only) | None | Native code calls its exports and validates every interrupt vector and destination it returns. |
 | VMM | VM and vCPU resources, lifecycle events | Resources are scoped to the prepared machine. |
-| Boot | None | Gets the machine configuration and kernel through exports. Native code validates every segment and write before copying into guest RAM. |
-| Block | Guest RAM, interrupt, disk read/write/discard/sync | One fixed-size disk and its interrupt line; every disk range is checked. |
-| Share | Guest RAM, interrupt, Terra share host interface (`descriptor` and `opened` resources), monotonic clock `now` and `wait-for` | One recipe-selected directory grant; its host descriptors come from one VM-wide pool. The clock times the cache, prune and retry timers. No WASI filesystem interface is linked. |
-| Memory | Guest RAM, interrupt, discard | Reclaims checked ranges of its own VM's RAM only. |
-| Vsock frontend | Guest RAM, interrupt, the agent pipe, broker TCP/UDP/DNS methods, connections to published ports, `wait-for` | Runs the one vsock device and its network streams. The broker still authorizes every connection. No agent, filesystem or VM imports. |
-| Agent | The agent endpoint, authorized service streams, clocks, WASI CLI | No guest RAM, interrupt, broker or filesystem imports. Its environment is empty, stdin is closed and output goes to sinks. |
+| Boot | None | Native code passes machine and kernel information to the `stage` export and validates every segment and write before copying into guest RAM. |
+| Block | Guest RAM, interrupt, disk capacity and read/write/discard/sync operations | One fixed-size disk and its interrupt line. The host checks every disk range. |
+| Share | Guest RAM, interrupt, Terra share host interface (`descriptor` and `opened` resources), monotonic clock `now` and `wait-for` | One directory from the recipe, with host descriptors from a VM-wide pool. The clock supports caching, pruning, and retry delays. |
+| Memory | Guest RAM, interrupt, discard | Reclaims validated ranges of its own VM's RAM. |
+| Vsock frontend | Guest RAM, interrupt, agent pipe, broker TCP/UDP/DNS methods, published ports, monotonic clock `wait-for` | One vsock device and its network streams. The broker authorizes every connection. |
+| Agent | Agent endpoint, authorized service streams, clocks, WASI CLI | Empty environment, closed stdin, and stdout and stderr routed to sinks. |
 
 ## How grants are wired
 
-Every linker starts from `wasmtime::component::Linker::new` and adds only that
-role's imports. Shared helpers register common capabilities without giving a
-component the union of all of them. Each store keeps its own Wasm memory and
-resource handles.
+Every linker starts from `wasmtime::component::Linker::new` and registers only
+the imports for that role. Each store has its own Wasm memory and resource
+table.
 
-- **Guest RAM.** The VM and its devices share one native mapping. Every import
-  that moves guest bytes names them as guest ranges and never gets a host
-  pointer. One check covers all of them: it admits at most 64 ranges per call,
-  and 64 KiB copied to or from a component or 256 KiB moved past it, and
-  resolves every range to mapped RAM before a byte moves.
-  `memory.read` and `memory.write` copy headers, descriptors and control
-  messages, and `memory.read-u16` reads a ring index in order with the device's
-  own writes.
-- **Payloads.** Disk, file, socket and agent bytes bypass the device
-  components: the host moves them between the named ranges and the component's
-  own grant. Only what a guest sends on a socket before its stream has a host
-  peer waits inside the vsock frontend. A device reset waits for its running
-  host I/O, so none of it touches RAM the guest has taken back.
-- **Interrupts.** The host keeps each device's pending interrupt, pulses its line
-  and answers the guest's status and acknowledge registers. A component can only
-  raise or clear its own device's interrupt.
-- **Share.** The share host interface registers explicit `descriptor` and
-  `opened` resources one operation at a time. A store can pass only resources
-  its own table holds, and every one of them descends from its grant's root by
-  checked, no-follow name steps; each call checks the object's kind and the
-  open's rights. Dropping an opened resource queues the host close off the
-  worker. No guest supplies a raw file descriptor, share selector, path flag or
-  follow option.
-- **Network.** The frontend owns device interrupts, packet parsing and control
-  frames, and calls the broker directly. The network process never receives
-  guest RAM. TCP opens carry typed options (`inline-urgent`, keepalive); there
-  is no generic socket-option call. See
+- **Guest RAM.** The VM and its devices share one native mapping. Components
+  identify guest memory by range. The shared validator admits at most 64
+  ranges per call, and 64 KiB copied to or from a component or 256 KiB moved
+  past it. The validator resolves every range to mapped RAM before any bytes
+  move. `memory.read` and `memory.write` copy
+  headers, descriptors, ring entries, and control messages. `memory.read-u16`
+  orders ring index and flag reads after the device's previous writes and
+  before its subsequent reads.
+- **Payloads.** The host moves disk, file, socket, and agent bytes directly
+  between guest RAM and the granted file, socket, or pipe. The vsock frontend
+  buffers data the guest sends before a socket has a host peer. A device reset
+  waits for in-flight guest RAM transfers before the guest can reuse those
+  buffers.
+- **Interrupts.** The host tracks pending interrupts, pulses the device lines,
+  and serves the guest's interrupt status and acknowledge registers. A
+  component can only raise or clear its own device's interrupt.
+- **Share.** The share host interface accepts `descriptor` and `opened`
+  resources from the component's own resource table. The host resolves each
+  name from the granted root one path component at a time without following
+  symlinks. Each call checks the object type and open permissions. Dropping an
+  `opened` resource schedules the close on a blocking worker.
+- **Network.** The frontend handles device interrupts, packet parsing, and
+  control frames and calls the broker directly. The broker runs without access
+  to guest RAM. TCP opens carry typed options for `inline-urgent` and
+  keepalive. See
   [network transport](../README.dev.md#network-transport).
-- **Agent.** A fixed, bounded pipe carries agent bytes from the frontend to the
-  agent's own store. The host validates each boot plan and stamps its clock and
-  random seed before the agent gets it. Diagnostics wait for room in the
-  bounded host log queue.
-- **Native, not Wasm.** MMIO routing has no Wasm store: native code connects
-  each device's request/reply stream and checks mappings, access widths,
-  replies and deadlines. Network policy runs as native `terra-policy` code in
-  the CLI and broker.
+- **Agent.** A bounded pipe carries bytes between the frontend and the agent's
+  store. The host validates each boot plan and appends the current host
+  time and a fresh random seed before handing the plan to the agent.
+  Diagnostics wait for room in the bounded host log queue.
+- **Native code.** The host routes MMIO over each device's request and reply
+  stream and checks mappings, access widths, replies, and deadlines. The CLI
+  and the broker run network policy using `terra-policy`.
 
-The native linkers and their negative tests sit with the capability they grant:
-`component/share.rs`, `component/vsock.rs`, and
-`tests/integration/component_grants.rs`.
+See the linkers in [the share module](../crates/terra-runtime/src/component/share.rs)
+and [the vsock module](../crates/terra-runtime/src/component/vsock.rs), and the
+[component grant tests](../crates/terra-runtime/tests/integration/component_grants.rs).
 
-## What this does not stop
+## Scope of a guest RAM grant
 
-A faulty or malicious component is limited to its own Wasm memory and the calls
-it was granted; the [security model](security.md#layers-on-the-host) covers the
-rest. A guest-RAM grant covers all of that VM's RAM, not just the device's
-queues, so a device can still corrupt its own guest.
+A faulty or malicious component can access its own Wasm memory and call its
+registered imports. A guest RAM grant covers the whole VM, so a device with
+that grant can still corrupt its own guest. See the other host isolation layers
+in the [security model](security.md#layers-on-the-host).

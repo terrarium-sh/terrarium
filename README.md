@@ -2,51 +2,52 @@
 
 **Give your agent room to work. Decide what it can touch.**
 
-Terrarium runs agents and development tools in lightweight virtual machines
-called boxes. Each box has its own kernel and disk, and it sees only the host
-folders and network destinations you allow. You need one program, `terra`, and
-a short YAML recipe.
+Terrarium runs agents and their tools in lightweight virtual machines called
+**boxes**. Each box has its own Linux kernel and filesystem.
+A YAML recipe defines what to install, which host directories to share and
+which network destinations the box can reach. Use the `terra` CLI to set up
+and run the box.
 
 [![CI](https://github.com/terrarium-sh/terrarium/actions/workflows/build.yml/badge.svg)](https://github.com/terrarium-sh/terrarium/actions)
 [![Latest release](https://img.shields.io/github/v/release/terrarium-sh/terrarium)](https://github.com/terrarium-sh/terrarium/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 > [!NOTE]
-> **Ready to try.** The CLI should stay stable. Internal protocols and on-disk
-> storage can still change in breaking ways, though less often over time.
+> We expect the CLI to remain stable. Internal protocols and on-disk formats
+> may still change in ways that break compatibility.
 
 ![Terminal demo: set up a box from dev.yaml, enter it, reach an allowed host, get blocked on another, detach.](docs/demo.gif)
 
 ## What you can do with it
 
-- **Run your coding agent in a box.** Run Claude Code, Codex or your own tools
-  on your project inside a VM, not directly on your machine.
-  [Start with the quickstart →](#quickstart)
-- **Give an agent a long-term home.** Its tools and files stay between
-  restarts, and systemd can keep it running.
-  [Set one up →](docs/usage.md#a-terrarium-for-agents)
-- **Try things you don't trust.** Unknown installers, untrusted builds and
-  one-off scripts run in a box. You can also publish a box's services on host
-  loopback.
-- **Take a box to an air-gapped machine.** Set up the box where there is
-  network and export it to one file. On the offline machine, import the box,
-  then start it with its tools already installed.
-  [Carry one over →](docs/usage.md#air-gapped-machines)
+- [Give an agent its own workspace](docs/usage.md#a-terrarium-for-agents).
+  For example, a research agent can read a folder of papers, query selected
+  APIs and save summaries in a separate output folder.
+- Keep an agent running across host restarts with
+  [systemd](packaging/README.md#running-terra-under-systemd). The box keeps
+  its tools and files between boots.
+- [Run a coding agent](docs/usage.md#a-development-vm-for-coding-tools)
+  with access to a single project directory. [Try the quickstart](#quickstart).
+- Try unfamiliar installers, builds and scripts in a box without sharing
+  host files. Publish a service on the host's loopback interface to test it
+  locally.
+- [Prepare a box for an air-gapped machine](docs/usage.md#air-gapped-machines).
+  Install tools on a connected host, then export the box and import it offline.
 
 ## Install
 
-Terrarium runs on Linux (amd64, aarch64), macOS on Apple Silicon, and Windows
-(amd64, ARM64). Linux needs access to `/dev/kvm`. Windows needs the Windows
-Hypervisor Platform feature turned on. More detail is in the
+Terrarium supports Linux (x86-64 and ARM64), macOS on Apple silicon and
+Windows (x86-64 and ARM64). Linux requires access to `/dev/kvm`. On Windows,
+enable Windows Hypervisor Platform. See the
 [platform requirements](packaging/README.md#native-host-builds).
 
-**Linux and macOS:**
+**Linux and macOS**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.sh | sh
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell)**
 
 ```powershell
 irm https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.ps1 | iex
@@ -57,9 +58,12 @@ the [usage guide](docs/usage.md#installation-options).
 
 ## Quickstart
 
-This example sets up a box for a Node.js project.
+This example creates a Node.js box named `dev` without a
+[project manifest](docs/manifest.md).
 
-**1. Write a recipe.** In your project folder, create `dev.yaml`:
+**1. Write a recipe.** Save `dev.yaml` next to your project directory.
+This example uses `app/`. Replace `./app` with your directory name or run
+`mkdir app` to start with an empty workspace.
 
 ```yaml
 vars:
@@ -76,30 +80,27 @@ setup:
 workload:
   workdir: /work
   mounts:
-    - .:/work:rw
+    - ./app:/work:rw
   network:
     allow: ["${{ npm }}"]
   # run: exec npm start   # what the box runs; defaults to a shell
 ```
 
-This recipe:
+The box gets 2 vCPUs, 2 GiB of RAM and a 4 GiB root filesystem. Setup
+installs Node.js, npm and Git from Alpine. The [`npm` variable](docs/recipe.md#variables)
+allows both phases to reach the npm registry. The workload opens a shell in
+`/work` and can reach only that registry.
 
-- gives the box 2 CPUs, 2 GiB of memory and a 4 GiB disk;
-- shares your project folder at `/work`, so edits show up on both sides;
-- allows setup HTTPS only to the Alpine and npm package registries, and the
-  running box only to npm, named once in the `npm` var and used as `${{ npm }}`
-  (see [variables](docs/recipe.md#variables));
-- installs Node.js, npm and Git on initial setup and whenever setup rebuilds the root filesystem.
+> [!IMPORTANT]
+> The box can edit files in `app/`. Keep `dev.yaml` outside that directory
+> so the box can't change its own recipe. Use `:ro` for read-only access.
+> See [recipe trust](docs/security.md#where-recipes-live).
 
-If your tools need other sites, add them to `workload.network.allow`, or to
-`setup.network.allow` for setup commands.
-For more ready-made recipes, see
-[terrarium_examples](https://github.com/terrarium-sh/terrarium_examples).
-
-**2. Set up the box and open a shell:**
+**2. Set up the box and open a shell.** Run these commands from the directory
+that contains `dev.yaml`.
 
 ```sh
-terra ./dev.yaml setup   # show what the box gets, ask, then build it
+terra ./dev.yaml setup   # review the recipe and build the box
 terra                    # open a shell in the box at /work
 ```
 
@@ -107,55 +108,52 @@ terra                    # open a shell in the box at /work
 
 | Command | What it does |
 | --- | --- |
-| `terra` | Go back into the box's shell |
-| `terra exec -- node --version` | Run one command in the box |
-| `terra stop` | Stop the box (its files are kept) |
-| `terra rm` | Delete the box and its storage |
+| `terra` | Reattach to the running shell |
+| `terra exec -- node --version` | Check the Node.js version in the running box |
+| `terra stop` | Stop the box and keep its files |
+| `terra rm` | Delete the box's storage and keep the applied recipe |
 
-> [!IMPORTANT]
-> The box can edit your project folder, and that includes `dev.yaml`. Setup
-> asks before applying a new or changed recipe. Read it before you answer.
-> See [recipe trust](docs/security.md#where-recipes-live).
+**4. Apply an edit.** After changing `dev.yaml`, stop the box and run
+`terra ./dev.yaml reconfigure`. This keeps your files. If the change needs a
+new root filesystem, Terra tells you which field changed. Run
+`terra ./dev.yaml setup` only when you're ready to replace the root and
+empty any `lifetime: setup` volumes.
 
-To change tools, access or the workload, see the [recipe reference](docs/recipe.md).
+See the [recipe reference](docs/recipe.md) for all options and
+[terrarium_examples](https://github.com/terrarium-sh/terrarium_examples)
+for more recipes.
 
 ## Why Terrarium
 
-- **Nothing is allowed until you allow it.** A new box sees no host files and
-  has no network. You choose which folders it gets, whether they are read-only,
-  and which hosts, IPs or ranges and ports it can reach.
-- **A real VM, not a container.** Each box runs its own kernel under hardware
-  virtualization, so even root inside the box stays inside.
-- **More layers around the VM.** The code that handles the box's device requests
-  runs in separate WebAssembly sandboxes. The VM process and network broker also
-  run in the host OS sandbox: Bubblewrap and seccomp on Linux, Seatbelt on
-  macOS, and Less-Privileged AppContainers on Windows.
-- **No daemon, nothing extra to install.** The guest kernel, base system and VM
-  parts are built into `terra`.
-- **One narrow path, less to trust.** Every box boots the same kernel and the
-  same Alpine release, built for your machine's CPU. There are no OCI images,
-  registries or architecture matrix to configure, or to get wrong.
-- **Your work stays put.** Detach and rejoin, run commands, or copy files in
-  and out without rebuilding. The box's storage persists across restarts.
+- **Explicit access.** By default, a box has no host mounts or external network
+  access. You choose which directories it can read or write and which hostnames,
+  IP addresses, ranges and ports it can reach.
+- **Hardware virtualization.** Every box runs its own kernel, and guest root
+  privileges apply inside the box.
+- **Process isolation.** The code that handles the box's device requests
+  runs in separate WebAssembly sandboxes. The host also confines the VM
+  process and network broker using Bubblewrap and seccomp on Linux, Seatbelt
+  on macOS, or Less-Privileged AppContainers on Windows.
+- **One executable.** `terra` bundles the guest kernel, Alpine base system and
+  VM components for your host architecture.
+- **Persistent storage.** The root filesystem and box volumes persist across
+  restarts by default.
 
 To learn what Terrarium protects against and where it stops, read the
 [security model](docs/security.md).
 
 ## Learn more
 
-- [Usage guide](docs/usage.md): install options, commands, file copies and storage.
-- [Recipe reference](docs/recipe.md): network access, mounts, packages and workloads.
-- [Project manifest](docs/manifest.md): manage several boxes with `terra.yaml`.
-- [Agent skill](docs/usage.md#let-an-agent-build-the-box): let your coding agent
-  write and set up boxes from your requirements.
-- [Security model](docs/security.md): trust boundaries, enforcement and limits.
-- [Host process sandboxing](docs/sandboxing.md): which processes a box uses and
-  how each OS confines them.
-- [Host sandbox policy](docs/sandbox-policy.md): built-in confinement and the
-  generated Linux syscall allowlists.
-- [Packaging](packaging/README.md): platform requirements, systemd and man pages.
-- [Development](README.dev.md): build from source, test, run the acceptance gates
-  and release.
-- [Security policy](SECURITY.md): report a vulnerability privately.
+| To learn about | Read |
+| --- | --- |
+| Commands, file transfers and storage | [Usage guide](docs/usage.md) |
+| Configuring a box | [Recipe reference](docs/recipe.md) |
+| Managing multiple boxes with `terra.yaml` | [Project manifest](docs/manifest.md) |
+| Asking an agent to set up a box | [Agent skill](docs/usage.md#let-an-agent-build-the-box) |
+| Trust boundaries and limitations | [Security model](docs/security.md) |
+| Worker processes and OS restrictions | [Host sandboxing](docs/sandboxing.md) and [sandbox policy](docs/sandbox-policy.md) |
+| Platform requirements, systemd and man pages | [Packaging](packaging/README.md) |
+| Building, testing and releasing Terra | [Development](README.dev.md) |
+| Reporting a vulnerability privately | [Security policy](SECURITY.md) |
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

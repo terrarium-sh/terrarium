@@ -6,17 +6,16 @@ use std::path::{Path, PathBuf};
 
 mod applied;
 mod images;
-mod import;
 mod lock;
+mod replacement;
 mod setup_state;
 
 pub use applied::{PINNED_PATHS_FILE, RECIPE_FILE};
 pub(crate) use applied::{PinnedPaths, write_applied_recipe};
 pub(crate) use images::ROOTFS_FILE;
-pub(crate) use import::StagedImportFile;
 pub(crate) use lock::{HOST_PID_FILE, PID_FILE, SUPERVISOR_PID_FILE};
 pub use lock::{Holder, ProcessIdentity};
-pub use setup_state::{BoxSetupState, BoxState, digest_setup_boot_inputs};
+pub use setup_state::{BoxSetupState, BoxState};
 pub(crate) use setup_state::{SETUP_STAMP, is_project_dir_gone};
 
 const BOX_HOME: &str = "box";
@@ -121,6 +120,23 @@ impl BoxRef {
             self.name,
             crate::render::quote_shell_word(&self.project_dir)
         )
+    }
+
+    pub(crate) fn build_box_command(&self, selector: Option<&str>, cwd: &Path) -> String {
+        let argument = crate::render::quote_shell_word(selector.unwrap_or(&self.name));
+        if self.project_dir == cwd {
+            format!("terra {argument}")
+        } else {
+            let project = crate::render::quote_shell_word(&self.project_dir);
+            format!("terra --project {project} {argument}")
+        }
+    }
+
+    pub(crate) fn report_ready(&self, cwd: &Path) {
+        eprintln!(
+            "terra: {self} is ready - `{}` boots it",
+            self.build_box_command(None, cwd)
+        );
     }
 
     pub fn write_origin(&self) -> Result<()> {
@@ -240,17 +256,11 @@ pub fn list_boxes_in(project_state_dir: &Path) -> Result<Vec<(String, PathBuf)>>
         if !entry.file_type()?.is_dir() {
             continue;
         }
-        if let Some((name, path)) = {
-            entry
-                .file_name()
-                .into_string()
-                .ok()
-                .filter(|name| !name.starts_with('.'))
-                // An older terra's `Dev/` is a directory no box name resolves to.
-                .filter(|name| *name == crate::name::normalize_box_name(name))
-                .map(|name| (name, entry.path()))
-        } {
-            boxes.push((name, path));
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.starts_with('.') && name == crate::name::normalize_box_name(&name) {
+            boxes.push((name, entry.path()));
         }
     }
     Ok(boxes)
@@ -335,14 +345,6 @@ fn decode_origin(bytes: &[u8]) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-fn wait_until_free(b: &BoxRef) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while b.get_holder().unwrap() != Holder::Free && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
-#[cfg(test)]
 /// Every test here holds a [`TestHome`] before it resolves anything:
 /// resolution settles a box's directory under the home there and then, so
 /// one taken afterwards would be a box in the developer's real `~/.terra`.
@@ -356,9 +358,9 @@ pub(crate) mod tests {
     use crate::sys::TestHome;
 
     /// Publishes `pid` where the supervisor publishes its VM's.
-    pub(crate) fn publish_host_pid(bx: &BoxRef, pid: u32, mode: terra_protocol::PlanMode) {
+    pub(crate) fn publish_host_pid(bx: &BoxRef, pid: u32) {
         let host_pid = std::fs::File::create(bx.get_dir().join(HOST_PID_FILE)).unwrap();
-        BoxRef::publish_pid(&host_pid, pid, mode).unwrap();
+        BoxRef::publish_pid(&host_pid, pid).unwrap();
     }
 
     /// A control character in a box's name or project path comes out escaped, so the message
@@ -587,9 +589,6 @@ pub(crate) mod tests {
         assert_eq!(get_box_home_path().unwrap(), terra_home.join("box"));
     }
 
-    /// Box names are normalized to lowercase, so a directory an older terra
-    /// made as `Dev/` is no box any name reaches - listing it would offer a
-    /// box that every command then reports missing.
     #[test]
     fn a_directory_no_box_name_reaches_is_not_listed() {
         let _home = TestHome::new();

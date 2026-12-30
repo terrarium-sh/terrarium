@@ -3,8 +3,7 @@
 use crate::approval::ShownRecipe;
 use crate::policy::mount;
 use crate::recipe::resolve;
-use crate::recipe::{merge_env_file, resolve_env_file};
-use crate::render::{self, quote_shell_word};
+use crate::render;
 use anyhow::{Context, Result};
 use std::fmt::Write as _;
 use std::io::Write;
@@ -18,57 +17,22 @@ pub fn run(
     cwd: &Path,
 ) -> Result<ExitCode> {
     let target = resolve::resolve_recipe(name, project_dir, resolve::Purpose::Read { cwd })?;
-    let bx = &target.bx;
-    let divergence = target.find_manifest_divergence();
-    let mut can_suggest_setup = divergence.is_none();
-    if let Some(resolve::ManifestDivergence::Changed(from)) = divergence {
-        eprintln!(
-            "terra: note: this is {box_name}'s applied recipe, which is what a boot runs - \
-             {} now gives a different recipe, and `terra {box_name} setup` would apply that one",
-            resolve::describe_manifest_entry(bx.get_name(), &from),
-            box_name = bx.get_name(),
-        );
-    }
+    target.report_manifest_change(&target.bx.build_box_command(None, cwd));
 
-    let is_applied = matches!(target.source, resolve::Source::Applied);
     let written = target.read_written_recipe()?;
-    let mut recipe = target.resolve_settings(written.clone())?;
+    let mut recipe = match target.source {
+        resolve::Source::Applied => target.resolve_applied_recipe(written.clone())?,
+        resolve::Source::File(_) | resolve::Source::Manifest(_) | resolve::Source::Artifact(_) => {
+            target.resolve_settings(written.clone())?
+        }
+    };
     mount::resolve_mount_prefixes(&mut recipe.setup.mounts);
-    match mount::resolve_workload_mounts(&mut recipe, bx) {
-        Ok(()) => {
-            for mount in mount::find_sensitive_mounts(&recipe, mount::GrantPhases::Workload) {
-                eprintln!("terra: warning: {}", mount.warning());
-            }
-        }
-        Err(e) if is_applied => return Err(e),
-        Err(e) => {
-            mount::resolve_mount_prefixes(&mut recipe.workload.mounts);
-            can_suggest_setup = false;
-            warn_setup_refusal(&e);
-        }
+    mount::resolve_mount_prefixes(&mut recipe.workload.mounts);
+    if let Some(file) = &mut recipe.env_file {
+        *file = crate::sys::canonicalize_existing_prefix(file);
     }
-    let boot_check = resolve_env_file(&mut recipe).and_then(|()| {
-        if is_applied {
-            bx.verify_workload_pins(&recipe)?;
-        }
-        merge_env_file(&mut recipe)
-    });
-    if let Err(e) = boot_check {
-        if is_applied {
-            return Err(e);
-        }
-        if let Some(file) = &mut recipe.env_file {
-            *file = crate::sys::canonicalize_existing_prefix(file);
-        }
-        can_suggest_setup = false;
-        eprintln!(
-            "terra: warning: {}\nterra: a boot would refuse this recipe",
-            render::render_error(&e)
-        );
-    }
-    if let Err(e) = mount::refuse_writable_env_file(&written, &recipe, project_dir) {
-        can_suggest_setup = false;
-        warn_setup_refusal(&e);
+    for mount in mount::find_sensitive_mounts(&recipe, mount::GrantPhases::Workload) {
+        eprintln!("terra: warning: {}", mount.warning());
     }
     let mut shown = ShownRecipe::new(&written, &recipe, project_dir)?;
     if !written.env.is_empty() {
@@ -84,77 +48,16 @@ pub fn run(
     }
 
     let mut output = shown.render_yaml();
-    if can_suggest_setup {
-        output.push_str("# terra");
-        let needs_project = project_dir != cwd;
-        if needs_project {
-            write!(output, " --project {}", quote_shell_word(project_dir))?;
-        }
-        if needs_project && let resolve::Source::File(file) = &target.source {
-            write!(output, " {}", quote_shell_word(&file.from))?;
-        } else if let Some(name) = name {
-            write!(output, " {}", quote_shell_word(name))?;
-        }
-        writeln!(output, " setup --trust-recipe={}", shown.review_hash)?;
-    } else {
-        writeln!(output, "# review hash: {}", shown.review_hash)?;
-    }
+    writeln!(output, "# review hash: {}", shown.review_hash)?;
     render::finish_stdout_write(std::io::stdout().lock().write_all(output.as_bytes()))?;
     Ok(ExitCode::SUCCESS)
-}
-
-fn warn_setup_refusal(error: &anyhow::Error) {
-    eprintln!(
-        "terra: warning: `terra setup` would refuse this recipe:\n{}",
-        render::render_error(error)
-    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recipe::parse_recipe;
+    use crate::recipe::{parse_recipe, resolve_env_file};
     use crate::state::{self, BoxRef};
-
-    /// Reviewing a workload share should reveal the directory a boot would
-    /// grant and flag a share that overlaps Terra's state.
-    #[test]
-    fn show_resolves_and_judges_the_mounts_a_boot_would_get() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("project");
-        std::fs::create_dir_all(project.join("src")).unwrap();
-        std::fs::create_dir_all(project.join("sub")).unwrap();
-        let _home = crate::sys::TestHome::new();
-        let bx = BoxRef::resolve(&project, "dev").unwrap();
-
-        // A mount of the box's own state is what `terra setup` refuses.
-        let mut refused = parse_recipe(
-            &format!(
-                "workload:\n  mounts:\n    - {}:/work:rw\n",
-                bx.get_dir().display()
-            ),
-            &project,
-            Path::new("r.yaml"),
-        )
-        .unwrap();
-        std::fs::create_dir_all(bx.get_dir()).unwrap();
-        let err = mount::resolve_workload_mounts(&mut refused, &bx)
-            .expect_err("a mount of the box's own state must be reported")
-            .to_string();
-        assert!(err.contains("this box's own state"), "{err}");
-
-        let mut ok = parse_recipe(
-            "workload:\n  mounts:\n    - ./sub/../src:/work:rw\n",
-            &project,
-            Path::new("r.yaml"),
-        )
-        .unwrap();
-        mount::resolve_workload_mounts(&mut ok, &bx).unwrap();
-        assert_eq!(
-            ok.workload.mounts[0].host,
-            std::fs::canonicalize(project.join("src")).unwrap()
-        );
-    }
 
     #[tokio::test]
     async fn a_missing_env_file_blocks_setup_but_allows_review() {
@@ -177,8 +80,8 @@ mod tests {
         let err = crate::cmd::setup::run(
             &crate::cli::SetupArgs {
                 trust: crate::cli::TrustRecipeArg::default(),
-                rebuild: false,
                 dry_run: true,
+                timeout: None,
             },
             Some("./dev.yaml"),
             &project,
@@ -232,7 +135,7 @@ mod tests {
             let err = run(&show, Some("dev"), &project, &project)
                 .expect_err("a repointed path must not print clean")
                 .to_string();
-            assert!(err.contains("moved since the last setup"), "{err}");
+            assert!(err.contains("moved since the last approval"), "{err}");
         }
     }
 

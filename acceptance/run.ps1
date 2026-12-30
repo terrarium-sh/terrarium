@@ -250,7 +250,7 @@ try {
         Write-Text "$recipe.yaml" $text
     }
 
-    Start-Step "setup bakes only the reviewed recipe, and again is a no-op"
+    Start-Step "setup bakes only the reviewed recipe, and asks before it replaces the root"
     $refused = Get-TerraOutput @("./probe.yaml", "setup", "--dry-run") -Fails
     if ($refused -notmatch '(?s).*--trust-recipe=([0-9a-f]{64})') { throw "the refusal printed no hash" }
     $hash = $Matches[1]
@@ -261,7 +261,8 @@ try {
     Assert-Contains (Get-TerraOutput @("./probe.yaml", "setup", "--trust-recipe=$hash") -Fails) "another review"
     Move-Item -Force -LiteralPath $reviewed -Destination $probe
     Assert-Contains (Get-TerraOutput @("./probe.yaml", "setup", "--trust-recipe=$hash")) "BAKE_OK"
-    Invoke-Terra @("probe", "setup")
+    Assert-Contains (Get-TerraOutput @("probe", "setup") -Fails) "--trust-recipe"
+    Assert-Listed "probe" "stopped"
     Complete-Step
 
     Start-Step "show prints the hash setup asserts"
@@ -269,7 +270,7 @@ try {
     Assert-Equal $shown.recipe.env.RECIPE_ENV "recipe-value"
     $pinned = $shown.review_hash
     Assert-Contains (Get-TerraOutput @("probe", "setup", "--dry-run", "--trust-recipe=$pinned")) $pinned
-    Assert-Contains (Get-TerraOutput @("probe", "setup", "--dry-run", "--rebuild", "--trust-recipe=$pinned")) "asked for with --rebuild"
+    Assert-Contains (Get-TerraOutput @("probe", "setup", "--dry-run", "--trust-recipe=$pinned")) "would rebuild"
     Assert-Listed "probe" "stopped"
     Assert-Contains (Get-TerraOutput @("probe", "setup", "--dry-run", "--trust-recipe=$('0' * 64)") -Fails) "another review"
     Complete-Step
@@ -302,14 +303,15 @@ try {
     $setupArtifact = Join-Path $work "setup-mounts.terra"
     Invoke-Terra @("setup-mounts", "storage", "export", $setupArtifact)
     Invoke-Terra @("setup-mounts", "storage", "import", "--trust-recipe", $setupArtifact)
-    Invoke-Terra @("setup-mounts", "setup", "--trust-recipe", "--dry-run")
+    Invoke-Terra @("setup-mounts", "reconfigure")
     Invoke-Terra @("setup-mounts", "-d")
     Invoke-Terra @("setup-mounts", "exec", "--no-tty", "--", "sh", "-ec", 'grep -qx SETUP_COPY /setup-output')
     Invoke-Terra @("setup-mounts", "stop")
     New-Item -ItemType Directory -Path (Join-Path $project "setup-work") | Out-Null
-    $refused = Get-TerraOutput @("setup-mounts", "setup", "--rebuild") -Fails
+    $refused = Get-TerraOutput @("setup-mounts", "setup") -Fails
+    Assert-Contains $refused "no setup approval is recorded"
     Assert-Contains $refused "--trust-recipe"
-    Assert-Contains (Get-TerraOutput @("setup-mounts", "setup", "--rebuild", "--trust-recipe")) "SETUP_MOUNTS_OK"
+    Assert-Contains (Get-TerraOutput @("setup-mounts", "setup", "--trust-recipe")) "SETUP_MOUNTS_OK"
     Complete-Step
 
     Start-Step "setup workdirs: created in the root, and a file is refused"
@@ -478,10 +480,10 @@ try {
     Invoke-Terra @("readonly", "stop")
     Complete-Step
 
-    Start-Step "a dropped volume retains its data through setup --rebuild"
+    Start-Step "a dropped volume retains its data through setup"
     $originalReadonlyRecipe = Read-Text "readonly.yaml"
     Write-Text "readonly.yaml" ($originalReadonlyRecipe -creplace '(?m)^  - [{]name: kept,[^\r\n]*\r?\n', '')
-    Invoke-Terra @("./readonly.yaml", "setup", "--rebuild", "--trust-recipe")
+    Invoke-Terra @("./readonly.yaml", "setup", "--trust-recipe")
     $storage = Get-TerraOutput @("readonly", "storage", "show", "--json") -StdoutOnly | ConvertFrom-Json
     $keptImage = $storage.images | Where-Object { $_.name -ceq "vol-kept.img" }
     if ($keptImage.is_unused -ne $true) { throw "expected vol-kept.img to be unused" }
@@ -551,26 +553,59 @@ try {
     Assert-Listed "bad-bake" "needs_setup"
     Complete-Step
 
-    Start-Step "setup rebuilds from scratch only when the recipe says something new"
-    function Assert-Untouched($Text) {
-        if ($Text.Contains("from scratch") -or $Text.Contains("BAKED_")) {
-            Write-Note "an unchanged recipe was rebuilt"
-            throw "unexpected output"
-        }
+    Start-Step "setup --timeout stops a setup that hangs"
+    Write-Text "bad-bake.yaml" ((Read-Text "bad-bake.yaml") -replace "exit 9", "sleep 600")
+    $late = Get-TerraOutput @("./bad-bake.yaml", "setup", "--trust-recipe", "--timeout", "15s") -Fails
+    Assert-Contains $late "did not finish within --timeout 15s"
+    if ($late.Contains("host log:")) {
+        throw "the timeout printed terra's internal logs"
     }
-    Assert-Contains (Get-TerraOutput @("./rebuild.yaml", "setup", "--trust-recipe")) "BAKED_ONE"
-    Assert-Untouched (Get-TerraOutput @("./rebuild.yaml", "setup"))
-    Write-Text "rebuild.yaml" ("# only a comment`n" + (Read-Text "rebuild.yaml"))
-    Assert-Untouched (Get-TerraOutput @("./rebuild.yaml", "setup"))
-    Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") -replace "BAKED_ONE", "BAKED_TWO")
-    $changed = Get-TerraOutput @("./rebuild.yaml", "setup", "--trust-recipe")
-    Assert-Contains $changed "from scratch: the recipe changed"
-    Assert-Contains $changed "BAKED_TWO"
+    Assert-Listed "bad-bake" "needs_setup"
     Complete-Step
 
-    Start-Step "a new run keeps the root, and a foreground workload's exit status is terra's"
-    Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") + "workload: {run: exit 7}`n")
-    Assert-Contains (Get-TerraOutput @("./rebuild.yaml", "setup", "--trust-recipe")) "keeps its root"
+    Start-Step "reconfigure applies run-time changes in place and refuses setup changes"
+    Assert-Contains (Get-TerraOutput @("./rebuild.yaml", "setup", "--trust-recipe")) "BAKED_ONE"
+    Invoke-Terra @("rebuild", "-d")
+    Invoke-Terra @("rebuild", "exec", "--no-tty", "--",
+        "sh", "-ec", 'echo KEPT > /data/value; echo KEPT > /cache/value; echo KEPT > ~/value')
+    Invoke-Terra @("rebuild", "stop")
+    Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") -replace "(?m)^hw: .*", "hw: {cpus: 2, mem_mib: 512, rootfs_mib: 1024}" -replace "size_mib: 8", "size_mib: 64")
+    Assert-Contains (Get-TerraOutput @("./rebuild.yaml", "reconfigure") -Fails) "--trust-recipe"
+    Invoke-Terra @("./rebuild.yaml", "reconfigure", "--trust-recipe")
+    Invoke-Terra @("rebuild", "-d")
+    Invoke-Terra @("rebuild", "exec", "--no-tty", "--", "sh", "-ec",
+        'test $(nproc) = 2; set -- $(grep MemTotal /proc/meminfo); test $2 -gt 262144; set -- $(df -m / | tail -n 1); test $2 -gt 600; set -- $(df -m /data | tail -n 1); test $2 -gt 40; set -- $(df -m /cache | tail -n 1); test $2 -gt 40; grep -qx KEPT /data/value; grep -qx KEPT /cache/value; grep -qx KEPT ~/value')
+    Invoke-Terra @("rebuild", "stop")
+    Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") -replace "BAKED_ONE", "BAKED_TWO")
+    Assert-Contains (Get-TerraOutput @("./rebuild.yaml", "reconfigure", "--trust-recipe") -Fails) '`setup.run` changed - run `terra ./rebuild.yaml setup`'
+    Assert-Listed "rebuild" "stopped"
+    Complete-Step
+
+    Start-Step "setup starts from scratch: it empties setup volumes and keeps box volumes"
+    $setupOutput = Get-TerraOutput @("./rebuild.yaml", "setup", "--trust-recipe")
+    Assert-Contains $setupOutput "deletes the data in these volumes: cache."
+    Assert-Contains $setupOutput "BAKED_TWO"
+    Invoke-Terra @("rebuild", "-d")
+    Invoke-Terra @("rebuild", "exec", "--no-tty", "--",
+        "sh", "-ec", 'grep -qx KEPT /data/value; test ! -e /cache/value; test ! -e ~/value')
+    Invoke-Terra @("rebuild", "stop")
+    Complete-Step
+
+    Start-Step "a failed setup leaves a finished box in need of setup"
+    Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") -replace "echo BAKED_TWO", "exit 9")
+    $failed = Get-TerraOutput @("./rebuild.yaml", "setup", "--trust-recipe") -Fails
+    Assert-Contains $failed "setup failed - fix the recipe"
+    Assert-Contains $failed '`terra ./rebuild.yaml setup`'
+    Assert-Listed "rebuild" "needs_setup"
+    Assert-Contains (Get-TerraOutput @("rebuild", "-d") -Fails) "is not set up"
+    Assert-Contains (Get-TerraOutput @("rebuild", "setup", "--dry-run")) "deletes the data in these volumes: cache"
+    Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") -replace "exit 9", "echo BAKED_THREE")
+    Assert-Contains (Get-TerraOutput @("./rebuild.yaml", "setup", "--trust-recipe")) "BAKED_THREE"
+    Complete-Step
+
+    Start-Step "a foreground workload's exit status is terra's"
+    Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") -replace "exec sleep 600", "exit 7")
+    Invoke-Terra @("./rebuild.yaml", "reconfigure", "--trust-recipe")
     Invoke-Terra @("rebuild", "--foreground") -ExitCode 7
     Complete-Step
 

@@ -79,11 +79,9 @@ pub fn resolve_box(arg: Option<&str>, project_dir: &Path, existence: Existence) 
         accept_recipe_path(path, bx.get_name(), manifest.as_ref(), None)?;
     }
     match existence {
-        Existence::MustExist if !bx.has_applied_recipe() => Err(build_missing_box_error(
-            project_dir,
-            Some(bx.get_name()),
-            manifest.as_ref(),
-        )),
+        Existence::MustExist if !bx.has_pending_replacement() && !bx.has_applied_recipe() => Err(
+            build_missing_box_error(project_dir, Some(bx.get_name()), manifest.as_ref()),
+        ),
         Existence::MustExist | Existence::MayBeMissing => Ok(bx),
     }
 }
@@ -96,10 +94,8 @@ pub(crate) enum Purpose<'a> {
     /// What `show` reads: a typed path where there is no manifest, else the applied
     /// recipe, else the manifest's entry.
     Read { cwd: &'a Path },
-    /// What `setup` applies: a typed path where there is no manifest, else the
+    /// What `setup` and `reconfigure` apply: a typed path where there is no manifest, else the
     /// manifest's entry, else the applied recipe.
-    /// `setup` is the one verb that re-reads the manifest over an existing applied recipe,
-    /// so an applied recipe never outlives a `terra.yaml` edit.
     Apply { cwd: &'a Path },
 }
 
@@ -111,45 +107,39 @@ pub struct ResolvedRecipe {
     pub manifest: Option<Manifest>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ManifestDivergence {
-    Changed(PathBuf),
-    Unreadable,
-}
-
 impl ResolvedRecipe {
-    /// Find the manifest recipe when it says something the applied recipe does not,
-    /// warning when that recipe is missing or unreadable, since `terra setup` would then fail.
-    pub(crate) fn find_manifest_divergence(&self) -> Option<ManifestDivergence> {
-        if !matches!(self.source, Source::Applied) {
-            return None;
+    pub(crate) fn report_manifest_change(&self, command: &str) {
+        match self.describe_manifest_change(command) {
+            Ok(None) => {}
+            Ok(Some(change)) => eprintln!("terra: note: {change}."),
+            Err(error) => eprintln!(
+                "terra: warning: cannot apply {MANIFEST_FILE}'s {} entry - {}",
+                self.bx.get_name(),
+                crate::render::render_error(&error)
+            ),
         }
-        let box_name = self.bx.get_name();
-        let entry = self.manifest.as_ref()?.boxes.get(box_name)?;
+    }
+
+    fn describe_manifest_change(&self, command: &str) -> Result<Option<String>> {
+        let name = self.bx.get_name();
+        let entry = self.manifest.as_ref().and_then(|m| m.boxes.get(name));
+        let (Source::Applied, Some(entry)) = (&self.source, entry) else {
+            return Ok(None);
+        };
         let project_dir = self.bx.get_project_dir();
-        let chosen = read_recipe(&entry.recipe_path, &entry.vars, project_dir).and_then(|chosen| {
-            chosen.ok_or_else(|| {
-                build_missing_recipe_error(box_name, &entry.recipe_path, project_dir)
-            })
-        });
-        match chosen {
-            Ok(recipe) if self.bx.is_recipe_applied(&recipe.text) => None,
-            Ok(recipe) => Some(ManifestDivergence::Changed(recipe.from)),
-            Err(error) => {
-                eprintln!(
-                    "terra: warning: {}\n\
-                     terra: `terra {box_name} setup` would refuse {MANIFEST_FILE}'s recipe",
-                    crate::render::render_error(&error)
-                );
-                Some(ManifestDivergence::Unreadable)
-            }
-        }
+        let recipe = read_recipe(&entry.recipe_path, &entry.vars, project_dir)?
+            .ok_or_else(|| build_missing_recipe_error(name, &entry.recipe_path, project_dir))?;
+        let advice = self.bx.describe_how_to_apply(&recipe.text, command)?;
+        Ok(advice.map(|advice| {
+            let entry = describe_manifest_entry(name, &recipe.from);
+            format!("{entry} has changed. Using {name}'s saved recipe. {advice}")
+        }))
     }
 }
 
 /// How box `name` is set up from `recipe_path`: through its manifest entry, after
 /// adding one, or by the path itself in a project without a manifest.
-pub(crate) fn describe_setup(name: &str, recipe_path: &str, manifest: Option<&Manifest>) -> String {
+fn describe_setup(name: &str, recipe_path: &str, manifest: Option<&Manifest>) -> String {
     match manifest {
         Some(manifest) if manifest.boxes.contains_key(name) => format!("run `terra {name} setup`"),
         Some(_) => format!(
@@ -214,7 +204,11 @@ fn accept_recipe_path<'a>(
     match (manifest, cwd) {
         (None, Some(cwd)) => Ok(cwd),
         (None, None) => Err(anyhow!(
-            "'{path}' is a recipe path - this command takes a box name; to apply the file, {setup}"
+            "'{path}' is a recipe path - this command takes a box name such as '{name}'. To apply the file, {setup}"
+        )),
+        (Some(manifest), _) if manifest.boxes.contains_key(name) => Err(anyhow!(
+            "{MANIFEST_FILE} names this project's boxes ({}) - use '{name}' instead of '{path}'",
+            manifest.join_box_names()
         )),
         (Some(manifest), _) if manifest.boxes.is_empty() => Err(anyhow!(
             "'{path}' is a recipe path, but this project has a {MANIFEST_FILE}, which declares \
@@ -233,20 +227,23 @@ fn choose_named_source(
     manifest: Option<&Manifest>,
     purpose: Purpose<'_>,
 ) -> Result<Source> {
-    let is_applied = bx.has_applied_recipe();
+    // Setup and boot lock the box before reading a recovered recipe.
+    let has_applied_source = (!matches!(purpose, Purpose::Read { .. })
+        && bx.has_pending_replacement())
+        || bx.has_applied_recipe();
     let project_dir = bx.get_project_dir();
     match purpose {
-        Purpose::Boot if !is_applied => Err(build_missing_box_error(
+        Purpose::Boot if !has_applied_source => Err(build_missing_box_error(
             project_dir,
             Some(bx.get_name()),
             manifest,
         )),
         Purpose::Boot => Ok(Source::Applied),
-        Purpose::Read { .. } if is_applied => Ok(Source::Applied),
+        Purpose::Read { .. } if has_applied_source => Ok(Source::Applied),
         Purpose::Read { .. } | Purpose::Apply { .. } => {
             let name = bx.get_name();
             let Some(entry) = manifest.and_then(|m| m.boxes.get(name)) else {
-                return match (is_applied, manifest) {
+                return match (has_applied_source, manifest) {
                     (true, _) => Ok(Source::Applied),
                     (false, Some(_)) => {
                         Err(build_missing_box_error(project_dir, Some(name), manifest))
@@ -259,7 +256,7 @@ fn choose_named_source(
             }
             let missing =
                 build_missing_recipe_error(bx.get_name(), &entry.recipe_path, project_dir);
-            if is_applied {
+            if has_applied_source {
                 // The box is set up; only the manifest's reference is wrong, so the
                 // "never been set up" lead would lie.
                 Err(missing)
@@ -706,7 +703,7 @@ mod tests {
         let agreed =
             resolve_recipe(Some("dev"), dir.path(), Purpose::Read { cwd: dir.path() }).unwrap();
         assert_matches!(agreed.source, Source::Applied);
-        assert_eq!(agreed.find_manifest_divergence(), None);
+        assert_eq!(agreed.describe_manifest_change("terra dev").unwrap(), None);
 
         // …and an edited manifest is named, with the file that would win.
         std::fs::write(dir.path().join("dev.yaml"), "hw:\n  cpus: 8\n").unwrap();
@@ -717,11 +714,11 @@ mod tests {
             Source::Applied,
             "the applied recipe is still what a boot runs"
         );
-        assert_eq!(
-            diverged.find_manifest_divergence(),
-            Some(ManifestDivergence::Changed(dir.path().join("dev.yaml"))),
-            "the recipe `terra setup` would apply instead goes unreported"
-        );
+        let change = diverged
+            .describe_manifest_change("terra dev")
+            .unwrap()
+            .expect("the recipe `terra setup` would apply instead goes unreported");
+        assert!(change.contains("dev.yaml"), "{change}");
     }
 
     /// Two boxes share one recipe and differ only by their manifest vars, and a
@@ -754,12 +751,10 @@ mod tests {
         std::fs::create_dir_all(big.get_dir()).unwrap();
         std::fs::write(big.get_dir().join(state::RECIPE_FILE), applied.text).unwrap();
         let read = Purpose::Read { cwd: dir.path() };
-        assert_eq!(resolve("big", read).find_manifest_divergence(), None);
+        let describe_change = || resolve("big", read).describe_manifest_change("terra big");
+        assert_eq!(describe_change().unwrap(), None);
         std::fs::write(dir.path().join(MANIFEST_FILE), manifest(8)).unwrap();
-        assert_eq!(
-            resolve("big", read).find_manifest_divergence(),
-            Some(ManifestDivergence::Changed(dir.path().join("box.yaml")))
-        );
+        assert!(describe_change().unwrap().unwrap().contains("box.yaml"));
     }
 
     /// A project with a manifest names its boxes there: a name uses its entry, or
@@ -853,7 +848,7 @@ mod tests {
 
     /// With a manifest, every command refuses a recipe path with the same error,
     /// naming the entry that would declare it, whether the manifest lists boxes
-    /// or none yet. Without one, only setup and show read a path.
+    /// or none yet. A declared box points to the name without suggesting a rebuild.
     #[test]
     fn a_recipe_path_beside_a_manifest_names_the_entry_to_add() {
         let dir = tempfile::tempdir().unwrap();
@@ -902,7 +897,9 @@ mod tests {
         std::fs::write(dir.path().join(MANIFEST_FILE), "boxes: {ci: ./ci.yaml}\n").unwrap();
         let error = resolve_recipe(Some("./CI.yaml"), dir.path(), Purpose::Boot).unwrap_err();
         assert!(
-            error.to_string().ends_with("or run `terra ci setup`"),
+            error
+                .to_string()
+                .ends_with("use 'ci' instead of './CI.yaml'"),
             "a case variant of a declared box points at that box: {error}"
         );
     }

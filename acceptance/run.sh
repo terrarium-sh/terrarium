@@ -244,7 +244,7 @@ for recipe in $boxes; do
     "suite/recipes/$recipe.yaml" > "$recipe.yaml"
 done
 
-begin "setup bakes only the reviewed recipe, and again is a no-op"
+begin "setup bakes only the reviewed recipe, and asks before it replaces the root"
 if refused=$(output ./probe.yaml setup --dry-run); then
   note "a dry run of a new recipe without --trust-recipe succeeded"
   false
@@ -264,7 +264,12 @@ expect_contains "$stale" "another review"
 mv probe.reviewed probe.yaml
 setup_output=$(output ./probe.yaml setup --trust-recipe="$hash")
 expect_contains "$setup_output" BAKE_OK
-run probe setup
+if refused=$(output probe setup); then
+  note "setup replaced a finished root without --trust-recipe"
+  false
+fi
+expect_contains "$refused" --trust-recipe
+expect_listed probe stopped
 passed
 
 begin "show prints the hash setup asserts"
@@ -273,8 +278,7 @@ expect_contains "$shown" recipe-value
 pinned=$(printf '%s\n' "$shown" | sed -n 's/.*"review_hash": "\([0-9a-f]\{64\}\)".*/\1/p')
 dry_run=$(output probe setup --dry-run --trust-recipe="$pinned")
 expect_contains "$dry_run" "$pinned"
-dry_run=$(output probe setup --dry-run --rebuild --trust-recipe="$pinned")
-expect_contains "$dry_run" "asked for with --rebuild"
+expect_contains "$dry_run" "would rebuild"
 expect_listed probe stopped
 if refused=$(output probe setup --dry-run --trust-recipe="$(printf '%064d' 0)"); then
   note "setup --dry-run accepted the hash of another recipe"
@@ -314,17 +318,18 @@ passed
 begin "storage import defers setup sources and local approval"
 run setup-mounts storage export "$work/setup-mounts.terra"
 run setup-mounts storage import --trust-recipe "$work/setup-mounts.terra"
-run setup-mounts setup --trust-recipe --dry-run
+run setup-mounts reconfigure
 run setup-mounts -d
 run setup-mounts exec --no-tty -- sh -ec 'grep -qx SETUP_COPY /setup-output'
 run setup-mounts stop
 mkdir setup-work
-if refused=$(output setup-mounts setup --rebuild); then
-  note "rebuild after import succeeded without local approval"
+if refused=$(output setup-mounts setup); then
+  note "setup after import succeeded without local approval"
   false
 fi
+expect_contains "$refused" "no setup approval is recorded"
 expect_contains "$refused" --trust-recipe
-setup_output=$(output setup-mounts setup --rebuild --trust-recipe)
+setup_output=$(output setup-mounts setup --trust-recipe)
 expect_contains "$setup_output" SETUP_MOUNTS_OK
 passed
 
@@ -520,10 +525,10 @@ run readonly exec --no-tty -- sh -ec 'test ! -e /scratch/value'
 run readonly stop
 passed
 
-begin "a dropped volume retains its data through setup --rebuild"
+begin "a dropped volume retains its data through setup"
 cp readonly.yaml "$work/readonly-original.yaml"
 sed '/^  - [{]name: kept,/d' "$work/readonly-original.yaml" > readonly.yaml
-run ./readonly.yaml setup --rebuild --trust-recipe
+run ./readonly.yaml setup --trust-recipe
 storage=$(output readonly storage show --json)
 if ! printf '%s\n' "$storage" | awk '
   /^[[:space:]]*[{]/ { kept = unused = 0 }
@@ -616,30 +621,82 @@ expect_contains "$diagnostics" "init failed"
 expect_listed bad-bake needs_setup
 passed
 
-begin "setup rebuilds from scratch only when the recipe says something new"
-setup_output=$(output ./rebuild.yaml setup --trust-recipe)
-expect_contains "$setup_output" BAKED_ONE
-expect_setup_untouched() {
-  untouched=$(output ./rebuild.yaml setup) || { note "setup failed"; return 1; }
-  case "$untouched" in
-    *"from scratch"* | *BAKED_*) note "an unchanged recipe was rebuilt"; return 1 ;;
-  esac
-}
-expect_setup_untouched
-{ echo "# only a comment"; cat rebuild.yaml; } > rebuild.next
-mv rebuild.next rebuild.yaml
-expect_setup_untouched
-sed 's/BAKED_ONE/BAKED_TWO/' rebuild.yaml > rebuild.next
-mv rebuild.next rebuild.yaml
-changed=$(output ./rebuild.yaml setup --trust-recipe)
-expect_contains "$changed" "from scratch: the recipe changed"
-expect_contains "$changed" BAKED_TWO
+begin "setup --timeout stops a setup that hangs"
+sed 's/exit 9/sleep 600/' bad-bake.yaml > bad-bake.next
+mv bad-bake.next bad-bake.yaml
+if late=$(output ./bad-bake.yaml setup --trust-recipe --timeout 15s); then
+  note "setup succeeded"
+  false
+fi
+expect_contains "$late" "did not finish within --timeout 15s"
+case "$late" in
+  *"host log:"*) note "the timeout printed terra's internal logs"; false ;;
+esac
+expect_listed bad-bake needs_setup
 passed
 
-begin "a new run keeps the root, and a foreground workload's exit status is terra's"
-printf 'workload: {run: exit 7}\n' >> rebuild.yaml
-kept=$(output ./rebuild.yaml setup --trust-recipe)
-expect_contains "$kept" "keeps its root"
+begin "reconfigure applies run-time changes in place and refuses setup changes"
+setup_output=$(output ./rebuild.yaml setup --trust-recipe)
+expect_contains "$setup_output" BAKED_ONE
+run rebuild -d
+run rebuild exec --no-tty -- sh -ec 'echo KEPT > /data/value; echo KEPT > /cache/value; echo KEPT > ~/value'
+run rebuild stop
+sed 's/^hw: .*/hw: {cpus: 2, mem_mib: 512, rootfs_mib: 1024}/; s/size_mib: 8/size_mib: 64/g' rebuild.yaml > rebuild.next
+mv rebuild.next rebuild.yaml
+if refused=$(output ./rebuild.yaml reconfigure); then
+  note "reconfigure applied a changed recipe without --trust-recipe"
+  false
+fi
+expect_contains "$refused" --trust-recipe
+run ./rebuild.yaml reconfigure --trust-recipe
+run rebuild -d
+run rebuild exec --no-tty -- sh -ec 'test $(nproc) = 2; set -- $(grep MemTotal /proc/meminfo); test $2 -gt 262144; set -- $(df -m / | tail -n 1); test $2 -gt 600; set -- $(df -m /data | tail -n 1); test $2 -gt 40; set -- $(df -m /cache | tail -n 1); test $2 -gt 40; grep -qx KEPT /data/value; grep -qx KEPT /cache/value; grep -qx KEPT ~/value'
+run rebuild stop
+sed 's/BAKED_ONE/BAKED_TWO/' rebuild.yaml > rebuild.next
+mv rebuild.next rebuild.yaml
+if refused=$(output ./rebuild.yaml reconfigure --trust-recipe); then
+  note "reconfigure applied a changed setup"
+  false
+fi
+expect_contains "$refused" '`setup.run` changed - run `terra ./rebuild.yaml setup`'
+expect_listed rebuild stopped
+passed
+
+begin "setup starts from scratch: it empties setup volumes and keeps box volumes"
+setup_output=$(output ./rebuild.yaml setup --trust-recipe)
+expect_contains "$setup_output" "deletes the data in these volumes: cache."
+expect_contains "$setup_output" BAKED_TWO
+run rebuild -d
+run rebuild exec --no-tty -- sh -ec 'grep -qx KEPT /data/value; test ! -e /cache/value; test ! -e ~/value'
+run rebuild stop
+passed
+
+begin "a failed setup leaves a finished box in need of setup"
+sed 's/echo BAKED_TWO/exit 9/' rebuild.yaml > rebuild.next
+mv rebuild.next rebuild.yaml
+if failed=$(output ./rebuild.yaml setup --trust-recipe); then
+  note "setup succeeded"
+  false
+fi
+expect_contains "$failed" "setup failed - fix the recipe"
+expect_contains "$failed" '`terra ./rebuild.yaml setup`'
+expect_listed rebuild needs_setup
+if refused=$(output rebuild -d); then
+  note "a box whose setup failed started"
+  false
+fi
+expect_contains "$refused" "is not set up"
+expect_contains "$(output rebuild setup --dry-run)" "deletes the data in these volumes: cache"
+sed 's/exit 9/echo BAKED_THREE/' rebuild.yaml > rebuild.next
+mv rebuild.next rebuild.yaml
+setup_output=$(output ./rebuild.yaml setup --trust-recipe)
+expect_contains "$setup_output" BAKED_THREE
+passed
+
+begin "a foreground workload's exit status is terra's"
+sed 's/exec sleep 600/exit 7/' rebuild.yaml > rebuild.next
+mv rebuild.next rebuild.yaml
+run ./rebuild.yaml reconfigure --trust-recipe
 expect "$(exit_status rebuild --foreground)" 7
 passed
 

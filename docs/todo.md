@@ -1,105 +1,89 @@
 # Remaining work
 
-The network transport uses [per-socket TCP and UDP vsock streams](../README.dev.md#network-transport).
-
-Terra runs on KVM, Hypervisor.framework and WHP with Wasm components for
-boot, block, share, a combined vsock device/network frontend, a separate
-agent store, memory, and the VMM. The components run in independent Wasmtime
-stores and name ranges of guest RAM; the host moves the payload bytes itself.
-Shared memory between components, GPU, DAX, PCI, snapshots, whole-box fuel
-metering, and host-pressure reclamation are deferred unless a measured
-requirement justifies them.
-
-This is an implementation and acceptance backlog. An item is complete only
-when its stated acceptance condition has been recorded with the relevant test
-or host result. Build-only and cross-compilation checks do not establish native
-VM behavior.
+For each item, record the result that demonstrates the behavior. Run VM tests
+on the native host for each hypervisor under test.
 
 ## Filesystem and I/O correctness
 
-- [ ] **Mount coherency contract:** define cache and writeback behavior for
-  host and other-box changes through open files, directory listings, mappings,
-  rename, truncation, and fsync. Test it through the filesystem worker
-  ([`components/share`](../components/share)) and real guests. Shares send no
-  host-to-guest change notifications, like an SMB share without them: host and
-  other-box edits show through the one-second name and attribute cache.
+- [ ] **Define when changes to shared files become visible.** Shares send no
+  change notifications from the host to the guest. The guest can cache names
+  and attributes for up to one second. Specify how caching and writeback affect
+  open files, directory listings and memory mappings when the host or another
+  box renames, truncates or syncs a file. Verify the behavior in share
+  component tests and native VM tests. [Share component](../components/share)
 
-- [ ] **Concurrent mount workloads:** extend the existing one-guest Git, atomic
-  save, executable, and mmap coverage in
-  [`crates/terra/tests/boot.rs`](../crates/terra/tests/boot.rs) to cover concurrent
-  host and other-box changes. Include visibility, read-only grants, cancellation,
-  ENOSPC, reset, and shutdown under I/O.
-  The 2026-09-13 native acceptance gate now checks host replacement, guest
-  truncation, create/delete visibility, read-only enforcement, and one box
-  stopping while another keeps using the share. I/O fault and saturation
-  scenarios remain open.
+- [ ] **Test concurrent access to mounts.** Extend the single-guest Git,
+  atomic save, executable and memory mapping tests in
+  [boot.rs](../crates/terra/tests/boot.rs) to include writes by the host and
+  other boxes. The native acceptance run on 2026-09-13 covered host file
+  replacement, guest truncation, visibility of new and deleted files, read-only
+  access and stopping one box while another used the share. Add I/O failures
+  (including `ENOSPC`), queue saturation, cancellation, reset and shutdown.
 
-- [ ] **Durability and lifecycle stress:** exercise every device under stalled
-  or full queues, slow or failed I/O, cancellation, reset, and shutdown while
-  other devices and boxes continue. Include power-loss recovery separately from
-  successful `fsync`/`sync`. Extend the production-worker tests in
-  [`crates/terra-runtime/tests`](../crates/terra-runtime/tests) and native gates
-  where hypervisor behavior is material.
+- [ ] **Test durability and recovery.** Stall or fill each device's queues,
+  delay or fail I/O, and cancel, reset or shut down the device. Verify that
+  other devices and boxes keep working. Test recovery after power loss
+  separately from recovery after a successful `fsync` or `sync`. Extend the
+  [worker tests](../crates/terra-runtime/tests/integration) and run native tests
+  where the result depends on the hypervisor.
 
 ## Time and performance
 
-- [ ] **Time and entropy:** measure guest clock startup, drift correction,
-  suspend/resume, and clock jumps on every native backend. Define Windows
-  timezone behavior and test TZif/DST handling. Audit early-kernel entropy and
-  backend entropy readiness before hooks, TLS, or key generation. The wire
-  contract is `HostState` and `AgentCommand::SyncClock` in
-  [`crates/terra-protocol/src/control.rs`](../crates/terra-protocol/src/control.rs);
-  the runtime sends `HostState` after the plan
-  ([`component/agent/host.rs`](../crates/terra-runtime/src/component/agent/host.rs)) and
-  [`components/agent`](../components/agent) sends clock corrections.
+- [ ] **Check guest time and entropy on each backend.** Measure the initial
+  clock offset, drift correction and clock jumps, including across suspend
+  and resume. Define Windows time zone behavior and test TZif files and
+  daylight saving transitions. Check that the kernel and backend provide
+  enough entropy before lifecycle commands, TLS or key generation begin.
+  The [runtime](../crates/terra-runtime/src/component/agent/host.rs) sends
+  `HostState` after the boot plan. The [agent component](../components/agent)
+  sends `AgentCommand::SyncClock` for subsequent corrections. See the
+  [control protocol](../crates/terra-protocol/src/control.rs).
 
-- [ ] **Measured performance:** use matched previous/current binaries and real
-  Git/build, parallel CPU, concurrent network, storage, and multi-box workloads
-  to measure setup, ready time, throughput, tail console latency, CPU, RSS,
-  MMIO/KVM-exit costs, and shutdown. Investigate the known mount-throughput and
-  intermittent CPU-count-hook failures only if reproduced. Keep drivers under
-  [`scripts/bench/bench-vmm.py`](../scripts/bench/bench-vmm.py) and
-  [`scripts/bench/bench-network.py`](../scripts/bench/bench-network.py).
+- [ ] **Measure performance against the base commit.** Run both binaries
+  under the same conditions with Git, builds, parallel CPU work, concurrent
+  network traffic, storage I/O and multiple boxes. Measure setup time, time
+  to readiness, throughput, tail latency at the console, CPU use, resident
+  memory, MMIO and KVM exit costs, and shutdown time. Investigate mount
+  throughput regressions and intermittent failures in the hook that checks
+  the CPU count if they recur. Extend the benchmark drivers.
+  [VM benchmarks](../scripts/bench/bench-vmm.py),
+  [network benchmarks](../scripts/bench/bench-network.py)
 
 ## Containment and sustained operation
 
-- [ ] **Native resource limits:** define enforceable per-box CPU, native-memory,
-  persistent-disk, bandwidth, and connection limits beyond component ceilings,
-  fixed disk extents and capped logs. Test exhaustion and peer isolation.
-  Clearly distinguish Terra's current component
-  memory limits from deployment-owned hard native and kernel-memory
-  limits. Relevant worker code is
-  [`crates/terra-runtime/src/box_runtime.rs`](../crates/terra-runtime/src/box_runtime.rs).
-  Document the required deployment-owned OS controls for hard worker/process
-  and kernel-memory containment.
+- [ ] **Enforce resource limits per box.** Cover CPU, native memory,
+  persistent disk space, bandwidth and connections. Test that exhausting a
+  limit leaves other boxes unaffected. Document which limits the
+  [runtime](../crates/terra-runtime/src/box_runtime.rs) enforces (including
+  component memory, disk extents and log sizes) and which OS controls
+  operators need for hard limits on worker and kernel memory.
 
-- [ ] **Grant revocation and recovery:** specify and test revocation of network,
-  mount, and service access, including existing connections and open handles.
-  Define crash/restart recovery, bounded backoff, and host-owned audit events
-  that exclude secrets and treat guest output as untrusted. Add a narrow broker
-  only where destination grants cannot constrain an approved operation.
+- [ ] **Define how to revoke access and recover from crashes.** Test revoking
+  network, mount and service access with open connections and file handles.
+  Specify restart behavior, bounded retry delays and host audit events that
+  omit secrets and handle guest output as untrusted. Add a dedicated broker
+  only if restricting destinations cannot constrain an approved operation.
 
-- [ ] **Unproved boundary gates:** prove or justify every gate
-  [`boundary-gates.json`](../scripts/checks/boundary-gates.json) still marks
-  `unproved` (vCPU exits and their decoding, the agent, vsock,
-  network broker and VMM imports, the `network` and `session` messages),
-  then set `ALLOWS_UNPROVED = False`
-  in [`check-boundary-gates.py`](../scripts/checks/check-boundary-gates.py) so
-  `make kani` refuses a new unproved gate.
+- [ ] **Resolve unproved boundary gates.** Prove or document the reason for
+  trusting each gate marked `unproved` in the
+  [gate inventory](../scripts/checks/boundary-gates.json). Then set
+  `ALLOWS_UNPROVED = False` in the
+  [checker](../scripts/checks/check-boundary-gates.py) so `make kani` rejects
+  new unproved gates.
 
-- [ ] **Adversarial validation:** extend [`fuzz/fuzz_targets`](../fuzz/fuzz_targets)
-  beyond network policy, native memory, device queues, FUSE, channel framing, and
-  protocol frames to native imports and control input. Prove cross-box RAM, file,
-  network, control, and resource isolation during reset and teardown. Run
-  multi-box exhaustion and multi-day stress on each native backend, then obtain
-  an independent review of trusted grant enforcement and turn findings into
-  regressions. Test the runtime and guest-kernel update and restart process for
-  long-lived boxes. Preserve commands, artifact hashes, and host results with
-  every native acceptance run.
+- [ ] **Validate isolation under stress.** Extend the
+  [fuzz targets](../fuzz/fuzz_targets) to native imports and control input.
+  Prove that RAM, files, network access, control channels and resources stay
+  isolated between boxes during reset and teardown. On each backend, exhaust
+  resources across multiple boxes and run stress tests for several days.
+  Test runtime and guest kernel updates and restarts for long-lived boxes.
+  Record commands, artifact hashes and host results for each native run.
+  Commission an independent review of grant enforcement and add regression
+  tests for the findings.
 
 ## Deferred work
 
-Do not start these without a concrete requirement and acceptance plan: shared
-component memory/rings, accelerated GPU, PCI/MSI-X, DAX, snapshots, whole-box
-Wasm metering, and host-pressure-driven reclamation. Private guest disks remain
-the path for full Linux filesystem semantics.
+Require a concrete need and an acceptance plan before adding shared component
+memory or rings, GPU acceleration, PCI/MSI-X, DAX, snapshots, whole-box Wasm
+metering or memory reclamation under host pressure. Use private guest disks
+when a workload needs full Linux filesystem semantics.

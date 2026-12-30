@@ -177,8 +177,6 @@ fn local_only_networking_is_explicit_and_refuses_host_grants() {
     }
 }
 
-/// Each phase keeps its own rules, ports included; the old top-level
-/// `network:` section is an unknown field, not an alias.
 #[test]
 fn network_belongs_to_a_phase() {
     let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
@@ -475,17 +473,14 @@ fn unknown_keys_and_missing_required_fields_are_refused() {
     assert!(read_recipe_yaml::<StaticDnsRecord>("name: db\n").is_err());
 }
 
-/// The phase redesign is breaking: none of the removed spellings parses, so an
-/// old recipe fails setup instead of silently losing its mounts or hooks.
 #[test]
-fn removed_recipe_fields_are_refused() {
+fn fields_outside_their_phase_are_refused() {
     let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     for (yaml, field) in [
         ("mounts: [.:/work:rw]\n", "mounts"),
-        ("hooks: {on_create: [echo setup]}\n", "hooks"),
         ("daemons: [echo ready]\n", "daemons"),
         ("sudo: [apk]\n", "sudo"),
-        ("workload: {on_create: [echo setup]}\n", "on_create"),
+        ("workload: {setup: {}}\n", "setup"),
     ] {
         let error = format!("{:#}", try_parse(yaml).unwrap_err());
         assert!(
@@ -583,7 +578,7 @@ fn validate_volume_names() {
         use std::fmt::Write as _;
         let mut y = String::from("volumes:\n");
         for i in 0..n {
-            let _ = writeln!(y, "  - {{name: v{i}, guest: /v{i}, size_mib: 1}}");
+            let _ = writeln!(y, "  - {{name: v{i}, guest: /v{i}, size_mib: 8}}");
         }
         try_parse(&y)
     };
@@ -591,6 +586,27 @@ fn validate_volume_names() {
     assert!(many(limit).is_ok());
     let err = many(limit + 1).unwrap_err().to_string();
     assert!(err.contains("at most"), "{err}");
+}
+
+#[test]
+fn a_root_or_volume_too_small_for_its_filesystem_is_refused() {
+    use crate::vm::image::{MIN_ROOTFS_MIB, MIN_VOLUME_MIB};
+
+    let root = |mib| try_parse_recipe(&format!("hw: {{rootfs_mib: {mib}}}"));
+    let volume = |mib| {
+        try_parse_recipe(&format!(
+            "volumes: [{{name: data, guest: /data, size_mib: {mib}}}]"
+        ))
+    };
+    root(MIN_ROOTFS_MIB).unwrap();
+    volume(MIN_VOLUME_MIB).unwrap();
+    for (error, min_mib) in [
+        (root(MIN_ROOTFS_MIB - 1).unwrap_err(), MIN_ROOTFS_MIB),
+        (volume(MIN_VOLUME_MIB - 1).unwrap_err(), MIN_VOLUME_MIB),
+    ] {
+        let expected = format!("needs at least {min_mib} MiB");
+        assert!(error.to_string().contains(&expected), "{error:#}");
+    }
 }
 
 /// doas fails closed on a parse error: a smuggled entry revokes every
@@ -1012,7 +1028,7 @@ fn validation_errors_escape_terminal_controls() {
         "setup:\n  workdir: \"bad\\e\\a\"\n",
         "workload: {sudo: [\"apk\\e\\a add\"]}\n",
         "workload: {mounts: [\".:bad\\e\\a:rw\"]}\n",
-        "workload: {mounts: [\".:/work\\e\\a:rw\"]}\nvolumes: [{name: data, guest: \"/work\\e\\a\", size_mib: 1}]\n",
+        "workload: {mounts: [\".:/work\\e\\a:rw\"]}\nvolumes: [{name: data, guest: \"/work\\e\\a\", size_mib: 8}]\n",
     ] {
         let error = format!(
             "{:#}",
@@ -1120,14 +1136,20 @@ fn a_writable_root_and_box_lifetime_are_the_defaults_and_both_round_trip() {
     assert!(!recipe.hw.rootfs_readonly);
     assert_eq!(recipe.volumes[0].lifetime, VolumeLifetime::Box);
 
-    let recipe: Recipe = yaml_serde::from_str(
-        "hw: {rootfs_readonly: true}\nvolumes: [{name: v, guest: /v, size_mib: 8, lifetime: boot}]",
-    )
-    .unwrap();
-    assert!(recipe.hw.rootfs_readonly);
-    assert_eq!(recipe.volumes[0].lifetime, VolumeLifetime::Boot);
-    let again: Recipe = yaml_serde::from_str(&yaml_serde::to_string(&recipe).unwrap()).unwrap();
-    assert_eq!(again, recipe);
+    for (name, lifetime) in [
+        ("setup", VolumeLifetime::Setup),
+        ("boot", VolumeLifetime::Boot),
+    ] {
+        let recipe: Recipe = yaml_serde::from_str(&format!(
+            "hw: {{rootfs_readonly: true}}\n\
+             volumes: [{{name: v, guest: /v, size_mib: 8, lifetime: {name}}}]"
+        ))
+        .unwrap();
+        assert!(recipe.hw.rootfs_readonly);
+        assert_eq!(recipe.volumes[0].lifetime, lifetime);
+        let again: Recipe = yaml_serde::from_str(&yaml_serde::to_string(&recipe).unwrap()).unwrap();
+        assert_eq!(again, recipe);
+    }
 }
 
 #[test]
@@ -1189,7 +1211,10 @@ fn a_volume_target_mistake_is_refused_with_the_fix() {
             "set lifetime: boot",
         ),
         (
-            format!("{OVERLAY_HW}volumes: [{}]", overlay("o", ", lifetime: box")),
+            format!(
+                "{OVERLAY_HW}volumes: [{}]",
+                overlay("o", ", lifetime: setup")
+            ),
             "set lifetime: boot",
         ),
         (
@@ -1378,8 +1403,7 @@ fn combined_volumes_and_mounts_fit_the_vmm() {
 
 /// A mount crosses to the boot process as JSON and is shown as YAML, so its
 /// text gives back the same host, guest and mode, even for a Windows host
-/// with a drive colon or a host holding `:` or a line break; and an old
-/// object-form mount is refused with the spelling that replaces it.
+/// with a drive colon or a host holding `:` or a line break.
 #[test]
 fn a_mount_round_trips_through_its_text() {
     for host in [r"\\?\C:\src", "/a:/b", "C:", "./a\nb: c", "~"] {

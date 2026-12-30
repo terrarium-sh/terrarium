@@ -3,17 +3,18 @@
 use crate::approval::{ApplyEffect, Approval, review_recipe};
 use crate::cli::{StorageArgs, StorageCmd, StorageFileArgs, StorageImportArgs, TrustRecipeArg};
 use crate::recipe::resolve;
-use crate::recipe::{MAX_RECIPE_BYTES, Recipe, Volume, VolumeLifetime};
+use crate::recipe::{MAX_RECIPE_BYTES, Recipe};
 use crate::render::{escape_printable, escape_printable_path, finish_stdout_write};
-use crate::state::{BoxRef, BoxState, RECIPE_FILE, ROOTFS_FILE, StagedImportFile};
+use crate::state::{BoxRef, BoxState, RECIPE_FILE, ROOTFS_FILE};
 use crate::vm::image::{self, BYTES_PER_MIB};
 use anyhow::{Context, Result};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -42,17 +43,6 @@ pub fn run(
         StorageCmd::Prune => prune(&applied_box()?),
     }?;
     Ok(ExitCode::SUCCESS)
-}
-
-fn list_recipe_volumes(bx: &BoxRef) -> Result<Vec<Volume>> {
-    Ok(bx.load_applied_recipe()?.volumes)
-}
-
-fn list_recipe_volume_names(bx: &BoxRef) -> Result<Vec<String>> {
-    Ok(list_recipe_volumes(bx)?
-        .into_iter()
-        .map(|volume| volume.name)
-        .collect())
 }
 
 #[derive(Serialize)]
@@ -129,8 +119,8 @@ fn list_image_entries(bx: &BoxRef) -> Result<Vec<StorageImageEntry>> {
         // A box with no images may have no applied recipe to name its volumes by.
         return Ok(Vec::new());
     }
-    let unused = match list_recipe_volume_names(bx) {
-        Ok(names) => Some(bx.list_unused_volume_images(&names)?),
+    let unused = match bx.load_applied_recipe() {
+        Ok(recipe) => Some(bx.list_unused_volume_images(&recipe.volumes)?),
         Err(error) => {
             eprintln!("terra: warning: {error:#}");
             None
@@ -174,8 +164,10 @@ fn format_mib(bytes: u64) -> String {
 fn export(bx: &BoxRef, to: &Path) -> Result<()> {
     refuse_a_destination_inside_box_state(bx, to)?;
     let _lock = bx.lock_run()?;
-    bx.recover_import()?;
-    let images = list_exportable_images(bx)?;
+    let mut recipe = bx.load_applied_recipe()?;
+    recipe.volumes.retain(|v| v.lifetime.survives_a_boot());
+    let mut images = image_size_limits(bx, &recipe);
+    images.retain(|path, _| path.exists());
     anyhow::ensure!(
         bx.is_set_up(),
         "{bx} is not set up - `terra {} setup` finishes it; an artifact carries the \
@@ -187,7 +179,7 @@ fn export(bx: &BoxRef, to: &Path) -> Result<()> {
         .with_context(|| format!("reading {}", recipe_path.display()))?;
     image::staged_write(to, |out| write_artifact(&recipe, &images, out))
         .with_context(|| format!("writing {}", escape_printable_path(to)))?;
-    for img in &images {
+    for img in images.keys() {
         eprintln!("terra: exported {}", escape_printable_path(img));
     }
     eprintln!("terra: wrote {}", escape_printable_path(to));
@@ -212,21 +204,17 @@ fn refuse_a_destination_inside_box_state(bx: &BoxRef, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn list_exportable_images(bx: &BoxRef) -> Result<Vec<PathBuf>> {
-    let rootfs = bx.get_dir().join(ROOTFS_FILE);
-    let box_volumes = list_recipe_volumes(bx)?
-        .into_iter()
-        .filter(|volume| volume.lifetime == VolumeLifetime::Box)
-        .map(|volume| bx.get_volume_image_path(&volume.name))
-        .collect::<Vec<_>>();
-    Ok(bx
-        .list_images()?
-        .into_iter()
-        .filter(|path| path == &rootfs || box_volumes.contains(path))
-        .collect())
+fn image_size_limits(bx: &BoxRef, recipe: &Recipe) -> BTreeMap<PathBuf, u64> {
+    let root = bx.get_dir().join(ROOTFS_FILE);
+    let mut limits = BTreeMap::from([(root, u64::from(recipe.hw.rootfs_mib) * BYTES_PER_MIB)]);
+    for volume in &recipe.volumes {
+        let path = bx.get_volume_image_path(&volume.name);
+        limits.insert(path, u64::from(volume.size_mib) * BYTES_PER_MIB);
+    }
+    limits
 }
 
-fn write_artifact(recipe: &[u8], images: &[PathBuf], to: &mut File) -> Result<()> {
+fn write_artifact(recipe: &[u8], images: &BTreeMap<PathBuf, u64>, to: &mut File) -> Result<()> {
     // `fast`: the images are mostly the zeros a sparse file reads as, which
     // compress the same at any level, and a multi-GiB box should not spend
     // minutes on the rest.
@@ -234,7 +222,7 @@ fn write_artifact(recipe: &[u8], images: &[PathBuf], to: &mut File) -> Result<()
     gz.write_all(STORAGE_ARTIFACT_MAGIC)?;
     write_entry_header(&mut gz, RECIPE_FILE, recipe.len() as u64)?;
     gz.write_all(recipe)?;
-    for img in images {
+    for (img, &limit) in images {
         let printable = escape_printable_path(img);
         let name = img
             .file_name()
@@ -245,6 +233,10 @@ fn write_artifact(recipe: &[u8], images: &[PathBuf], to: &mut File) -> Result<()
             .metadata()
             .with_context(|| format!("reading {printable}"))?
             .len();
+        anyhow::ensure!(
+            len <= limit,
+            "{printable} is {len} bytes, past the recipe's {limit}-byte limit - raise the image size in the recipe and run `terra <box> reconfigure` before exporting"
+        );
         write_entry_header(&mut gz, name, len)?;
         let copied =
             std::io::copy(&mut file, &mut gz).with_context(|| format!("reading {printable}"))?;
@@ -302,8 +294,7 @@ fn read_artifact_recipe(artifact: &mut impl Read, from: &Path) -> Result<String>
     let recipe_len = match read_entry_header(artifact)? {
         Some((name, len)) if name == RECIPE_FILE => len,
         _ => anyhow::bail!(
-            "{} does not start with the box's recipe - an older terra wrote it; \
-             export it again",
+            "{} is not a valid storage artifact - the first entry must be {RECIPE_FILE}",
             escape_printable_path(from)
         ),
     };
@@ -340,66 +331,38 @@ fn import(bx: &BoxRef, from: &Path, approval: &Approval, is_at_a_terminal: bool)
         manifest: None,
     })?
     .approve(approval, ApplyEffect::Import, is_at_a_terminal)?;
-    let _lock = match held {
-        Some(lock) => lock,
-        None => bx.lock_and_repair()?,
-    };
+    let _lock = bx.lock_after_review(held)?;
     bx.prepare_state_dir()?;
-    let staging_dir = bx.begin_import()?;
-    let staged = stage_images(bx, from, &approved.recipe, &mut artifact, &staging_dir).and_then(
-        |mut staged| {
-            for name in approved.write_applied_recipe(&staging_dir)? {
-                staged.push(StagedImportFile {
-                    live: bx.get_dir().join(name),
-                    stage: staging_dir.join(name),
-                });
-            }
-            Ok(staged)
-        },
+    let mut image_names = Vec::new();
+    bx.replace_files(&[], |incoming| {
+        image_names = unpack_images(incoming, from, &approved.recipe, &mut artifact)?;
+        approved.write_applied_recipe(incoming.get_dir())?;
+        incoming.write_setup_stamp()
+    })?;
+    let images: Vec<PathBuf> = image_names
+        .iter()
+        .map(|name| bx.get_dir().join(name))
+        .collect();
+    report_images(bx, &images)?;
+    eprintln!(
+        "terra: imported into {bx} - `terra {}` boots it",
+        bx.get_name()
     );
-    let staged = match staged {
-        Ok(staged) => staged,
-        Err(error) => {
-            bx.recover_import().context("cleaning failed import")?;
-            return Err(error);
-        }
-    };
-    let committed = bx.commit_import(&staged);
-    for file in &staged {
-        let _ = std::fs::remove_file(&file.stage);
-    }
-    let _ = std::fs::remove_dir(&staging_dir);
-    committed?;
-    report_import(bx, &staged)
+    Ok(())
 }
 
-fn stage_images(
-    bx: &BoxRef,
+fn unpack_images(
+    incoming: &BoxRef,
     from: &Path,
     recipe: &Recipe,
     gz: &mut impl Read,
-    staging_dir: &Path,
-) -> Result<Vec<StagedImportFile>> {
-    let rootfs_limit = u64::from(recipe.hw.rootfs_mib) * BYTES_PER_MIB;
-    let volume_limit = |name: &str| {
-        let volume_name = name.strip_prefix("vol-")?.strip_suffix(".img")?;
-        recipe
-            .volumes
-            .iter()
-            .find(|volume| volume.name == volume_name)
-            .map(|volume| u64::from(volume.size_mib) * BYTES_PER_MIB)
-    };
-    let total_limit = rootfs_limit
-        + recipe
-            .volumes
-            .iter()
-            .map(|volume| u64::from(volume.size_mib) * BYTES_PER_MIB)
-            .sum::<u64>();
-
-    let mut staged: Vec<StagedImportFile> = Vec::new();
+) -> Result<Vec<String>> {
+    let limits = image_size_limits(incoming, recipe);
+    let total_limit = limits.values().sum::<u64>();
+    let mut image_names: Vec<String> = Vec::new();
     let mut total = 0u64;
     while let Some((name, len)) = read_entry_header(gz)? {
-        let live = bx.find_image_named(&name).with_context(|| {
+        let path = incoming.find_image_named(&name).with_context(|| {
             format!(
                 "{} carries '{}', which is not an image a box holds",
                 escape_printable_path(from),
@@ -407,17 +370,14 @@ fn stage_images(
             )
         })?;
         anyhow::ensure!(
-            !staged.iter().any(|file| file.live == live),
+            !image_names.contains(&name),
             "{} carries '{}' twice",
             escape_printable_path(from),
             escape_printable(&name)
         );
-        let limit = if name == ROOTFS_FILE {
-            Some(rootfs_limit)
-        } else {
-            volume_limit(&name)
-        }
-        .with_context(|| format!("{name} is not an image the recipe names"))?;
+        let &limit = limits
+            .get(&path)
+            .with_context(|| format!("{name} is not an image the recipe names"))?;
         anyhow::ensure!(
             len <= limit,
             "{} carries '{}' at {len} bytes, past the recipe's {limit}-byte limit",
@@ -432,27 +392,26 @@ fn stage_images(
             "{} carries {total} bytes of images, past the {total_limit}-byte import limit",
             escape_printable_path(from)
         );
-        let stage = staging_dir.join(&name);
-        write_sparse(&stage, gz, len)?;
-        staged.push(StagedImportFile { live, stage });
+        unpack_image(&path, gz, len)
+            .with_context(|| format!("restoring {}", escape_printable(&name)))?;
+        image_names.push(name);
     }
-    let rootfs = bx.get_dir().join(ROOTFS_FILE);
     anyhow::ensure!(
-        staged.iter().any(|file| file.live == rootfs),
+        image_names.iter().any(|name| name == ROOTFS_FILE),
         "{} carries no {ROOTFS_FILE}",
         escape_printable_path(from)
     );
-    Ok(staged)
+    Ok(image_names)
 }
 
-fn report_import(bx: &BoxRef, staged: &[StagedImportFile]) -> Result<()> {
-    for file in staged {
-        eprintln!("terra: restored {}", escape_printable_path(&file.live));
+fn report_images(bx: &BoxRef, imported_images: &[PathBuf]) -> Result<()> {
+    for image in imported_images {
+        eprintln!("terra: restored {}", escape_printable_path(image));
     }
     for kept in bx
         .list_images()?
         .iter()
-        .filter(|image| !staged.iter().any(|file| file.live == **image))
+        .filter(|image| !imported_images.contains(image))
     {
         eprintln!(
             "terra: warning: keeping {} - the artifact did not carry it \
@@ -462,54 +421,22 @@ fn report_import(bx: &BoxRef, staged: &[StagedImportFile]) -> Result<()> {
             bx.get_name()
         );
     }
-    eprintln!(
-        "terra: imported into {bx} - `terra {}` boots it",
-        bx.get_name()
-    );
     Ok(())
 }
 
 /// The images are sparse, and a plain copy would give a 512 MiB filesystem
-/// holding 40 MiB the whole 512 on the disk it lands on. Staged: an import cut
-/// off part-way leaves whatever image it was restoring byte-identical.
-fn write_sparse(path: &Path, src: &mut impl Read, len: u64) -> Result<()> {
-    const CHUNK: usize = 64 * 1024;
-    let printable = escape_printable_path(path);
-    image::staged_write(path, |out| {
-        crate::sys::make_sparse(out).with_context(|| format!("making {printable} sparse"))?;
-        let mut src = src.take(len);
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            let read = match src.read(&mut buf) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                result => result.context("reading the artifact")?,
-            };
-            if read == 0 {
-                break;
-            }
-            image::write_sparse_chunk(out, &buf[..read])
-                .with_context(|| format!("writing {printable}"))?;
-        }
-        // The offset is what was read *and* what was written, hole or not.
-        let written = out
-            .stream_position()
-            .with_context(|| format!("writing {printable}"))?;
-        anyhow::ensure!(
-            written == len,
-            "the artifact ends part-way through {printable}"
-        );
-        // A trailing hole is only a hole once the file is long enough to have one.
-        out.set_len(len)
-            .with_context(|| format!("sizing {printable}"))?;
-        Ok(())
+/// holding 40 MiB the whole 512 on the disk it lands on.
+fn unpack_image(path: &Path, src: &mut impl Read, len: u64) -> Result<()> {
+    image::install_sparse(path, &mut src.take(len), |out, copied| {
+        anyhow::ensure!(copied == len, "the artifact ends part-way through it");
+        out.set_len(len).context("sizing the image")
     })
 }
 
 fn prune(bx: &BoxRef) -> Result<()> {
     let _lock = bx.lock_run()?;
-    bx.recover_import()?;
-    let recipe_volumes = list_recipe_volume_names(bx)?;
-    let unused = bx.list_unused_volume_images(&recipe_volumes)?;
+    let recipe = bx.load_applied_recipe()?;
+    let unused = bx.list_unused_volume_images(&recipe.volumes)?;
     if unused.is_empty() {
         eprintln!("terra: {bx} holds no volume image its recipe dropped");
         return Ok(());
@@ -526,6 +453,7 @@ fn prune(bx: &BoxRef) -> Result<()> {
 mod tests {
     use super::*;
     use crate::approval::RecipeTrust;
+    use crate::cmd::setup::tests::{NO_TRUST, TRUST_ANY, has_guest_data, write_guest_data};
     use crate::sys::TestHome;
 
     #[test]
@@ -536,7 +464,7 @@ mod tests {
         let path = directory.path().join("disk.img");
         let payload = [1, 0, 0, 2, 0, 0];
         let mut source = InterruptedOnce(true).chain(payload.as_slice());
-        write_sparse(&path, &mut source, payload.len() as u64).unwrap();
+        unpack_image(&path, &mut source, payload.len() as u64).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), payload);
     }
 
@@ -628,6 +556,26 @@ mod tests {
     }
 
     #[test]
+    fn export_refuses_an_image_that_import_would_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = TestHome::new();
+        let bx = build_box_ref(dir.path(), &["data"]);
+        let volume = File::options()
+            .write(true)
+            .open(bx.get_volume_image_path("data"))
+            .unwrap();
+        let artifact = dir.path().join("dev.terra");
+        let limit = 8 * BYTES_PER_MIB;
+        volume.set_len(limit).unwrap();
+        export(&bx, &artifact).unwrap();
+        let original = std::fs::read(&artifact).unwrap();
+        volume.set_len(limit + 1).unwrap();
+        let error = export(&bx, &artifact).unwrap_err();
+        assert!(format!("{error:#}").contains("vol-data.img"));
+        assert_eq!(std::fs::read(&artifact).unwrap(), original);
+    }
+
+    #[test]
     fn export_omits_volume_images_the_recipe_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let _home = TestHome::new();
@@ -700,14 +648,38 @@ mod tests {
         crate::sys::remove_directory_symlink(&workload_link).unwrap();
         crate::sys::symlink_dir(&replacement, &workload_link).unwrap();
         let error = target().load_applied_recipe().unwrap_err().to_string();
-        assert!(error.contains("moved since the last setup"), "{error}");
+        assert!(error.contains("terra dev reconfigure"), "{error}");
+
+        // Setup would replace the imported root, so moved paths are approved again over it.
+        let root = into.get_dir().join(ROOTFS_FILE);
+        write_guest_data(&root);
+        let reconfigure =
+            |trust| crate::cmd::reconfigure::run(&trust, Some("dev"), project, project, false);
+        let error = reconfigure(NO_TRUST).unwrap_err().to_string();
+        assert!(
+            error.contains("workload.mounts[0] target changed"),
+            "{error}"
+        );
+        assert!(target().load_applied_recipe().is_err());
+        assert_eq!(reconfigure(TRUST_ANY).unwrap(), ExitCode::SUCCESS);
+        let (_, recipe) = target().load_applied_recipe().unwrap();
+        assert_eq!(
+            recipe.workload.mounts[0].host,
+            std::fs::canonicalize(&replacement).unwrap()
+        );
+        assert!(into.is_set_up());
+        assert!(has_guest_data(&root));
+        assert_eq!(
+            into.load_pinned_paths().unwrap().unwrap().setup_mounts,
+            None
+        );
     }
 
     /// The import page lists only workload grants, so an imported setup with
     /// no mounts (its network rules, its commands) is still unapproved here:
-    /// the first local rebuild asks instead of running it silently.
+    /// the first local setup says so instead of running it silently.
     #[tokio::test]
-    async fn rebuilding_an_imported_box_asks_even_without_setup_mounts() {
+    async fn setting_up_an_imported_box_asks_even_without_setup_mounts() {
         let dir = tempfile::tempdir().unwrap();
         let _home = TestHome::new();
         let into = new_project(dir.path());
@@ -716,12 +688,12 @@ mod tests {
         write_crafted_artifact(&artifact, Some(text), &[(ROOTFS_FILE, 16)]);
         import(&into, &artifact).unwrap();
         let project = into.get_project_dir();
-        let rebuild = crate::cli::SetupArgs {
+        let dry_run = crate::cli::SetupArgs {
             trust: crate::cli::TrustRecipeArg::default(),
-            rebuild: true,
             dry_run: true,
+            timeout: None,
         };
-        let error = crate::cmd::setup::run(&rebuild, Some("dev"), project, project, false)
+        let error = crate::cmd::setup::run(&dry_run, Some("dev"), project, project, false)
             .await
             .unwrap_err()
             .to_string();
@@ -733,7 +705,7 @@ mod tests {
     }
 
     /// Even a byte-identical artifact replaces the root and clears local setup
-    /// approvals. An unchanged root stays usable, and a rebuild needs its own approval.
+    /// approvals, so the next setup needs its own approval.
     #[tokio::test]
     async fn an_import_clears_local_setup_approvals_and_the_next_setup_asks() {
         let dir = tempfile::tempdir().unwrap();
@@ -746,18 +718,11 @@ mod tests {
                     workload: {network: {enabled: false}}\n";
         let artifact = dir.path().join("dev.terra");
         write_crafted_artifact(&artifact, Some(text), &[(ROOTFS_FILE, 16)]);
-        std::fs::write(
-            project.join("dev.yaml"),
-            text.replace("setup: {", "setup: {workdir: /tmp, "),
-        )
-        .unwrap();
         let dry_run = crate::cli::SetupArgs {
             trust: crate::cli::TrustRecipeArg::default(),
-            rebuild: false,
             dry_run: true,
+            timeout: None,
         };
-        let run_setup =
-            |name| crate::cmd::setup::run(&dry_run, Some(name), project, project, false);
 
         for has_local_approval in [false, true] {
             if has_local_approval {
@@ -777,12 +742,14 @@ mod tests {
 
             import(&into, &artifact).unwrap();
             assert!(into.is_set_up());
-            assert_eq!(run_setup("dev").await.unwrap(), ExitCode::SUCCESS);
             assert_eq!(
                 into.load_pinned_paths().unwrap().unwrap().setup_mounts,
                 None
             );
-            let error = run_setup("./dev.yaml").await.unwrap_err().to_string();
+            let error = crate::cmd::setup::run(&dry_run, Some("dev"), project, project, false)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(
                 error.contains("no setup approval is recorded for it on this host"),
                 "{error}"
@@ -827,20 +794,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _home = TestHome::new();
         let bx = build_box_ref(dir.path(), &["data"]);
-        std::fs::write(bx.get_volume_image_path("scratch"), b"scratch data").unwrap();
+        for name in ["cache", "scratch"] {
+            std::fs::write(bx.get_volume_image_path(name), b"guest data").unwrap();
+        }
         std::fs::write(
             bx.get_dir().join(crate::state::RECIPE_FILE),
-            "hw:\n  cpus: 1\nvolumes:\n  - {name: data, guest: /v0, size_mib: 8}\n  - {name: scratch, guest: /v1, size_mib: 8, lifetime: boot}\n",
+            "volumes:\n  - {name: data, guest: /v0, size_mib: 8}\n  \
+             - {name: cache, guest: /v1, size_mib: 8, lifetime: setup}\n  \
+             - {name: scratch, guest: /v2, size_mib: 8, lifetime: boot}\n",
         )
         .unwrap();
-        bx.write_setup_stamp().unwrap();
 
         let artifact = dir.path().join("dev.terra");
         export(&bx, &artifact).unwrap();
 
         assert_eq!(
             artifact_entry_names(&artifact),
-            [RECIPE_FILE, "rootfs.img", "vol-data.img"]
+            [RECIPE_FILE, "rootfs.img", "vol-cache.img", "vol-data.img"]
         );
     }
 
@@ -927,10 +897,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _home = TestHome::new();
         let bx = build_box_ref(dir.path(), &[]);
-        let artifact = dir.path().join("old.terra");
+        let artifact = dir.path().join("missing-recipe.terra");
         write_crafted_artifact(&artifact, None, &[("rootfs.img", 1 << 20)]);
         let error = import(&bx, &artifact).unwrap_err().to_string();
-        assert!(error.contains("export it again"), "{error}");
+        assert!(
+            error.contains("the first entry must be recipe.yaml"),
+            "{error}"
+        );
     }
 
     fn artifact_entry_names(path: &Path) -> Vec<String> {
@@ -1172,16 +1145,42 @@ mod tests {
             b"data data",
             "an earlier complete artifact entry replaced the live image"
         );
-        let left: Vec<String> = std::fs::read_dir(bx.get_dir())
+        let has_left_directory = std::fs::read_dir(bx.get_dir())
             .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            !left.iter().any(|n| std::path::Path::new(n)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))),
-            "a staging temporary was left: {left:?}"
+            .any(|entry| entry.unwrap().path().is_dir());
+        assert!(!has_left_directory, "the unpacked images were left");
+        assert!(bx.is_set_up(), "the old box no longer boots");
+    }
+
+    /// An import that stops while it moves its files must not boot new images beside old ones. The
+    /// next command that locks the box finishes it.
+    #[test]
+    fn an_import_stopped_while_moving_its_files_is_finished_by_the_next_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = TestHome::new();
+        let bx = build_box_ref(dir.path(), &["data"]);
+        let artifact = dir.path().join("dev.terra");
+        write_crafted_artifact(
+            &artifact,
+            Some(TEST_RECIPE),
+            &[("rootfs.img", 1 << 20), ("vol-data.img", 1 << 20)],
         );
+        let blocked = bx.get_volume_image_path("data");
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+
+        let error = format!("{:#}", import(&bx, &artifact).unwrap_err());
+        assert!(error.contains("rm --purge"), "{error}");
+        assert!(error.contains("vol-data.img"), "{error}");
+        assert!(bx.lock_finished("terra dev").is_err());
+
+        std::fs::remove_dir(&blocked).unwrap();
+        let _lock = bx.lock_finished("terra dev").unwrap();
+        for image in [bx.get_dir().join(ROOTFS_FILE), blocked] {
+            assert_eq!(std::fs::metadata(image).unwrap().len(), 1 << 20);
+        }
+        let recipe = std::fs::read_to_string(bx.get_dir().join(RECIPE_FILE)).unwrap();
+        assert_eq!(recipe, TEST_RECIPE);
     }
 
     /// `prune` takes the volume images the recipe dropped, and only those: it

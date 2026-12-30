@@ -135,11 +135,12 @@ def main():
     terra = args.terra.resolve()
     # A private home keeps the user's own boxes off the recording and out of its reach.
     home = Path(tempfile.mkdtemp())
-    project = home / "myapp"
-    project.mkdir()
+    project = home / "project"
+    app = project / "app"
+    app.mkdir(parents=True)
     try:
         (project / "dev.yaml").write_text(read_quickstart_recipe())
-        (project / "index.js").write_text('console.log("hello from the box")\n')
+        (app / "index.js").write_text('console.log("hello from the box")\n')
         with tempfile.TemporaryDirectory() as scratch:
             cast = Path(scratch) / "demo.cast"
             record(home, project, terra, cast)

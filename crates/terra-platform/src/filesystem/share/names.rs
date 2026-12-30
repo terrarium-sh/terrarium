@@ -1,9 +1,9 @@
 //! Leaf-name and link-target rules shared by the host shims.
 
 use super::FileError;
+use terra_limits::MAX_LINK_TARGET_BYTES;
 
 pub const MAX_LEAF_BYTES: usize = 255;
-pub const MAX_TARGET_BYTES: usize = 4095;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeafRules {
@@ -51,7 +51,7 @@ pub(super) fn is_dos_device_name(name: &str) -> bool {
 
 pub fn validate_target(target: &str) -> Result<(), FileError> {
     let bytes = target.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_TARGET_BYTES || bytes.contains(&0) {
+    if bytes.is_empty() || bytes.len() > MAX_LINK_TARGET_BYTES || bytes.contains(&0) {
         return Err(FileError::Invalid);
     }
     if bytes[0] == b'/' || bytes[0] == b'\\' || bytes.get(1) == Some(&b':') {
@@ -63,7 +63,7 @@ pub fn validate_target(target: &str) -> Result<(), FileError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileError, LeafRules, MAX_LEAF_BYTES, MAX_TARGET_BYTES, is_dos_device_name,
+        FileError, LeafRules, MAX_LEAF_BYTES, MAX_LINK_TARGET_BYTES, is_dos_device_name,
         validate_leaf_for, validate_target,
     };
 
@@ -91,10 +91,10 @@ mod tests {
     #[test]
     fn validate_target_bounds_targets_by_bytes() {
         assert_eq!(
-            validate_target(&"a".repeat(MAX_TARGET_BYTES + 1)),
+            validate_target(&"a".repeat(MAX_LINK_TARGET_BYTES + 1)),
             Err(FileError::Invalid)
         );
-        assert_eq!(validate_target(&"a".repeat(MAX_TARGET_BYTES)), Ok(()));
+        assert_eq!(validate_target(&"a".repeat(MAX_LINK_TARGET_BYTES)), Ok(()));
     }
 
     /// Names past `dos_device_names_are_exactly_the_reserved_set`'s five ASCII bytes.

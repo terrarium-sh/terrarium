@@ -80,8 +80,6 @@ pub const MAX_TRANSFER_PAGES: u16 = terra_limits::MAX_GUEST_TRANSFER_RANGES as u
 pub const MAX_TRANSFER: u32 = terra_limits::MAX_GUEST_TRANSFER_BYTES as u32;
 /// The kernel's `FUSE_NAME_MAX`: no request it sends holds a longer name.
 pub const MAX_NAME_BYTES: usize = 1024;
-/// `PATH_MAX` less its NUL: no symlink request the kernel sends holds a longer target.
-pub const MAX_LINK_TARGET_BYTES: usize = 4095;
 /// `struct fuse_write_in`, which precedes a WRITE's payload.
 pub const WRITE_IN: usize = 40;
 

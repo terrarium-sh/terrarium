@@ -1,10 +1,10 @@
 # VMM component
 
-`terra-vmm-component` coordinates the VM's vCPUs and handles architecture-
-specific exits. It resumes host-provided vCPU resources, services exits such as
-MMIO and x86 port I/O, and reports VM lifecycle events.
+`terra-vmm-component` resumes host-provided vCPUs, handles exits such as x86
+port I/O, and reports the event that ended the VM run. The host handles MMIO
+exits and routes requests to devices.
 
-The host grants VM and vCPU resources, lifecycle events and a narrow MMIO
-client. The component has no direct guest-memory import. See [lib.rs](src/lib.rs),
+The host provides VM and vCPU resources and a lifecycle interface for
+receiving events and requesting shutdown. See [lib.rs](src/lib.rs),
 [machine.rs](src/machine.rs), [lifecycle.rs](src/lifecycle.rs), and the
 [authority inventory](../../docs/component-authority.md).

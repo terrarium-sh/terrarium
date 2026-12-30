@@ -50,11 +50,7 @@ impl ShareHost {
 
     /// Refuses a call when its `new_resources` would not fit in the resource table.
     fn ensure_room(&self, new_resources: usize) -> Result<(), Error> {
-        if fits(
-            self.resources.len(),
-            new_resources,
-            self.resources.max_capacity(),
-        ) {
+        if self.resources.len() + new_resources <= self.resources.max_capacity() {
             Ok(())
         } else {
             Err(Error::LogicalCapacity)
@@ -71,16 +67,6 @@ impl ShareHost {
             .map_err(|_| Error::BadDescriptor)
     }
 
-    /// Returns the descriptor after refusing the call if `new_resources` would not fit.
-    fn descriptor_with_room(
-        &self,
-        descriptor: &Resource<Arc<Descriptor>>,
-        new_resources: usize,
-    ) -> Result<Arc<Descriptor>, Error> {
-        self.ensure_room(new_resources)?;
-        self.resource(descriptor)
-    }
-
     fn push<T: Send + 'static>(&mut self, value: T) -> Result<Resource<T>, Error> {
         self.resources
             .push(value)
@@ -89,19 +75,13 @@ impl ShareHost {
 
     fn push_entry(
         &mut self,
-        descriptor: Arc<Descriptor>,
-        stat: &Stat,
+        (descriptor, stat): (Arc<Descriptor>, Stat),
     ) -> Result<wit::Entry, Error> {
         Ok(wit::Entry {
             descriptor: self.push(descriptor)?,
-            stat: file_stat(stat),
+            stat: file_stat(&stat),
         })
     }
-}
-
-/// Whether `new` more resources fit beside `held` in a table of `capacity`.
-const fn fits(held: usize, new: usize, capacity: usize) -> bool {
-    held <= capacity && new <= capacity - held
 }
 
 impl wit::Host for ShareHost {}
@@ -212,56 +192,28 @@ fn share_error(error: FileError) -> Error {
     }
 }
 
-struct Offloaded<T: Send + 'static>(Option<T>);
-
-impl<T: Send + 'static> Offloaded<T> {
-    fn new(value: T) -> Self {
-        Self(Some(value))
-    }
-
-    fn take(&mut self) -> Result<T, Error> {
-        self.0.take().ok_or(Error::Io)
-    }
-}
-
-impl<T: Send + 'static> Drop for Offloaded<T> {
-    fn drop(&mut self) {
-        if let Some(value) = self.0.take() {
-            drop_blocking(value);
-        }
-    }
-}
-
-async fn push_entry_from<T: Send + 'static>(
-    accessor: &Accessor<T, HasSelf<ShareHost>>,
-    parent: Resource<Arc<Descriptor>>,
-    operation: impl FnOnce(Arc<Descriptor>) -> Result<(Arc<Descriptor>, Stat), FileError>
-    + Send
-    + 'static,
-) -> Result<wit::Entry, Error> {
-    let parent = accessor.with(|mut access| access.get().descriptor_with_room(&parent, 1))?;
-    let (descriptor, stat) = run_blocking(move || operation(parent)).await?;
-    let mut descriptor = Offloaded::new(descriptor);
-    accessor.with(|mut access| {
-        let host = access.get();
-        host.ensure_room(1)?;
-        host.push_entry(descriptor.take()?, &stat)
-    })
-}
-
-async fn push_opened_from<T: Send + 'static>(
+/// Runs `operation` on a blocking thread and adds its resources to the table with `push`.
+async fn push_from<T: Send + 'static, R: Send + 'static, P>(
     accessor: &Accessor<T, HasSelf<ShareHost>>,
     descriptor: Resource<Arc<Descriptor>>,
-    operation: impl FnOnce(Arc<Descriptor>) -> Result<Arc<Opened>, FileError> + Send + 'static,
-) -> Result<Resource<Arc<Opened>>, Error> {
-    let descriptor =
-        accessor.with(|mut access| access.get().descriptor_with_room(&descriptor, 1))?;
-    let opened = run_blocking(move || operation(descriptor)).await?;
-    let mut opened = Offloaded::new(opened);
+    new_resources: usize,
+    operation: impl FnOnce(Arc<Descriptor>) -> Result<R, FileError> + Send + 'static,
+    push: impl FnOnce(&mut ShareHost, R) -> Result<P, Error> + Send,
+) -> Result<P, Error> {
+    let descriptor = accessor.with(|mut access| {
+        let host = access.get();
+        host.ensure_room(new_resources)?;
+        host.resource(&descriptor)
+    })?;
+    let result = run_blocking(move || operation(descriptor)).await?;
     accessor.with(|mut access| {
         let host = access.get();
-        host.ensure_room(1)?;
-        host.push(opened.take()?)
+        // Other calls may have filled the table while the operation ran.
+        if let Err(error) = host.ensure_room(new_resources) {
+            drop_blocking(result);
+            return Err(error);
+        }
+        push(host, result)
     })
 }
 
@@ -276,7 +228,7 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
             move || root.stat()
         })
         .await?;
-        accessor.with(|mut access| access.get().push_entry(root, &stat))
+        accessor.with(|mut access| access.get().push_entry((root, stat)))
     }
 
     async fn lookup(
@@ -284,7 +236,8 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
         parent: Resource<Arc<Descriptor>>,
         name: String,
     ) -> Result<wit::Entry, Error> {
-        push_entry_from(accessor, parent, move |parent| parent.lookup(&name)).await
+        let lookup = move |parent: Arc<Descriptor>| parent.lookup(&name);
+        push_from(accessor, parent, 1, lookup, ShareHost::push_entry).await
     }
 
     async fn stat(
@@ -297,14 +250,14 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
 
     async fn identities_at(
         accessor: &Accessor<T, Self>,
-        parent: Resource<Arc<Descriptor>>,
+        opened: Resource<Arc<Opened>>,
         names: Vec<String>,
     ) -> Result<Vec<Result<wit::Identity, Error>>, Error> {
-        run_on(accessor, parent, move |parent| {
+        run_on(accessor, opened, move |opened| {
             Ok(names
                 .iter()
                 .map(|name| {
-                    parent
+                    opened
                         .identity_at(name)
                         .map(wit_identity)
                         .map_err(share_error)
@@ -320,20 +273,17 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
         access: wit::Access,
         truncate: bool,
     ) -> Result<Resource<Arc<Opened>>, Error> {
-        push_opened_from(accessor, descriptor, move |descriptor| {
-            descriptor.open(file_access(access), truncate)
-        })
-        .await
+        let open =
+            move |descriptor: Arc<Descriptor>| descriptor.open(file_access(access), truncate);
+        push_from(accessor, descriptor, 1, open, ShareHost::push).await
     }
 
     async fn open_directory(
         accessor: &Accessor<T, Self>,
         descriptor: Resource<Arc<Descriptor>>,
     ) -> Result<Resource<Arc<Opened>>, Error> {
-        push_opened_from(accessor, descriptor, move |descriptor| {
-            descriptor.open_directory()
-        })
-        .await
+        let open = |descriptor: Arc<Descriptor>| descriptor.open_directory();
+        push_from(accessor, descriptor, 1, open, ShareHost::push).await
     }
 
     async fn create(
@@ -345,25 +295,23 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
         truncate: bool,
         mode: u32,
     ) -> Result<(wit::Entry, Resource<Arc<Opened>>), Error> {
-        let parent = accessor.with(|mut store| store.get().descriptor_with_room(&parent, 2))?;
         let disposition = match disposition {
             wit::Disposition::Create => platform::Disposition::Create,
             wit::Disposition::Exclusive => platform::Disposition::Exclusive,
         };
-        let (descriptor, stat, opened) = run_blocking(move || {
+        let create = move |parent: Arc<Descriptor>| {
             parent.create(&name, file_access(access), disposition, truncate, mode)
-        })
-        .await?;
-        let mut descriptor = Offloaded::new(descriptor);
-        let mut opened = Offloaded::new(opened);
-        accessor.with(|mut store| {
-            let host = store.get();
-            // Concurrent calls may have filled the table since the first check; one check
-            // here keeps the second push from failing after the first.
-            host.ensure_room(2)?;
-            let entry = host.push_entry(descriptor.take()?, &stat)?;
-            Ok((entry, host.push(opened.take()?)?))
-        })
+        };
+        push_from(
+            accessor,
+            parent,
+            2,
+            create,
+            |host, (descriptor, stat, opened)| {
+                Ok((host.push_entry((descriptor, stat))?, host.push(opened)?))
+            },
+        )
+        .await
     }
 
     async fn mkdir(
@@ -372,7 +320,8 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
         name: String,
         mode: u32,
     ) -> Result<wit::Entry, Error> {
-        push_entry_from(accessor, parent, move |parent| parent.mkdir(&name, mode)).await
+        let mkdir = move |parent: Arc<Descriptor>| parent.mkdir(&name, mode);
+        push_from(accessor, parent, 1, mkdir, ShareHost::push_entry).await
     }
 
     async fn set_attributes(
@@ -405,10 +354,8 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
         name: String,
         target: String,
     ) -> Result<wit::Entry, Error> {
-        push_entry_from(accessor, parent, move |parent| {
-            parent.symlink(&name, &target)
-        })
-        .await
+        let symlink = move |parent: Arc<Descriptor>| parent.symlink(&name, &target);
+        push_from(accessor, parent, 1, symlink, ShareHost::push_entry).await
     }
 
     async fn link(

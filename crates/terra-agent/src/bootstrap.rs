@@ -119,7 +119,7 @@ fn mount_guest_root(rootfs: &RootfsMount, new_root: &str) -> Result<()> {
         mount(ROOT_DEVICE, target, "ext4", flags).with_context(|| {
             if flags.contains(MountFlags::RDONLY) {
                 format!(
-                    "mounting the read-only guest rootfs image ({ROOT_DEVICE}); its journal may need replay - run `terra <box> setup --rebuild`"
+                    "mounting the read-only guest rootfs image ({ROOT_DEVICE}); its journal may need replay - run `terra <box> setup`"
                 )
             } else {
                 format!("mounting the guest rootfs image ({ROOT_DEVICE})")

@@ -1,11 +1,12 @@
 # Security policy
 
-Please do not report suspected vulnerabilities in public issues. Report them
-privately through [GitHub's private security advisory form](https://github.com/terrarium-sh/terrarium/security/advisories/new).
+Report suspected vulnerabilities through the private
+[GitHub security advisory form](https://github.com/terrarium-sh/terrarium/security/advisories/new).
 
-Include the affected Terra version or commit, a proof of concept or clear
-reproduction steps, impact, and any mitigation you found. Do not include
-secrets or credentials in the report.
+Include the affected Terra version or commit, steps to reproduce the issue or
+a proof of concept, the impact, and any known mitigation. Remove secrets and
+credentials before submitting.
 
-The [security model](docs/security.md) describes Terra's intended VM boundary,
-the authority a recipe grants, and limits that are outside that boundary.
+For Terra's VM boundary, the access a recipe grants, and the limits of that
+protection, see the
+[security model](docs/security.md).

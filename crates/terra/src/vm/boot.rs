@@ -4,14 +4,12 @@ use crate::cli::BootArgs;
 use crate::recipe::{Mount, Network, Recipe};
 use crate::session::{self, DETACH_KEY_NAME, SessionOutcome, pump_session};
 use crate::state::BoxRef;
-use crate::sys;
+use crate::sys::{self, KILL_REAP_WAIT};
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitCode, ExitStatus};
-#[cfg(all(test, unix))]
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The background VM process's own first argv: `terra __vm <dir>` skips the
@@ -20,7 +18,6 @@ pub const VM_PROCESS_FLAG_ARG: &str = "__vm";
 
 const DETACH_READY_DEADLINE: Duration =
     Duration::from_secs(terra_runtime::orchestration::GUEST_BOOT_TIMEOUT.as_secs() + 30);
-const KILL_REAP_WAIT: Duration = Duration::from_secs(2);
 const CONSOLE_DRAIN_WAIT: Duration = Duration::from_secs(2);
 const MAX_BOOT_SPEC_BYTES: u64 = 64 << 20;
 const REPLAY_LOG_TAIL_BYTES: u64 = 64 << 10;
@@ -99,7 +96,13 @@ pub async fn attach(bx: &BoxRef, agent_timeout: Option<u64>) -> Result<ExitCode>
 
 /// Boots the isolated VM that prepares the root image.
 /// The caller keeps its lock while the isolated setup VM uses a duplicate.
-pub async fn run_setup_vm(recipe: &Recipe, bx: &BoxRef, lock: &File) -> Result<()> {
+pub async fn run_setup_vm(
+    recipe: &Recipe,
+    bx: &BoxRef,
+    lock: &File,
+    timeout: Option<Duration>,
+    command: &str,
+) -> Result<()> {
     let setup_spec = BootSpec {
         recipe: recipe.clone(),
         project_dir: bx.get_project_dir().to_path_buf(),
@@ -109,8 +112,16 @@ pub async fn run_setup_vm(recipe: &Recipe, bx: &BoxRef, lock: &File) -> Result<(
         broker_listeners: None,
     };
     eprintln!("terra: preparing {bx} in an isolated VM");
-    let setting_up = BoxRef::mark_setting_up(lock).context("marking the setup VM")?;
-    let LaunchedVm { mut child, _guard } = spawn_vm_process(bx, &setup_spec, lock)?;
+    let vm = spawn_vm_process(bx, &setup_spec, lock)?;
+    wait_for_setup_vm(bx, vm, timeout, command).await
+}
+
+async fn wait_for_setup_vm(
+    bx: &BoxRef,
+    LaunchedVm { mut child, _guard }: LaunchedVm,
+    timeout: Option<Duration>,
+    command: &str,
+) -> Result<()> {
     let deadline = Instant::now() + DETACH_READY_DEADLINE;
     let output = async {
         let stream =
@@ -126,43 +137,41 @@ pub async fn run_setup_vm(recipe: &Recipe, bx: &BoxRef, lock: &File) -> Result<(
                 Ok(())
             })
             .await?;
-        let _terminal = session::HostTerminal::stdio();
-        session::pump_session_output(stream, &mut std::io::stdout()).await
-    }
-    .await;
-    if output.is_err() {
-        let _ = sys::kill_vm_child(&mut child);
-    }
-    let status = child.wait().context("waiting for the setup VM")?;
-    if !status.success() || output.is_err() {
-        let _ = write_boot_logs(bx, &mut std::io::stderr().lock());
-    }
-    if !status.success() {
-        if let Some(signal) = sys::find_terminating_signal(status) {
-            anyhow::bail!(
-                "the setup VM was killed (signal {signal}) before it finished.\n\
-                 NOTE: the setup VM has no graceful stop - e.g. `terra stop` or the OOM killer \
-                 both land as a plain signal"
-            );
-        }
-        let message = format!(
-            "setup failed - fix the recipe, then `terra {0} setup` re-runs \
-             it (`--rebuild` for a clean slate); `terra {0} logs --diagnostics` shows the \
-             agent diagnostics",
-            bx.get_name()
+        session::pump_setup_output(stream).await?;
+        crate::process::exited(&child)?.await;
+        anyhow::Ok(())
+    };
+    let timeout = timeout.unwrap_or(Duration::MAX);
+    let Ok(output) = tokio::time::timeout(timeout, output).await else {
+        kill_and_reap_vm(child).context("stopping the setup VM after its --timeout")?;
+        anyhow::bail!(
+            "setup did not finish within --timeout {} - retry `{command} setup` \
+             with a longer timeout or omit --timeout",
+            humantime::format_duration(timeout),
         );
-        output.context(message.clone())?;
-        anyhow::bail!("{message}");
+    };
+    let status = if output.is_err() {
+        kill_and_reap_vm(child).context("stopping the setup VM after a console error")?
+    } else {
+        child.wait().context("waiting for the setup VM")?
+    };
+    if status.success() && output.is_ok() {
+        return Ok(());
     }
-    output.with_context(|| {
+    let _ = write_boot_logs(bx, &mut std::io::stderr().lock());
+    let message = if let Some(signal) = sys::find_terminating_signal(status) {
+        format!("the setup VM was killed (signal {signal}) - retry `{command} setup`")
+    } else {
         format!(
-            "streaming the setup VM (box process {status}; launcher diagnostics: {})",
-            bx.get_dir().join("launcher.log").display()
+            "setup failed - fix the recipe, then run `{command} setup` again. \
+             See `{} --diagnostics` for details",
+            bx.build_logs_command()
         )
-    })?;
-    setting_up.clear().context("clearing setup mark")?;
-    bx.write_setup_stamp()?;
-    Ok(())
+    };
+    match output {
+        Err(error) => Err(error.context(message)),
+        Ok(()) => Err(anyhow::Error::msg(message)),
+    }
 }
 
 pub async fn run_vm_process(dir: PathBuf, is_at_a_terminal: bool) -> Result<ExitCode> {
@@ -348,8 +357,6 @@ pub(super) struct LaunchedVm {
 }
 
 fn spawn_vm_process(bx: &BoxRef, spec: &BootSpec, lock: &File) -> Result<LaunchedVm> {
-    bx.clear_host_pid()
-        .context("clearing previous VM identity")?;
     let exe = std::env::current_exe().context("locating the terra binary")?;
     super::supervisor::spawn(bx, spec, lock, &exe)
 }
@@ -365,19 +372,6 @@ pub(super) fn send_startup_input(child: &mut Child, json: Vec<u8>) -> Result<()>
         })
         .context("starting process startup writer")?;
     Ok(())
-}
-
-pub(super) fn publish_vm_pid(
-    pid: u32,
-    bx: &BoxRef,
-    lock: &File,
-    identity: &File,
-    mode: terra_protocol::PlanMode,
-) -> Result<()> {
-    BoxRef::publish_pid(identity, pid, mode)
-        .with_context(|| format!("publishing protected host VM identity for {bx}"))?;
-    BoxRef::publish_pid(lock, pid, mode)
-        .with_context(|| format!("publishing host VM identity for {bx}"))
 }
 
 /// Delivers the VM's readiness notification to `deliver` from a reader thread.
@@ -471,38 +465,31 @@ fn finish_session(
     outcome: &SessionOutcome,
     owner: Option<&mut Child>,
 ) -> Result<ExitCode> {
-    match outcome {
+    let exit_code = match outcome {
         SessionOutcome::Detached => {
             eprintln!(
                 "\nterra: detached - {bx} keeps running (`terra {}` rejoins)",
                 bx.get_name()
             );
-            Ok(ExitCode::SUCCESS)
+            return Ok(ExitCode::SUCCESS);
         }
-        SessionOutcome::Exited(code) => {
-            if let Some(child) = owner {
-                let _ = child.wait();
-            }
-            Ok(ExitCode::from(crate::exit_status_byte(*code)))
-        }
+        SessionOutcome::Exited(code) => Ok(ExitCode::from(crate::exit_status_byte(*code))),
         // Closed with no status: the VM was killed (`terra rm --force`) or
         // died. Reported as a failure, because a script cannot tell that from
         // a clean success.
-        SessionOutcome::Closed => {
-            if let Some(child) = owner {
-                let _ = child.wait();
-            }
-            anyhow::bail!("{bx} stopped without reporting a status - its VM was killed or died")
-        }
+        SessionOutcome::Closed => Err(anyhow::anyhow!(
+            "{bx} stopped without reporting a status - its VM was killed or died"
+        )),
+    };
+    if let Some(vm) = owner {
+        let _ = vm.wait();
     }
+    exit_code
 }
 
 pub(super) fn encode_boot_spec(spec: &BootSpec) -> Result<Vec<u8>> {
     let json = serde_json::to_vec(spec).context("encoding the boot for the VM process")?;
-    anyhow::ensure!(
-        json.len() as u64 <= MAX_BOOT_SPEC_BYTES,
-        "boot specification exceeds {MAX_BOOT_SPEC_BYTES} bytes; reduce the recipe or environment"
-    );
+    ensure_boot_spec_fits(&json)?;
     Ok(json)
 }
 
@@ -512,11 +499,16 @@ pub(super) fn read_boot_spec(reader: impl Read) -> Result<BootSpec> {
         .take(MAX_BOOT_SPEC_BYTES + 1)
         .read_to_end(&mut json)
         .context("reading the boot to run")?;
+    ensure_boot_spec_fits(&json)?;
+    serde_json::from_slice(&json).context("decoding the boot to run")
+}
+
+fn ensure_boot_spec_fits(json: &[u8]) -> Result<()> {
     anyhow::ensure!(
         json.len() as u64 <= MAX_BOOT_SPEC_BYTES,
         "boot specification exceeds {MAX_BOOT_SPEC_BYTES} bytes; reduce the recipe or environment"
     );
-    serde_json::from_slice(&json).context("decoding the boot to run")
+    Ok(())
 }
 
 /// The byte the VM process writes to its startup pipe once the guest agent is ready.
@@ -541,10 +533,10 @@ fn read_agent_ready(mut reader: impl Read) -> Result<bool> {
 }
 
 fn kill_and_reap_vm(mut child: Child) -> Result<ExitStatus> {
-    if let Some(status) = child.try_wait().context("checking failed VM startup")? {
+    if let Some(status) = child.try_wait().context("checking on the VM")? {
         return Ok(status);
     }
-    sys::kill_vm_child(&mut child).context("killing VM after failed startup")?;
+    sys::kill_vm_child(&mut child).context("killing the VM")?;
     if let Some(status) = wait_for_child_exit(&mut child, KILL_REAP_WAIT)? {
         return Ok(status);
     }
@@ -561,7 +553,7 @@ fn kill_and_reap_vm(mut child: Child) -> Result<ExitStatus> {
 fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(status) = child.try_wait().context("reaping failed VM startup")? {
+        if let Some(status) = child.try_wait().context("reaping the VM")? {
             return Ok(Some(status));
         }
         if Instant::now() >= deadline {
@@ -626,6 +618,9 @@ fn read_log_tail(path: &Path) -> String {
     }
     // Lossy: the tail starts mid-stream, so it can open inside a character.
     let text = crate::render::escape_printable_lines(&String::from_utf8_lossy(&tail));
+    if let Some(latest_boot) = text.rfind(crate::logs::BOOT_HEADER_START) {
+        return text[latest_boot..].trim_start().to_string();
+    }
     if omitted == 0 {
         return text;
     }
@@ -639,35 +634,120 @@ fn read_log_tail(path: &Path) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn sandbox_identity_publishes_the_host_pid_before_boot() {
-        let directory = tempfile::tempdir().unwrap();
-        let bx = BoxRef::from_state_dir(directory.path().to_path_buf(), directory.path());
-        let lock = File::create(directory.path().join(crate::state::PID_FILE)).unwrap();
-        let identity = File::create(directory.path().join(crate::state::HOST_PID_FILE)).unwrap();
-        publish_vm_pid(
-            std::process::id(),
-            &bx,
-            &lock,
-            &identity,
-            terra_protocol::PlanMode::Run,
-        )
+    const SETUP_PIPE_TEST_ROLE: &str = "TERRA_TEST_SETUP_PIPE_ROLE";
+    const SETUP_PIPE_TEST_MARKER: &[u8] = b"setup console connected\n";
+
+    fn setup_pipe_test_command(role: &str, directory: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "vm::boot::tests::setup_timeout_reaps_the_vm_behind_an_undrained_pipe",
+                "--nocapture",
+            ])
+            .env(SETUP_PIPE_TEST_ROLE, role)
+            .current_dir(directory);
+        command
+    }
+
+    fn flood_setup_console(directory: &Path) {
+        use terra_platform::local_socket::{AsyncLocalListener, AsyncLocalStream, LocalListener};
+        use terra_protocol::{AGENT_HELLO, AgentOutput, AgentService, MAX_TERMINAL_CHUNK_BYTES};
+        use tokio::io::AsyncWriteExt as _;
+
+        crate::run_with_runtime(async {
+            let listener = AsyncLocalListener::from_std(LocalListener::bind(
+                directory.join(crate::state::AGENT_SOCKET),
+            )?)?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let accepted = listener.accept().await?;
+                accepted.set_nonblocking(true)?;
+                let mut stream = AsyncLocalStream::from_std(accepted)?;
+                stream.write_all(&AGENT_HELLO).await?;
+                assert_eq!(
+                    terra_protocol::read_frame_async::<AgentService>(&mut stream).await?,
+                    Some(AgentService::Session)
+                );
+                let marker = AgentOutput::Out(SETUP_PIPE_TEST_MARKER.to_vec());
+                terra_protocol::write_frame_async(&mut stream, &marker).await?;
+                let frame = terra_protocol::encode_frame(&AgentOutput::Out(vec![
+                    b'X';
+                    MAX_TERMINAL_CHUNK_BYTES
+                ]))?;
+                while stream.write_all(&frame).await.is_ok() {}
+                anyhow::Ok(())
+            })
+            .await?
+        })
         .unwrap();
-        let process = bx.read_vm_process().unwrap();
-        assert_eq!(process.pid, std::process::id());
-        assert_eq!(
-            process.process_identity,
-            sys::read_process_start_time(std::process::id())
-        );
+    }
+
+    /// Full stdout can block a write while the guest is still running. Setup must kill and reap
+    /// the guest, and Rust's process shutdown must also finish before the reader drains the pipe.
+    #[test]
+    fn setup_timeout_reaps_the_vm_behind_an_undrained_pipe() {
+        use std::process::Stdio;
+
+        let cwd = std::env::current_dir().unwrap();
+        match std::env::var(SETUP_PIPE_TEST_ROLE).as_deref() {
+            Ok("guest") => return flood_setup_console(&cwd),
+            Ok("host") => {
+                let bx = BoxRef::from_state_dir(cwd.clone(), &cwd);
+                let child = setup_pipe_test_command("guest", &cwd)
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                crate::run_with_runtime(async {
+                    let exited = crate::process::exited(&child).unwrap();
+                    let error = wait_for_setup_vm(
+                        &bx,
+                        LaunchedVm {
+                            child,
+                            _guard: None,
+                        },
+                        Some(Duration::from_secs(2)),
+                        "terra ./dev.yaml",
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("setup did not finish within --timeout")
+                    );
+                    assert!(error.to_string().contains("`terra ./dev.yaml setup`"));
+                    tokio::time::timeout(KILL_REAP_WAIT, exited).await.unwrap();
+                    Ok(())
+                })
+                .unwrap();
+                // The test harness prints its own summary to the already full stdout.
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = setup_pipe_test_command("host", dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let Some(status) = wait_for_child_exit(&mut host, Duration::from_secs(10)).unwrap() else {
+            host.kill().unwrap();
+            host.wait().unwrap();
+            panic!("setup could not exit with a full stdout pipe");
+        };
+        assert!(status.success(), "{status}");
+        let mut output = Vec::new();
+        host.stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut output)
+            .unwrap();
         assert!(
-            publish_vm_pid(
-                u32::MAX,
-                &bx,
-                &lock,
-                &identity,
-                terra_protocol::PlanMode::Run
-            )
-            .is_err()
+            output
+                .windows(SETUP_PIPE_TEST_MARKER.len())
+                .any(|bytes| bytes == SETUP_PIPE_TEST_MARKER),
+            "setup never wrote guest output"
         );
     }
 
@@ -775,6 +855,17 @@ mod tests {
         assert_eq!(read_log_tail(&dir.path().join("absent.log")), "");
     }
 
+    /// The host log keeps earlier boots, which say nothing about the one that failed.
+    #[test]
+    fn a_replay_leaves_out_earlier_boots() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let [earlier, failed] = ["guest agent ready", "vCPU 0 failed: KVM_RUN"]
+            .map(|line| format!("{}dev =====\n{line}\n", crate::logs::BOOT_HEADER_START));
+        std::fs::write(&log, format!("{earlier}{failed}")).unwrap();
+        assert_eq!(read_log_tail(&log), failed.trim_start());
+    }
+
     #[test]
     fn automatic_log_replay_escapes_terminal_controls() {
         let dir = tempfile::tempdir().unwrap();
@@ -821,6 +912,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn detached_start_bounds_a_stopped_child_and_preserves_exit_status() {
+        use std::process::{Command, Stdio};
+
         let directory = tempfile::tempdir().unwrap();
         let bx = BoxRef::from_state_dir(directory.path().to_path_buf(), directory.path());
         for (script, timeout, expected) in [

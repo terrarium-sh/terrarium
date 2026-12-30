@@ -484,12 +484,21 @@ pub fn read_input(stdin: &mut std::io::StdinLock<'_>) -> Result<Vec<u8>> {
 
 /// Waits up to [`POLL`](super::POLL) for a read on `fd` to return without blocking.
 pub fn wait_for_input(fd: impl std::os::fd::AsFd) -> bool {
+    poll_input(fd, super::POLL)
+}
+
+/// Whether a read on `fd` would return without blocking.
+pub fn input_is_ready(fd: impl std::os::fd::AsFd) -> bool {
+    poll_input(fd, std::time::Duration::ZERO)
+}
+
+fn poll_input(fd: impl std::os::fd::AsFd, timeout: std::time::Duration) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
     let mut read_fds = [PollFd::new(&fd, PollFlags::IN)];
     let timeout = Timespec {
         tv_sec: 0,
-        tv_nsec: super::POLL.subsec_nanos().into(),
+        tv_nsec: timeout.subsec_nanos().into(),
     };
     poll(&mut read_fds, Some(&timeout)).is_ok_and(|ready| ready > 0)
 }

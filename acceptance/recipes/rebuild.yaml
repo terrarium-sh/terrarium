@@ -1,3 +1,8 @@
 hw: {cpus: 1, mem_mib: 256}
+volumes:
+  - {name: data, guest: /data, size_mib: 8}
+  - {name: cache, guest: /cache, size_mib: 8, lifetime: setup}
 setup:
   run: [echo BAKED_ONE]
+workload:
+  run: exec sleep 600

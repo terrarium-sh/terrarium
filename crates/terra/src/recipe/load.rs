@@ -7,22 +7,24 @@ use super::{
 };
 use crate::policy::mount;
 use crate::state::{BoxRef, RECIPE_FILE};
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 
 impl ResolvedRecipe {
-    /// Load the applied recipe and verify its approved host paths.
     pub(crate) fn load_applied_recipe(self) -> Result<(BoxRef, Recipe)> {
-        let written = self.read_written_recipe()?;
+        let recipe = self.resolve_applied_recipe(self.read_written_recipe()?)?;
+        Ok((self.bx, recipe))
+    }
+
+    pub(crate) fn resolve_applied_recipe(&self, written: Recipe) -> Result<Recipe> {
         let mut recipe = self.resolve_workload_paths(written)?;
         self.bx.verify_workload_pins(&recipe)?;
         merge_env_file(&mut recipe)?;
-        Ok((self.bx, recipe))
+        Ok(recipe)
     }
 
     pub(crate) fn read_written_recipe(&self) -> Result<Recipe> {
         match &self.source {
-            Source::Applied => read_recipe_file(&self.bx.get_dir().join(RECIPE_FILE))
-                .with_context(|| self.bx.applied_recipe_context()),
+            Source::Applied => read_recipe_file(&self.bx.get_dir().join(RECIPE_FILE)),
             Source::File(r) | Source::Manifest(r) | Source::Artifact(r) => {
                 read_recipe_at(&r.text, &r.from)
             }
@@ -30,12 +32,7 @@ impl ResolvedRecipe {
     }
 
     pub(crate) fn resolve_settings(&self, written: Recipe) -> Result<Recipe> {
-        let recipe = resolve_recipe_settings(written, self.bx.get_project_dir());
-        if matches!(self.source, Source::Applied) {
-            recipe.with_context(|| self.bx.applied_recipe_context())
-        } else {
-            recipe
-        }
+        resolve_recipe_settings(written, self.bx.get_project_dir())
     }
 
     pub(crate) fn resolve_workload_paths(&self, written: Recipe) -> Result<Recipe> {
@@ -107,6 +104,6 @@ mod tests {
         crate::sys::remove_directory_symlink(project.join("workload")).unwrap();
         crate::sys::symlink_dir(&replacement, project.join("workload")).unwrap();
         let error = target().load_applied_recipe().unwrap_err();
-        assert!(error.to_string().contains("moved since the last setup"));
+        assert!(error.to_string().contains("moved since the last approval"));
     }
 }

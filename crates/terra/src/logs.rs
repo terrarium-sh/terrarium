@@ -86,12 +86,15 @@ impl log::Log for BoxLog {
     fn flush(&self) {}
 }
 
+/// How the header line of each boot starts in a box log.
+pub(crate) const BOOT_HEADER_START: &str = "\n===== terra: ";
+
 pub fn init(bx: &BoxRef) -> anyhow::Result<()> {
     let filter = build_filter(std::env::var("RUST_LOG").ok().as_deref());
     let path = bx.get_dir().join(crate::state::LOG_FILE);
     let log = BoxLog::open(&path, filter)
         .map_err(|e| anyhow::anyhow!("opening log {}: {e}", path.display()))?;
-    let _ = log.append(format!("\n===== terra: {bx} =====\n").as_bytes());
+    let _ = log.append(format!("{BOOT_HEADER_START}{bx} =====\n").as_bytes());
     let max_level = log.filter.filter();
     match log::set_logger(Box::leak(Box::new(log))) {
         Ok(()) => log::set_max_level(max_level),

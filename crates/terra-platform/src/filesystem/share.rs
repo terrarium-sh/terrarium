@@ -156,7 +156,7 @@ pub struct DirectoryEntry {
     pub kind: Kind,
 }
 
-pub use names::{LeafRules, MAX_LEAF_BYTES, MAX_TARGET_BYTES, validate_leaf_for, validate_target};
+pub use names::{LeafRules, MAX_LEAF_BYTES, validate_leaf_for, validate_target};
 
 /// Which share root a handle descends from; every root gets its own, even over the same directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

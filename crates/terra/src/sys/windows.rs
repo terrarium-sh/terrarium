@@ -539,7 +539,8 @@ fn wait_for_input_change(input: &(impl AsHandle + AsRawHandle)) {
     }
 }
 
-fn input_is_ready(input: &impl AsRawHandle) -> bool {
+/// Whether a read on `input` would return without blocking.
+pub fn input_is_ready(input: &impl AsRawHandle) -> bool {
     use windows_sys::Win32::Foundation::{
         ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, GetLastError,
     };

@@ -83,7 +83,7 @@
   });
 </script>
 
-<PageMeta title="Terrarium — room to work" description="Give your agents and development tools a lightweight VM of their own. One binary, persistent storage, and only the files and network you allow. For Linux, macOS on Apple Silicon, and Windows." />
+<PageMeta title="Terrarium — room to work" description="Give your agents and their tools a lightweight VM of their own. One binary, persistent storage, and only the files and network you allow. For Linux, macOS on Apple Silicon, and Windows." />
 <svelte:head>
   {@html `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@type': 'WebSite', name: 'Terrarium', url: page.url.origin + page.url.pathname })}</script>`}
 </svelte:head>
@@ -92,7 +92,7 @@
 <div class="home-screen">
 <section class="hero" aria-labelledby="hero-heading">
   <h1 id="hero-heading">Give your agent<br />room to <em>work.</em></h1>
-  <p class="lead">Persistent Linux VMs for agents and dev tools. One binary, with only the host files and network access you allow.</p>
+  <p class="lead">Persistent Linux VMs for agents and their tools. One binary, with only the host files and network access you allow.</p>
   <div class="actions">
     <a class="primary-link" href="#start">Get started <span aria-hidden="true">→</span></a>
     <a class="text-link" href={resolve('docs/usage/')}>Read the guide <span aria-hidden="true">↗</span></a>
@@ -188,7 +188,7 @@ terra</code></pre><CopyButton text={() => setupCode?.textContent?.trimEnd() ?? '
     <a href={resolve('commands/')}><h3>Command reference</h3><p>Find a command, flag, or example. Generated directly from the CLI.</p></a>
     <a href={resolve('docs/recipe/')}><h3>Write a recipe</h3><p>Configure resources, mounts, network access, and lifecycle hooks.</p></a>
     <a href={resolve('docs/security/')}><h3>Understand the boundary</h3><p>What Terra isolates, what it trusts, and how its devices are sandboxed.</p></a>
-    <a href={resolve('skill.md')}><h3>Agent skill</h3><p>Let your coding agent write, check, and smoke-test a box. Save as <code>.claude/skills/terra-box/SKILL.md</code>.</p></a>
+    <a href={resolve('skill.md')}><h3>Agent skill</h3><p>Let your agent write a recipe, set up a box and test it. For Claude Code, save as <code>.claude/skills/terra-box/SKILL.md</code>.</p></a>
   </div>
 </section>
 </div>

@@ -2,7 +2,7 @@
 //! still there.
 
 use crate::state::{BoxRef, Holder, ProcessIdentity};
-use crate::sys;
+use crate::sys::{self, KILL_REAP_WAIT};
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::process::ExitCode;
@@ -61,7 +61,7 @@ fn request_stop(bx: &BoxRef, deadline: Instant, setup_action: SetupAction) -> Re
         }
         std::thread::sleep(sys::POLL);
     }
-    if wait_until_stopped(bx, deadline)? {
+    if bx.wait_until_free(deadline)? {
         return Ok(StopAttempt::StoppedGracefully);
     }
     locate_stop_target(bx)
@@ -85,23 +85,6 @@ fn can_retry_stop(error: &anyhow::Error) -> bool {
                 | ErrorKind::BrokenPipe
         )
     })
-}
-
-const KILL_REAP_WAIT: Duration = Duration::from_secs(2);
-const STOPPED_CHECK_INTERVAL: Duration = Duration::from_millis(10);
-
-fn wait_until_stopped(bx: &BoxRef, deadline: Instant) -> Result<bool> {
-    loop {
-        if !bx.get_holder()?.holds() {
-            return Ok(true);
-        }
-        // An instant, not a duration: each hop that re-derives the deadline
-        // spends a little of the wait.
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
-        std::thread::sleep(STOPPED_CHECK_INTERVAL);
-    }
 }
 
 #[derive(Debug)]
@@ -150,13 +133,11 @@ pub(crate) fn stop_and_wait(
     if signal_result == sys::SignalResult::IdentityUnknown {
         return Ok(StopOutcome::IdentityUnknown);
     }
-    Ok(
-        if wait_until_stopped(bx, Instant::now() + KILL_REAP_WAIT)? {
-            StopOutcome::Killed
-        } else {
-            StopOutcome::Wedged
-        },
-    )
+    Ok(if bx.wait_until_free(Instant::now() + KILL_REAP_WAIT)? {
+        StopOutcome::Killed
+    } else {
+        StopOutcome::Wedged
+    })
 }
 
 pub fn run(
@@ -193,7 +174,6 @@ mod tests {
     use std::io::Read as _;
     #[cfg(unix)]
     use std::process::{Child, Command, Stdio};
-    use terra_protocol::PlanMode;
 
     /// A box on disk under a home of this test's own - which has to be in
     /// place before the box is resolved, since that is when its directory is
@@ -218,7 +198,7 @@ mod tests {
         let inheritance = sys::pass_lock(&mut cmd, &lock).unwrap();
         let mut child = cmd.spawn().unwrap();
         drop(inheritance);
-        publish_host_pid(bx, child.id(), PlanMode::Run);
+        publish_host_pid(bx, child.id());
         // From here the child alone holds the box, as it does after a boot.
         drop(lock);
         let mut up = [0u8; 1];
@@ -239,7 +219,7 @@ mod tests {
         std::fs::write(&invalid_parent, b"not a directory").unwrap();
         let bx = BoxRef::from_state_dir(invalid_parent, dir.path());
         assert!(stop_and_wait(&bx, Duration::ZERO, SetupAction::Refuse).is_err());
-        assert!(wait_until_stopped(&bx, Instant::now()).is_err());
+        assert!(bx.wait_until_free(Instant::now()).is_err());
     }
 
     /// Nothing to stop is not a failure: `terra stop` is what a script runs
@@ -280,7 +260,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (bx, _home) = create_box_in(dir.path());
         let lock = bx.lock_run().unwrap();
-        let marked = BoxRef::mark_setting_up(&lock).unwrap();
+        BoxRef::mark_setting_up(&lock).unwrap();
         assert_eq!(bx.read_vm_process(), None, "the mark precedes any child");
 
         // Long enough that a regression to wait-it-out would fail the test run
@@ -291,7 +271,6 @@ mod tests {
                 .expect_err("a setup is refused")
         );
         assert!(err.contains("being set up"), "{err}");
-        drop(marked);
     }
 
     #[test]
@@ -299,9 +278,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (bx, _home) = create_box_in(dir.path());
         let lock = bx.lock_run().unwrap();
-        let marked = BoxRef::mark_setting_up(&lock).unwrap();
+        BoxRef::mark_setting_up(&lock).unwrap();
         let mut child = sys::build_test_child_command().spawn().unwrap();
-        publish_host_pid(&bx, child.id(), PlanMode::Setup);
+        publish_host_pid(&bx, child.id());
         assert_matches!(bx.get_holder().unwrap(), Holder::SettingUp);
         let error = stop_and_wait(&bx, Duration::ZERO, SetupAction::Refuse)
             .expect_err("stop must leave setup running");
@@ -310,7 +289,6 @@ mod tests {
         let outcome = stop_and_wait(&bx, Duration::ZERO, SetupAction::Stop).unwrap();
         assert_matches!(outcome, StopOutcome::Wedged);
         assert!(!child.wait().unwrap().success());
-        drop(marked);
     }
 
     /// The socket identifies the box even without a usable published process identity.

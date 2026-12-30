@@ -13,23 +13,8 @@
 
   const benefits: Benefit[] = [
     {
-      title: 'Your harness, confined',
-      text: 'Run Claude Code, Codex or your own tools inside a VM. Setup installs the tool once, through the registries you allow. Each normal run gets only the folders and hosts you name; each mount ends in :ro or :rw.',
-      icon: 'M3 4h18v16H3ZM7 9l3 3-3 3M12 15h5',
-      screen: '~/app',
-      lines: [
-        { kind: 'command', text: 'terra ./dev.yaml setup', note: '# installs Claude Code' },
-        { kind: 'output', text: 'terra: create dev (~/app) with this recipe? [y/N] y' },
-        { kind: 'output', text: 'terra: dev (~/app) is ready - `terra dev` boots it' },
-        { kind: 'command', text: 'terra dev', note: '# Claude Code, in your project' },
-        { text: '', note: '# sees ./ at /work and nothing else of the host' },
-        { text: '', note: '# reaches only the hosts dev.yaml allows' }
-      ],
-      link: { label: 'Find a recipe for your harness', href: 'https://github.com/terrarium-sh/terrarium_examples', arrow: '↗' }
-    },
-    {
       title: 'A home for agents',
-      text: 'Give a long-lived agent a box of its own. Its tools and files survive restarts, and systemd can keep it running. Optionally, reset changes to the root filesystem on every boot.',
+      text: 'Give each agent the access it needs. A research agent can read papers, query selected APIs and write reports to a shared folder. Its tools and files survive restarts.',
       icon: 'M3 11 12 4l9 7M5 9.5V20h14V9.5M10 20v-6h4v6',
       screen: 'agent',
       lines: [
@@ -42,6 +27,21 @@
         { kind: 'command', text: 'terra agent', note: '# back where it left off' }
       ],
       link: { label: 'Set one up', href: resolve('docs/usage/#a-terrarium-for-agents'), arrow: '→' }
+    },
+    {
+      title: 'Coding in a box',
+      text: 'Run Claude Code, Codex or your own tools inside a VM. Choose which package registries setup can reach and which project files the tool can read or edit.',
+      icon: 'M3 4h18v16H3ZM7 9l3 3-3 3M12 15h5',
+      screen: '~/projects',
+      lines: [
+        { kind: 'command', text: 'terra ./dev.yaml setup', note: '# installs Claude Code' },
+        { kind: 'output', text: 'terra: create dev (~/projects) with this recipe? [y/N] y' },
+        { kind: 'output', text: 'terra: dev (~/projects) is ready - `terra dev` boots it' },
+        { kind: 'command', text: 'terra dev', note: '# Claude Code, in your project' },
+        { text: '', note: '# only ./app is shared at /work' },
+        { text: '', note: '# reaches only the hosts dev.yaml allows' }
+      ],
+      link: { label: 'Browse example recipes', href: 'https://github.com/terrarium-sh/terrarium_examples', arrow: '↗' }
     },
     {
       title: 'Nothing until you allow it',
@@ -109,6 +109,7 @@
         { kind: 'output', text: 'terra: wrote dev.terra' },
         { text: '', note: '# carry dev.terra and terra across' },
         { kind: 'command', prompt: 'offline $', text: 'terra dev storage import dev.terra' },
+        { kind: 'output', text: 'terra: import this recipe into dev (~/app)? [y/N] y' },
         { kind: 'output', text: 'terra: imported into dev (~/app) - `terra dev` boots it' },
         { kind: 'command', prompt: 'offline $', text: 'terra dev' }
       ],

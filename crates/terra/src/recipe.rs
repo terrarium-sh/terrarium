@@ -15,7 +15,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use terra_runtime::component::AccessMode;
-use validate::{validate, validate_env};
+pub(crate) use validate::validate;
+use validate::validate_env;
 use vars::Vars;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -75,8 +76,26 @@ pub struct Hw {
 pub enum VolumeLifetime {
     #[default]
     Box,
+    /// Every setup starts from an empty filesystem.
+    Setup,
     /// Every boot starts from an empty filesystem.
     Boot,
+}
+
+impl VolumeLifetime {
+    pub(crate) fn survives_a_boot(self) -> bool {
+        match self {
+            Self::Box | Self::Setup => true,
+            Self::Boot => false,
+        }
+    }
+
+    pub(crate) fn survives_a_setup(self) -> bool {
+        match self {
+            Self::Box => true,
+            Self::Setup | Self::Boot => false,
+        }
+    }
 }
 
 impl Default for Hw {
@@ -568,7 +587,7 @@ fn resolve_recipe_settings(mut recipe: Recipe, project_dir: &Path) -> Result<Rec
     Ok(recipe)
 }
 
-fn normalize_guest_settings(recipe: &mut Recipe) -> Result<()> {
+pub(crate) fn normalize_guest_settings(recipe: &mut Recipe) -> Result<()> {
     if let Some(workdir) = recipe.setup.workdir.as_mut() {
         *workdir = normalize_guest_path(workdir).context("invalid setup.workdir")?;
     }
@@ -588,14 +607,15 @@ fn normalize_guest_settings(recipe: &mut Recipe) -> Result<()> {
             *path = normalize_guest_path(path)?;
         }
     }
-    trim_sudo_commands(recipe);
-    Ok(())
-}
-
-pub(crate) fn trim_sudo_commands(recipe: &mut Recipe) {
     for command in &mut recipe.workload.sudo {
         *command = command.trim().to_string();
     }
+    recipe.setup.workdir.take_if(|workdir| workdir == "/");
+    recipe
+        .workload
+        .workdir
+        .take_if(|workdir| workdir == terra_protocol::WORKLOAD_HOME);
+    Ok(())
 }
 
 pub(crate) fn normalize_guest_path(path: &Path) -> Result<PathBuf> {
@@ -633,26 +653,6 @@ pub(crate) fn normalize_guest_path(path: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(format!("/{}", components.join("/"))))
 }
 
-/// `recipe` without the fields left at their default, at any depth, in the
-/// recipe's field order.
-pub(crate) fn to_value_without_defaults(
-    recipe: &Recipe,
-) -> Result<yaml_serde::Value, yaml_serde::Error> {
-    let mut value = yaml_serde::to_value(recipe)?;
-    drop_default_fields(&mut value, &yaml_serde::to_value(Recipe::default())?);
-    Ok(value)
-}
-
-/// Unset a workdir written as the one it defaults to, so writing it out is no change.
-pub(crate) fn clear_default_workdirs(recipe: &mut Recipe) {
-    if recipe.setup.workdir.as_deref() == Some(Path::new("/")) {
-        recipe.setup.workdir = None;
-    }
-    if recipe.workload.workdir.as_deref() == Some(Path::new(terra_protocol::WORKLOAD_HOME)) {
-        recipe.workload.workdir = None;
-    }
-}
-
 pub(crate) fn build_review_value(recipe: &Recipe) -> Result<yaml_serde::Value> {
     let mut defaults = yaml_serde::to_value(Recipe::default())?;
     if let yaml_serde::Value::Mapping(fields) = &mut defaults {
@@ -666,14 +666,13 @@ pub(crate) fn build_review_value(recipe: &Recipe) -> Result<yaml_serde::Value> {
     }
     let mut recipe = recipe.clone();
     normalize_guest_settings(&mut recipe)?;
-    clear_default_workdirs(&mut recipe);
     let mut value = yaml_serde::to_value(&recipe)?;
     drop_default_fields(&mut value, &defaults);
     Ok(value)
 }
 
 // ponytail: entries of lists (mounts, volumes) are not pruned; a field added to
-// one changes the setup digest of every recipe that lists it - prune per element type then.
+// one changes the review hash of every recipe that lists it - prune per element type then.
 fn drop_default_fields(value: &mut yaml_serde::Value, default: &yaml_serde::Value) {
     let (yaml_serde::Value::Mapping(fields), yaml_serde::Value::Mapping(defaults)) =
         (value, default)

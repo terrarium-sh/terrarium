@@ -17,9 +17,9 @@ mod imp;
 pub use imp::is_host_root;
 pub use imp::{
     MAX_SOCK_PATH, RawTerminal, allocated_size, claim_inherited_lock, find_terminating_signal,
-    holds_run_lock, host_addresses, install_stop_signal_handlers, make_sparse, pass_lock,
-    read_input, read_process_start_time, restrict_new_files, set_open_file_mode, terminate_process,
-    try_lock_run, wait_for_input,
+    holds_run_lock, host_addresses, input_is_ready, install_stop_signal_handlers, make_sparse,
+    pass_lock, read_input, read_process_start_time, restrict_new_files, set_open_file_mode,
+    terminate_process, try_lock_run, wait_for_input,
 };
 pub(crate) use imp::{is_executable, open_regular_file_for_read_no_follow, person_umask};
 pub use terra_platform::filesystem::{open_regular_file, set_owner_only};
@@ -57,6 +57,8 @@ fn validate_host_root_for(is_host_root: bool, root_override: bool) -> anyhow::Re
 }
 
 pub const POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+pub(crate) const KILL_REAP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The moment `wait` from now runs out, clamped to ~136 years.
 #[must_use]
@@ -148,6 +150,13 @@ mod test_paths;
 #[cfg(test)]
 pub(crate) use test_paths::TestHome;
 
+pub(crate) fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 pub fn create_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let file = open_regular_file_for_write(path, true)?;
     file.set_len(0)?;
@@ -193,17 +202,13 @@ pub(crate) fn open_regular_file_no_follow(
     Ok(file)
 }
 
-pub(crate) fn reserve_staging_directory(
-    parent: &Path,
-    prefix: &str,
-) -> anyhow::Result<(PathBuf, String)> {
+pub(crate) fn reserve_staging_directory(parent: &Path, prefix: &str) -> anyhow::Result<PathBuf> {
     use anyhow::Context;
     let mut attempt = 0_u64;
     loop {
-        let name = format!(".{prefix}.{}.{attempt}", std::process::id());
-        let path = parent.join(&name);
+        let path = parent.join(format!(".{prefix}.{}.{attempt}", std::process::id()));
         match std::fs::create_dir(&path) {
-            Ok(()) => return Ok((path, name)),
+            Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 attempt = attempt
                     .checked_add(1)

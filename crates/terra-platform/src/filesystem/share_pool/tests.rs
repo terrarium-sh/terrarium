@@ -9,7 +9,7 @@ use super::{Descriptor, MIN_OPERATION_DESCRIPTORS, Opened, SharePool, capacity_f
 use crate::filesystem::AccessMode;
 use crate::filesystem::positional::tests::{guest_bytes, host_bytes};
 use crate::filesystem::share::{
-    Access, Disposition, FileError as Error, Kind, MAX_TARGET_BYTES, ShareHandle, Time,
+    Access, DirectoryEntry, Disposition, FileError as Error, Kind, ShareHandle, Time,
     open_share_root,
 };
 
@@ -293,10 +293,11 @@ fn hostile_names_and_targets_are_refused_by_every_operation() {
     let mounted = Mounted::new(AccessMode::ReadWrite);
     let root = &mounted.root;
     let file = create_file(root, "file");
+    let opened = root.open_directory().unwrap();
     let name = "a\\b";
     let refused = [
         ("lookup", err(root.lookup(name))),
-        ("identity_at", err(root.identity_at(name))),
+        ("identity_at", err(opened.identity_at(name))),
         (
             "create",
             err(root.create(name, Access::Read, Disposition::Create, false, 0o644)),
@@ -313,7 +314,7 @@ fn hostile_names_and_targets_are_refused_by_every_operation() {
         assert_eq!(error, Error::Invalid, "{operation} {name:?}");
     }
 
-    let long_target = "a".repeat(MAX_TARGET_BYTES + 1);
+    let long_target = "a".repeat(terra_limits::MAX_LINK_TARGET_BYTES + 1);
     for (target, expected) in [
         (long_target.as_str(), Error::Invalid),
         ("/absolute", Error::NotPermitted),
@@ -335,19 +336,13 @@ fn hostile_names_and_targets_are_refused_by_every_operation() {
 #[test]
 fn host_names_holding_a_colon_or_backslash_are_listed_but_refused() {
     let mounted = Mounted::new(AccessMode::ReadWrite);
+    let opened = mounted.root.open_directory().unwrap();
     for name in ["10:00.log", "a\\b"] {
         std::fs::write(mounted.base.join(name), b"x").unwrap();
         assert_eq!(err(mounted.root.lookup(name)), Error::Invalid, "{name}");
-        assert_eq!(
-            err(mounted.root.identity_at(name)),
-            Error::Invalid,
-            "{name}"
-        );
+        assert_eq!(err(opened.identity_at(name)), Error::Invalid, "{name}");
     }
-    let mut names: Vec<_> = mounted
-        .root
-        .open_directory()
-        .unwrap()
+    let mut names: Vec<_> = opened
         .read_directory()
         .unwrap()
         .into_iter()
@@ -409,6 +404,7 @@ fn mutations_work_end_to_end() {
     opened.write_at(0, &[&guest_bytes(b"hello")]).unwrap();
     opened.sync_data().unwrap();
     assert_eq!(err(opened.sync_directory()), Error::NotDirectory);
+    assert_eq!(err(opened.identity_at("inside")), Error::NotDirectory);
 
     let times = Time {
         seconds: 1_600_000_000,
@@ -422,7 +418,7 @@ fn mutations_work_end_to_end() {
     assert_eq!(read(&opened, 10), b"hel");
 
     let (dir, _) = root.mkdir("dir", 0o755).unwrap();
-    create_file(&dir, "inside");
+    let child = create_file(&dir, "inside");
     let listing = dir.open_directory().unwrap();
     let names: Vec<_> = listing
         .read_directory()
@@ -431,6 +427,11 @@ fn mutations_work_end_to_end() {
         .map(|entry| entry.name)
         .collect();
     assert_eq!(names, ["inside"]);
+    assert_eq!(
+        listing.identity_at("inside").unwrap(),
+        child.stat().unwrap().identity
+    );
+    assert_eq!(err(listing.identity_at("missing")), Error::Missing);
     listing.sync_directory().unwrap();
     assert_eq!(err(listing.sync_data()), Error::IsDirectory);
     assert_eq!(err(dir.open(Access::Read, false)), Error::IsDirectory);
@@ -725,12 +726,17 @@ fn every_stat_of_a_link_reports_its_target_length() {
 
 #[test]
 fn a_listing_past_the_byte_limit_is_refused() {
-    let mounted = Mounted::new(AccessMode::ReadOnly);
-    let name_bytes = 200;
-    for index in 0..=terra_limits::MAX_DIRECTORY_LISTING_BYTES / name_bytes {
-        let name = format!("{index:0name_bytes$}");
-        std::fs::write(mounted.base.join(name), b"").unwrap();
-    }
-    let directory = mounted.root.open_directory().unwrap();
-    assert_eq!(err(directory.read_directory()), Error::LogicalCapacity);
+    let mounted = Mounted::new(AccessMode::ReadWrite);
+    let root = &mounted.root;
+    create_file(root, "a");
+    create_file(root, "bravo");
+    let opened = root.open_directory().unwrap();
+    let max_bytes = 2 * size_of::<DirectoryEntry>() + "a".len() + "bravo".len();
+    assert_eq!(opened.read_directory_up_to(max_bytes).unwrap().len(), 2);
+
+    root.rename("a", root, "ab").unwrap();
+    assert_eq!(
+        err(opened.read_directory_up_to(max_bytes)),
+        Error::LogicalCapacity
+    );
 }

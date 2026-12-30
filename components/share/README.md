@@ -1,22 +1,23 @@
 # Share component
 
-`terra-share-component` is the WebAssembly virtio-fs device. It parses FUSE
-requests from guest queues and serves filesystem operations over the MMIO device interface through `terra:share@0.1.0`.
+`terra-share-component` implements virtio-fs in WebAssembly. It parses FUSE
+requests from guest queues on the MMIO device and calls the host through
+`terra:share@0.1.0`.
 
-The native [ShareHost](../../crates/terra-runtime/src/component/share/host.rs)
-exposes the Terra `descriptor` and `opened` resources for this store's single
-mounted grant. A descriptor names a host object by its parent and name and is
-reopened, one checked step at a time, whenever no host descriptor holds it;
-[the pool](../../crates/terra-platform/src/filesystem/share_pool.rs) keeps those
-host descriptors within one VM-wide budget. The store receives bounded guest
-RAM and its interrupt; it receives no WASI filesystem
-imports or preopens.
+The host provides bounded access to guest RAM and the device interrupt.
+Filesystem operations use `descriptor` and `opened` resources scoped to a
+single mounted directory. To recover an evicted handle, the host reopens the
+object from its parent and name, checking each step. The pool caps open host
+handles across the VM's shares.
+See [ShareHost](../../crates/terra-runtime/src/component/share/host.rs) and
+[SharePool](../../crates/terra-platform/src/filesystem/share_pool.rs).
 
-The guest kernel parks a `FUSE_TERRA_RECEIVE_PRUNE` request; the component answers it
-with the nodes the guest should drop so the node table stays bounded. Host edits
-reach the guest only through its one-second name and attribute cache.
-File contents move between guest RAM and the host file without entering Wasm.
+The guest kernel keeps a `FUSE_TERRA_RECEIVE_PRUNE` request pending. The
+component responds with nodes for the guest to drop to keep the node table
+bounded. The guest caches names and attributes for one second before checking
+the host again. The host transfers file contents directly between the file and
+guest RAM.
 
-The protocol, grants and wire format are described in
-[the transport](src/transport.rs), [wire format](src/wire.rs), and
-[share.wit](wit/share.wit).
+See [the transport](src/transport.rs) for request handling,
+[wire.rs](src/wire.rs) for the wire format, and [share.wit](wit/share.wit) for
+the host interface.

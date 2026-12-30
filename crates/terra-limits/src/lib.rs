@@ -61,6 +61,8 @@ pub const MAX_COMPONENT_HOSTCALL_BYTES: usize =
 pub const MAX_GUEST_DISCARD_BYTES: u64 = 1024 * 1024;
 pub const MAX_ACTIVE_DISK_REQUESTS: usize = 8;
 pub const MAX_DIRECTORY_LISTING_BYTES: usize = 4 << 20;
+/// `PATH_MAX` less its NUL: no symlink request the guest kernel sends holds a longer target.
+pub const MAX_LINK_TARGET_BYTES: usize = 4095;
 
 pub const ARM_RAM_BASE: u64 = 0x4000_0000;
 pub const ARM_GIC_DIST_BASE: u64 = 0x0800_0000;

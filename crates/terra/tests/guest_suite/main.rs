@@ -302,7 +302,7 @@ fn run_exercises(suite: &mut Suite) -> Result<()> {
         &readonly,
     )?;
     require_output(&suite.setup("exercise", &recipe, Some(0))?, "BAKE_OK")?;
-    suite.run(&["exercise", "setup"])?;
+    suite.run(&["exercise", "reconfigure"])?;
     let resolved = suite.read_json(&["exercise", "show", "--json"])?;
     ensure!(
         resolved["recipe"]["env"]["WORKLOAD_ENV"] == "recipe-value",

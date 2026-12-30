@@ -9,14 +9,14 @@ pub(super) fn prepare_volumes(spec: &BootSpec, bx: &BoxRef) -> Result<()> {
         let path = bx.get_volume_image_path(&volume.name);
         match volume.lifetime {
             VolumeLifetime::Boot => {
-                remove_volume_image(&path)
+                crate::sys::remove_file_if_present(&path)
                     .with_context(|| format!("emptying volume image {}", path.display()))?;
-                super::image::install_or_grow_volume_image(&path, volume.size_mib)
+                super::image::install_volume_image(&path, volume.size_mib)
                     .with_context(|| format!("preparing volume image {}", path.display()))?;
             }
-            VolumeLifetime::Box => anyhow::ensure!(
+            VolumeLifetime::Box | VolumeLifetime::Setup => anyhow::ensure!(
                 path.exists(),
-                "volume image {} is missing - `terra {} setup` creates it",
+                "volume image {} is missing - `terra {} reconfigure` creates an empty one",
                 path.display(),
                 bx.get_name()
             ),
@@ -32,16 +32,9 @@ pub(super) fn remove_boot_lifetime_volume_images(spec: &BootSpec, bx: &BoxRef) {
             continue;
         }
         let path = bx.get_volume_image_path(&volume.name);
-        if let Err(error) = remove_volume_image(&path) {
+        if let Err(error) = crate::sys::remove_file_if_present(&path) {
             log::warn!("removing volume image {}: {error}", path.display());
         }
-    }
-}
-
-fn remove_volume_image(path: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => result,
     }
 }
 
@@ -111,10 +104,9 @@ mod tests {
     use std::path::PathBuf;
 
     /// A boot-lifetime image is replaced by a fresh one before every boot and
-    /// removed after it; a box-lifetime image next to it, which setup made,
-    /// keeps its bytes.
+    /// removed after it; the images next to it, which setup made, keep their bytes.
     #[test]
-    fn a_boot_lifetime_volume_starts_fresh_and_a_box_lifetime_volume_keeps_its_data() {
+    fn only_a_boot_lifetime_volume_starts_fresh_at_a_boot() {
         let dir = tempfile::tempdir().unwrap();
         let bx = BoxRef::from_state_dir(dir.path().join("state"), dir.path());
         std::fs::create_dir(bx.get_dir()).unwrap();
@@ -130,6 +122,7 @@ mod tests {
                 volumes: vec![
                     volume("scratch", VolumeLifetime::Boot),
                     volume("kept", VolumeLifetime::Box),
+                    volume("cache", VolumeLifetime::Setup),
                 ],
                 ..Recipe::default()
             },
@@ -139,16 +132,18 @@ mod tests {
             foreground: false,
             broker_listeners: None,
         };
-        // A box-lifetime image is setup's to make; a boot without one is refused.
-        let missing = prepare_volumes(&spec, &bx).unwrap_err().to_string();
-        assert!(missing.contains("terra state setup"), "{missing}");
-        super::super::image::install_or_grow_volume_image(&bx.get_volume_image_path("kept"), 8)
-            .unwrap();
+        // Setup would wipe the root to make a kept volume's image, so the refusal names reconfigure.
+        for name in ["kept", "cache"] {
+            let missing = prepare_volumes(&spec, &bx).unwrap_err().to_string();
+            assert!(missing.contains(&format!("vol-{name}.img")), "{missing}");
+            assert!(missing.contains("terra state reconfigure"), "{missing}");
+            super::super::image::install_volume_image(&bx.get_volume_image_path(name), 8).unwrap();
+        }
 
         prepare_volumes(&spec, &bx).unwrap();
         let fresh = std::fs::read(bx.get_volume_image_path("scratch")).unwrap();
 
-        for name in ["scratch", "kept"] {
+        for name in ["scratch", "kept", "cache"] {
             let mut image = std::fs::read(bx.get_volume_image_path(name)).unwrap();
             image[1 << 20] = 0xAA;
             std::fs::write(bx.get_volume_image_path(name), image).unwrap();
@@ -159,13 +154,12 @@ mod tests {
             std::fs::read(bx.get_volume_image_path("scratch")).unwrap(),
             fresh
         );
-        assert_eq!(
-            std::fs::read(bx.get_volume_image_path("kept")).unwrap()[1 << 20],
-            0xAA
-        );
 
         remove_boot_lifetime_volume_images(&spec, &bx);
         assert!(!bx.get_volume_image_path("scratch").exists());
-        assert!(bx.get_volume_image_path("kept").exists());
+        for name in ["kept", "cache"] {
+            let image = std::fs::read(bx.get_volume_image_path(name)).unwrap();
+            assert_eq!(image[1 << 20], 0xAA, "{name}");
+        }
     }
 }

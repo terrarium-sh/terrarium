@@ -423,11 +423,6 @@ impl Descriptor {
         stat
     }
 
-    pub fn identity_at(self: &Arc<Self>, name: &str) -> Result<FileId, FileError> {
-        let directory = self.resolve_directory()?;
-        Ok(directory.stat_at(name)?.identity)
-    }
-
     pub fn open(
         self: &Arc<Self>,
         access: Access,
@@ -866,20 +861,30 @@ impl Opened {
         self.file.sync_directory()
     }
 
+    pub fn identity_at(&self, name: &str) -> Result<FileId, FileError> {
+        if self.descriptor.kind != Kind::Directory {
+            return Err(FileError::NotDirectory);
+        }
+        Ok(self.file.stat_at(name)?.identity)
+    }
+
     /// Lists the directory through its own cursor; one past [`MAX_DIRECTORY_LISTING_BYTES`] is refused.
     pub fn read_directory(&self) -> Result<Vec<DirectoryEntry>, FileError> {
+        self.read_directory_up_to(MAX_DIRECTORY_LISTING_BYTES)
+    }
+
+    fn read_directory_up_to(&self, max_bytes: usize) -> Result<Vec<DirectoryEntry>, FileError> {
         if self.descriptor.kind != Kind::Directory {
             return Err(FileError::NotDirectory);
         }
         let _cursor = self.descriptor.share.pool.charge()?;
         let mut entries = self.file.directory_reader()?;
         let mut listing = Vec::new();
-        let mut bytes = 0;
+        let mut remaining_bytes = max_bytes;
         while let Some(entry) = entries.next()? {
-            bytes += size_of_val(&entry) + entry.name.len();
-            if bytes > MAX_DIRECTORY_LISTING_BYTES {
-                return Err(FileError::LogicalCapacity);
-            }
+            remaining_bytes = remaining_bytes
+                .checked_sub(size_of_val(&entry) + entry.name.len())
+                .ok_or(FileError::LogicalCapacity)?;
             listing.push(entry);
         }
         Ok(listing)

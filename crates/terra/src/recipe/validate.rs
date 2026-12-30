@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashSet};
 
 use super::{MIN_MEM_MIB, Recipe, VolumeLifetime};
+use crate::vm::image::{MIN_ROOTFS_MIB, MIN_VOLUME_MIB};
 use std::path::Path;
 
 pub(crate) fn validate_env(env: &BTreeMap<String, String>) -> Result<()> {
@@ -67,9 +68,10 @@ fn validate_shell_lines(recipe: &Recipe) -> Result<()> {
 }
 
 fn validate_hw(recipe: &Recipe) -> Result<()> {
-    if recipe.hw.rootfs_mib == 0 {
+    if recipe.hw.rootfs_mib < MIN_ROOTFS_MIB {
         bail!(
-            "hw.rootfs_mib must be > 0 (the state is always a bounded image; use mounts for uncapped scratch)"
+            "hw.rootfs_mib is {} MiB; the base filesystem needs at least {MIN_ROOTFS_MIB} MiB",
+            recipe.hw.rootfs_mib
         );
     }
     // A VM the VMM cannot build fails in a
@@ -129,10 +131,11 @@ fn validate_volumes(recipe: &Recipe) -> Result<()> {
                 crate::render::escape_printable(&v.name)
             );
         }
-        if v.size_mib == 0 {
+        if v.size_mib < MIN_VOLUME_MIB {
             bail!(
-                "volume '{}' must have size_mib > 0",
-                crate::render::escape_printable(&v.name)
+                "volume '{}' has size_mib {}; its filesystem needs at least {MIN_VOLUME_MIB} MiB",
+                crate::render::escape_printable(&v.name),
+                v.size_mib
             );
         }
         let name = crate::render::escape_printable(&v.name);

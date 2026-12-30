@@ -218,7 +218,7 @@ or it is already pinned elsewhere, the comment goes.
     (`ConnectionId`).
 *   **Avoid Shadowing:** Do not name a local variable the same as a module it calls (e.g., don't use `state` if calling `state::get()`).
 *   **Extract Closures:** Turn complex inline closures into named functions.
-*   **CLI Flags:** Name them for what they actually do (`--rebuild`), not past usage (`--force`). Update the README when renaming.
+*   **CLI Flags:** Name them for what they actually do (`--trust-recipe`), not past usage (`--force`). Update the README when renaming.
 
 ## Structure
 

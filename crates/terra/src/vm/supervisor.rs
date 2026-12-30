@@ -114,11 +114,7 @@ fn run_box(dir: PathBuf, lock: &File) -> Result<ExitCode> {
     let bx = BoxRef::from_state_dir(dir, &boot.project_dir);
     let supervisor_identity =
         sys::create_regular_file(&bx.get_dir().join(state::SUPERVISOR_PID_FILE))?;
-    BoxRef::publish_pid(
-        &supervisor_identity,
-        std::process::id(),
-        terra_protocol::PlanMode::Run,
-    )?;
+    BoxRef::publish_pid(&supervisor_identity, std::process::id())?;
     let identity = sys::create_regular_file(&bx.get_dir().join(state::HOST_PID_FILE))?;
     std::fs::create_dir_all(bx.get_dir().join(state::RUNTIME_LOG_DIR))?;
     let executable = std::env::current_exe()?;
@@ -144,7 +140,8 @@ fn run_box(dir: PathBuf, lock: &File) -> Result<ExitCode> {
     drop((inherited, inherited_lock, inherited_listeners));
     let vm_pid = spawned.pid;
     let mut vm = SupervisedChild::from_launch(spawned, guard)?;
-    boot::publish_vm_pid(vm_pid, &bx, lock, &identity, boot.mode)?;
+    BoxRef::publish_pid(&identity, vm_pid)
+        .with_context(|| format!("publishing the VM's pid for {bx}"))?;
     boot::send_startup_input(vm.child_mut(), boot::encode_boot_spec(&boot)?)?;
     let (sender, startup) = tokio::sync::oneshot::channel();
     boot::start_ready_reader(vm.child_mut(), move |notification| {
@@ -199,11 +196,7 @@ fn pass_vm_listeners(
     }
     let mut inherited = Vec::new();
     for (descriptor, path) in paths {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("removing previous VM listener"),
-        }
+        sys::remove_file_if_present(&path).context("removing previous VM listener")?;
         let listener = LocalListener::bind(&path)?;
         sys::set_owner_only(&path, false)?;
         inherited.push(sys::pass_listener(command, &listener, descriptor)?);
