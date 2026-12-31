@@ -93,6 +93,7 @@ pub enum VcpuExit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum VcpuAction {
     Start,
     Reenter,

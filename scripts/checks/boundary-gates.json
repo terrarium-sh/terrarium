@@ -1,15 +1,15 @@
 {
   "exit-decode:hvf/aarch64": {
-    "unproved": "missing proofs: arm.rs PSCI and debug-register traps, plus HVF exit decoding"
+    "unproved": "HVF exit decoding and dispatch, including applying PSCI decisions and writing guest registers"
   },
   "exit-decode:kvm/aarch64": {
-    "unproved": "missing proofs: kvm.rs and kvm/aarch64 exit decoding"
+    "unproved": "KVM ARM exit dispatch, including routing MMIO exits to the checked handlers"
   },
   "exit-decode:kvm/x86_64": {
-    "unproved": "missing proofs: kvm.rs, kvm/x86_64/machine.rs and kvm/x86_64.rs exit decoding"
+    "unproved": "KVM x86 exit dispatch, including routing MMIO exits, completing port I/O and handling shutdown"
   },
   "exit-decode:whp/aarch64": {
-    "unproved": "missing proofs: arm.rs data-abort and system-register decoding, plus WHP aarch64 exit loop"
+    "unproved": "WHP RunExit::from_arm64 and the aarch64 exit loop, including MMIO completion"
   },
   "exit-decode:whp/x86_64": {
     "unproved": "missing proofs: whp/x86_64.rs exit decoding and emulator callbacks"
@@ -30,10 +30,10 @@
     "unproved": "missing proofs: component/mmio/bridge.rs, mmio.rs, and mmio/device.rs"
   },
   "exit:PioRead": {
-    "unproved": "new: PIO reaches only known ports"
+    "unproved": "on every port, completed reads return zero without accessing host I/O ports"
   },
   "exit:PioWrite": {
-    "unproved": "new: PIO reaches only known ports"
+    "unproved": "on every port, writes are ignored without accessing host I/O ports"
   },
   "exit:Shutdown": {
     "unproved": "new: stops or resumes only this VM"
@@ -57,7 +57,7 @@
     "trusted": "stop and rm --force signal only the pids in supervisor.pid and host.pid, which the VM worker's sandbox grants read-only in the ungranted box directory (sandbox_grants_keep_metadata_readonly_and_exclude_workload_shares_during_setup); the run lock's line is never read as the VM process (the_run_lock_line_is_never_read_as_the_vm_process), only for the setup mark, which the worker can set or clear: that at most alters reported state, makes stop, start, or exec refuse, makes rm --force skip graceful stop, lets stop and rm --force end a running setup, or lets start, exec, put, or get talk to the setup VM, all on this box (denial of service)"
   },
   "host:runtime-logs": {
-    "trusted": "terra logs and the boot replay open the logs without following links and print them to the terminal; rm deletes them without following links"
+    "trusted": "terra logs opens the logs without following links and prints them to the terminal; rm deletes them without following links"
   },
   "host:share-roots": {
     "proofs": [

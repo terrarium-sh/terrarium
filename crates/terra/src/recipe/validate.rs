@@ -74,9 +74,8 @@ fn validate_hw(recipe: &Recipe) -> Result<()> {
             recipe.hw.rootfs_mib
         );
     }
-    // A VM the VMM cannot build fails in a
-    // background process whose only report is a replayed log - so the numbers
-    // that decide whether it can be built are checked against the recipe.
+    // A VM the VMM cannot build fails in a background process that reports only
+    // to a log, so the numbers that decide it are checked against the recipe.
     if recipe.hw.cpus == 0 {
         bail!("hw.cpus must be > 0 (a VM needs at least one vCPU)");
     }
@@ -99,17 +98,16 @@ fn validate_hw(recipe: &Recipe) -> Result<()> {
 }
 
 fn validate_sudo(recipe: &Recipe) -> Result<()> {
-    // doas fails *closed* on a parse error, silently revoking every grant - so
-    // anything that could break a rule out of its own line is refused here.
-    for c in &recipe.workload.sudo {
-        if c.is_empty() {
+    for command in &recipe.workload.sudo {
+        if command.is_empty() {
             bail!("sudo entries must be command names, not empty strings");
         }
-        if c.split_whitespace().count() > 1 || c.chars().any(char::is_control) {
+        if terra_protocol::render_sudo_rule(command).is_none() {
             bail!(
-                "sudo entry '{}' must be a bare command, without arguments \
-                 (it permits the command with any arguments)",
-                crate::render::escape_printable(c)
+                "sudo entry '{}' must be a bare command of at most {} bytes, without arguments \
+                 (it permits the command with any arguments), quotes or backslashes",
+                crate::render::escape_printable(command),
+                terra_protocol::MAX_SUDO_COMMAND_BYTES
             );
         }
     }

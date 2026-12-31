@@ -89,7 +89,7 @@
       icon: 'M12 2 3 7v10l9 5 9-5V7ZM3 7l9 5 9-5M12 12v10',
       screen: 'install',
       lines: [
-        { kind: 'command', text: 'curl -fsSL …/install.sh | sh' },
+        { kind: 'command', text: 'curl -fsSL …/install.sh | sudo sh' },
         { kind: 'command', text: 'terra dev setup' },
         { kind: 'output', text: 'terra: build dev (~/app) from scratch with this recipe? [y/N] y' },
         { text: '' },

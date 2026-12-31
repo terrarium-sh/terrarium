@@ -59,10 +59,11 @@ fn complete_setup_fixture(dir: &std::path::Path, home: &std::path::Path, args: &
         stderr
             .trim_end()
             .ends_with("the setup VM stopped before opening its console")
-            && stderr.contains("no guest diagnostics were received"),
+            && stderr.contains("launcher.log"),
         "setup failed other than by its VM not launching: {stderr}"
     );
     assert!(stderr.contains(" logs`"), "{stderr}");
+    assert!(stderr.contains(" logs --diagnostics`"), "{stderr}");
     assert!(!stderr.contains("fix the recipe"), "{stderr}");
     // Only the box this setup prepared lacks the marker written once its VM succeeds;
     // writing it lets later steps meet a set-up box.
@@ -1039,6 +1040,22 @@ fn a_message_about_a_box_names_the_box() {
     let exec = run_terra_in(dir.path(), home.path(), &["dev", "exec", "--", "ls"]);
     let stderr = String::from_utf8_lossy(&exec.stderr);
     assert!(stderr.contains(&named), "{stderr}");
+}
+
+/// `dev` is not even set up, so any later check would name the box instead.
+#[test]
+fn exec_refuses_a_bad_env_entry_before_looking_for_the_box() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for (entry, reason) in [
+        ("TERRA_TEST_UNSET", "is not set on the host"),
+        ("=x", "empty variable name"),
+    ] {
+        let args = ["dev", "exec", "--env", entry, "--", "true"];
+        let refused = run_terra_in(dir.path(), home.path(), &args);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(reason), "{entry}: {stderr}");
+    }
 }
 
 /// A bare `terra` with nothing set up never sets one up, terminal or not: only

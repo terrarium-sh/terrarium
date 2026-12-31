@@ -4,6 +4,8 @@
 
 mod boot;
 mod machine;
+#[cfg(kani)]
+mod proofs;
 
 pub(crate) use machine::Machine;
 
@@ -20,17 +22,10 @@ use machine::{open_kvm, park_ap, run_kernel_vcpu};
 use std::sync::Arc;
 use terra_limits::X86_MAX_VCPUS;
 
-pub(super) fn build_cpuid(
-    kvm: &kvm_ioctls::Kvm,
-    vcpu_count: usize,
-) -> Result<kvm_bindings::CpuId, KvmError> {
-    let vcpus = u8::try_from(vcpu_count).map_err(|_| KvmError::BadVcpuCount(vcpu_count))?;
-    if vcpu_count == 0 || vcpu_count > X86_MAX_VCPUS as usize {
-        return Err(KvmError::BadVcpuCount(vcpu_count));
-    }
+/// The CPUID every vCPU starts from, before [`configure_topology`] gives each its own.
+fn build_cpuid_template(kvm: &kvm_ioctls::Kvm) -> Result<CpuId, KvmError> {
     let mut cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
     hide_virtualization_extensions(cpuid.as_mut_slice());
-    configure_cpuid(cpuid.as_mut_slice(), vcpus, 0);
     Ok(cpuid)
 }
 
@@ -49,7 +44,7 @@ fn hide_virtualization_extensions(entries: &mut [kvm_bindings::kvm_cpuid_entry2]
     }
 }
 
-fn configure_cpuid(entries: &mut [kvm_bindings::kvm_cpuid_entry2], vcpus: u8, id: u8) {
+fn configure_topology(entries: &mut [kvm_bindings::kvm_cpuid_entry2], vcpus: u8, id: u8) {
     let core_bits = u32::from(vcpus).next_power_of_two().trailing_zeros();
     for entry in entries {
         match entry.function {
@@ -104,7 +99,8 @@ impl Vm {
             return Err(format!("invalid x86 KVM VM dimensions: {vcpu_count} vCPUs"));
         }
         let kvm = open_kvm().map_err(|error| format!("opening KVM: {error}"))?;
-        let cpuid = build_cpuid(&kvm, vcpu_count).map_err(|error| format!("KVM CPUID: {error}"))?;
+        let cpuid_template =
+            build_cpuid_template(&kvm).map_err(|error| format!("KVM CPUID: {error}"))?;
         let machine = Arc::new(
             Machine::new(&kvm, config.ram_base, config.ram_bytes, vcpu_count)
                 .map_err(|error| format!("creating KVM VM: {error}"))?,
@@ -117,19 +113,16 @@ impl Vm {
         let kicks = PthreadKicks::new(vcpu_count)
             .map_err(|error| KvmError::KickHandler(error).to_string())?;
         let mut vcpus = Vcpus::new(vcpu_count, kicks.clone(), hard_stop);
-        for id in 0..vcpu_count {
-            let mut vcpu_cpuid = cpuid.clone();
-            configure_cpuid(
-                vcpu_cpuid.as_mut_slice(),
-                config.vcpus,
-                u8::try_from(id).map_err(|_| KvmError::BadVcpuCount(vcpu_count).to_string())?,
-            );
+        for id in 0..config.vcpus {
+            let mut cpuid = cpuid_template.clone();
+            configure_topology(cpuid.as_mut_slice(), config.vcpus, id);
+            let id = usize::from(id);
             let machine = Arc::clone(&machine);
             let kicks = Arc::clone(&kicks);
             let stop = vcpus.stop();
             vcpus
                 .spawn(move |startup| {
-                    run_vcpu_thread(id, &machine, &vcpu_cpuid, &kicks, &stop, startup)
+                    run_vcpu_thread(id, &machine, &cpuid, &kicks, &stop, startup)
                         .map_err(|error| error.to_string())
                 })
                 .map_err(|error| format!("preparing KVM vCPU {id}: {error}"))?;
@@ -194,83 +187,6 @@ fn run_vcpu_thread(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn cpuid_identities_and_topology_match_one_thread_per_guest_core() {
-        use kvm_bindings::kvm_cpuid_entry2;
-
-        let host_entries = [
-            (1, 0, u32::MAX),
-            (4, 0, 1 | (1 << 5) | 0xffff_c000),
-            (4, 1, 3 | (3 << 5) | 0xffff_c000),
-            (4, 2, 0),
-            (0xb, 0, u32::MAX),
-            (0xb, 1, u32::MAX),
-            (0x1f, 0, u32::MAX),
-            (0x8000_0008, 0, u32::MAX),
-            (0x8000_001d, 0, 3 | (3 << 5) | 0xffff_c000),
-            (0x8000_001e, 0, u32::MAX),
-            (7, 0, u32::MAX),
-        ]
-        .map(|(function, index, eax)| kvm_cpuid_entry2 {
-            function,
-            index,
-            eax,
-            ebx: u32::MAX,
-            ecx: u32::MAX,
-            edx: u32::MAX,
-            ..kvm_cpuid_entry2::default()
-        });
-        for count in [1_u8, 2, 3, terra_limits::X86_MAX_VCPUS] {
-            for id in 0..count {
-                let mut entries = host_entries;
-                super::configure_cpuid(&mut entries, count, id);
-                assert_eq!(entries[0].ebx >> 24, u32::from(id));
-                assert_eq!((entries[0].ebx >> 16) & 0xff, u32::from(count));
-                assert_eq!(entries[0].ebx & 0xffff, 0xffff);
-                assert_ne!(entries[0].ecx & (1 << 31), 0);
-                assert_eq!(entries[0].edx & (1 << 28) != 0, count > 1);
-                for index in [1, 2] {
-                    assert_eq!(entries[index].eax >> 26, u32::from(count - 1));
-                }
-                assert_eq!(entries[8].eax >> 26, 0);
-                assert_eq!((entries[1].eax >> 14) & 0xfff, 0);
-                assert_eq!((entries[2].eax >> 14) & 0xfff, u32::from(count - 1));
-                assert_eq!(entries[3], host_entries[3]);
-                for entry in &entries[4..7] {
-                    assert_eq!((entry.eax, entry.ebx, entry.ecx), (0, 0, entry.index));
-                    assert_eq!(entry.edx, u32::from(id));
-                }
-                assert_eq!(entries[7].ecx & 0xff, u32::from(count - 1));
-                assert_eq!(
-                    (entries[7].ecx >> 12) & 0xf,
-                    u32::from(count).next_power_of_two().trailing_zeros()
-                );
-                assert_eq!(entries[7].eax, host_entries[7].eax);
-                assert_eq!(entries[9].eax, u32::from(id));
-                assert_eq!(entries[9].ebx, u32::from(id));
-                assert_eq!((entries[9].ecx, entries[9].edx), (0, 0));
-                assert_eq!(entries[10], host_entries[10]);
-            }
-        }
-    }
-
-    /// A host with nested KVM must not hand the guest VMX or SVM.
-    #[test]
-    fn virtualization_extensions_are_hidden() {
-        use kvm_bindings::kvm_cpuid_entry2;
-
-        let mut entries =
-            [(1, 1 << 5), (0x8000_0001, 1 << 2), (7, u32::MAX)].map(|(function, ecx)| {
-                kvm_cpuid_entry2 {
-                    function,
-                    ecx: ecx | 1,
-                    ..kvm_cpuid_entry2::default()
-                }
-            });
-        super::hide_virtualization_extensions(&mut entries);
-        assert_eq!(entries.map(|entry| entry.ecx), [1, 1, u32::MAX]);
-    }
-
-    #[test]
     fn native_failure_notifies_the_host_with_cpu_and_hardware_reason() {
         struct Handler(Option<String>);
         impl crate::vm::VcpuHandler for Handler {
@@ -301,15 +217,18 @@ mod tests {
     #[ignore = "needs /dev/kvm"]
     fn cpuid_matches_the_fixed_vcpu_count() {
         let kvm = super::open_kvm().expect("open KVM");
+        let template = super::build_cpuid_template(&kvm).expect("native CPUID");
         for count in [1, 2, 8, 32] {
-            let cpuid = super::build_cpuid(&kvm, count).expect("native CPUID");
+            let mut cpuid = template.clone();
+            super::configure_topology(cpuid.as_mut_slice(), count, count - 1);
             let leaf = cpuid
                 .as_slice()
                 .iter()
                 .find(|entry| entry.function == 1)
                 .expect("leaf 1");
             assert_ne!(leaf.ecx & (1 << 31), 0);
-            assert_eq!((leaf.ebx >> 16) & 0xff, u32::try_from(count).unwrap());
+            assert_eq!((leaf.ebx >> 16) & 0xff, u32::from(count));
+            assert_eq!(leaf.ebx >> 24, u32::from(count - 1));
             assert_eq!(leaf.edx & (1 << 28) != 0, count > 1);
             for (function, ecx) in [super::CPUID_VMX, super::CPUID_SVM] {
                 assert!(
@@ -320,7 +239,5 @@ mod tests {
                 );
             }
         }
-        assert!(super::build_cpuid(&kvm, 0).is_err());
-        assert!(super::build_cpuid(&kvm, 256).is_err());
     }
 }

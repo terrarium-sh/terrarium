@@ -46,66 +46,74 @@ case "$url" in
   *) cp "$INSTALL_FIXTURES/${url##*/}" "$output" ;;
 esac
 EOF
-cat > "$tmp/bin/install" <<'EOF'
-#!/bin/sh
-if [ "$1" = -d ]; then
-  exit 0
-fi
-case "$4" in
-  */terra) [ "$1 $2" = "-m 755" ] && cp "$3" "$INSTALL_DEST" ;;
-  *) exit 1 ;;
-esac
-EOF
 cat > "$tmp/bin/gh" <<'EOF'
 #!/bin/sh
 test "$1" = attestation && test "$2" = verify && test "${GH_FAIL:-0}" = 0
 EOF
-chmod +x "$tmp/bin/uname" "$tmp/bin/curl" "$tmp/bin/install" "$tmp/bin/gh"
-mkdir -p "$tmp/home/.terra/config/seccomp" "$tmp/home/.terra/config/seccomp.previous"
+cat > "$tmp/bin/sudo" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$INSTALL_FIXTURES/sudo-calls"
+exit 1
+EOF
+chmod +x "$tmp/bin/uname" "$tmp/bin/curl" "$tmp/bin/gh" "$tmp/bin/sudo"
 
-HOME="$tmp/home" PATH="$tmp/bin:$PATH" INSTALL_FIXTURES="$tmp/release" INSTALL_DEST="$tmp/installed-terra" \
-  TERRA_VERSION=1.2.3 sh "$root/install.sh" > "$tmp/output"
-grep -qx "installed terra 1.2.3 at /usr/local/bin/terra" "$tmp/output"
-test ! -e "$tmp/home/.terra/config/seccomp" && test ! -e "$tmp/home/.terra/config/seccomp.previous"
-cmp "$tmp/original-terra" "$tmp/installed-terra"
+# Fakes that record instead of touching the default destination.
+mkdir "$tmp/record" "$tmp/broken"
+cat > "$tmp/record/mkdir" <<'EOF'
+#!/bin/sh
+echo "mkdir $*" >> "$INSTALL_FIXTURES/calls"
+[ "$*" = "-p /usr/local/bin" ] || exec /bin/mkdir "$@"
+EOF
+cat > "$tmp/record/install" <<'EOF'
+#!/bin/sh
+echo "install $1 $2 $4" >> "$INSTALL_FIXTURES/calls"
+EOF
+cat > "$tmp/broken/install" <<'EOF'
+#!/bin/sh
+echo "fake install: permission denied" >&2
+exit 1
+EOF
+chmod +x "$tmp/record/mkdir" "$tmp/record/install" "$tmp/broken/install"
+
+dest="$tmp/dest/bin"
+export PATH="$tmp/bin:$PATH" INSTALL_FIXTURES="$tmp/release" TERRA_INSTALL_DIR="$dest" TERRA_VERSION=1.2.3
+unset TERRA_PRERELEASE
+
+sh "$root/install.sh" > "$tmp/output"
+grep -qx "installed terra 1.2.3 at $dest/terra" "$tmp/output"
+cmp "$tmp/original-terra" "$dest/terra"
+test -x "$dest/terra"
 
 # The documented one-liner pipes the script into sh and selects prereleases by environment.
-rm -f "$tmp/installed-terra" "$tmp/release/urls"
-HOME="$tmp/home" PATH="$tmp/bin:$PATH" INSTALL_FIXTURES="$tmp/release" INSTALL_DEST="$tmp/installed-terra" \
-  TERRA_VERSION= TERRA_PRERELEASE=1 sh < "$root/install.sh" >/dev/null
-cmp "$tmp/original-terra" "$tmp/installed-terra"
+rm -f "$dest/terra" "$tmp/release/urls"
+TERRA_VERSION= TERRA_PRERELEASE=1 sh < "$root/install.sh" >/dev/null
+cmp "$tmp/original-terra" "$dest/terra"
 grep -qx 'https://github.com/terrarium-sh/terrarium/releases/download/v1.3.0-rc.1/terra-x86_64-linux.tar.gz' "$tmp/release/urls"
 
-rm -f "$tmp/installed-terra"
-HOME="$tmp/home" PATH="$tmp/bin:$PATH" INSTALL_FIXTURES="$tmp/release" INSTALL_DEST="$tmp/installed-terra" \
-  INSTALL_ARCH=aarch64 \
-  TERRA_VERSION=1.2.3 sh "$root/install.sh" >/dev/null 2>&1
-cmp "$tmp/original-terra" "$tmp/installed-terra"
+rm -f "$dest/terra"
+INSTALL_ARCH=aarch64 sh "$root/install.sh" >/dev/null 2>&1
+cmp "$tmp/original-terra" "$dest/terra"
 
-rm -f "$tmp/installed-terra" "$tmp/release/urls"
-HOME="$tmp/home" PATH="$tmp/bin:$PATH" INSTALL_FIXTURES="$tmp/release" INSTALL_DEST="$tmp/installed-terra" \
-  TERRA_VERSION= sh "$root/install.sh" --prerelease >/dev/null
-cmp "$tmp/release/terra" "$tmp/installed-terra"
+rm -f "$dest/terra" "$tmp/release/urls"
+TERRA_VERSION= sh "$root/install.sh" --prerelease >/dev/null
+cmp "$tmp/original-terra" "$dest/terra"
 grep -qx 'https://github.com/terrarium-sh/terrarium/releases/download/v1.3.0-rc.1/terra-x86_64-linux.tar.gz' "$tmp/release/urls"
 
-rm -f "$tmp/installed-terra" "$tmp/release/urls"
-HOME="$tmp/home" PATH="$tmp/bin:$PATH" INSTALL_FIXTURES="$tmp/release" INSTALL_DEST="$tmp/installed-terra" \
-  TERRA_VERSION= sh "$root/install.sh" >/dev/null 2>&1
+rm -f "$dest/terra" "$tmp/release/urls"
+TERRA_VERSION= sh "$root/install.sh" >/dev/null 2>&1
 grep -qx 'https://github.com/terrarium-sh/terrarium/releases/latest/download/terra-x86_64-linux.tar.gz' "$tmp/release/urls"
-! grep -q api.github.com "$tmp/release/urls"
+! grep -q api.github.com "$tmp/release/urls" || exit 1
 
-rm -f "$tmp/installed-terra"
-if GH_FAIL=1 HOME="$tmp/home" PATH="$tmp/bin:$PATH" INSTALL_FIXTURES="$tmp/release" INSTALL_DEST="$tmp/installed-terra" \
-  TERRA_VERSION=1.2.3 sh "$root/install.sh" >/dev/null 2>&1; then
+rm -f "$dest/terra"
+if GH_FAIL=1 sh "$root/install.sh" >/dev/null 2>&1; then
   echo 'installer accepted a failed attestation' >&2
   exit 1
 fi
-test ! -e "$tmp/installed-terra"
+test ! -e "$dest/terra"
 
 rm "$tmp/release/terra-x86_64-linux.tar.gz"
-HOME="$tmp/home" PATH="$tmp/bin:$PATH" INSTALL_FIXTURES="$tmp/release" INSTALL_DEST="$tmp/installed-terra" \
-  INSTALL_OS=Darwin INSTALL_ARCH=arm64 TERRA_VERSION=1.2.3 sh "$root/install.sh" >/dev/null
-cmp "$tmp/original-terra" "$tmp/installed-terra"
+INSTALL_OS=Darwin INSTALL_ARCH=arm64 sh "$root/install.sh" >/dev/null
+cmp "$tmp/original-terra" "$dest/terra"
 
 # The archive's own installer runs offline from any directory; a GitHub artifact
 # drops the executable bit, so the extracted terra may not be executable.
@@ -113,14 +121,45 @@ mkdir "$tmp/extracted"
 cp "$tmp/original-terra" "$tmp/extracted/terra"
 chmod -x "$tmp/extracted/terra"
 cp "$root/packaging/install.sh" "$tmp/extracted/install.sh"
-rm -f "$tmp/installed-terra"
-(cd "$tmp" && PATH="$tmp/bin:$PATH" INSTALL_DEST="$tmp/installed-terra" sh extracted/install.sh) > "$tmp/output"
-grep -q " at /usr/local/bin/terra\$" "$tmp/output"
-cmp "$tmp/original-terra" "$tmp/installed-terra"
+rm -f "$dest/terra"
+(cd "$tmp" && sh extracted/install.sh) > "$tmp/output"
+grep -qx "installed terra 1.2.3 at $dest/terra" "$tmp/output"
+cmp "$tmp/original-terra" "$dest/terra"
 
-rm "$tmp/extracted/terra" "$tmp/installed-terra"
-if PATH="$tmp/bin:$PATH" INSTALL_DEST="$tmp/installed-terra" sh "$tmp/extracted/install.sh" >/dev/null 2>&1; then
+# Without the override both installers write to /usr/local/bin, also on macOS.
+for installer in "$root/install.sh" "$tmp/extracted/install.sh"; do
+  for platform in Linux/aarch64 Darwin/arm64; do
+    rm -f "$tmp/release/calls"
+    PATH="$tmp/record:$PATH" TERRA_INSTALL_DIR= INSTALL_OS="${platform%/*}" INSTALL_ARCH="${platform#*/}" \
+      sh "$installer" > "$tmp/output" 2>/dev/null
+    grep -qx 'mkdir -p /usr/local/bin' "$tmp/release/calls"
+    grep -qx 'install -m 755 /usr/local/bin/terra' "$tmp/release/calls"
+    grep -q ' at /usr/local/bin/terra$' "$tmp/output"
+  done
+done
+
+# A failed installation ends with the tool's own error and never escalates.
+: > "$tmp/not-a-directory"
+for installer in "$root/install.sh" "$tmp/extracted/install.sh"; do
+  if TERRA_INSTALL_DIR="$tmp/not-a-directory/bin" INSTALL_ARCH=aarch64 sh "$installer" > "$tmp/output" 2> "$tmp/errors"; then
+    echo "$installer ignored a failed mkdir" >&2
+    exit 1
+  fi
+  grep -q 'mkdir.*not-a-directory' "$tmp/errors"
+  ! grep -q '^installed' "$tmp/output" || exit 1
+
+  if PATH="$tmp/broken:$PATH" INSTALL_ARCH=aarch64 sh "$installer" > "$tmp/output" 2> "$tmp/errors"; then
+    echo "$installer ignored a failed install" >&2
+    exit 1
+  fi
+  grep -qx 'fake install: permission denied' "$tmp/errors"
+  ! grep -q '^installed' "$tmp/output" || exit 1
+done
+test ! -e "$tmp/release/sudo-calls"
+
+rm "$tmp/extracted/terra" "$dest/terra"
+if sh "$tmp/extracted/install.sh" >/dev/null 2>&1; then
   echo 'archive installer ran without terra beside it' >&2
   exit 1
 fi
-test ! -e "$tmp/installed-terra"
+test ! -e "$dest/terra"

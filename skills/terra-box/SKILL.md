@@ -280,8 +280,8 @@ AArch64.
 
 `terra <box> reconfigure` applies a larger `hw.rootfs_mib` or `size_mib` and
 keeps the files. The guest expands a grown filesystem at its next writable
-boot. Workload boots never write a read-only root, so run `terra <box> setup`
-to build a larger one.
+boot, and the boot fails if it cannot. Workload boots never write a read-only
+root, so run `terra <box> setup` to build a larger one.
 
 `reconfigure` refuses a smaller root, `box` volume or `setup` volume. `setup`
 recreates the root and `setup` volumes, so it accepts a smaller size for them,
@@ -580,7 +580,8 @@ variable names. It omits environment values, the host `env_file` path and the
 setup section.
 
 The workload and daemons run as `terri` (UID 1000) by default. `workload.sudo`
-lets `terri` run the listed commands as guest root with any arguments. Use
+lets `terri` run the listed commands as guest root with any arguments. Each
+entry is a command name or path without arguments, quotes or backslashes. Use
 `terra <box> --root` to run a boot's workload and daemons as root. To run a
 separate command in a running box, use `terra <box> exec -- CMD` or
 `terra <box> exec --root -- CMD` for guest root.

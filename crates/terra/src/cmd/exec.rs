@@ -3,7 +3,7 @@
 
 use crate::recipe::resolve;
 use crate::session::{self, pump_exec};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, ensure};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
@@ -15,6 +15,7 @@ pub async fn run(
     project_dir: &Path,
     is_at_a_terminal: bool,
 ) -> Result<ExitCode> {
+    let env = resolve_exec_env(&args.env)?;
     let bx = &resolve::resolve_box(name, project_dir, resolve::Existence::MustExist)?;
     let mut stream = session::connect_to_running_agent(
         bx,
@@ -24,8 +25,6 @@ pub async fn run(
         args.agent.agent_timeout,
     )
     .await?;
-
-    let env = resolve_exec_env(&args.env)?;
 
     let tty = args.wants_a_terminal(is_at_a_terminal);
     let req = ExecRequest {
@@ -44,88 +43,55 @@ pub async fn run(
 }
 
 fn resolve_exec_env(entries: &[String]) -> Result<BTreeMap<String, String>> {
-    resolve_exec_env_from(entries, |k| {
-        std::env::var(k)
-            .map_err(|_| anyhow::anyhow!("environment variable `{k}` is not set on the host"))
-    })
-}
-
-fn resolve_exec_env_from(
-    entries: &[String],
-    lookup_host_var: impl Fn(&str) -> Result<String>,
-) -> Result<BTreeMap<String, String>> {
-    let mut env = BTreeMap::new();
-    for entry in entries {
-        let (k, v) = if let Some((k, v)) = entry.split_once('=') {
-            if k.is_empty() {
-                bail!("invalid env `{entry}`: empty variable name");
+    entries
+        .iter()
+        .map(|entry| {
+            ensure!(
+                !entry.is_empty() && !entry.starts_with('='),
+                "invalid env `{entry}`: empty variable name"
+            );
+            if let Some((name, value)) = entry.split_once('=') {
+                return Ok((name.to_owned(), value.to_owned()));
             }
-            if k.contains(['=', '\0']) || v.contains('\0') {
-                bail!("invalid env `{entry}`: contains forbidden characters");
-            }
-            (k.to_string(), v.to_string())
-        } else {
-            if entry.is_empty() {
-                bail!("invalid env `{entry}`: empty variable name");
-            }
-            if entry.contains(['=', '\0']) {
-                bail!("invalid env `{entry}`: contains forbidden characters");
-            }
-            let v = lookup_host_var(entry)?;
-            if v.contains('\0') {
-                bail!("invalid env `{entry}`: contains forbidden characters");
-            }
-            (entry.clone(), v)
-        };
-        env.insert(k, v);
-    }
-    Ok(env)
+            let value = std::env::var(entry)
+                .map_err(|_| anyhow!("environment variable `{entry}` is not set on the host"))?;
+            Ok((entry.clone(), value))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn invalid_env_entries_are_refused() {
-        let parse = |entries: &[&str]| {
-            let entries: Vec<String> = entries.iter().map(ToString::to_string).collect();
-            resolve_exec_env_from(&entries, |k| {
-                bail!("environment variable `{k}` is not set on the host")
-            })
-        };
-
-        assert!(parse(&["FOO=BAR"]).is_ok());
-        assert!(parse(&["FOO=BAR=BAZ"]).is_ok());
-        assert!(parse(&[""]).is_err());
-        assert!(parse(&["=BAR"]).is_err());
-        assert!(parse(&["NO_EQUALS"]).is_err());
-        assert!(parse(&["FO\0O=BAR"]).is_err());
-        assert!(parse(&["FOO=BA\0R"]).is_err());
-        assert!(parse(&["FO\0O"]).is_err());
+    fn resolve(entry: &str) -> Result<BTreeMap<String, String>> {
+        resolve_exec_env(&[entry.to_owned()])
     }
 
     #[test]
-    fn bare_keys_inherit_from_host_environment() {
-        let host = BTreeMap::from([
-            ("SET".to_string(), "val".to_string()),
-            ("WITH_NUL".to_string(), "bad\0val".to_string()),
-        ]);
-        let parse = |entries: &[&str]| {
-            let entries: Vec<String> = entries.iter().map(ToString::to_string).collect();
-            resolve_exec_env_from(&entries, |k| {
-                host.get(k).cloned().ok_or_else(|| {
-                    anyhow::anyhow!("environment variable `{k}` is not set on the host")
-                })
-            })
-        };
+    fn env_entries_set_a_value_or_pass_the_host_one() {
+        for (entry, name, value) in [
+            ("FOO=BAR", "FOO", "BAR"),
+            ("FOO=BAR=BAZ", "FOO", "BAR=BAZ"),
+            ("FOO=", "FOO", ""),
+            ("CARGO_PKG_NAME", "CARGO_PKG_NAME", env!("CARGO_PKG_NAME")),
+        ] {
+            assert_eq!(
+                resolve(entry).unwrap(),
+                BTreeMap::from([(name.to_owned(), value.to_owned())])
+            );
+        }
+    }
 
-        let env = parse(&["SET"]).unwrap();
-        assert_eq!(env.get("SET").map(String::as_str), Some("val"));
-
-        let err = parse(&["UNSET"]).unwrap_err();
-        assert!(err.to_string().contains("is not set on the host"), "{err}");
-
-        assert!(parse(&["WITH_NUL"]).is_err());
+    #[test]
+    fn invalid_env_entries_are_refused() {
+        for (entry, reason) in [
+            ("", "empty variable name"),
+            ("=BAR", "empty variable name"),
+            ("TERRA_TEST_UNSET", "is not set on the host"),
+        ] {
+            let error = resolve(entry).unwrap_err().to_string();
+            assert!(error.contains(reason), "{entry}: {error}");
+        }
     }
 }

@@ -1,9 +1,7 @@
 //! Reading a box's recipe, with its host paths resolved.
 
 use super::resolve::{FileHashes, RecipeFile, ResolvedRecipe, Source};
-use super::{
-    Recipe, merge_env_file, parse_recipe, read_recipe_text, resolve_env_file, resolve_host_paths,
-};
+use super::{Recipe, merge_env_file, read_recipe_text, resolve_env_file, resolve_host_paths};
 use crate::policy::mount;
 use crate::state::{BoxRef, RECIPE_FILE};
 use anyhow::{Context as _, Result};
@@ -19,7 +17,7 @@ impl ResolvedRecipe {
             Source::File(file) | Source::Artifact(file) => file,
         };
         Ok((
-            parse_recipe(&file.text, &file.from)?,
+            file.recipe.clone(),
             FileHashes {
                 recipe_hash: file.raw_hash.clone(),
                 manifest_hash: self.manifest_hash.clone(),
@@ -39,7 +37,7 @@ fn read_applied_recipe_file(bx: &BoxRef) -> Result<RecipeFile> {
     let path = bx.get_dir().join(RECIPE_FILE);
     let text = read_recipe_text(&path)
         .with_context(|| format!("reading {}", crate::render::escape_printable_path(&path)))?;
-    Ok(RecipeFile::new(path, text))
+    RecipeFile::new(path, text)
 }
 
 impl BoxRef {

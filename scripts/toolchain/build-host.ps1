@@ -138,11 +138,7 @@ foreach ($component in $components) {
         }
         Invoke-Native -Command wasm-tools -Arguments @("validate", "--features", "cm-async", $wrappedArtifact)
     }
-    $precompileArguments = @("run", "--locked", "--release", "--target", $Target, "--target-dir", "target", "-p", "terra-runtime", "--features", "compiler", "--example", "precompile-component", "--", $wrappedArtifact, "build/terra-$component-component.cwasm")
-    if ($component -eq "policy") {
-        $precompileArguments += "--policy"
-    }
-    Invoke-Native -Command cargo -Arguments $precompileArguments
+    Invoke-Native -Command cargo -Arguments @("run", "--locked", "--release", "--target", $Target, "--target-dir", "target", "-p", "terra-runtime", "--features", "compiler", "--example", "precompile-component", "--", $wrappedArtifact, "build/terra-$component-component.cwasm")
 }
 
 Invoke-Native -Command cargo -Arguments @("build", "--locked", "--release", "--target", $Target, "--target-dir", "target", "--package", "terra")

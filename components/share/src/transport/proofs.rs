@@ -20,7 +20,8 @@ fn prune_replies_hold_exactly_their_ids() {
     kani::cover!(length == wire::MAX_PRUNE_NODES, "a full list encodes");
 }
 
-/// No identity gets directory entry inode 0, which the guest's readdir would hide.
+/// The guest's readdir hides inode 0. Single-word identities keep their value except for
+/// zero, which maps to `u64::MAX`.
 #[kani::proof]
 #[kani::unwind(2)]
 fn directory_entry_inodes_are_never_zero() {
@@ -31,10 +32,13 @@ fn directory_entry_inodes_are_never_zero() {
     };
     let inode = guest_inode(&identity);
     assert!(inode != 0);
-    kani::cover!(
-        identity.low == 0 && identity.high == 0 && identity.volume == 0,
-        "the all-zero identity is remapped"
-    );
+    if identity.high == 0 && identity.volume == 0 {
+        let low = identity.low;
+        let expected = if low == 0 { u64::MAX } else { low };
+        assert!(inode == expected);
+        kani::cover!(low == 0);
+        kani::cover!(low != 0);
+    }
 }
 
 /// Every flag word maps exactly onto host access, both when opening and when creating. The

@@ -630,6 +630,8 @@ fn sudo_entries_are_normalized_to_bare_commands() {
         "workload: {sudo: [\"   \"]}\n",         // empty once trimmed
         "workload: {sudo: [\"a\\u0007pk\"]}\n",  // an interior control byte
         "workload: {sudo: [\"apk\\ndoas\"]}\n",  // two rules smuggled into one entry
+        "workload: {sudo: ['a\"pk']}\n",         // an unterminated doas string
+        "workload: {sudo: ['a\\pk']}\n",         // doas would drop the backslash
     ] {
         let err = try_parse(bad).unwrap_err().to_string();
         assert!(
@@ -682,7 +684,7 @@ fn a_network_section_the_gateway_is_refused_by_fails_the_recipe() {
 }
 
 /// Hardware a hypervisor cannot build must fail the recipe, not the boot: a
-/// detached VM's only report is a replayed log, and a guest starved of
+/// detached VM reports only to a log, and a guest starved of
 /// memory dies part-way through its kernel, which reads as a hang.
 #[test]
 fn hardware_a_vm_cannot_be_built_from_is_refused() {

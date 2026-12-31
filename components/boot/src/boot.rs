@@ -276,17 +276,15 @@ pub(crate) fn plan_x86(
         return Err(Error::KernelArchitecture);
     }
     let entry = u64_at(kernel_prefix, 24).ok_or(Error::InvalidKernel)?;
-    let program_headers = usize::try_from(u64_at(kernel_prefix, 32).ok_or(Error::InvalidKernel)?)
+    let table_offset = usize::try_from(u64_at(kernel_prefix, 32).ok_or(Error::InvalidKernel)?)
         .map_err(|_| Error::InvalidKernel)?;
     let count = usize::from(u16_at(kernel_prefix, 56).ok_or(Error::InvalidKernel)?);
+    let (headers, _) = kernel_prefix
+        .get(table_offset..)
+        .ok_or(Error::InvalidKernel)?
+        .as_chunks::<56>();
     let mut segments = Vec::new();
-    for index in 0..count {
-        let offset = program_headers
-            .checked_add(index.checked_mul(56).ok_or(Error::InvalidKernel)?)
-            .ok_or(Error::InvalidKernel)?;
-        let header = kernel_prefix
-            .get(offset..offset + 56)
-            .ok_or(Error::InvalidKernel)?;
+    for header in headers.get(..count).ok_or(Error::InvalidKernel)? {
         if u32_at(header, 0) != Some(1) {
             continue;
         }
@@ -665,6 +663,14 @@ mod tests {
             plan_x86(&[0; 64], 64, 64 << 20, 1, "", &x86_devices()),
             Err(Error::InvalidKernel)
         );
+        let mut kernel = x86_kernel();
+        for offset in [0x200 - 55, u64::MAX] {
+            kernel[32..40].copy_from_slice(&offset.to_le_bytes());
+            assert_matches!(
+                plan_x86(&kernel, 0x200, 64 << 20, 1, "", &x86_devices()),
+                Err(Error::InvalidKernel)
+            );
+        }
     }
 
     #[test]

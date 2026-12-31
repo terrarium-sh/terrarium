@@ -2,6 +2,9 @@
 
 use crate::vm::{MmioRead, MmioWrite, VcpuAction, VcpuExit};
 
+#[cfg(kani)]
+mod proofs;
+
 /// A load or store that faulted on device memory, decoded from its ARM data-abort syndrome into
 /// the MMIO exit KVM and WHP on x86 already deliver decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,13 +127,13 @@ pub(crate) struct ArmRegisterWrite {
 /// An EL1 access to a debug OS register (`OSLAR_EL1`, `OSLSR_EL1`, `OSDLR_EL1`, `DBGPRCR_EL1`)
 /// that Hypervisor.framework traps to the host through `MDCR_EL2.TDOSA`. Nothing in a VM without
 /// a host debugger observes their state, so a completed access writes no register and reads zero.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", kani))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ArmDebugOsAccess {
     read_register: Option<u8>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", kani))]
 impl ArmDebugOsAccess {
     /// `None` for exceptions that are not a trapped debug OS-register access.
     pub fn decode(syndrome: u64) -> Option<Self> {
@@ -165,7 +168,7 @@ impl ArmDebugOsAccess {
 }
 
 /// ARM PSCI calls for hypervisors that exit to userspace on HVC.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", kani))]
 pub(crate) mod psci {
     const VERSION: u64 = 0x8400_0000;
     const CPU_OFF: u64 = 0x8400_0002;
@@ -258,323 +261,6 @@ pub(crate) mod psci {
             VERSION | FEATURES | CPU_OFF | CPU_ON | CPU_ON_32 | AFFINITY_INFO
             | AFFINITY_INFO_32 | SYSTEM_OFF | SYSTEM_RESET => SUCCESS,
             _ => NOT_SUPPORTED,
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        fn call(function: u64, argument0: u64, argument1: u64, argument2: u64) -> PsciCall {
-            PsciCall::from_registers([function, argument0, argument1, argument2])
-        }
-
-        /// The boot CPU may turn itself off like any other, and then `CPU_ON` brings it back.
-        #[test]
-        fn cpu_on_restarts_the_boot_cpu_after_cpu_off() {
-            assert_eq!(
-                decide(call(CPU_ON, 0, 0x8000, 7), &[false, true], |_| true),
-                PsciAction::StartCpu {
-                    target: 0,
-                    entry: 0x8000,
-                    context: 7
-                }
-            );
-            assert_eq!(
-                decide(call(CPU_ON, 0, 0x8000, 7), &[true, true], |_| true),
-                PsciAction::Return(ALREADY_ON)
-            );
-        }
-
-        #[test]
-        fn cpu_on_starts_an_unpowered_cpu_with_a_valid_entry() {
-            assert_eq!(
-                decide(call(CPU_ON, 1, 0x8000, 7), &[true, false], |_| true),
-                PsciAction::StartCpu {
-                    target: 1,
-                    entry: 0x8000,
-                    context: 7
-                }
-            );
-            assert_eq!(
-                decide(call(CPU_ON_32, 1, 0x8000, 7), &[true, false], |_| true),
-                PsciAction::StartCpu {
-                    target: 1,
-                    entry: 0x8000,
-                    context: 7
-                }
-            );
-        }
-
-        #[test]
-        fn cpu_on_rejects_an_invalid_entry_without_stopping_the_machine() {
-            assert_eq!(
-                decide(call(CPU_ON, 1, 0x8002, 0), &[true, false], |_| false),
-                PsciAction::Return(INVALID_PARAMETERS)
-            );
-        }
-
-        #[test]
-        fn cpu_on_reports_already_on_and_unknown_targets() {
-            let never = |_| panic!("entry checked for a CPU that cannot start");
-            assert_eq!(
-                decide(call(CPU_ON, 1, 0x8000, 0), &[true, true], never),
-                PsciAction::Return(ALREADY_ON)
-            );
-            assert_eq!(
-                decide(call(CPU_ON, 1, 0x8000, 0), &[true], never),
-                PsciAction::Return(DENIED)
-            );
-            assert_eq!(
-                decide(call(CPU_ON, 0x1_0001, 0x8000, 0), &[true, false], never),
-                PsciAction::Return(DENIED)
-            );
-        }
-
-        #[test]
-        fn affinity_info_reports_power_state() {
-            let never = |_| false;
-            for function in [AFFINITY_INFO, AFFINITY_INFO_32] {
-                assert_eq!(
-                    decide(call(function, 0, 0, 0), &[true, false], never),
-                    PsciAction::Return(0)
-                );
-                assert_eq!(
-                    decide(call(function, 1, 0, 0), &[true, false], never),
-                    PsciAction::Return(1)
-                );
-                assert_eq!(
-                    decide(call(function, 2, 0, 0), &[true, false], never),
-                    PsciAction::Return(DENIED)
-                );
-                assert_eq!(
-                    decide(call(function, 1, 1, 0), &[true, false], never),
-                    PsciAction::Return(INVALID_PARAMETERS)
-                );
-            }
-        }
-
-        #[test]
-        fn version_features_and_power_calls() {
-            let decide = |call| decide(call, &[true], |_| false);
-            assert_eq!(
-                decide(call(VERSION, 0, 0, 0)),
-                PsciAction::Return(0x0001_0000)
-            );
-            for function in [
-                VERSION,
-                FEATURES,
-                CPU_OFF,
-                CPU_ON,
-                CPU_ON_32,
-                AFFINITY_INFO,
-                AFFINITY_INFO_32,
-                SYSTEM_OFF,
-                SYSTEM_RESET,
-            ] {
-                assert_eq!(
-                    decide(call(FEATURES, function, 0, 0)),
-                    PsciAction::Return(SUCCESS)
-                );
-            }
-            assert_eq!(
-                decide(call(FEATURES, 0x8400_0001, 0, 0)),
-                PsciAction::Return(NOT_SUPPORTED)
-            );
-            assert_eq!(decide(call(CPU_OFF, 0, 0, 0)), PsciAction::PowerOffCaller);
-            assert_eq!(decide(call(SYSTEM_OFF, 0, 0, 0)), PsciAction::StopMachine);
-            assert_eq!(decide(call(SYSTEM_RESET, 0, 0, 0)), PsciAction::StopMachine);
-            assert_eq!(
-                decide(call(0x8400_0001, 0, 0, 0)),
-                PsciAction::Return(NOT_SUPPORTED)
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        ArmDebugOsAccess, ArmMmioAccess, ArmRegisterWrite, MmioRead, MmioWrite, VcpuAction,
-        VcpuExit,
-    };
-
-    const DATA_ABORT: u64 = 0x24 << 26;
-    const ISV: u64 = 1 << 24;
-    const SF: u64 = 1 << 15;
-    const WNR: u64 = 1 << 6;
-
-    /// Only decoded data aborts and platform-handled HVC calls can resume the guest;
-    /// skipping another exception would drop a store or bypass a faulting instruction.
-    #[test]
-    fn decoding_accepts_decoded_data_aborts_and_rejects_undecodable_ones() {
-        assert!(matches!(
-            ArmMmioAccess::decode(DATA_ABORT | ISV | SF),
-            Ok(Some(_))
-        ));
-        assert!(matches!(
-            ArmMmioAccess::decode((0x25 << 26) | ISV | SF),
-            Ok(Some(_))
-        ));
-        assert_eq!(ArmMmioAccess::decode(0x16 << 26), Ok(None));
-        for unexpected in [ISV | SF, 0x01 << 26, 0x20 << 26, 0x21 << 26] {
-            assert!(ArmMmioAccess::decode(unexpected).is_err());
-        }
-        for data_abort in [DATA_ABORT, 0x25 << 26] {
-            for undecodable in [
-                data_abort | SF,
-                data_abort | SF | WNR,
-                data_abort | ISV | (3 << 22),
-                data_abort | ISV | (3 << 22) | WNR,
-            ] {
-                assert!(ArmMmioAccess::decode(undecodable).is_err());
-            }
-        }
-    }
-
-    #[test]
-    fn stores_become_mmio_writes_of_the_masked_source_register() {
-        let store = ArmMmioAccess::decode(DATA_ABORT | ISV | SF | WNR | (1 << 22) | (7 << 16))
-            .unwrap()
-            .unwrap();
-        let mut reads = Vec::new();
-        let exit = store
-            .exit(0x1000, |register| {
-                reads.push(register);
-                Ok::<_, &'static str>(0x1234_5678)
-            })
-            .unwrap();
-        assert_eq!(
-            exit,
-            VcpuExit::MmioWrite(MmioWrite {
-                address: 0x1000,
-                width: 2,
-                value: 0x5678,
-            })
-        );
-        assert_eq!(reads, [7]);
-        let zero = ArmMmioAccess::decode(DATA_ABORT | ISV | SF | WNR | (31 << 16))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            zero.exit(0x1000, |_| Err("the zero register is never read")),
-            Ok(VcpuExit::MmioWrite(MmioWrite {
-                address: 0x1000,
-                width: 1,
-                value: 0,
-            }))
-        );
-        assert_eq!(
-            store.complete(VcpuAction::Reenter),
-            Ok(ArmRegisterWrite {
-                register: None,
-                value: 0,
-            })
-        );
-        assert!(store.complete(VcpuAction::MmioRead(1)).is_err());
-    }
-
-    #[test]
-    fn loads_fill_the_destination_register_at_its_width() {
-        let load = |syndrome| {
-            ArmMmioAccess::decode(DATA_ABORT | ISV | (4 << 16) | syndrome)
-                .unwrap()
-                .unwrap()
-        };
-        assert_eq!(
-            load(SF).exit(0x2000, |_| Err::<u64, _>("loads read no register")),
-            Ok(VcpuExit::MmioRead(MmioRead {
-                address: 0x2000,
-                width: 1,
-            }))
-        );
-        let signed_byte = 1 << 21;
-        for (syndrome, device_value, register_value) in [
-            (SF | signed_byte, 0x80, u64::MAX - 0x7f),
-            (signed_byte, 0x80, u64::from(u32::MAX - 0x7f)),
-            (2 << 22, 0x1234_5678_9abc_def0, 0x9abc_def0),
-        ] {
-            assert_eq!(
-                load(syndrome).complete(VcpuAction::MmioRead(device_value)),
-                Ok(ArmRegisterWrite {
-                    register: Some(4),
-                    value: register_value,
-                })
-            );
-        }
-        let discarded = ArmMmioAccess::decode(DATA_ABORT | ISV | SF | (31 << 16))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            discarded.complete(VcpuAction::MmioRead(9)),
-            Ok(ArmRegisterWrite {
-                register: None,
-                value: 9,
-            })
-        );
-        assert!(load(SF).complete(VcpuAction::Reenter).is_err());
-    }
-
-    /// A Linux guest clears the OS lock with `msr osdlr_el1, xzr; msr oslar_el1, xzr`, and
-    /// Hypervisor.framework traps both (syndrome 0x622807e6 seen on macOS 26); every trapped
-    /// debug OS register must complete as a no-op write or a zero read, or the guest dies in
-    /// early boot.
-    #[test]
-    fn debug_os_register_traps_complete_without_a_host_debugger() {
-        let write = ArmDebugOsAccess::decode(0x6228_07e6).unwrap();
-        assert_eq!(
-            write.complete(),
-            ArmRegisterWrite {
-                register: None,
-                value: 0,
-            }
-        );
-        for oslar_or_dbgprcr in [0x6228_07e0, 0x6228_07e8] {
-            assert_eq!(
-                ArmDebugOsAccess::decode(oslar_or_dbgprcr)
-                    .unwrap()
-                    .complete(),
-                ArmRegisterWrite {
-                    register: None,
-                    value: 0,
-                }
-            );
-        }
-        let read = ArmDebugOsAccess::decode(0x6228_0407).unwrap();
-        assert_eq!(
-            read.complete(),
-            ArmRegisterWrite {
-                register: Some(0),
-                value: 0,
-            }
-        );
-        for oslsr_or_dbgprcr in [0x6228_0403, 0x6228_0409] {
-            assert!(ArmDebugOsAccess::decode(oslsr_or_dbgprcr).is_some());
-        }
-        let discarded = ArmDebugOsAccess::decode(0x6228_07e7).unwrap();
-        assert_eq!(
-            discarded.complete(),
-            ArmRegisterWrite {
-                register: None,
-                value: 0,
-            }
-        );
-    }
-
-    /// Only the debug OS registers have no state to lose; another system-register trap or a
-    /// data abort must stay undecoded so the vCPU keeps failing loudly.
-    #[test]
-    fn other_exceptions_are_not_debug_os_accesses() {
-        for syndrome in [
-            0x6228_0404, // a debug register outside the OS lock set
-            0x6238_07e6, // OSDLR_EL1 under op0 = 3
-            0x9000_0000, // data abort
-            0x5800_0000, // HVC
-        ] {
-            assert!(
-                ArmDebugOsAccess::decode(syndrome).is_none(),
-                "{syndrome:#x}"
-            );
         }
     }
 }

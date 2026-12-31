@@ -539,7 +539,8 @@ pub(crate) mod tests {
                 ssh_dir.display(),
                 ssh_dir.display()
             ),
-        );
+        )
+        .unwrap();
         for (effect, source) in [
             (ApplyEffect::Setup, resolve::Source::File(file.clone())),
             (ApplyEffect::Update, resolve::Source::File(file.clone())),

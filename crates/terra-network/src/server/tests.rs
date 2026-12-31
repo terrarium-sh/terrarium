@@ -718,6 +718,20 @@ async fn cancelling_an_accept_releases_the_grant() {
                 .is_err()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
+        let holding = tokio::spawn({
+            let client = client.clone();
+            async move { client.accept(1).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), client.accept(1))
+                .await
+                .is_err(),
+            "a queued accept is given up"
+        );
+        holding.abort();
+        let _ = holding.await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let (accepted, connected) = tokio::join!(client.accept(1), TcpStream::connect(address));
         accepted.unwrap();
         connected.unwrap();

@@ -325,10 +325,11 @@ mod tests {
     /// recipe written by hand, so filling neither rebuilds a box nor shows it as changed.
     #[test]
     fn a_filled_recipe_equals_one_written_by_hand() {
-        let filled = crate::recipe::vars::render_vars(
+        let (filled, _) = crate::recipe::vars::render_vars(
             "vars: {n: 3, word: hi}\nhw: {cpus: '${{ n }}'}\nworkload: {run: 'echo ${{ word }}'}\n",
             &crate::recipe::vars::Vars::new(),
         )
+        .unwrap()
         .unwrap();
         assert_eq!(
             parse(&filled),

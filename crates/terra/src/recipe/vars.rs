@@ -15,15 +15,15 @@ const PLACEHOLDER_OPEN: &str = "${{";
 const PLACEHOLDER_CLOSE: &str = "}}";
 const SPREAD: &str = "...";
 
-/// Fill `text`'s placeholders from its `vars:`, `overrides` replacing the
-/// defaults, and drop `vars:`. Text with neither `vars:` nor overrides comes back unchanged.
-pub(crate) fn render_vars(text: &str, overrides: &Vars) -> Result<String> {
+/// Fill `text`'s placeholders from its `vars:`, `overrides` replacing the defaults, and drop
+/// `vars:`. Returns the filled text and its unchecked recipe, or `None` without vars to fill.
+pub(crate) fn render_vars(text: &str, overrides: &Vars) -> Result<Option<(String, Recipe)>> {
     let mut recipe: Value = read_recipe_yaml(text)?;
     let declared = recipe
         .as_mapping_mut()
         .and_then(|recipe| recipe.shift_remove(VARS_KEY));
     if declared.is_none() && overrides.is_empty() {
-        return Ok(text.to_owned());
+        return Ok(None);
     }
     let mut vars = deserialize_vars(declared.unwrap_or_default())
         .map_err(|error| escape_parse_error(&error))
@@ -53,11 +53,11 @@ pub(crate) fn render_vars(text: &str, overrides: &Vars) -> Result<String> {
         rendered.len() as u64 <= MAX_RECIPE_BYTES,
         describe_oversize()
     );
-    read_recipe_yaml::<Recipe>(&rendered).context(
+    let recipe = read_recipe_yaml(&rendered).context(
         "the recipe with its vars filled in is invalid (the position counts its lines, \
          not the file's)",
     )?;
-    Ok(rendered)
+    Ok(Some((rendered, recipe)))
 }
 
 /// The vars placeholders take, and what filling may still add.
@@ -308,7 +308,10 @@ mod tests {
 
     fn render(text: &str, overrides: &str) -> Result<Recipe> {
         let overrides = yaml_serde::from_str::<Vars>(overrides).unwrap();
-        parse(&render_vars(text, &overrides)?)
+        match render_vars(text, &overrides)? {
+            Some((rendered, _)) => parse(&rendered),
+            None => parse(text),
+        }
     }
 
     fn parse(text: &str) -> Result<Recipe> {
@@ -598,7 +601,7 @@ mod tests {
             "- a list\n",
             "",
         ] {
-            assert_eq!(render_vars(text, &Vars::new()).unwrap(), text);
+            assert!(render_vars(text, &Vars::new()).unwrap().is_none(), "{text}");
         }
     }
 
@@ -675,7 +678,7 @@ mod tests {
             );
         }
         let unfilled = "env: {PY: 3.10}\n";
-        assert_eq!(render_vars(unfilled, &Vars::new()).unwrap(), unfilled);
+        assert!(render_vars(unfilled, &Vars::new()).unwrap().is_none());
     }
 
     /// In a recipe being filled, a quoted scalar keeps its spelling, and an
@@ -755,7 +758,7 @@ mod tests {
     fn a_number_key_is_one_key_with_its_text() {
         let text = "vars: {ports: {8080: web}, 7: seven}\n\
                     env:\n  ${{ ...ports }}:\n  '8080': api\n  N: '${{ 7 }}'\n";
-        let rendered = render_vars(text, &Vars::new()).unwrap();
+        let (rendered, _) = render_vars(text, &Vars::new()).unwrap().unwrap();
         assert_eq!(rendered.matches("8080").count(), 1, "{rendered}");
         let recipe = parse(&rendered).unwrap();
         assert_eq!(recipe.env["8080"], "api");
@@ -1007,14 +1010,12 @@ mod tests {
                        ports: ['8030']}, workdir: /w, mounts: [./o:/o:ro], \
                        on_start: [a], pre_stop: [b], daemons: [c], sudo: [d], run: hi}\n";
         let overrides = yaml_serde::from_str::<Vars>("{n: 3}").unwrap();
-        let applied = render_vars(text, &overrides).unwrap();
+        let (applied, recipe) = render_vars(text, &overrides).unwrap().unwrap();
         assert!(
             !applied.contains("vars") && !applied.contains("${{"),
             "{applied}"
         );
-        assert_eq!(
-            read_recipe_yaml::<Recipe>(&applied).unwrap(),
-            read_recipe_yaml::<Recipe>(by_hand).unwrap()
-        );
+        assert_eq!(recipe, read_recipe_yaml::<Recipe>(&applied).unwrap());
+        assert_eq!(recipe, read_recipe_yaml::<Recipe>(by_hand).unwrap());
     }
 }

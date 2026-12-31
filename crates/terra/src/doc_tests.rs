@@ -82,10 +82,10 @@ fn agent_skill_examples_are_accepted() {
                 .unwrap()
                 .unwrap();
         } else {
-            let block =
+            let filled =
                 crate::recipe::vars::render_vars(block, &crate::recipe::vars::Vars::new()).unwrap();
             crate::recipe::tests::parse_in_project(
-                &block,
+                filled.as_ref().map_or(block, |(text, _)| text),
                 project.path(),
                 &project.path().join("box.yaml"),
             )

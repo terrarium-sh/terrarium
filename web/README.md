@@ -36,8 +36,6 @@ pnpm preview
 Edit `usage.md`, `recipe.md`, `manifest.md`, `security.md`, `sandboxing.md`, or
 `sandbox-policy.md` in [docs/](../docs) to update the guides.
 The sandboxing guide also includes `sandboxing-{linux,macos,windows}.md`.
-Visitors can switch platforms in the guide and installer. Without JavaScript,
-all platform sections remain visible.
 
 Both `pnpm dev` and `pnpm build` run `pnpm generate` to build the command
 reference from the CLI's `--version` and `--help` output. After rebuilding the

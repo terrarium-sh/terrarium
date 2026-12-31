@@ -104,13 +104,25 @@ Use the [installers](../README.md#install) or
 The installer verifies the release checksum. If the GitHub CLI is installed,
 it also verifies the GitHub attestation. Run the installer again to upgrade.
 
-To select a release, set one of these environment variables before running
-the installer. Replace `x.y.z` with the version you want.
+On Linux and macOS, the installer writes to `/usr/local/bin`, which normally
+needs `sudo`. To install without root, choose a directory on your `PATH`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.sh | TERRA_INSTALL_DIR="$HOME/.local/bin" sh
+```
+
+If you have the GitHub CLI, install this way too. It verifies the attestation
+with your login, while under `sudo` it needs a login for root.
+
+To select a release, set one of these environment variables. Replace `x.y.z`
+with the version you want. On Linux and macOS, put it before `sh`, as in
+`| sudo TERRA_VERSION=x.y.z sh`, because `sudo` drops exported variables. On
+Windows, set it before running the installer.
 
 | Release | Linux and macOS | Windows PowerShell |
 | --- | --- | --- |
-| Specific version | `export TERRA_VERSION=x.y.z` | `$env:TERRA_VERSION="x.y.z"` |
-| Include prereleases | `export TERRA_PRERELEASE=1` | `$env:TERRA_PRERELEASE=1` |
+| Specific version | `TERRA_VERSION=x.y.z` | `$env:TERRA_VERSION="x.y.z"` |
+| Include prereleases | `TERRA_PRERELEASE=1` | `$env:TERRA_PRERELEASE=1` |
 
 On Windows, the installer puts `terra.exe` in `%LOCALAPPDATA%\Programs\terra`
 and adds that directory to your `PATH`. Open a new terminal after installing.
@@ -124,11 +136,12 @@ gh attestation verify terra-x86_64-linux.tar.gz --repo terrarium-sh/terrarium
 ### Install from an archive
 
 Each release archive includes an offline installer. Extract the archive and
-run the installer it contains.
+run the installer it contains. To install without root, replace `sudo` with
+`TERRA_INSTALL_DIR="$HOME/.local/bin"`.
 
 ```sh
 mkdir terra && tar -xzf terra-x86_64-linux.tar.gz -C terra
-sh terra/install.sh
+sudo sh terra/install.sh
 ```
 
 ```powershell
@@ -280,8 +293,8 @@ terra dev logs -f
   guest root.
 - `put` and `get` copy one file into or out of the box. [Copy files](#copy-files)
 - `logs` shows the host log. Use `logs --diagnostics` for guest diagnostics.
-  Both are replayed after a failed boot. Attach to the session to see workload
-  output.
+  A failed boot names both and `launcher.log` in the box directory. Attach to
+  the session to see workload output.
 
 Use `--agent-timeout 5s` to bound the wait for the guest agent when
 attaching, running `exec`, copying files, listing sessions or detaching

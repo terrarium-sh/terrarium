@@ -455,25 +455,24 @@ async fn output_loop(
     ctx: &'static str,
 ) -> Result<PumpResult> {
     loop {
-        match protocol::read_frame_async::<AgentOutput>(reader).await {
-            Ok(Some(AgentOutput::Out(bytes))) => {
-                if out.write_all(&bytes).and_then(|()| out.flush()).is_err() {
-                    return Ok(PumpResult::Sigpipe);
-                }
-            }
-            Ok(Some(AgentOutput::Err(bytes))) => {
-                let sink: &mut dyn Write = match &mut err {
-                    Some(err) => *err,
-                    None => out,
-                };
-                if sink.write_all(&bytes).and_then(|()| sink.flush()).is_err() {
-                    return Ok(PumpResult::Sigpipe);
-                }
-            }
+        let (bytes, is_stderr) = match protocol::read_frame_async::<AgentOutput>(reader).await {
+            Ok(Some(AgentOutput::Out(bytes))) => (bytes, false),
+            Ok(Some(AgentOutput::Err(bytes))) => (bytes, true),
             Ok(Some(AgentOutput::Exit { code })) => return Ok(PumpResult::Exit(code)),
             Ok(Some(AgentOutput::Detached)) => return Ok(PumpResult::Detached),
             Ok(None) => return Ok(PumpResult::Closed),
             Err(error) => return Err(error).context(ctx),
+        };
+        let sink: &mut dyn Write = match &mut err {
+            Some(err) if is_stderr => *err,
+            _ => out,
+        };
+        match sink.write_all(&bytes).and_then(|()| sink.flush()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                return Ok(PumpResult::Sigpipe);
+            }
+            Err(error) => return Err(error).context("writing the box's output"),
         }
     }
 }
@@ -581,7 +580,7 @@ pub async fn pump_exec(stream: AsyncLocalStream, tty: bool) -> Result<i32> {
     .into_exec_status()
 }
 
-pub async fn pump_session(stream: AsyncLocalStream) -> Result<SessionOutcome> {
+pub async fn pump_session(bx: &BoxRef, stream: AsyncLocalStream) -> Result<SessionOutcome> {
     let _terminal = HostTerminal::raw();
     let result = pump_with_input(
         stream,
@@ -590,7 +589,13 @@ pub async fn pump_session(stream: AsyncLocalStream) -> Result<SessionOutcome> {
         None,
         "reading the box's terminal",
     )
-    .await?;
+    .await
+    .with_context(|| {
+        format!(
+            "lost the session with {bx}; if it still runs, `{}` rejoins it",
+            bx.build_box_command("")
+        )
+    })?;
     Ok(result.into_session_outcome())
 }
 
@@ -957,11 +962,12 @@ mod tests {
         assert!(detach_all(&bx, None).await.is_err());
     }
 
-    /// A pipe whose reader has gone.
-    struct ClosedPipe;
-    impl Write for ClosedPipe {
+    /// A sink whose every write fails.
+    struct FailingSink(std::io::ErrorKind);
+    const CLOSED_PIPE: FailingSink = FailingSink(std::io::ErrorKind::BrokenPipe);
+    impl Write for FailingSink {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            Err(std::io::Error::from(self.0))
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
@@ -1029,7 +1035,7 @@ mod tests {
 
         let status = pump_exec_output(
             frame_reader(flood(AgentOutput::Out)).await,
-            &mut ClosedPipe,
+            &mut { CLOSED_PIPE },
             &mut Vec::new(),
         )
         .await
@@ -1039,7 +1045,7 @@ mod tests {
         let status = pump_exec_output(
             frame_reader(flood(AgentOutput::Err)).await,
             &mut Vec::new(),
-            &mut ClosedPipe,
+            &mut { CLOSED_PIPE },
         )
         .await
         .unwrap();
@@ -1080,10 +1086,30 @@ mod tests {
         .take(64)
         .flatten()
         .collect();
-        let outcome = pump_session_output(frame_reader(flood).await, &mut ClosedPipe)
+        let outcome = pump_session_output(frame_reader(flood).await, &mut { CLOSED_PIPE })
             .await
             .unwrap();
         assert_eq!(outcome, SessionOutcome::Detached);
+    }
+
+    /// Only a departed reader is a SIGPIPE; a full disk behind a redirect fails the command.
+    #[tokio::test]
+    async fn an_output_error_other_than_a_broken_pipe_is_returned() {
+        let full = std::io::ErrorKind::StorageFull;
+        for frame in [AgentOutput::Out, AgentOutput::Err] {
+            let wire = protocol::encode_frame(&frame(b"tick\n".to_vec())).unwrap();
+            let error = pump_exec_output(
+                frame_reader(wire).await,
+                &mut FailingSink(full),
+                &mut FailingSink(full),
+            )
+            .await
+            .unwrap_err();
+            let kind = error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind);
+            assert_eq!(kind, Some(full), "{error:#}");
+        }
     }
 
     /// A program that asked for extended keys must not take the detach key away. Only a press or

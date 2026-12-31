@@ -8,7 +8,7 @@ use std::num::NonZeroU16;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use terra_protocol::{AgentOutput, DetachOutcome, TermSize};
+use terra_protocol::{AgentOutput, DetachOutcome, SessionClient, TermSize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -113,11 +113,12 @@ impl Drop for ClientConnInner {
 pub(crate) struct Session {
     inner: Mutex<Inner>,
     delivery: Mutex<()>,
-    input_fd: OwnedFd,
     input: mpsc::Sender<Vec<u8>>,
 }
 
 struct Inner {
+    /// The terminal that `parser` models; see [`Inner::apply_shared_size`].
+    pty: OwnedFd,
     parser: vt100::Parser<UnmodeledModes>,
     clients: Vec<Client>,
     next_id: u64,
@@ -129,7 +130,7 @@ struct Inner {
 struct Client {
     id: u64,
     conn: ClientConn,
-    size: Option<(u16, u16)>,
+    size: Option<TermSize>,
 }
 
 impl Session {
@@ -139,10 +140,11 @@ impl Session {
         cancellation: &CancellationToken,
     ) -> std::io::Result<Arc<Self>> {
         let (sender, mut receiver) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE_CAPACITY);
-        let input_fd = input.get_ref().as_fd().try_clone_to_owned()?;
+        let pty = input.get_ref().as_fd().try_clone_to_owned()?;
         let cancellation = cancellation.clone();
         let session = Arc::new(Self {
             inner: Mutex::new(Inner {
+                pty,
                 parser: {
                     let (rows, cols) = to_screen_size(DEFAULT_ROWS, DEFAULT_COLS);
                     vt100::Parser::new_with_callbacks(rows, cols, 0, UnmodeledModes::default())
@@ -153,7 +155,6 @@ impl Session {
                 saw_output: false,
             }),
             delivery: Mutex::new(()),
-            input_fd,
             input: sender,
         });
         tasks.spawn(cancellation.clone().run_until_cancelled_owned(async move {
@@ -196,8 +197,7 @@ impl Session {
             self.inner
                 .lock()
                 .await
-                .clients
-                .retain(|client| !failed.contains(&client.id));
+                .remove_clients(|client| failed.contains(&client.id));
         }
     }
 
@@ -238,8 +238,7 @@ impl Session {
             self.inner
                 .lock()
                 .await
-                .clients
-                .retain(|client| client.id != id);
+                .remove_clients(|client| client.id == id);
             return None;
         }
         if let Some(code) = exit
@@ -255,67 +254,55 @@ impl Session {
 
     pub(crate) async fn detach_client(&self, id: u64) -> DetachOutcome {
         let _delivery = self.delivery.lock().await;
-        let (client, size) = {
-            let mut inner = self.inner.lock().await;
-            let Some(index) = inner.clients.iter().position(|client| client.id == id) else {
-                return DetachOutcome::Missing;
-            };
-            let client = inner.clients.remove(index);
-            let size = inner.update_shared_size();
-            (client, size)
+        let removed = self
+            .inner
+            .lock()
+            .await
+            .remove_clients(|client| client.id == id)
+            .pop();
+        let Some(client) = removed else {
+            return DetachOutcome::Missing;
         };
         let _ = client.conn.write(&AgentOutput::Detached).await;
         client.conn.close();
-        self.apply_size(size);
         DetachOutcome::Detached
     }
 
-    pub(crate) async fn detach_all_clients(&self) -> Vec<u64> {
+    /// Returns how many clients were detached.
+    pub(crate) async fn detach_all_clients(&self) -> u64 {
         let _delivery = self.delivery.lock().await;
-        let (clients, size) = {
-            let mut inner = self.inner.lock().await;
-            let clients = std::mem::take(&mut inner.clients);
-            let size = inner.update_shared_size();
-            (clients, size)
-        };
-        let mut ids = Vec::with_capacity(clients.len());
+        let clients = self.inner.lock().await.remove_clients(|_| true);
+        let detached = clients.len() as u64;
         for client in clients {
-            ids.push(client.id);
             let _ = client.conn.write(&AgentOutput::Detached).await;
             client.conn.close();
         }
-        self.apply_size(size);
-        ids
+        detached
     }
 
-    pub(crate) async fn list_clients(&self) -> Vec<(u64, Option<(u16, u16)>)> {
+    pub(crate) async fn list_clients(&self) -> Vec<SessionClient> {
         self.inner
             .lock()
             .await
             .clients
             .iter()
-            .map(|client| (client.id, client.size))
+            .map(|client| SessionClient {
+                id: client.id,
+                reported_size: client.size,
+            })
             .collect()
     }
 
     pub(crate) async fn set_client_size(&self, id: u64, requested: TermSize) {
-        let Some(size) = requested_term_size(requested) else {
+        let Some((rows, cols)) = requested_term_size(requested) else {
             return;
         };
         let mut inner = self.inner.lock().await;
         let Some(client) = inner.clients.iter_mut().find(|client| client.id == id) else {
             return;
         };
-        client.size = Some(size);
-        let shared_size = inner.update_shared_size();
-        drop(inner);
-        self.apply_size(shared_size);
-    }
-
-    fn apply_size(&self, size: Option<(u16, u16)>) {
-        if let Some((rows, cols)) = size {
-            set_winsize(self.input_fd.as_fd(), rows, cols);
-        }
+        client.size = Some(TermSize { rows, cols });
+        inner.apply_shared_size();
     }
 
     pub(crate) async fn send_input(&self, bytes: &[u8]) -> std::io::Result<()> {
@@ -345,21 +332,36 @@ async fn close_on_cancellation(session: Weak<Session>, cancellation: Cancellatio
 }
 
 impl Inner {
-    fn update_shared_size(&mut self) -> Option<(u16, u16)> {
-        let (rows, cols) = self
+    fn remove_clients(&mut self, is_removed: impl Fn(&Client) -> bool) -> Vec<Client> {
+        let removed: Vec<_> = self
+            .clients
+            .extract_if(.., |client| is_removed(client))
+            .collect();
+        if !removed.is_empty() {
+            self.apply_shared_size();
+        }
+        removed
+    }
+
+    /// Fits the parser and its terminal to the smallest client, under one lock so they agree.
+    fn apply_shared_size(&mut self) {
+        let TermSize { rows, cols } = self
             .clients
             .iter()
             .filter_map(|client| client.size)
-            .reduce(|(rows, cols), (other_rows, other_cols)| {
-                (rows.min(other_rows), cols.min(other_cols))
+            .reduce(|size, other| TermSize {
+                rows: size.rows.min(other.rows),
+                cols: size.cols.min(other.cols),
             })
-            .unwrap_or((DEFAULT_ROWS, DEFAULT_COLS));
+            .unwrap_or(TermSize {
+                rows: DEFAULT_ROWS,
+                cols: DEFAULT_COLS,
+            });
         let size = to_screen_size(rows, cols);
-        if self.parser.screen().size() == size {
-            return None;
+        if self.parser.screen().size() != size {
+            self.parser.set_size(size.0, size.1);
+            set_winsize(self.pty.as_fd(), rows, cols);
         }
-        self.parser.set_size(size.0, size.1);
-        Some((rows, cols))
     }
 }
 
@@ -403,6 +405,32 @@ pub(crate) mod tests {
             .unwrap(),
             crate::into_async_file(sink).unwrap(),
         )
+    }
+
+    /// A session on a real terminal, and the workload's end of it.
+    fn pty_session() -> (Arc<Session>, pty_process::blocking::Pts) {
+        let (pty, pts) = pty_process::blocking::open().unwrap();
+        pty.resize(pty_process::Size::new(DEFAULT_ROWS, DEFAULT_COLS))
+            .unwrap();
+        let session = Session::new(
+            &TaskTracker::new(),
+            crate::into_async_file(OwnedFd::from(pty)).unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        (session, pts)
+    }
+
+    async fn resize(session: &Session, id: u64, rows: u16, cols: u16) {
+        session.set_client_size(id, TermSize { rows, cols }).await;
+    }
+
+    /// The size both the parser and the terminal have.
+    async fn shared_size(session: &Session, pts: &pty_process::blocking::Pts) -> (u16, u16) {
+        let terminal = rustix::termios::tcgetwinsize(pts).unwrap();
+        let parsed = screen_size(session).await;
+        assert_eq!((terminal.ws_row, terminal.ws_col), parsed);
+        parsed
     }
 
     fn client() -> (ClientConn, AsyncFile) {
@@ -468,38 +496,91 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn smallest_terminal_controls_the_shared_size() {
-        let (session, _) = session();
+        let (session, pts) = pty_session();
         let (first, _first_reader) = client();
         let (second, _second_reader) = client();
         let first = session.attach_client(&first).await.unwrap();
         let second = session.attach_client(&second).await.unwrap();
 
-        session
-            .set_client_size(
-                first,
-                TermSize {
-                    rows: 50,
-                    cols: 200,
-                },
-            )
-            .await;
-        assert_eq!(screen_size(&session).await, (50, 200));
-        session
-            .set_client_size(
-                second,
-                TermSize {
-                    rows: 30,
-                    cols: 100,
-                },
-            )
-            .await;
-        assert_eq!(screen_size(&session).await, (30, 100));
-        session
-            .set_client_size(second, TermSize { rows: 0, cols: 120 })
-            .await;
-        assert_eq!(screen_size(&session).await, (30, 100));
+        resize(&session, first, 50, 200).await;
+        assert_eq!(shared_size(&session, &pts).await, (50, 200));
+        resize(&session, second, 30, 100).await;
+        assert_eq!(shared_size(&session, &pts).await, (30, 100));
+        resize(&session, second, 0, 120).await;
+        assert_eq!(shared_size(&session, &pts).await, (30, 100));
         assert_eq!(session.detach_client(second).await, DetachOutcome::Detached);
-        assert_eq!(screen_size(&session).await, (50, 200));
+        assert_eq!(shared_size(&session, &pts).await, (50, 200));
+        assert_eq!(session.detach_all_clients().await, 1);
+        assert_eq!(
+            shared_size(&session, &pts).await,
+            (DEFAULT_ROWS, DEFAULT_COLS)
+        );
+    }
+
+    /// A client that died no longer holds the terminal at its size.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_dropped_by_a_failed_write_gives_up_its_size() {
+        let (session, pts) = pty_session();
+        let (large, _large_reader) = client();
+        let (small, small_reader) = client();
+        let large = session.attach_client(&large).await.unwrap();
+        let small = session.attach_client(&small).await.unwrap();
+        resize(&session, large, 50, 200).await;
+        resize(&session, small, 30, 100).await;
+        drop(small_reader);
+
+        session.feed_output(b"x").await;
+        assert_eq!(shared_size(&session, &pts).await, (50, 200));
+    }
+
+    /// The exit already removed every client, so a connection that closes afterwards must not
+    /// shrink the final screen a late client gets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_detach_after_the_exit_keeps_the_final_screen_size() {
+        let (session, pts) = pty_session();
+        let (conn, _reader) = client();
+        let id = session.attach_client(&conn).await.unwrap();
+        resize(&session, id, 50, 200).await;
+        session.broadcast_exit(0).await;
+
+        assert_eq!(session.detach_client(id).await, DetachOutcome::Missing);
+        assert_eq!(session.detach_all_clients().await, 0);
+        assert_eq!(shared_size(&session, &pts).await, (50, 200));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_dropped_by_a_failed_repaint_gives_up_its_size() {
+        let (session, pts) = pty_session();
+        // A screen whose repaint overflows the stalled client's socket buffer.
+        session
+            .inner
+            .lock()
+            .await
+            .parser
+            .screen_mut()
+            .set_size(NonZeroU16::new(100).unwrap(), NonZeroU16::new(200).unwrap());
+        let bytes = "\x1b[38;2;0;0;0mX\x1b[38;2;255;255;255mX".repeat(10_000);
+        session.feed_output(bytes.as_bytes()).await;
+        let (stalled, reader) = stalled_client();
+        let attach = tokio::spawn({
+            let session = session.clone();
+            async move { session.attach_client(&stalled).await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while rustix::io::ioctl_fionread(reader.get_ref()).unwrap() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("repaint did not start");
+        resize(&session, 0, 30, 100).await;
+        assert_eq!(shared_size(&session, &pts).await, (30, 100));
+
+        assert_eq!(attach.await.unwrap(), None);
+        assert_eq!(
+            shared_size(&session, &pts).await,
+            (DEFAULT_ROWS, DEFAULT_COLS)
+        );
     }
 
     async fn screen_size(session: &Session) -> (u16, u16) {
@@ -695,14 +776,11 @@ pub(crate) mod tests {
         let (session, _) = session();
         let (first, _first_reader) = client();
         let (second, _second_reader) = client();
-        let first = session.attach_client(&first).await.unwrap();
-        let second = session.attach_client(&second).await.unwrap();
+        session.attach_client(&first).await.unwrap();
+        session.attach_client(&second).await.unwrap();
 
-        assert_eq!(session.detach_all_clients().await, vec![first, second]);
-        assert_eq!(
-            session.list_clients().await,
-            [] as [(u64, std::option::Option<(u16, u16)>); 0]
-        );
+        assert_eq!(session.detach_all_clients().await, 2);
+        assert_eq!(session.list_clients().await, []);
         assert_eq!(session.detach_client(99).await, DetachOutcome::Missing);
     }
 
@@ -714,10 +792,7 @@ pub(crate) mod tests {
         drop(reader);
 
         session.feed_output(b"x").await;
-        assert_eq!(
-            session.list_clients().await,
-            [] as [(u64, std::option::Option<(u16, u16)>); 0]
-        );
+        assert_eq!(session.list_clients().await, []);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -770,7 +845,7 @@ pub(crate) mod tests {
                 Err(error) => panic!("unexpected input error: {error}"),
             }
         }
-        assert!(rustix::fs::fcntl_getfl(&session.input_fd).is_ok());
+        assert!(rustix::fs::fcntl_getfl(&session.inner.lock().await.pty).is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

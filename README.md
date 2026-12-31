@@ -44,7 +44,14 @@ enable Windows Hypervisor Platform. See the
 **Linux and macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.sh | sudo sh
+```
+
+This installs to `/usr/local/bin`. To install without root, or to verify the
+release with your GitHub CLI login, choose a directory on your `PATH`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.sh | TERRA_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 **Windows (PowerShell)**

@@ -370,16 +370,4 @@ mod tests {
             assert_eq!(kind_mode(kind) >> 12, dirent_type);
         }
     }
-
-    /// The proof `directory_entry_inodes_are_never_zero` pins non-zero; this pins the value.
-    #[test]
-    fn directory_entry_inode_zero_is_remapped_to_max() {
-        let zero = host::Identity {
-            volume: 0,
-            high: 0,
-            low: 0,
-        };
-        assert_eq!(guest_inode(&zero), u64::MAX);
-        assert_eq!(guest_inode(&host::Identity { low: 1, ..zero }), 1);
-    }
 }

@@ -214,17 +214,12 @@ impl Guest for Block {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn discard_segment(sector: u64, sectors: u32, flags: u32) -> [u8; DISCARD_BYTES] {
-        let mut bytes = [0; DISCARD_BYTES];
-        bytes[..8].copy_from_slice(&sector.to_le_bytes());
-        bytes[8..12].copy_from_slice(&sectors.to_le_bytes());
-        bytes[12..].copy_from_slice(&flags.to_le_bytes());
-        bytes
-    }
 
     #[test]
     fn writable_configuration_advertises_one_bounded_discard_segment() {
@@ -256,37 +251,5 @@ mod tests {
         );
         let (readonly_features, _) = build_block_configuration(16 * 1024, true).unwrap();
         assert_eq!(readonly_features & (1 << VIRTIO_BLK_F_DISCARD), 0);
-    }
-
-    #[test]
-    fn parse_discard_range_rejects_invalid_segment() {
-        assert_eq!(
-            parse_discard_range(&discard_segment(2, 4, 0), 16 * 512),
-            Ok((1024, 2048))
-        );
-        assert_eq!(
-            parse_discard_range(&discard_segment(0, 0, 0), 16 * 512),
-            Err(STATUS_IOERR)
-        );
-        assert_eq!(
-            parse_discard_range(&discard_segment(0, 1, 1), 16 * 512),
-            Err(STATUS_UNSUPP)
-        );
-        assert_eq!(
-            parse_discard_range(&discard_segment(u64::MAX, 1, 0), u64::MAX),
-            Err(STATUS_IOERR)
-        );
-        assert_eq!(
-            parse_discard_range(
-                &discard_segment(0, u32::try_from(MAX_DISCARD / SECTOR_BYTES).unwrap() + 1, 0),
-                u64::MAX,
-            ),
-            Err(STATUS_IOERR)
-        );
-        assert_eq!(
-            parse_discard_range(&discard_segment(15, 2, 0), 16 * 512),
-            Err(STATUS_IOERR)
-        );
-        assert_eq!(parse_discard_range(&[0; 15], 16 * 512), Err(STATUS_IOERR));
     }
 }

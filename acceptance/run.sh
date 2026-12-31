@@ -663,9 +663,6 @@ sed 's/exit 9/sleep 600/' bad-bake.yaml > bad-bake.next
 mv bad-bake.next bad-bake.yaml
 late=$(failure bad-bake setup --trust-recipe --timeout 15s)
 expect_contains "$late" "did not finish within --timeout 15s"
-case "$late" in
-  *"host log:"*) note "the timeout printed terra's internal logs"; false ;;
-esac
 expect_listed bad-bake needs_setup
 passed
 

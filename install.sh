@@ -2,7 +2,8 @@
 # Installs the latest terra release (or TERRA_VERSION=x.y.z, or the newest
 # prerelease with TERRA_PRERELEASE=1), verifying its
 # release checksum before anything is put in place. When GitHub CLI is present,
-# it verifies the release attestation too.
+# it verifies the release attestation too. TERRA_INSTALL_DIR replaces
+# /usr/local/bin as the destination.
 set -eu
 
 # One function, called on the last line: a download cut short under `curl | sh` runs nothing.
@@ -30,10 +31,7 @@ main() {
 
   os=$(uname -s)
   arch=$(uname -m)
-  bin=/usr/local/bin
-  if [ "$os" = Darwin ] && [ -d /opt/homebrew/bin ]; then
-    bin=/opt/homebrew/bin
-  fi
+  bin="${TERRA_INSTALL_DIR:-/usr/local/bin}"
 
   case "$os/$arch" in
     Linux/x86_64)
@@ -103,7 +101,7 @@ main() {
       exit 1
     fi
     if [ -n "$gh" ] && ! "$gh" attestation verify "$tmp/$1" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml"; then
-      echo "terrarium: release attestation verification failed" >&2
+      echo "terrarium: release attestation verification failed: see gh's error above (gh needs a login for the user running this installer)" >&2
       exit 1
     fi
   }
@@ -127,28 +125,8 @@ main() {
     echo "terrarium: $bin/terra exists but is not a regular file - move it aside first" >&2
     exit 1
   fi
-  if install -d "$bin" 2>/dev/null &&
-     install -m 755 "$tmp/terra" "$bin/terra" 2>/dev/null; then
-    :
-  else
-    printf 'install to %s needs root privileges - run sudo install? [y/N] ' "$bin"
-    { read -r answer </dev/tty; } 2>/dev/null || answer=
-    case "$answer" in
-      y | Y | yes | Yes)
-        sudo=$(command -v sudo || true)
-        if [ -z "$sudo" ]; then
-          echo "terrarium: sudo is unavailable" >&2
-          exit 1
-        fi
-        "$sudo" install -d "$bin" &&
-          "$sudo" install -m 755 "$tmp/terra" "$bin/terra"
-        ;;
-      *)
-        echo "installation was not completed" >&2
-        exit 1
-        ;;
-    esac
-  fi
+  mkdir -p "$bin"
+  install -m 755 "$tmp/terra" "$bin/terra"
   installed_version=$("$tmp/terra" --version 2>/dev/null || true)
   echo "installed ${installed_version:-terra} at $bin/terra"
 }

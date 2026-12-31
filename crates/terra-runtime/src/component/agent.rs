@@ -14,14 +14,9 @@ use crate::component::vmm::lifecycle::LifecycleNotifier;
 use bindings::AgentBindings;
 pub use bindings::AgentEvent;
 pub use host::{AgentHost, AgentHostService, agent_component_linker};
-use std::{
-    io::Write,
-    num::NonZeroUsize,
-    sync::Arc,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use std::{io::Write, num::NonZeroUsize, sync::Arc, time::Duration};
 use terra_platform::local_socket::{LocalListener as UnixListener, LocalStream as UnixStream};
+use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 const MAX_DIAGNOSTIC_FILE_BYTES: u64 = terra_limits::MAX_LOG_FILE_BYTES;
@@ -106,8 +101,7 @@ struct AgentWorkerGrant {
     listener: Option<UnixListener>,
     control: Option<UnixStream>,
     diagnostics: Option<std::fs::File>,
-    closing: Arc<AtomicBool>,
-    close_notification: Arc<tokio::sync::Notify>,
+    shutdown: CancellationToken,
     lifecycle: LifecycleNotifier,
     failure: Arc<std::sync::Mutex<Option<String>>>,
     completion: tokio::sync::oneshot::Sender<wasmtime::Result<()>>,
@@ -148,14 +142,11 @@ impl AgentWorkerGrant {
                     tokio::pin!(delivery);
                     tokio::select! {
                         result = &mut delivery => result?,
-                        () = self.close_notification.notified() => {
+                        () = self.shutdown.cancelled() => {
                             tokio::try_join!(close.call_concurrent(accessor, ()), &mut delivery)?;
                         },
                     }
-                    wasmtime::ensure!(
-                        self.closing.load(Ordering::Acquire),
-                        "agent worker disconnected"
-                    );
+                    wasmtime::ensure!(self.shutdown.is_cancelled(), "agent worker disconnected");
                     Ok(())
                 }
                 .await;
@@ -190,8 +181,7 @@ impl Agent {
         control: Option<UnixStream>,
         diagnostics: Option<std::fs::File>,
     ) -> wasmtime::Result<Self> {
-        let shared_closing = Arc::new(AtomicBool::new(false));
-        let close_notification = Arc::new(tokio::sync::Notify::new());
+        let shutdown = CancellationToken::new();
         let failure = Arc::new(std::sync::Mutex::new(None));
         let (completion, close_response) = tokio::sync::oneshot::channel();
         let setup = AgentWorkerGrant {
@@ -201,8 +191,7 @@ impl Agent {
             listener,
             control,
             diagnostics,
-            closing: Arc::clone(&shared_closing),
-            close_notification: Arc::clone(&close_notification),
+            shutdown: shutdown.clone(),
             lifecycle: runtime.lifecycle_notifier(),
             failure: Arc::clone(&failure),
             completion,
@@ -210,8 +199,7 @@ impl Agent {
         let child = runtime.child_factory();
         runtime.grant_agent_worker_unmanaged(async move { setup.create(child).await })?;
         let close = async move {
-            shared_closing.store(true, Ordering::Release);
-            close_notification.notify_one();
+            shutdown.cancel();
             tokio::time::timeout(RESPONSE_TIMEOUT, close_response)
                 .await
                 .map_err(|error| format!("agent component response: {error}"))?

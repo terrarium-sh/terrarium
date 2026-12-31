@@ -150,35 +150,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn x86_ram_uses_the_low_region_before_the_device_hole() {
-        let low_size = X86_RAM_LOW_END - X86_RAM_BASE;
-        assert_eq!(
-            x86_ram_layout(low_size),
-            Some(RamLayout::One(RamRegion {
-                base: X86_RAM_BASE,
-                size: low_size,
-            }))
-        );
-        assert_eq!(
-            x86_ram_layout(low_size + RAM_PAGE_SIZE),
-            Some(RamLayout::Two(
-                RamRegion {
-                    base: X86_RAM_BASE,
-                    size: low_size,
-                },
-                RamRegion {
-                    base: X86_HIGH_RAM_BASE,
-                    size: RAM_PAGE_SIZE,
-                },
-            ))
-        );
-    }
-
-    #[test]
-    fn ram_layouts_reject_invalid_sizes_and_overflow() {
-        assert_eq!(x86_ram_layout(0), None);
-        assert_eq!(x86_ram_layout(1), None);
-        assert_eq!(x86_ram_layout(u64::MAX - (RAM_PAGE_SIZE - 1)), None);
+    fn arm_ram_rejects_invalid_sizes_and_overflow() {
         assert_eq!(arm_ram_layout(0), None);
         assert_eq!(arm_ram_layout(1), None);
         assert_eq!(arm_ram_layout(u64::MAX - (RAM_PAGE_SIZE - 1)), None);

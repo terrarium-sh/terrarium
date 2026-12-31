@@ -87,7 +87,7 @@ impl log::Log for BoxLog {
 }
 
 /// How the header line of each boot starts in a box log.
-pub(crate) const BOOT_HEADER_START: &str = "\n===== terra: ";
+const BOOT_HEADER_START: &str = "\n===== terra: ";
 
 pub fn init(bx: &BoxRef) -> anyhow::Result<()> {
     let filter = build_filter(std::env::var("RUST_LOG").ok().as_deref());

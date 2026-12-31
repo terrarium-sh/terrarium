@@ -84,13 +84,9 @@ fn next_pending(
     pending: &VecDeque<(Pending, Option<u32>)>,
     active_slots: &HashSet<u32>,
 ) -> Option<usize> {
-    pending.iter().enumerate().find_map(|(index, (_, slot))| {
-        let predecessor = pending
-            .iter()
-            .take(index)
-            .any(|(_, earlier_slot)| earlier_slot == slot && slot.is_some());
-        (!predecessor && slot.is_none_or(|slot| !active_slots.contains(&slot))).then_some(index)
-    })
+    pending
+        .iter()
+        .position(|(_, slot)| slot.is_none_or(|slot| !active_slots.contains(&slot)))
 }
 
 fn router_failure(error: super::Error) -> QueueError {
@@ -742,6 +738,7 @@ mod tests {
 
         assert_eq!(next_pending(&pending, &HashSet::new()), Some(0));
         assert_eq!(next_pending(&pending, &HashSet::from([0])), Some(2));
+        assert_eq!(next_pending(&pending, &HashSet::from([0, 1])), None);
     }
 
     #[test]

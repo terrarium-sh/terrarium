@@ -1801,7 +1801,7 @@ fn run_boot_suite() {
     // == detach: -d hands the box to a background VM ==
     // Fire-and-forget once the box is confirmed up: exit 0 whatever the
     // workload later does; console and state stay reachable via logs/status.
-    // (A child that dies *before* owning the box replays its logs and exit
+    // (A child that dies *before* owning the box names its logs and passes on its exit
     // code - boot/lock failure, which no recipe can arrange.)
     let oneshot = s.get_work_dir().join("oneshot.yaml");
     std::fs::write(&oneshot, "workload:\n  run: 'echo ONESHOT_RAN; exit 7'\n").unwrap();
@@ -2365,12 +2365,19 @@ setup:
         String::from_utf8_lossy(&output.stdout).contains("VOLUME_BUSY"),
         "{setup}"
     );
+    let diagnostics = suite.run_terra_command(&[
+        "busy-volume",
+        "logs",
+        "--diagnostics",
+        "--project",
+        project.to_str().unwrap(),
+    ]);
     assert!(
-        setup
+        diagnostics
             .lines()
             .any(|line| line.contains("unmounting setup volume /busy:")
                 && line.contains("os error 16")),
-        "{setup}"
+        "{diagnostics}"
     );
     let files = suite.get_box_files_path("busy-volume");
     assert!(!files.join("setup-complete").exists());
@@ -2515,7 +2522,14 @@ fn setup_reports_mount_and_workdir_failures_on_the_console_and_in_diagnostics() 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
         assert!(stdout.contains(cause), "stdout: {stdout}\nstderr: {stderr}");
-        assert!(stderr.contains(cause), "{stderr}");
+        let diagnostics = suite.run_terra_command(&[
+            name,
+            "logs",
+            "--diagnostics",
+            "--project",
+            project.to_str().unwrap(),
+        ]);
+        assert!(diagnostics.contains(cause), "{diagnostics}");
         assert!(stderr.contains("setup failed - fix the recipe"), "{stderr}");
         let retry = stderr
             .split('`')

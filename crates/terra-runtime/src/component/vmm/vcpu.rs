@@ -7,6 +7,9 @@ use wasmtime::component::{Accessor, Resource};
 use super::{Completion, Error, Exit, Platform, PlatformHost, platform};
 use terra_hypervisor::vm;
 
+#[cfg(kani)]
+mod proofs;
+
 pub(crate) const EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Pending {
@@ -296,76 +299,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn native_exits_preserve_every_payload() {
-        let cases = [
-            (vm::VcpuExit::Halt, Exit::Halt),
-            (vm::VcpuExit::Shutdown, Exit::Shutdown),
-            (vm::VcpuExit::Interrupted, Exit::Interrupted),
-            (
-                vm::VcpuExit::PioRead(vm::PioRead {
-                    port: 0x1234,
-                    length: 2,
-                }),
-                Exit::PioRead(platform::PioRead {
-                    port: 0x1234,
-                    length: 2,
-                }),
-            ),
-            (
-                vm::VcpuExit::PioWrite(vm::PioWrite {
-                    port: 0x2345,
-                    length: 4,
-                }),
-                Exit::PioWrite(platform::PioWrite {
-                    port: 0x2345,
-                    length: 4,
-                }),
-            ),
-            (vm::VcpuExit::Stopped, Exit::Stopped),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(native_exit(input), Some(expected));
-        }
-        assert_eq!(
-            native_exit(vm::VcpuExit::IoApicAccess(vm::IoApicAccess {
-                offset: 0,
-                width: 4,
-                write: false,
-                value: 0,
-            })),
-            None
-        );
-        assert_eq!(
-            native_exit(vm::VcpuExit::MmioRead(vm::MmioRead {
-                address: 0x1234,
-                width: 8,
-            })),
-            None
-        );
-        assert_eq!(
-            native_exit(vm::VcpuExit::MmioWrite(vm::MmioWrite {
-                address: 0x2345,
-                width: 4,
-                value: 0x5678,
-            })),
-            None
-        );
-    }
-
-    #[test]
-    fn native_actions_preserve_every_payload() {
-        let cases = [
-            (Completion::Start, vm::VcpuAction::Start),
-            (Completion::Reenter, vm::VcpuAction::Reenter),
-            (Completion::PioZero, vm::VcpuAction::PioZero),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(native_action(input), expected);
-        }
-    }
-
     async fn resume(
         accessor: &Accessor<PlatformHost>,
         resource: Resource<Vcpu>,
@@ -489,16 +422,5 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_matches!(native.await.unwrap().unwrap(), Completion::Reenter);
-    }
-
-    #[test]
-    fn rendezvous_rejects_completions_for_another_exit() {
-        assert!(accepts_completion(&Exit::Halt, Completion::Reenter));
-        assert!(!accepts_completion(&Exit::Halt, Completion::PioZero));
-        assert!(!accepts_completion(
-            &Exit::PioRead(platform::PioRead { port: 0, length: 1 }),
-            Completion::Reenter
-        ));
-        assert!(!accepts_completion(&Exit::Shutdown, Completion::Reenter));
     }
 }

@@ -199,10 +199,7 @@ mod tests {
     const WORKER_CHANNELS: [(&str, &[&str]); 9] = [
         ("stdin boot spec: only the worker reads it", &[]),
         ("stdout ready byte", &["message:supervisor/ready"]),
-        (
-            "stderr launcher.log, replayed on a failed boot",
-            &["host:terminal"],
-        ),
+        ("stderr launcher.log: no host process reads it", &[]),
         ("descriptor 3 run lock, held writable", &["host:run-lock"]),
         (
             "network process",
@@ -214,6 +211,7 @@ mod tests {
                 "message:session/AgentOutput",
                 "message:session/SessionControlReply",
                 "message:files/FileReply",
+                "host:terminal",
             ],
         ),
         ("control listener: the CLI only writes the stop byte", &[]),

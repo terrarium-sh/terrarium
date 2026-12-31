@@ -166,9 +166,8 @@ pub enum Cmd {
     Get(GetArgs),
     /// Show a box's host log, or its guest VM diagnostics with `--diagnostics`.
     ///
-    /// The host log is trimmed to the newest as it grows; both are replayed
-    /// after a failed boot. The workload's terminal goes to the session -
-    /// attach to the box to see it.
+    /// The host log is trimmed to the newest as it grows. The workload's
+    /// terminal goes to the session - attach to the box to see it.
     Logs(LogsArgs),
     /// List the clients attached to the box's session, with their ids and
     /// terminal sizes.

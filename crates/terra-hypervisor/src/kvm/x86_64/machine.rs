@@ -311,27 +311,5 @@ pub fn park_ap(vcpu: &VcpuFd) -> Result<(), KvmError> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn intel_kvm_pages_are_outside_guest_ram() {
-        for bytes in [512 << 20, 4 << 30, 64 << 30] {
-            for range in terra_limits::x86_ram_layout(bytes).unwrap().regions() {
-                validate_ram_range(range.base, range.size).unwrap();
-            }
-        }
-        for base in [
-            terra_limits::X86_KVM_IDENTITY_MAP_ADDR,
-            terra_limits::X86_KVM_TSS_ADDR,
-        ] {
-            assert!(validate_ram_range(base, terra_limits::RAM_PAGE_SIZE).is_err());
-        }
-    }
-
-    #[test]
-    fn oversized_transfers_rejected() {
-        assert!(pio_length(MAX_IO_BYTES + 1).is_err());
-    }
-}
+#[cfg(kani)]
+mod proofs;

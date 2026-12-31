@@ -2,20 +2,12 @@
   import { asset, resolve } from '$app/paths';
   import { releaseTag } from '#lib/generated/version.json';
   import { onMount, untrack } from 'svelte';
-  import { Select, type SelectItem } from '@alis-is/starlight';
-  import { detectClientPlatform, type ClientPlatform } from '#lib/client-platform.ts';
   import CopyButton from '#lib/CopyButton.svelte';
   import Benefits from '#lib/Benefits.svelte';
   import IsolationLayers from '#lib/IsolationLayers.svelte';
   import PageMeta from '#lib/PageMeta.svelte';
   import { page } from '$app/state';
 
-  const platforms: SelectItem<ClientPlatform>[] = [
-    { label: 'Linux', value: 'linux' },
-    { label: 'macOS on Apple Silicon', value: 'macos' },
-    { label: 'Windows', value: 'windows' }
-  ];
-  let platform = $state<ClientPlatform>('');
   let isClient = $state(false);
   let linuxInstallCode = $state<HTMLElement>();
   let windowsInstallCode = $state<HTMLElement>();
@@ -76,7 +68,6 @@
   }
 
   onMount(() => {
-    platform = detectClientPlatform(navigator);
     isClient = true;
     window.addEventListener('scroll', updateActiveSection, { passive: true });
     return () => window.removeEventListener('scroll', updateActiveSection);
@@ -125,23 +116,12 @@
   </div>
   <div class="setup-install">
     <h3 class="step-heading"><span>01</span> Install Terra</h3>
-    {#if isClient}
-      <div class="platform-choice">
-        <Select label="Install for" options={platforms} value={platforms.find(item => item.value === platform)} onselected={(item: SelectItem<ClientPlatform>) => platform = item.value} />
-      </div>
-      {#if !platform}<p class="small muted">Choose the desktop computer you’ll install Terra on.</p>{/if}
-    {/if}
-    {#if platform === 'macos'}<p class="small muted">Requires Apple Silicon. Browsers cannot reliably identify your Mac’s processor.</p>{/if}
     <div id="install-commands">
-      {#if platform !== 'windows'}
-        <p class="code-label">{platform === 'macos' ? 'macOS on Apple Silicon · Terminal' : platform === 'linux' ? 'Linux · Terminal' : 'Linux & macOS on Apple Silicon · Terminal'}</p>
-        <div class="copyable-block"><pre><code bind:this={linuxInstallCode}>curl -fsSL https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.sh | sh</code></pre><CopyButton text={() => linuxInstallCode?.textContent?.trimEnd() ?? ''} label="Copy Linux and macOS install command" /></div>
-      {/if}
-      {#if platform === 'windows' || !platform}
-        <p class="code-label">Windows · PowerShell</p>
-        <div class="copyable-block"><pre><code bind:this={windowsInstallCode}>irm https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.ps1 | iex</code></pre><CopyButton text={() => windowsInstallCode?.textContent?.trimEnd() ?? ''} label="Copy Windows install command" /></div>
-        <p class="small muted">After installing on Windows, open a new terminal so <code>terra</code> is on your PATH.</p>
-      {/if}
+      <p class="code-label">Linux &amp; macOS on Apple Silicon · Terminal</p>
+      <div class="copyable-block"><pre><code bind:this={linuxInstallCode}>curl -fsSL https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.sh | sudo sh</code></pre><CopyButton text={() => linuxInstallCode?.textContent?.trimEnd() ?? ''} label="Copy Linux and macOS install command" /></div>
+      <p class="code-label">Windows · PowerShell</p>
+      <div class="copyable-block"><pre><code bind:this={windowsInstallCode}>irm https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.ps1 | iex</code></pre><CopyButton text={() => windowsInstallCode?.textContent?.trimEnd() ?? ''} label="Copy Windows install command" /></div>
+      <p class="small muted">After installing on Windows, open a new terminal so <code>terra</code> is on your PATH.</p>
     </div>
     <p class="small muted">Linux needs KVM. Windows needs Windows Hypervisor Platform. <a href={resolve('docs/usage/#installation-options')}>Installation details <span aria-hidden="true">↗</span></a></p>
   </div>

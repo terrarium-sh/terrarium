@@ -14,21 +14,21 @@ use crate::{Error, SocketSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use terra_policy::BoxPolicy;
 use terra_protocol::network::{ListenerGrant, Open, Resolved, ResourceKind};
 use terra_protocol::network_control::MAX_DNS_QUERIES;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, MutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
 pub struct Broker {
     policy: Arc<BoxPolicy>,
     sockets: SocketSource,
-    listeners: BTreeMap<ListenerGrant, Arc<TcpListener>>,
-    udp_listeners: BTreeMap<ListenerGrant, Arc<udp::OffloadSocket>>,
+    listeners: BTreeMap<ListenerGrant, Mutex<TcpListener>>,
+    udp_listeners: BTreeMap<ListenerGrant, Mutex<Arc<udp::OffloadSocket>>>,
     max_resources: usize,
 }
 
@@ -36,63 +36,15 @@ pub struct Broker {
 struct Shared {
     policy: Arc<BoxPolicy>,
     sockets: SocketSource,
-    listeners: BTreeMap<ListenerGrant, Arc<TcpListener>>,
-    udp_listeners: BTreeMap<ListenerGrant, Arc<udp::OffloadSocket>>,
+    listeners: BTreeMap<ListenerGrant, Mutex<TcpListener>>,
+    udp_listeners: BTreeMap<ListenerGrant, Mutex<Arc<udp::OffloadSocket>>>,
     resources: Arc<Semaphore>,
     dns_requests: Arc<Semaphore>,
     resolvers: Arc<Semaphore>,
-    grant_owners: Arc<GrantOwners>,
-}
-
-/// The listener grants held by one pending accept or one published UDP owner each.
-#[derive(Default)]
-struct GrantOwners {
-    owned: Mutex<BTreeSet<ListenerGrant>>,
-    released: Notify,
-}
-
-impl GrantOwners {
-    /// Waits for the current owner instead of failing: a client reopening a grant it just dropped
-    /// races that drop on another stream, so `Busy` would lose the grant for good.
-    async fn claim(self: &Arc<Self>, grant: ListenerGrant) -> GrantOwner {
-        loop {
-            let released = self.released.notified();
-            tokio::pin!(released);
-            released.as_mut().enable();
-            if self
-                .owned
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(grant)
-            {
-                return GrantOwner {
-                    owners: self.clone(),
-                    grant,
-                };
-            }
-            released.await;
-        }
-    }
-}
-
-struct GrantOwner {
-    owners: Arc<GrantOwners>,
-    grant: ListenerGrant,
-}
-
-impl Drop for GrantOwner {
-    fn drop(&mut self) {
-        self.owners
-            .owned
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.grant);
-        self.owners.released.notify_waiters();
-    }
 }
 
 /// An admitted stream, ready for its reply and its relay.
-enum Prepared {
+enum Prepared<'a> {
     Tcp {
         tcp: TcpStream,
         permit: OwnedSemaphorePermit,
@@ -100,7 +52,8 @@ enum Prepared {
     Udp {
         udp: udp::UdpResource,
         permit: OwnedSemaphorePermit,
-        grant: Option<GrantOwner>,
+        /// Holds a published listener for as long as the relay runs.
+        owner: Option<MutexGuard<'a, Arc<udp::OffloadSocket>>>,
     },
 }
 
@@ -165,8 +118,8 @@ fn validate_listener_grants(config: &Config) -> io::Result<()> {
 fn adopt_listener(
     grant: &PublishedListener,
     socket: socket2::Socket,
-    listeners: &mut BTreeMap<ListenerGrant, Arc<TcpListener>>,
-    udp_listeners: &mut BTreeMap<ListenerGrant, Arc<udp::OffloadSocket>>,
+    listeners: &mut BTreeMap<ListenerGrant, Mutex<TcpListener>>,
+    udp_listeners: &mut BTreeMap<ListenerGrant, Mutex<Arc<udp::OffloadSocket>>>,
 ) -> io::Result<()> {
     let expected_kind = match grant.transport {
         ResourceKind::Tcp => socket2::Type::STREAM,
@@ -183,10 +136,10 @@ fn adopt_listener(
         ResourceKind::Tcp => {
             socket.set_nonblocking(true)?;
             let listener = TcpListener::from_std(std::net::TcpListener::from(socket))?;
-            listeners.insert(grant.grant, Arc::new(listener));
+            listeners.insert(grant.grant, Mutex::new(listener));
         }
         ResourceKind::Udp => {
-            udp_listeners.insert(grant.grant, adopt_udp(socket)?);
+            udp_listeners.insert(grant.grant, Mutex::new(adopt_udp(socket)?));
         }
     }
     Ok(())
@@ -245,7 +198,6 @@ impl Broker {
             resources: Arc::new(Semaphore::new(self.max_resources)),
             dns_requests: Arc::new(Semaphore::new(MAX_DNS_QUERIES)),
             resolvers: Arc::new(Semaphore::new(crate::MAX_RESOLVERS)),
-            grant_owners: Arc::default(),
         });
         let mut connection = crate::mux::connect(channel, yamux::Mode::Server);
         let mut handlers = JoinSet::new();
@@ -304,9 +256,9 @@ async fn handle_stream(shared: Arc<Shared>, mut stream: Compat<yamux::Stream>) {
             tcp::relay(stream.into_inner(), tcp).await;
             drop(permit);
         }
-        Ok(Prepared::Udp { udp, permit, grant }) => {
+        Ok(Prepared::Udp { udp, permit, owner }) => {
             udp::serve(stream, &udp, &shared.policy).await;
-            drop((permit, grant));
+            drop((permit, owner));
         }
         Err(_) => {}
     }
@@ -332,7 +284,7 @@ impl Shared {
             .map_err(|_| Error::LimitExceeded)
     }
 
-    async fn prepare(&self, open: Open) -> Result<Prepared, Error> {
+    async fn prepare(&self, open: Open) -> Result<Prepared<'_>, Error> {
         match open {
             Open::Tcp { peer, options } => {
                 let peer = to_host_peer(peer);
@@ -346,23 +298,25 @@ impl Shared {
             }
             Open::Accept(grant) => {
                 let listener = self.listeners.get(&grant).ok_or(Error::AccessDenied)?;
-                let _owner = self.grant_owners.claim(grant).await;
+                // Waits instead of failing with `Busy`: a client reopening a grant it just dropped
+                // races that drop on another stream.
+                let listener = listener.lock().await;
                 let permit = self.claim_resource()?;
-                let tcp = tcp::accept(listener).await?;
+                let tcp = tcp::accept(&listener).await?;
                 Ok(Prepared::Tcp { tcp, permit })
             }
             Open::Udp => Ok(Prepared::Udp {
                 permit: self.claim_resource()?,
                 udp: udp::open(&self.sockets)?,
-                grant: None,
+                owner: None,
             }),
             Open::PublishedUdp(grant) => {
                 let socket = self.udp_listeners.get(&grant).ok_or(Error::AccessDenied)?;
-                let owner = self.grant_owners.claim(grant).await;
+                let owner = socket.lock().await;
                 Ok(Prepared::Udp {
                     permit: self.claim_resource()?,
-                    udp: udp::open_published(socket.clone())?,
-                    grant: Some(owner),
+                    udp: udp::open_published(owner.clone())?,
+                    owner: Some(owner),
                 })
             }
             // handle_stream answers a resolve itself: it has no flow to prepare.

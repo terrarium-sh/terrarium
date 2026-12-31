@@ -299,9 +299,10 @@ failure if the child still cannot exit.
 If the child exits before readiness, the CLI preserves its nonzero exit code,
 including `128 + signal` on Unix.
 
-Boot failures replay bounded host and guest log tails, explicitly noting empty
-guest diagnostics. Native KVM failures include the vCPU and operation or hardware
-exit reason, even if the guest agent never runs.
+A failed boot prints no log content; it names the host log, the guest
+diagnostics and `launcher.log` in the box directory. Native KVM failures include
+the vCPU and operation or hardware exit reason, even if the guest agent never
+runs.
 
 `host.pid` in the box directory holds the VM's host PID and start identity for
 stop and liveness checks. The supervisor writes it and the sandboxed VM has
@@ -401,8 +402,8 @@ Root and volume images start from formatted ext4 files. Setup decompresses and
 sizes a new root image, empties setup-lifetime images and keeps box-lifetime
 ones. `reconfigure` only grows images. Workload boots recreate boot-lifetime
 images. The guest grows the root filesystem on writable boots and volume
-filesystems on each boot. Runtime hosts need no formatting tools or image
-downloads.
+filesystems on each boot, and a filesystem that cannot grow fails the boot.
+Runtime hosts need no formatting tools or image downloads.
 
 The read-only boot filesystem has no journal. Each boot uses the kernel and
 boot disk from the binary that starts it.
@@ -489,13 +490,18 @@ under the allowlists, as [AGENTS.md](AGENTS.md) requires.
 
 ### Kani proofs
 
-`make kani` runs the [Kani](https://model-checking.github.io/kani/) harnesses
-for host code that accepts guest-controlled data. Terra uses hardware
-virtualization (KVM, Hypervisor.framework, or WHP), per-device Wasmtime stores,
-checks at each entry point for guest-controlled data, and role-specific process
-sandboxes. The VM worker, network broker, and supervisor use Bubblewrap and
-generated seccomp allowlists on Linux, AppContainer on Windows, and Seatbelt
-on macOS.
+`make kani` runs [Kani](https://model-checking.github.io/kani/) proofs for
+the host, the guest agent and device components. Harnesses live in
+`proofs.rs` files alongside the code they check. Read the assertions,
+input bounds and stubs to see what each proof covers.
+
+Only host proofs count toward host gate coverage. The block component has
+a proof for decoding discard requests. The host independently checks that
+the disk is writable and the requested range fits inside it, even if the
+component sends an invalid request.
+
+The VM worker, network broker, and supervisor use Bubblewrap and generated
+seccomp allowlists on Linux, AppContainer on Windows, and Seatbelt on macOS.
 
 A device import reaches the VM worker through hardware virtualization, an exit
 gate, the device's Wasmtime store, and an import gate. vCPU exit handling runs
@@ -521,12 +527,11 @@ these entry points.
 The check script derives the import and backend gates. Unit tests named
 `…_is_a_recorded_boundary_gate` and
 `symlink_requests_are_a_recorded_boundary_gate` pin the rest to their enums,
-grants and CLI verbs in both directions. Each proof checks that guest-controlled
-values trigger only effects within the VM's grants and that the gate does not
-panic. The grants cover RAM, disks, shares, interrupt lines, vCPUs, permitted
-egress, the file named by `put` or `get`, and the VM's own host processes.
-Denial of service is out of scope. Each harness documents the property it
-checks.
+grants and CLI verbs in both directions. A host gate must handle guest-controlled
+values without panicking and keep its effects within the VM's grants. These
+cover RAM, disks, shares, interrupt lines, vCPUs, permitted egress, the file
+named by `put` or `get`, and the VM's own host processes. Denial of service is
+out of scope.
 
 `make kani` records the harness output in `build/kani.log`.
 `scripts/checks/check-boundary-gates.py` checks the log and gate inventory.
@@ -542,7 +547,8 @@ gates: P proved, T trusted, U unproved of M
 CI runs `make kani` in its own job once the guest assets are built, alongside the
 host builds. To run one harness, use
 `cargo kani -p <crate> -Z stubbing --harness <name>` with `TMPDIR` on disk and a
-memory cap (`ulimit -v 16000000`).
+memory cap (`ulimit -v 16000000`). For a device component, add
+`--manifest-path components/Cargo.toml`.
 
 The proofs trust the host kernel (KVM, HVF, WHP, namespaces, seccomp,
 AppContainer, Seatbelt), Bubblewrap, Wasmtime and wasmtime-wasi, Tokio,

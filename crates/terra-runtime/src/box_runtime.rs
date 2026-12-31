@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use tokio::{sync::watch, task::JoinSet};
-use tokio_util::task::AbortOnDropHandle;
+use tokio::task::JoinSet;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use wasmtime::Store;
 use wasmtime::component::Accessor;
@@ -45,7 +45,7 @@ pub struct BoxRuntime {
     pub(crate) mmio: Option<crate::component::mmio::MmioInstance>,
     pub(crate) interrupt_controller_configured: bool,
     identity: Arc<BoxIdentity>,
-    shutdown: watch::Sender<bool>,
+    shutdown: CancellationToken,
     children: Vec<WorkerTask>,
     component_loops: Vec<ComponentLoop>,
     agent_setup: Option<setup::AgentSetup>,
@@ -54,7 +54,7 @@ pub struct BoxRuntime {
 /// A box runtime with its devices set up; [`Self::start`] runs it.
 pub struct PreparedBoxRuntime {
     store: Store<BoxHost>,
-    shutdown: watch::Sender<bool>,
+    shutdown: CancellationToken,
     children: Vec<WorkerTask>,
     component_loops: Vec<ComponentLoop>,
     failure: Option<Arc<std::sync::Mutex<Option<String>>>>,
@@ -210,7 +210,7 @@ impl PreparedBoxRuntime {
                 result?;
                 match role {
                     StoreRole::Root => {
-                        shutdown.send_replace(true);
+                        shutdown.cancel();
                         deadline = Some(lifecycle.begin_shutdown().into());
                     }
                     StoreRole::Child => {}
@@ -224,7 +224,7 @@ impl PreparedBoxRuntime {
             }
             lifecycle.component_failed();
             lifecycle.publish_outcome(crate::component::vmm::lifecycle::Outcome::ComponentFailed);
-            shutdown.send_replace(true);
+            shutdown.cancel();
             let teardown = root.native_teardown();
             let deadline = lifecycle.begin_shutdown();
             drop(root);
@@ -255,7 +255,7 @@ impl<H: StoreHost> DeviceWorker<H> {
         Ok(())
     }
 
-    pub(crate) fn prepare(mut self, shutdown: watch::Receiver<bool>) -> WorkerTask {
+    pub(crate) fn prepare(mut self, shutdown: CancellationToken) -> WorkerTask {
         WorkerTask {
             executor: None,
             identity: Arc::clone(&self.identity),
@@ -264,7 +264,7 @@ impl<H: StoreHost> DeviceWorker<H> {
         }
     }
 
-    async fn run(&mut self, shutdown: watch::Receiver<bool>) -> wasmtime::Result<()> {
+    async fn run(&mut self, shutdown: CancellationToken) -> wasmtime::Result<()> {
         run_store(
             &mut self.store,
             std::mem::take(&mut self.component_loops),
@@ -277,7 +277,7 @@ impl<H: StoreHost> DeviceWorker<H> {
 async fn run_store<T: Send + 'static>(
     store: &mut Store<T>,
     loops: Vec<ComponentLoop<T>>,
-    shutdown: Option<watch::Receiver<bool>>,
+    shutdown: Option<CancellationToken>,
 ) -> wasmtime::Result<()> {
     wasmtime::ensure!(!loops.is_empty(), "box runtime has no component loops");
     store
@@ -289,13 +289,8 @@ async fn run_store<T: Send + 'static>(
             while let Some(result) = running.next().await {
                 result?;
             }
-            if let Some(mut shutdown) = shutdown {
-                while !*shutdown.borrow_and_update() {
-                    shutdown
-                        .changed()
-                        .await
-                        .map_err(|_| wasmtime::Error::msg("box runtime shutdown signal closed"))?;
-                }
+            if let Some(shutdown) = shutdown {
+                shutdown.cancelled().await;
             }
             Ok(())
         })

@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::{
@@ -21,8 +20,8 @@ impl SharePool {
         lock(&self.residents).len()
     }
 
-    fn open_count(&self) -> usize {
-        self.open.load(Ordering::Acquire)
+    fn free_count(&self) -> usize {
+        self.free_descriptors.available_permits()
     }
 }
 
@@ -46,6 +45,7 @@ struct Mounted {
     _directory: tempfile::TempDir,
     base: PathBuf,
     pool: Arc<SharePool>,
+    free_at_start: usize,
     root: Arc<Descriptor>,
 }
 
@@ -58,6 +58,7 @@ impl Mounted {
         Self {
             _directory: directory,
             base,
+            free_at_start: pool.free_count(),
             pool,
             root,
         }
@@ -82,9 +83,12 @@ impl Mounted {
         self.root.lookup(name).unwrap().0
     }
 
-    /// Fails when a charge outlived its descriptor: only the root and resident directories count.
+    /// Fails when a charge outlived its descriptor: only resident directories may hold one.
     fn assert_no_leaked_charges(&self) {
-        assert_eq!(self.pool.open_count(), 1 + self.pool.resident_count());
+        assert_eq!(
+            self.pool.free_count() + self.pool.resident_count(),
+            self.free_at_start
+        );
     }
 
     /// Pins `FREE` fresh directories, which closes every idle resident, then releases them.
@@ -237,6 +241,27 @@ async fn idle_directories_close_after_three_seconds_and_pinned_ones_wait() {
     assert_eq!(mounted.pool.resident_count(), 1);
     pass(Duration::from_secs(4)).await;
     assert_eq!(mounted.pool.resident_count(), 0);
+}
+
+#[test]
+fn a_walk_outside_a_runtime_leaves_starting_the_sweeper_to_a_later_one() {
+    let mounted = Mounted::new(AccessMode::ReadWrite);
+    let [outside, inside] = ["outside", "inside"].map(|name| mounted.dir(name));
+    drop(outside.open_directory().unwrap());
+    assert_eq!(mounted.pool.resident_count(), 1);
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            pass(Duration::from_secs(4)).await;
+            assert_eq!(mounted.pool.resident_count(), 1);
+            drop(inside.open_directory().unwrap());
+            pass(Duration::from_secs(4)).await;
+            assert_eq!(mounted.pool.resident_count(), 0);
+        });
 }
 
 #[test]

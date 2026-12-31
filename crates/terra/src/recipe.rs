@@ -549,12 +549,15 @@ pub fn load_manifest_or_warn(project_dir: &Path) -> Option<Manifest> {
 
 /// The recipe in `text`: checked, its guest paths normalized and its host paths as written.
 pub(crate) fn parse_recipe(text: &str, source: &Path) -> Result<Recipe> {
-    let mut recipe = read_recipe_yaml(text).with_context(|| {
+    check_recipe(read_recipe_yaml(text).with_context(|| {
         format!(
             "failed to parse YAML from {}",
             crate::render::escape_printable_path(source)
         )
-    })?;
+    })?)
+}
+
+fn check_recipe(mut recipe: Recipe) -> Result<Recipe> {
     normalize_guest_settings(&mut recipe)?;
     validate(&recipe)?;
     Ok(recipe)
@@ -674,8 +677,7 @@ fn drop_default_fields(value: &mut yaml_serde::Value, default: &yaml_serde::Valu
     });
 }
 
-/// Merge `env_file:` over `env:` - the file wins - warning on a name set in
-/// both.
+/// Merge `env_file:` over `env:` - the file wins.
 pub(crate) fn merge_env_file(recipe: &mut Recipe) -> Result<()> {
     let Some(path) = recipe.env_file.as_ref() else {
         return Ok(());
@@ -709,21 +711,6 @@ pub(crate) fn merge_env_file(recipe: &mut Recipe) -> Result<()> {
         let (k, v) = line
             .split_once('=')
             .with_context(|| format!("invalid env file line {} (want KEY=VAL)", index + 1))?;
-        // Only a value the merge actually changes is worth a word: the same
-        // name set to the same thing in both is a recipe stating what the
-        // dotenv already says, not an override anyone loses.
-        if recipe
-            .env
-            .get(k)
-            .is_some_and(|from_recipe| from_recipe != v)
-        {
-            eprintln!(
-                "terra: warning: env variable '{}' is set in both env: and \
-                 env_file: {} - the env_file wins",
-                crate::render::escape_printable(k),
-                crate::render::escape_printable_path(path)
-            );
-        }
         recipe.env.insert(k.to_string(), v.to_string());
     }
     validate_env(&recipe.env)

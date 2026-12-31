@@ -8,8 +8,7 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Duration;
 use terra_protocol::{
-    AGENT_HELLO, AgentService, ClientInput, SessionClient, SessionControlReply,
-    SessionControlRequest, TermSize,
+    AGENT_HELLO, AgentService, ClientInput, SessionControlReply, SessionControlRequest,
 };
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{mpsc, watch};
@@ -229,22 +228,12 @@ async fn serve_session_control(session: &Arc<Session>, mut conn: AsyncFile) {
         return;
     };
     let reply = match request {
-        SessionControlRequest::List => SessionControlReply::Clients(
-            session
-                .list_clients()
-                .await
-                .into_iter()
-                .map(|(id, size)| SessionClient {
-                    id,
-                    reported_size: size.map(|(rows, cols)| TermSize { rows, cols }),
-                })
-                .collect(),
-        ),
+        SessionControlRequest::List => SessionControlReply::Clients(session.list_clients().await),
         SessionControlRequest::Detach { id } => {
             SessionControlReply::Detach(session.detach_client(id).await)
         }
         SessionControlRequest::DetachAll => {
-            SessionControlReply::DetachedAll(session.detach_all_clients().await.len() as u64)
+            SessionControlReply::DetachedAll(session.detach_all_clients().await)
         }
     };
     let _ = write_control_reply(&mut conn, &reply).await;
@@ -266,7 +255,7 @@ mod tests {
     use super::*;
     use std::assert_matches;
     use std::os::fd::OwnedFd;
-    use terra_protocol::{FileReply, FileRequest};
+    use terra_protocol::{FileReply, FileRequest, SessionClient};
 
     fn file_connection() -> (AsyncFile, File) {
         let (host, agent) = std::os::unix::net::UnixStream::pair().unwrap();

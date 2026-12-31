@@ -241,7 +241,7 @@ impl BoxRuntime {
                 completion,
             ))
         }))?;
-        self.attach_worker(worker.prepare(self.shutdown_receiver()))?;
+        self.attach_worker(worker.prepare(self.shutdown_token()))?;
         self.interrupt_controller_configured = true;
         Ok(handle)
     }

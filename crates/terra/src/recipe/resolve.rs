@@ -2,8 +2,8 @@
 
 use super::vars::{Vars, render_vars};
 use super::{
-    MANIFEST_FILE, Manifest, ManifestBox, hash_file, load_manifest, load_manifest_or_warn,
-    read_recipe_text, resolve_recipe_path,
+    MANIFEST_FILE, Manifest, ManifestBox, Recipe, check_recipe, hash_file, load_manifest,
+    load_manifest_or_warn, parse_recipe, read_recipe_text, resolve_recipe_path,
 };
 use crate::state::{self, BoxRef};
 use anyhow::{Context as _, Result, anyhow};
@@ -12,18 +12,22 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct RecipeFile {
     pub from: PathBuf,
+    /// The file's text with its vars filled in.
     pub text: String,
     pub(crate) raw_hash: String,
+    /// `text` parsed.
+    pub(crate) recipe: Recipe,
 }
 
 impl RecipeFile {
-    pub(crate) fn new(from: PathBuf, text: String) -> Self {
-        let raw_hash = hash_file(&text);
-        Self {
+    /// A file without vars to fill.
+    pub(crate) fn new(from: PathBuf, text: String) -> Result<Self> {
+        Ok(Self {
+            recipe: parse_recipe(&text, &from)?,
+            raw_hash: hash_file(&text),
             from,
             text,
-            raw_hash,
-        }
+        })
     }
 }
 
@@ -222,14 +226,21 @@ pub(crate) fn read_recipe(
             let text = r.with_context(|| {
                 format!("reading {}", crate::render::escape_printable_path(&path))
             })?;
-            let mut file = RecipeFile::new(path, text);
-            file.text = render_vars(&file.text, vars).with_context(|| {
+            let filled = render_vars(&text, vars).with_context(|| {
                 format!(
                     "failed to parse {}",
-                    crate::render::escape_printable_path(&file.from)
+                    crate::render::escape_printable_path(&path)
                 )
             })?;
-            Ok(Some(file))
+            Ok(Some(match filled {
+                Some((rendered, recipe)) => RecipeFile {
+                    from: path,
+                    raw_hash: hash_file(&text),
+                    text: rendered,
+                    recipe: check_recipe(recipe)?,
+                },
+                None => RecipeFile::new(path, text)?,
+            }))
         }
     }
 }
@@ -245,7 +256,7 @@ pub(crate) mod tests {
             let file = bx.get_project_dir().join("dev.yaml");
             Self {
                 bx: bx.clone(),
-                source: Source::File(RecipeFile::new(file, text.to_string())),
+                source: Source::File(RecipeFile::new(file, text.to_string()).unwrap()),
                 manifest_hash: None,
             }
         }

@@ -7,8 +7,9 @@ use crate::state::BoxRef;
 use crate::sys::{self, KILL_REAP_WAIT};
 use anyhow::{Context, Result};
 use std::fs::File;
+use std::future::Future;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ExitCode, ExitStatus};
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,6 @@ const DETACH_READY_DEADLINE: Duration =
     Duration::from_secs(terra_runtime::orchestration::GUEST_BOOT_TIMEOUT.as_secs() + 30);
 const CONSOLE_DRAIN_WAIT: Duration = Duration::from_secs(2);
 const MAX_BOOT_SPEC_BYTES: u64 = 64 << 20;
-const REPLAY_LOG_TAIL_BYTES: u64 = 64 << 10;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct BootSpec {
@@ -87,7 +87,7 @@ pub async fn start(
     agent_timeout: Option<Duration>,
 ) -> Result<ExitCode> {
     match boot {
-        BootMode::Detached => spawn_detached(bx, spec, run_lock),
+        BootMode::Detached => spawn_detached(bx, spec, run_lock).await,
         BootMode::Foreground => {
             eprintln!(
                 "terra: starting {bx} in the foreground; `{}` stops it",
@@ -168,26 +168,29 @@ async fn wait_for_setup_vm(
     if status.success() && output.is_ok() {
         return Ok(());
     }
-    let _ = write_boot_logs(bx, &mut std::io::stderr().lock());
-    let message = if let Some(signal) = sys::find_terminating_signal(status) {
+    // Checked first: losing the console kills the VM above, so its signal is this command's own.
+    let advice = if opened_console && output.is_err() {
+        format!(
+            "lost the setup VM console - retry `{}`",
+            bx.build_box_command("setup")
+        )
+    } else if let Some(signal) = sys::find_terminating_signal(status) {
         format!(
             "the setup VM was killed (signal {signal}) - retry `{}`",
             bx.build_box_command("setup")
         )
     } else if !opened_console {
         format!(
-            "could not open the setup VM console - check the host log with `{}`, then retry `{}`",
-            bx.build_box_command("logs"),
+            "could not open the setup VM console - retry `{}`",
             bx.build_box_command("setup"),
         )
     } else {
         format!(
-            "setup failed - fix the recipe, then run `{}` again. \
-             See `{}` for details",
+            "setup failed - fix the recipe, then run `{}` again",
             bx.build_box_command("setup"),
-            bx.build_box_command("logs --diagnostics")
         )
     };
+    let message = format!("{advice}; {}", describe_boot_logs(bx));
     match output {
         Err(error) => Err(error.context(message)),
         Ok(()) => Err(anyhow::Error::msg(message)),
@@ -224,7 +227,7 @@ async fn pump_box_console(bx: &BoxRef, agent_timeout: Option<Duration>) -> Resul
         || Ok(()),
     )
     .await?;
-    pump_session(stream).await
+    pump_session(bx, stream).await
 }
 
 async fn supervise_foreground(
@@ -305,37 +308,37 @@ async fn spawn_and_attach(
             // failed boot - either way its exit code is the answer.
             let Some(status) = child.try_wait().context("checking on the VM")? else {
                 let _ = kill_and_reap_vm(child);
-                let _ = write_boot_logs(bx, &mut std::io::stderr().lock());
-                return Err(e);
+                return Err(e.context(format!("{bx}'s VM failed; {}", describe_boot_logs(bx))));
             };
-            replay_logs(bx, status);
+            report_boot_failure(bx, status);
             return Ok(ExitCode::from(compute_vm_child_exit_byte(bx, status)));
         }
     };
 
-    let outcome = pump_session(stream).await?;
+    let outcome = pump_session(bx, stream).await?;
     finish_session(bx, &outcome, Some(&mut child))
 }
 
-fn spawn_detached(bx: &BoxRef, spec: &BootSpec, run_lock: File) -> Result<ExitCode> {
+async fn spawn_detached(bx: &BoxRef, spec: &BootSpec, run_lock: File) -> Result<ExitCode> {
     let LaunchedVm { child, _guard } = spawn_vm_process(bx, spec, &run_lock)?;
     drop(run_lock);
-    wait_for_detached_agent(bx, child, DETACH_READY_DEADLINE)
+    wait_for_detached_agent(bx, child, DETACH_READY_DEADLINE).await
 }
 
-fn wait_for_detached_agent(bx: &BoxRef, mut child: Child, timeout: Duration) -> Result<ExitCode> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let notification = start_ready_reader(&mut child, move |notification| {
-        let _ = sender.send(notification);
-    })
-    .and_then(|()| {
-        receiver
-            .recv_timeout(timeout)
-            .context("waiting for VM startup notification")
-    })
-    .and_then(std::convert::identity);
+async fn wait_for_detached_agent(
+    bx: &BoxRef,
+    mut child: Child,
+    timeout: Duration,
+) -> Result<ExitCode> {
+    let notification = async {
+        let startup = watch_vm_startup(child.stdout.take())?;
+        tokio::time::timeout(timeout, startup)
+            .await
+            .context("waiting for VM startup notification")?
+    }
+    .await;
     let (startup_pipe_closed, failure) = match notification {
-        Ok(true) => {
+        Ok(VmStartup::AgentReady) => {
             let vm = bx
                 .read_vm_process()
                 .context("box reported readiness without publishing its VM identity")?;
@@ -346,7 +349,7 @@ fn wait_for_detached_agent(bx: &BoxRef, mut child: Child, timeout: Duration) -> 
             );
             return Ok(ExitCode::SUCCESS);
         }
-        Ok(false) => (
+        Ok(VmStartup::PipeClosed) => (
             true,
             "closed its startup pipe before reporting guest agent readiness".to_owned(),
         ),
@@ -367,11 +370,7 @@ fn wait_for_detached_agent(bx: &BoxRef, mut child: Child, timeout: Duration) -> 
         Some(status) => Ok(status),
         None => kill_and_reap_vm(child),
     };
-    let _ = write_boot_logs(bx, &mut std::io::stderr().lock());
-    eprintln!(
-        "terra: {bx} {failure}; see `{}`",
-        bx.build_box_command("logs")
-    );
+    eprintln!("terra: {bx} {failure}; {}", describe_boot_logs(bx));
     let status = status?;
     Ok(ExitCode::from(
         compute_vm_child_exit_byte(bx, status).max(1),
@@ -401,17 +400,27 @@ pub(super) fn send_startup_input(child: &mut Child, json: Vec<u8>) -> Result<()>
     Ok(())
 }
 
-/// Delivers the VM's readiness notification to `deliver` from a reader thread.
-pub(super) fn start_ready_reader(
-    child: &mut Child,
-    deliver: impl FnOnce(Result<bool>) + Send + 'static,
-) -> Result<()> {
-    let ready = child.stdout.take().context("opening VM startup pipe")?;
+/// How a VM's startup pipe ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum VmStartup {
+    AgentReady,
+    PipeClosed,
+}
+
+/// Reads the VM's startup pipe on a detached thread: Windows anonymous pipes are not async, and
+/// the read must not hold up process exit.
+pub(super) fn watch_vm_startup(
+    pipe: Option<impl Read + Send + 'static>,
+) -> Result<impl Future<Output = Result<VmStartup>>> {
+    let pipe = pipe.context("opening VM startup pipe")?;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("vm-startup".into())
-        .spawn(move || deliver(read_agent_ready(ready)))
+        .spawn(move || {
+            let _ = sender.send(read_vm_startup(pipe));
+        })
         .context("starting VM startup reader")?;
-    Ok(())
+    Ok(async move { receiver.await.context("VM startup reader disconnected")? })
 }
 
 async fn spawn_foreground(
@@ -422,14 +431,12 @@ async fn spawn_foreground(
 ) -> Result<ExitCode> {
     let LaunchedVm { mut child, _guard } = spawn_vm_process(bx, spec, &run_lock)?;
     drop(run_lock);
-    let (sender, startup) = tokio::sync::oneshot::channel();
     let started = relay_foreground_stop(bx).and_then(|()| {
-        start_ready_reader(&mut child, move |notification| {
-            let _ = sender.send(notification);
-        })
+        let startup = watch_vm_startup(child.stdout.take())?;
+        Ok((startup, crate::process::exited(&child)?))
     });
-    let exited = match started.and_then(|()| crate::process::exited(&child)) {
-        Ok(exited) => exited,
+    let (startup, exited) = match started {
+        Ok(started) => started,
         Err(error) => {
             let _ = kill_and_reap_vm(child);
             return Err(error);
@@ -441,28 +448,28 @@ async fn spawn_foreground(
         tokio::select! {
             biased;
             () = &mut exited => {}
-            notification = tokio::time::timeout_at(deadline, startup) => match notification {
-                Ok(Ok(Ok(true))) => exited.as_mut().await,
-                // The pipe closes as the VM exits; its exit status explains a failure best.
-                Ok(Ok(Ok(false))) => anyhow::ensure!(
-                    tokio::time::timeout(KILL_REAP_WAIT, exited.as_mut()).await.is_ok(),
-                    "VM closed its startup pipe before readiness"
-                ),
-                Ok(Ok(Err(error))) => return Err(error),
-                Ok(Err(_)) => anyhow::bail!("VM startup reader disconnected"),
-                Err(_) => anyhow::bail!("timed out waiting for VM startup notification"),
+            notification = tokio::time::timeout_at(deadline, startup) => {
+                match notification
+                    .map_err(|_| anyhow::anyhow!("timed out waiting for VM startup notification"))??
+                {
+                    VmStartup::AgentReady => exited.as_mut().await,
+                    // The pipe closes as the VM exits; its exit status explains a failure best.
+                    VmStartup::PipeClosed => anyhow::ensure!(
+                        tokio::time::timeout(KILL_REAP_WAIT, exited.as_mut()).await.is_ok(),
+                        "VM closed its startup pipe before readiness"
+                    ),
+                }
             }
         }
         let status = child.wait().context("waiting for foreground VM")?;
-        replay_logs(bx, status);
+        report_boot_failure(bx, status);
         Ok(ExitCode::from(compute_vm_child_exit_byte(bx, status)))
     };
     let result = supervise_foreground(bx, vm, pump_box_console(bx, agent_timeout)).await;
     if result.is_err() {
         let _ = kill_and_reap_vm(child);
-        let _ = write_boot_logs(bx, &mut std::io::stderr().lock());
     }
-    result
+    result.with_context(|| format!("{bx}'s VM failed; {}", describe_boot_logs(bx)))
 }
 
 fn relay_foreground_stop(bx: &BoxRef) -> Result<()> {
@@ -549,12 +556,14 @@ pub(super) fn write_agent_ready() {
         .and_then(|()| startup.flush());
 }
 
-fn read_agent_ready(mut reader: impl Read) -> Result<bool> {
+fn read_vm_startup(mut reader: impl Read) -> Result<VmStartup> {
     let mut ready = [0];
     match reader.read_exact(&mut ready) {
-        Ok(()) if ready == [AGENT_READY_NOTIFICATION] => Ok(true),
+        Ok(()) if ready == [AGENT_READY_NOTIFICATION] => Ok(VmStartup::AgentReady),
         Ok(()) => anyhow::bail!("invalid VM startup notification"),
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Ok(VmStartup::PipeClosed)
+        }
         Err(error) => Err(error).context("reading VM startup notification"),
     }
 }
@@ -600,66 +609,29 @@ fn compute_vm_child_exit_byte(bx: &BoxRef, status: std::process::ExitStatus) -> 
     crate::exit_status_byte(status.code().unwrap_or(1))
 }
 
-fn replay_logs(bx: &BoxRef, status: std::process::ExitStatus) {
+fn report_boot_failure(bx: &BoxRef, status: std::process::ExitStatus) {
     if !status.success() {
-        let _ = write_boot_logs(bx, &mut std::io::stderr().lock());
+        eprintln!(
+            "terra: {bx} ended with a failure; {}",
+            describe_boot_logs(bx)
+        );
     }
 }
 
-fn write_boot_logs(bx: &BoxRef, output: &mut impl std::io::Write) -> std::io::Result<()> {
-    for (label, path) in [
-        ("launcher diagnostics", bx.get_dir().join("launcher.log")),
-        ("host log", bx.get_dir().join(crate::state::LOG_FILE)),
-        (
-            "guest diagnostics",
-            bx.get_dir().join(crate::state::DIAGNOSTICS_LOG),
-        ),
-    ] {
-        let tail = read_log_tail(&path, &bx.build_box_command("logs"));
-        if !tail.is_empty() {
-            writeln!(output, "terra: {label}:\n{tail}")?;
-        } else if label == "guest diagnostics" {
-            writeln!(
-                output,
-                "terra: no guest diagnostics were received; inspect the host log for boot failures"
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn read_log_tail(path: &Path, logs_command: &str) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = crate::logs::open_box_log(path) else {
-        return String::new();
-    };
-    let len = f.metadata().map_or_default(|metadata| metadata.len());
-    let omitted = len.saturating_sub(REPLAY_LOG_TAIL_BYTES);
-    let mut tail = Vec::new();
-    if f.seek(SeekFrom::Start(omitted)).is_err()
-        || f.take(REPLAY_LOG_TAIL_BYTES)
-            .read_to_end(&mut tail)
-            .is_err()
-    {
-        return String::new();
-    }
-    // Lossy: the tail starts mid-stream, so it can open inside a character.
-    let text = crate::render::escape_printable_lines(&String::from_utf8_lossy(&tail));
-    if let Some(latest_boot) = text.rfind(crate::logs::BOOT_HEADER_START) {
-        return text[latest_boot..].trim_start().to_string();
-    }
-    if omitted == 0 {
-        return text;
-    }
+/// Names the logs that explain a failed boot.
+fn describe_boot_logs(bx: &BoxRef) -> String {
     format!(
-        "terra: (the first {omitted} bytes are left out here - \
-         `{logs_command}` has the whole log)\n{text}"
+        "see the host log (`{}`), the guest diagnostics (`{}`) and the launcher diagnostics ({})",
+        bx.build_box_command("logs"),
+        bx.build_box_command("logs --diagnostics"),
+        crate::render::escape_printable_path(&bx.get_dir().join(crate::state::LAUNCHER_LOG)),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     const SETUP_PIPE_TEST_ROLE: &str = "TERRA_TEST_SETUP_PIPE_ROLE";
     const SETUP_PIPE_TEST_MARKER: &[u8] = b"setup console connected\n";
@@ -848,88 +820,63 @@ mod tests {
         assert_eq!(error.to_string(), "VM failed");
     }
 
-    /// A failure replays the *end* of a log, never the whole of it: a setup's
-    /// `apk add` output runs to megabytes, and the line that says what broke is
-    /// the last one. What is left out is said out loud, so nobody reads a
-    /// truncated log as the whole story.
-    #[test]
-    fn a_replayed_log_is_bounded_and_says_what_it_left_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join(crate::state::LOG_FILE);
-        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-
-        // A short log comes back whole and unannotated.
-        std::fs::write(&log, b"the only line\n").unwrap();
-        assert_eq!(read_log_tail(&log, "terra dev logs"), "the only line\n");
-
-        // A long one keeps its ending - which is where a failure reports.
-        let mut content = vec![b'Q'; usize::try_from(REPLAY_LOG_TAIL_BYTES).unwrap() * 2];
-        content.extend_from_slice(b"hook `apk add nope` failed\n");
-        std::fs::write(&log, &content).unwrap();
-        let tail = read_log_tail(&log, "terra dev logs");
-        assert!(tail.ends_with("hook `apk add nope` failed\n"), "{tail}");
-        assert!(
-            u64::try_from(tail.len()).unwrap() < REPLAY_LOG_TAIL_BYTES + 200,
-            "replayed {} bytes of a {}-byte log",
-            tail.len(),
-            content.len()
-        );
-        assert!(tail.contains("left out here"), "{tail}");
-        assert!(
-            tail.contains("`terra dev logs` has"),
-            "the way to the rest: {tail}"
-        );
-
-        // A log that is not there replays as nothing, not as an error: the
-        // caller is already reporting something of its own.
-        assert_eq!(
-            read_log_tail(&dir.path().join("absent.log"), "terra dev logs"),
-            ""
-        );
-    }
-
-    /// The host log keeps earlier boots, which say nothing about the one that failed.
-    #[test]
-    fn a_replay_leaves_out_earlier_boots() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("log");
-        let [earlier, failed] = ["guest agent ready", "vCPU 0 failed: KVM_RUN"]
-            .map(|line| format!("{}dev =====\n{line}\n", crate::logs::BOOT_HEADER_START));
-        std::fs::write(&log, format!("{earlier}{failed}")).unwrap();
-        assert_eq!(read_log_tail(&log, "terra dev logs"), failed.trim_start());
-    }
-
-    #[test]
-    fn automatic_log_replay_escapes_terminal_controls() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("log");
-        std::fs::write(&log, b"before\n\x1b]52;c;secret\x07\rhidden\n").unwrap();
-        let tail = read_log_tail(&log, "terra dev logs");
-        assert!(tail.starts_with("before\n"));
-        assert!(tail.ends_with("hidden\n"));
-        assert!(!tail.chars().any(|c| c.is_control() && c != '\n'));
-        assert!(tail.contains("secret"));
-    }
-
-    #[test]
-    fn missing_guest_logs_do_not_hide_host_boot_failure() {
+    /// A failed boot points at all three logs and prints none of what they hold.
+    #[tokio::test]
+    async fn a_failed_boot_names_the_logs_without_printing_them() {
         let dir = tempfile::tempdir().unwrap();
         let bx = BoxRef::from_state_dir(dir.path().to_path_buf(), dir.path());
-        let log = dir.path().join(crate::state::LOG_FILE);
-        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-        std::fs::write(log, b"vCPU 0 failed: KVM_RUN\n").unwrap();
-        let mut output = Vec::new();
-        write_boot_logs(&bx, &mut output).unwrap();
-        let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("vCPU 0 failed: KVM_RUN"));
-        assert!(output.contains("no guest diagnostics were received"));
+        std::fs::create_dir(dir.path().join(crate::state::RUNTIME_LOG_DIR)).unwrap();
+        for log in [
+            crate::state::LOG_FILE,
+            crate::state::DIAGNOSTICS_LOG,
+            crate::state::LAUNCHER_LOG,
+        ] {
+            std::fs::write(dir.path().join(log), "LOG_CONTENT_SENTINEL\n").unwrap();
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let vm = LaunchedVm {
+            child,
+            _guard: None,
+        };
+
+        let error = wait_for_setup_vm(&bx, vm, None).await.unwrap_err();
+        let error = format!("{error:#}");
+
+        for named in [
+            format!("`{}`", bx.build_box_command("logs")),
+            format!("`{}`", bx.build_box_command("logs --diagnostics")),
+            crate::render::escape_printable_path(&dir.path().join(crate::state::LAUNCHER_LOG)),
+        ] {
+            assert!(error.contains(&named), "{named}: {error}");
+        }
+        assert!(!error.contains("LOG_CONTENT_SENTINEL"), "{error}");
     }
 
-    #[test]
-    fn detached_start_requires_an_explicit_agent_ready_notification() {
-        assert!(read_agent_ready(b"R".as_slice()).unwrap());
-        assert!(!read_agent_ready(b"".as_slice()).unwrap());
-        assert!(read_agent_ready(b"X".as_slice()).is_err());
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn detached_start_requires_an_explicit_agent_ready_notification() {
+        for (pipe, expected) in [
+            (b"R".as_slice(), VmStartup::AgentReady),
+            (b"".as_slice(), VmStartup::PipeClosed),
+        ] {
+            let startup = watch_vm_startup(Some(pipe)).unwrap().await;
+            assert_eq!(startup.unwrap(), expected);
+        }
+        let invalid = watch_vm_startup(Some(b"X".as_slice())).unwrap().await;
+        assert!(invalid.is_err());
+        let unreadable = watch_vm_startup(Some(FailingReader)).unwrap().await;
+        assert!(unreadable.is_err());
     }
 
     #[test]
@@ -942,9 +889,9 @@ mod tests {
         assert!(docs.contains(&format!("{} seconds for reaping", KILL_REAP_WAIT.as_secs())));
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(unix)]
-    fn detached_start_bounds_a_stopped_child_and_preserves_exit_status() {
+    async fn detached_start_bounds_a_stopped_child_and_preserves_exit_status() {
         use std::process::{Command, Stdio};
 
         let directory = tempfile::tempdir().unwrap();
@@ -962,7 +909,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             let started = Instant::now();
-            let code = wait_for_detached_agent(&bx, child, timeout).unwrap();
+            let code = wait_for_detached_agent(&bx, child, timeout).await.unwrap();
             assert_eq!(code, ExitCode::from(expected), "{script}");
             assert!(started.elapsed() < Duration::from_secs(5), "{script}");
         }

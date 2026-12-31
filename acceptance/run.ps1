@@ -621,9 +621,6 @@ try {
     Write-Text "bad-bake.yaml" ((Read-Text "bad-bake.yaml") -replace "exit 9", "sleep 600")
     $late = Get-TerraOutput @("bad-bake", "setup", "--trust-recipe", "--timeout", "15s") -Fails
     Assert-Contains $late "did not finish within --timeout 15s"
-    if ($late.Contains("host log:")) {
-        throw "the timeout printed terra's internal logs"
-    }
     Assert-Listed "bad-bake" "needs_setup"
     Complete-Step
 

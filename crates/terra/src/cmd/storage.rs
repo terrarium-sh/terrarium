@@ -322,7 +322,7 @@ fn import(bx: &BoxRef, from: &Path, trust: &TrustArgs, is_at_a_terminal: bool) -
     let recipe = resolve::RecipeFile::new(
         std::path::absolute(from).context("resolving the artifact path")?,
         read_artifact_recipe(&mut artifact, from)?,
-    );
+    )?;
     let held = bx.lock_if_present()?;
     let target = resolve::ResolvedRecipe {
         bx: bx.clone(),

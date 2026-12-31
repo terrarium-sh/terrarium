@@ -464,13 +464,13 @@ async fn completed_root_stops_child_workers() {
     let dropped = Arc::new(AtomicBool::new(false));
     let child_drop = DropFlag(Arc::clone(&dropped));
     let mut child = root.new_child(crate::box_runtime::store::RootHost::new());
-    let mut shutdown = root.shutdown.subscribe();
+    let shutdown = root.shutdown_token();
     child
         .register_loop(Box::new(move |_| {
             let drop_flag = child_drop;
             Box::pin(async move {
                 let _drop = drop_flag;
-                shutdown.changed().await.expect("root shutdown signal");
+                shutdown.cancelled().await;
                 Ok(())
             })
         }))
@@ -538,14 +538,11 @@ async fn child_failure_during_shutdown_fails_the_group() {
     root.register_loop(Box::new(|_| Box::pin(async { Ok(()) })))
         .expect("root loop");
     let mut child = root.new_child(crate::box_runtime::store::RootHost::new());
-    let mut shutdown = root.shutdown.subscribe();
+    let shutdown = root.shutdown_token();
     child
         .register_loop(Box::new(move |_| {
             Box::pin(async move {
-                shutdown
-                    .wait_for(|stopping| *stopping)
-                    .await
-                    .expect("shutdown");
+                shutdown.cancelled().await;
                 Err(wasmtime::Error::msg("child flush failed"))
             })
         }))

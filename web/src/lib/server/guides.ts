@@ -3,32 +3,19 @@ import { marked, Renderer } from 'marked';
 
 const repository = 'https://github.com/terrarium-sh/terrarium/blob/main/';
 const guideFiles = ['usage', 'recipe', 'manifest', 'security', 'sandboxing', 'sandbox-policy'] as const;
-/** The sandboxing guide's per-platform documents, shown as switchable sections of its page. */
-const sandboxPlatforms = [
-	{ platform: 'linux', label: 'Linux' },
-	{ platform: 'macos', label: 'macOS' },
-	{ platform: 'windows', label: 'Windows' }
-] as const;
+/** The sandboxing guide's per-platform documents, appended to its page. */
+const sandboxPlatforms = ['linux', 'macos', 'windows'];
 const sources = import.meta.glob<string>(
 	'../../../../docs/{usage,recipe,manifest,security,sandboxing,sandbox-policy,sandboxing-linux,sandboxing-macos,sandboxing-windows}.md',
 	{ eager: true, import: 'default', query: '?raw' }
 );
 
 type GuideSlug = (typeof guideFiles)[number];
-export type SandboxPlatform = (typeof sandboxPlatforms)[number]['platform'];
-
-export type PlatformSection = {
-	platform: SandboxPlatform;
-	label: string;
-	html: string;
-};
-
 export type Guide = {
 	slug: GuideSlug;
 	title: string;
 	description: string;
 	html: string;
-	platforms: PlatformSection[];
 };
 
 const readSource = (name: string) => sources[`../../../../docs/${name}.md`];
@@ -55,7 +42,7 @@ const rewriteLink = (href: string, idPrefix: string) => {
 
 	const [path, anchor = ''] = href.split('#', 2);
 	const name = path.replace(/\.md$/, '');
-	const platform = sandboxPlatforms.find((item) => name === `sandboxing-${item.platform}`)?.platform;
+	const platform = sandboxPlatforms.find((item) => name === `sandboxing-${item}`);
 	if (platform) return resolve(`docs/sandboxing/#${platform}${anchor && `-${anchor}`}`);
 	const slug = name as GuideSlug;
 	if (guideFiles.includes(slug)) return resolve(`docs/${slug}/${anchor && `#${anchor}`}`);
@@ -113,23 +100,21 @@ const renderGuide = (markdown: string, idPrefix = '') =>
 const demoteHeadings = (html: string) =>
 	html.replace(/<(\/?)h([1-5])(?=[\s>])/g, (_, slash, level) => `<${slash}h${Number(level) + 1}`);
 
-const readPlatformSections = (slug: GuideSlug): PlatformSection[] =>
-	slug === 'sandboxing'
-		? sandboxPlatforms.map(({ platform, label }) => ({
-				platform,
-				label,
-				html: demoteHeadings(renderGuide(readSource(`sandboxing-${platform}`), `${platform}-`))
-			}))
-		: [];
+/** The document's title heading takes the platform's name as its anchor. */
+const renderPlatform = (platform: string) =>
+	demoteHeadings(renderGuide(readSource(`sandboxing-${platform}`), `${platform}-`)).replace(
+		/ id="[^"]*"/,
+		` id="${platform}"`
+	);
 
 const readGuide = (slug: GuideSlug): Guide => {
 	const markdown = readSource(slug);
+	const platformHtml = slug === 'sandboxing' ? sandboxPlatforms.map(renderPlatform).join('') : '';
 	return {
 		slug,
 		title: extractTitle(markdown),
 		description: extractDescription(markdown),
-		html: renderGuide(markdown),
-		platforms: readPlatformSections(slug)
+		html: renderGuide(markdown) + platformHtml
 	};
 };
 

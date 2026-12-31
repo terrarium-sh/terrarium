@@ -100,6 +100,8 @@ GUEST_IMG_MKE2FS_FLAGS += -E orphan_file_size=2
 # recipe added later, for one line.
 .DELETE_ON_ERROR:
 
+.DEFAULT_GOAL := build
+
 COMPONENTS := block agent vsock-frontend share mem boot vmm interrupt-controller
 COMPONENT_TARGETS := $(addprefix component-,$(COMPONENTS))
 COMPONENT_AOT_TARGETS := $(addsuffix -aot,$(COMPONENT_TARGETS))
@@ -413,7 +415,9 @@ kani: check-guest-assets $(COMPONENT_AOT_TARGETS)
 	$(call KANI_RUN,-p terra-protocol --features packed-image -Z stubbing)
 	$(call KANI_RUN,-p terra-runtime --lib -Z stubbing)
 	$(call KANI_RUN,-p terra --lib)
-	$(call KANI_RUN,--manifest-path $(COMPONENT_MANIFEST) -p terra-share-component)
+	$(call KANI_RUN,-p terra-agent --lib)
+	$(call KANI_RUN,--manifest-path $(COMPONENT_MANIFEST) -p terra-share-component -p terra-block-component \
+		-p terra-interrupt-controller-component -p terra-device-transport)
 	python3 -B scripts/checks/check-boundary-gates.py $(KANI_LOG)
 
 $(COMPONENT_TARGETS): verify-wit
@@ -539,11 +543,14 @@ skill:
 	python3 -B scripts/docs/render-agent-skill.py
 
 ## Assemble dist/terra — the single fully-static, portable binary.
-dist: build man
+dist: build
 
-host-dist: host-build man
+host-dist: host-build
 
+# `man` compiles terra, which embeds what the prerequisites build, so it is no
+# prerequisite itself: `make -j` would run them side by side.
 dist host-dist:
+	$(MAKE) man
 	mkdir -p $(DIST)
 	mkdir -p $(DIST)/LICENSES
 	# install, not cp: it unlinks first, so a still-running VM holding the old

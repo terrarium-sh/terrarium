@@ -61,7 +61,7 @@ pub(crate) fn register_device_with_linker(
             let child = child(host);
             create_worker(child, &component, tag, max_nodes, extend_linker).await
         },
-        runtime.shutdown_receiver(),
+        runtime.shutdown_token(),
     );
     let setup: crate::box_runtime::setup::Setup = Box::new(move |requests, interrupt| {
         Box::pin(async move {

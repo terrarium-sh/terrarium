@@ -25,6 +25,8 @@ pub(crate) const AGENT_SOCKET: &str = "a";
 pub(crate) const RUNTIME_LOG_DIR: &str = "runtime-logs";
 pub(crate) const LOG_FILE: &str = "runtime-logs/terra.log";
 pub(crate) const DIAGNOSTICS_LOG: &str = "runtime-logs/diagnostics.log";
+/// The supervisor's stderr, outside what the VM worker may write.
+pub(crate) const LAUNCHER_LOG: &str = "launcher.log";
 
 pub const ORIGIN_FILE: &str = ".path";
 

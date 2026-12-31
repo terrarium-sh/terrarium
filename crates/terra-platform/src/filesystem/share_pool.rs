@@ -1,9 +1,11 @@
 //! Virtual share descriptors, reopened by name within one VM-wide budget of host descriptors.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::share::{
     Access, DirectoryEntry, Disposition, FileError, FileId, Kind, ShareHandle, Stat, Time,
@@ -23,8 +25,7 @@ const MAX_LIVE_DESCRIPTORS: usize = 4 * terra_limits::MAX_SHARE_NODES;
 /// after use until they idle out or another share needs their descriptor.
 pub struct SharePool {
     roots: Vec<(Arc<ShareHandle>, FileId)>,
-    budget: usize,
-    open: Arc<AtomicUsize>,
+    free_descriptors: Arc<Semaphore>,
     residents: Mutex<HashMap<u64, Resident>>,
     next_id: AtomicU64,
     sweeps: AtomicU64,
@@ -37,20 +38,11 @@ struct Resident {
     last_used_sweep: u64,
 }
 
-/// One unit of the pool's budget, returned when dropped.
-struct Charge(Arc<AtomicUsize>);
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// A host descriptor: a share root, counted once when the pool starts, or one that holds its
 /// charge until it closes (fields drop in order, so the file closes first).
 enum HostFile {
     Root(Arc<ShareHandle>),
-    Charged(ShareHandle, Charge),
+    Charged(ShareHandle, OwnedSemaphorePermit),
 }
 
 impl std::ops::Deref for HostFile {
@@ -105,9 +97,8 @@ impl SharePool {
             })
             .collect::<Result<Vec<_>, String>>()?;
         Ok(Arc::new(Self {
-            open: Arc::new(AtomicUsize::new(roots.len())),
+            free_descriptors: Arc::new(Semaphore::new(capacity - roots.len())),
             roots,
-            budget: capacity,
             residents: Mutex::default(),
             next_id: AtomicU64::new(0),
             sweeps: AtomicU64::new(0),
@@ -140,21 +131,16 @@ impl SharePool {
 
     /// Charges one host descriptor. A spent budget closes the least recently used sixteenth of the
     /// idle directories, so a walk past the budget scans them once per batch, not once per step.
-    fn charge(&self) -> Result<Charge, FileError> {
-        let is_reserved = self
-            .open
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |open| {
-                (open < self.budget).then_some(open + 1)
+    fn charge(&self) -> Result<OwnedSemaphorePermit, FileError> {
+        Arc::clone(&self.free_descriptors)
+            .try_acquire_owned()
+            .or_else(|_| {
+                self.evict_idle_resident()
+                    .ok_or(FileError::DescriptorBudget)
             })
-            .is_ok();
-        if is_reserved {
-            return Ok(Charge(Arc::clone(&self.open)));
-        }
-        self.evict_idle_resident()
-            .ok_or(FileError::DescriptorBudget)
     }
 
-    fn evict_idle_resident(&self) -> Option<Charge> {
+    fn evict_idle_resident(&self) -> Option<OwnedSemaphorePermit> {
         let evicted = {
             let mut residents = lock(&self.residents);
             let mut idle = residents
@@ -216,11 +202,11 @@ impl SharePool {
 
     /// Starts the sweeper unless one runs; outside a runtime, a later call starts it.
     fn start_sweeping(self: &Arc<Self>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         if !self.is_sweeping.swap(true, Ordering::AcqRel) {
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn(sweep_idle_residents(Arc::downgrade(self)))),
-                Err(_) => self.is_sweeping.store(false, Ordering::Release),
-            }
+            drop(runtime.spawn(sweep_idle_residents(Arc::downgrade(self))));
         }
     }
 
