@@ -19,6 +19,7 @@ pub(crate) fn is_executable(metadata: &std::fs::Metadata) -> bool {
     terra_protocol::is_executable(metadata.permissions().mode())
 }
 
+/// POSIX record locks would let an unrelated close of the pid file unlock a running box.
 pub fn try_lock_run(path: &Path) -> std::result::Result<File, std::fs::TryLockError> {
     let file =
         super::open_regular_file_for_write(path, true).map_err(std::fs::TryLockError::Error)?;

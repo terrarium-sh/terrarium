@@ -1,7 +1,7 @@
 //! Storage names and the additional restrictions on box names.
 
+use crate::recipe::MANIFEST_FILE;
 use anyhow::{Result, bail};
-use std::ffi::OsStr;
 use std::path::Path;
 
 pub(crate) const RESERVED_NAMES: &[&str] = &[
@@ -23,10 +23,6 @@ pub(crate) const RESERVED_NAMES: &[&str] = &[
     "stop",
     "storage",
 ];
-
-pub(crate) fn is_recipe_ext(extension: &OsStr) -> bool {
-    extension == "yaml" || extension == "yml"
-}
 
 pub(crate) fn validate_storage_name(name: &str) -> Result<()> {
     anyhow::ensure!(
@@ -55,18 +51,23 @@ pub fn validate_box_name(name: &str) -> Result<()> {
             crate::render::escape_printable(name)
         );
     }
-    if Path::new(name).extension().is_some_and(is_recipe_ext) {
+    if standalone_recipe_name(name) == MANIFEST_FILE {
+        bail!("'{name}' cannot name a box: {MANIFEST_FILE} lists the project's boxes");
+    }
+    if Path::new(name)
+        .extension()
+        .is_some_and(|extension| extension == "yaml")
+    {
         bail!(
-            "'{}' cannot name a box: it names a recipe file (try './{}')",
-            crate::render::escape_printable(name),
+            "'{}' is a recipe file, not a box name",
             crate::render::escape_printable(name)
         );
     }
     // A leading `_` is reserved for terra's own argv words (`__vm`).
-    let ok = validate_storage_name(name).is_ok()
+    let has_box_name_shape = validate_storage_name(name).is_ok()
         && name.len() <= 32
         && !name.starts_with(['.', '-', '_']);
-    if !ok {
+    if !has_box_name_shape {
         bail!(
             "'{}' cannot name a box: a name is 1-32 characters of [a-z A-Z 0-9 . - _], \
              not starting with '.', '-' or '_', ending with '.', or a Windows device name",
@@ -74,6 +75,10 @@ pub fn validate_box_name(name: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub(crate) fn standalone_recipe_name(name: &str) -> String {
+    format!("{name}.yaml")
 }
 
 /// Box names are case-insensitive, matched in lowercase: a case-insensitive
@@ -189,6 +194,8 @@ mod tests {
         for ok in ["dev", "ci-arm.v2", "A_b", "x", "path", "name", "sandbox"] {
             assert!(validate_box_name(ok).is_ok(), "{ok}");
         }
+        // Recipes are `.yaml` only, so to Terra a `.yml` ending is an ordinary part of a name.
+        assert!(validate_box_name("ci.yml").is_ok());
         for bad in [
             "",
             ".hidden",
@@ -212,12 +219,17 @@ mod tests {
         }
         // A recipe-file spelling is a path, never a name - one argument must
         // not mean a file to `setup` and a box to everything else.
-        for file in ["ci.yaml", "ci.yml", "a.b.yaml"] {
+        for file in ["ci.yaml", "./dev.yaml", "sub/Ci.YAML"] {
             let err = validate_box_name(file).unwrap_err().to_string();
-            assert!(err.contains("recipe file"), "{file}: {err}");
+            assert!(err.contains("a recipe file, not a box name"), "{err}");
         }
         // Names are case-insensitive, so a command word in capitals is still one.
         assert!(validate_box_name("LS").is_err());
+        let err = validate_box_name("Terra").unwrap_err().to_string();
+        assert!(
+            err.contains("terra.yaml lists the project's boxes"),
+            "{err}"
+        );
         // The origin label sits outside the name alphabet, so no name can
         // collide with the file beside the box directories.
         assert!(validate_box_name(crate::state::ORIGIN_FILE).is_err());
@@ -225,6 +237,10 @@ mod tests {
 
     #[test]
     fn invalid_box_names_escape_terminal_controls() {
+        for path in ["./\x1b[31m/dev.yaml", "./\x1b[31m/bad name.yaml"] {
+            let error = validate_box_name(path).unwrap_err().to_string();
+            assert!(!error.contains('\x1b'), "{error:?}");
+        }
         let error = validate_box_name("bad\x1b\x07").unwrap_err().to_string();
         assert!(!error.contains(['\x1b', '\x07']), "{error:?}");
     }

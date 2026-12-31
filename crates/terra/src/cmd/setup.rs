@@ -1,8 +1,8 @@
 //! `terra setup`: apply an approved recipe, then build the guest filesystem from scratch.
 
-use crate::approval::{ApplyEffect, Approval, ApprovedRecipe, review_recipe};
+use crate::approval::{ApplyEffect, ApprovalMode, ApprovedRecipe, review_recipe};
 use crate::recipe::{Volume, resolve};
-use crate::state::{BoxRef, BoxSetupState};
+use crate::state::BoxRef;
 use crate::sys::KILL_REAP_WAIT;
 use crate::vm::boot;
 use crate::vm::image::{self, ImageGrowth};
@@ -16,33 +16,24 @@ pub async fn run(
     args: &cli::SetupArgs,
     name: Option<&str>,
     project_dir: &Path,
-    cwd: &Path,
     is_at_a_terminal: bool,
 ) -> Result<ExitCode> {
-    let target = resolve::resolve_recipe(name, project_dir, resolve::Purpose::Apply { cwd })?;
+    let target = resolve::resolve_project_recipe(name, project_dir)?;
     target.bx.ensure_project_dir_exists()?;
-    let command = target.bx.build_box_command(name, cwd);
-    let held = target.bx.lock_if_present()?;
-    let review = review_recipe(target)?;
-    let growth = review
-        .get_box()
-        .plan_box_volume_growth(&review.get_written_recipe().volumes)?;
-    let effect = match review.get_box().get_setup_state()? {
-        BoxSetupState::Missing | BoxSetupState::NeedsSetup => ApplyEffect::Create,
-        BoxSetupState::SetUp => ApplyEffect::Rebuild,
-    };
-    let trust = args.trust.trust_recipe.clone().into();
-    let approval = if args.dry_run {
-        Approval::DryRun { trust }
+    let (mode, held) = if args.dry_run {
+        (ApprovalMode::DryRun, None)
     } else {
-        Approval::Apply { trust }
+        (ApprovalMode::Apply, target.bx.lock_if_present()?)
     };
-    let approved = review.approve(&approval, effect, is_at_a_terminal)?;
+    let review = review_recipe(target)?;
+    let growth = review.bx.plan_box_volume_growth(&review.written.volumes)?;
+    let approved = review.approve(mode, &args.trust, ApplyEffect::Setup, is_at_a_terminal)?;
     if args.dry_run {
         eprintln!(
-            "terra: --dry-run: setup would {} (review hash {}). No recipe was applied or filesystem built.",
-            effect.describe(&approved.bx),
-            approved.review_hash
+            "terra: --dry-run: setup would {}. No changes were made.\n\
+             terra: for unattended setup, pass {}",
+            ApplyEffect::Setup.describe(&approved.bx),
+            approved.hashes
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -50,14 +41,14 @@ pub async fn run(
     BoxRef::mark_setting_up(&lock).context("marking the box as setting up")?;
     prepare_box(&approved, &growth)?;
     let ApprovedRecipe { bx, recipe, .. } = approved;
-    if let Err(error) = boot::run_setup_vm(&recipe, &bx, &lock, args.timeout, &command).await {
+    if let Err(error) = boot::run_setup_vm(&recipe, &bx, &lock, args.timeout).await {
         drop(lock);
         // A killed setup VM exits a moment after its supervisor and holds the box until then.
         let _ = bx.wait_until_free(Instant::now() + KILL_REAP_WAIT);
         return Err(error);
     }
     bx.write_setup_stamp()?;
-    bx.report_ready(cwd);
+    bx.report_ready();
     Ok(ExitCode::SUCCESS)
 }
 
@@ -76,22 +67,27 @@ fn prepare_box(approved: &ApprovedRecipe, growth: &[ImageGrowth]) -> Result<()> 
     // An old stamp beside a new root would read as set up.
     bx.remove_setup_stamp()?;
     staged.commit()?;
-    for name in bx.list_volumes_setup_empties(&recipe.volumes) {
-        let path = bx.get_volume_image_path(name);
-        std::fs::remove_file(&path)
-            .with_context(|| format!("emptying volume image {}", path.display()))?;
+    for volume in &recipe.volumes {
+        let volume_image = bx.get_volume_image_path(&volume.name);
+        if !volume.lifetime.survives_a_setup() {
+            crate::sys::remove_file_if_present(&volume_image)
+                .with_context(|| format!("emptying volume image {}", volume_image.display()))?;
+        }
+        if volume.lifetime.survives_a_boot() && !volume_image.exists() {
+            image::install_volume_image(&volume_image, volume.size_mib)
+                .with_context(|| format!("creating volume image {}", volume_image.display()))?;
+        }
     }
-    image::install_missing_volume_images(bx, &recipe.volumes)?;
     approved.apply(growth)
 }
 
-fn report_unused_volume_images(bx: &BoxRef, recipe_volumes: &[Volume]) -> Result<()> {
+pub(crate) fn report_unused_volume_images(bx: &BoxRef, recipe_volumes: &[Volume]) -> Result<()> {
     for img in bx.list_unused_volume_images(recipe_volumes)? {
         eprintln!(
             "terra: {} holds a volume the recipe no longer names - kept \
-             (`terra {} storage prune` removes it)",
+             (`{}` removes it)",
             img.display(),
-            bx.get_name()
+            bx.build_box_command("storage prune")
         );
     }
     Ok(())
@@ -100,9 +96,10 @@ fn report_unused_volume_images(bx: &BoxRef, recipe_volumes: &[Volume]) -> Result
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::approval::tests::approve_as_rebuild;
-    use crate::cli::{SetupArgs, TrustRecipeArg};
+    use crate::approval::tests::approve_setup;
+    use crate::cli::{SetupArgs, TrustArgs};
     use crate::recipe::resolve::ResolvedRecipe;
+    use crate::state::BoxSetupState;
     use crate::sys::TestHome;
     use std::fs::File;
     use std::io::{Read as _, Write as _};
@@ -110,23 +107,24 @@ pub(crate) mod tests {
 
     const GUEST_DATA: &[u8] = b"guest data";
 
-    pub(crate) const NO_TRUST: TrustRecipeArg = TrustRecipeArg { trust_recipe: None };
-    pub(crate) const TRUST_ANY: TrustRecipeArg = TrustRecipeArg {
-        trust_recipe: Some(None),
+    pub(crate) const NO_TRUST: TrustArgs = TrustArgs {
+        trust_recipe: None,
+        trust_manifest: None,
     };
-
-    pub(crate) fn trust_another_review() -> TrustRecipeArg {
-        TrustRecipeArg {
-            trust_recipe: Some(Some("0".repeat(64))),
-        }
-    }
+    pub(crate) const TRUST_ANY: TrustArgs = TrustArgs {
+        trust_recipe: Some(None),
+        ..NO_TRUST
+    };
+    pub(crate) const TRUST_BOTH: TrustArgs = TrustArgs {
+        trust_manifest: Some(None),
+        ..TRUST_ANY
+    };
 
     /// Set up `dev` from `./dev.yaml` without its VM, and write to its images as a guest would.
     pub(crate) fn set_up_box(project: &Path, recipe: &str) -> BoxRef {
         std::fs::write(project.join("dev.yaml"), recipe).unwrap();
-        let purpose = resolve::Purpose::Apply { cwd: project };
-        let target = resolve::resolve_recipe(Some("./dev.yaml"), project, purpose).unwrap();
-        let approved = approve_as_rebuild(target, true, false).unwrap();
+        let target = resolve::resolve_project_recipe(Some("dev"), project).unwrap();
+        let approved = approve_setup(target, true, false).unwrap();
         prepare(&approved).unwrap();
         approved.bx.write_setup_stamp().unwrap();
         for image in approved.bx.list_images().unwrap() {
@@ -177,19 +175,10 @@ pub(crate) mod tests {
     }
 
     fn approve_change(bx: &BoxRef, text: &str) -> ApprovedRecipe {
-        let source = resolve::Source::File(resolve::RecipeFile {
-            from: "dev.yaml".into(),
-            text: text.into(),
-        });
-        let target = ResolvedRecipe {
-            bx: bx.clone(),
-            source,
-            manifest: None,
-        };
-        approve_as_rebuild(target, true, false).unwrap()
+        approve_setup(ResolvedRecipe::from_text(bx, text), true, false).unwrap()
     }
 
-    fn setup_args(trust: TrustRecipeArg) -> SetupArgs {
+    pub(crate) fn setup_args(trust: TrustArgs) -> SetupArgs {
         SetupArgs {
             trust,
             dry_run: false,
@@ -197,7 +186,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn dry_run_args(trust: TrustRecipeArg) -> SetupArgs {
+    pub(crate) fn dry_run_args(trust: TrustArgs) -> SetupArgs {
         SetupArgs {
             dry_run: true,
             ..setup_args(trust)
@@ -220,7 +209,7 @@ pub(crate) mod tests {
             std::fs::write(project.join("dev.yaml"), recipe).unwrap();
 
             let args = setup_args(TRUST_ANY);
-            let error = run(&args, Some("./dev.yaml"), project, project, false)
+            let error = run(&args, Some("dev"), project, false)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -248,10 +237,10 @@ pub(crate) mod tests {
             assert_eq!(get_size_mib(&root), size_mib);
             assert!(bx.is_recipe_applied(&recipe));
             assert_eq!(bx.get_setup_state().unwrap(), BoxSetupState::NeedsSetup);
-            assert!(bx.lock_finished("terra dev").is_err());
+            assert!(bx.lock_finished().is_err());
 
             bx.write_setup_stamp().unwrap();
-            drop(bx.lock_finished("terra dev").unwrap());
+            drop(bx.lock_finished().unwrap());
             write_guest_data(&root);
         }
     }
@@ -284,46 +273,40 @@ pub(crate) mod tests {
         assert!(!scratch.exists());
     }
 
-    /// Replacing a finished root asks even for an unchanged recipe, and the page names the volumes
-    /// setup would empty. Retrying an unfinished setup does not ask again.
+    /// Every setup asks, over a finished root or an unfinished one and even for an unchanged
+    /// recipe, and the page names the volumes setup empties.
     #[tokio::test]
-    async fn setup_asks_before_it_replaces_a_finished_root() {
+    async fn every_setup_asks_and_a_dry_run_changes_nothing() {
         let _home = TestHome::new();
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path();
         let bx = set_up_box(
             project,
             "volumes:\n  - {name: kept, guest: /kept, size_mib: 8}\n  \
-             - {name: cache, guest: /cache, size_mib: 8, lifetime: setup}\n",
+             - {name: cache, guest: /cache, size_mib: 8, lifetime: setup}\n  \
+             - {name: scratch, guest: /scratch, size_mib: 8, lifetime: boot}\n",
         );
-        let setup =
-            async |args: SetupArgs| run(&args, Some("./dev.yaml"), project, project, false).await;
-        let before = snapshot(&bx);
-        for args in [
-            setup_args(NO_TRUST),
-            dry_run_args(NO_TRUST),
-            setup_args(trust_another_review()),
-        ] {
-            let refusal = setup(args).await.unwrap_err().to_string();
-            assert!(refusal.contains("rebuild dev"), "{refusal}");
-            assert!(
-                refusal.contains("deletes the data in these volumes: cache.\n"),
-                "{refusal}"
-            );
-            assert!(refusal.contains("--trust-recipe="), "{refusal}");
+        let setup = async |args: SetupArgs| run(&args, Some("dev"), project, false).await;
+        for is_finished in [true, false] {
+            if !is_finished {
+                bx.remove_setup_stamp().unwrap();
+            }
+            let before = snapshot(&bx);
+            for trust in [NO_TRUST, TRUST_ANY] {
+                assert_eq!(setup(dry_run_args(trust)).await.unwrap(), ExitCode::SUCCESS);
+                assert_eq!(snapshot(&bx), before);
+            }
+            let refusal = setup(setup_args(NO_TRUST)).await.unwrap_err().to_string();
+            for part in [
+                "build dev",
+                "creates a new root filesystem",
+                "deletes any data in these volumes: cache, scratch.\n",
+                "--trust-recipe=",
+            ] {
+                assert!(refusal.contains(part), "{part}: {refusal}");
+            }
             assert_eq!(snapshot(&bx), before);
         }
-        assert_eq!(
-            setup(dry_run_args(TRUST_ANY)).await.unwrap(),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(snapshot(&bx), before);
-
-        bx.remove_setup_stamp().unwrap();
-        assert_eq!(
-            setup(dry_run_args(NO_TRUST)).await.unwrap(),
-            ExitCode::SUCCESS
-        );
     }
 
     #[tokio::test]
@@ -336,7 +319,7 @@ pub(crate) mod tests {
         let before = snapshot(&bx);
         std::fs::write(project.join("dev.yaml"), recipe.replace("16", "15")).unwrap();
         let args = setup_args(TRUST_ANY);
-        let error = run(&args, Some("./dev.yaml"), project, project, false)
+        let error = run(&args, Some("dev"), project, false)
             .await
             .unwrap_err()
             .to_string();
@@ -389,14 +372,12 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let _home = TestHome::new();
         let bx = BoxRef::resolve(&project, "dev").unwrap();
-        let dry_run = dry_run_args(TRUST_ANY);
+        let dry_run = dry_run_args(NO_TRUST);
 
         // A recipe a setup would take: reported, and nothing is built.
         std::fs::write(project.join("dev.yaml"), "hw:\n  cpus: 1\n").unwrap();
         assert_eq!(
-            run(&dry_run, Some("./dev.yaml"), &project, &project, false)
-                .await
-                .unwrap(),
+            run(&dry_run, Some("dev"), &project, false).await.unwrap(),
             ExitCode::SUCCESS
         );
         assert!(
@@ -422,7 +403,7 @@ pub(crate) mod tests {
         .unwrap();
         let err = format!(
             "{:#}",
-            run(&dry_run, Some("./dev.yaml"), &project, &project, false)
+            run(&dry_run, Some("dev"), &project, false)
                 .await
                 .expect_err("a dry run must not pass a recipe `terra setup` would refuse")
         );
@@ -433,35 +414,25 @@ pub(crate) mod tests {
         );
     }
 
-    /// Setup takes the box's lock before it puts the recipe to anyone, so a
-    /// box another terra holds is refused up front - a dry run included - and
-    /// nothing changes under the question.
+    /// A preview only reads, so it also answers for a running box.
     #[tokio::test]
     async fn a_held_box_is_refused_before_its_recipe_is_asked_about() {
         let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
+        let project = dir.path();
         let _home = TestHome::new();
-        let bx = BoxRef::resolve(&project, "dev").unwrap();
-        std::fs::create_dir_all(bx.get_dir()).unwrap();
+        let bx = BoxRef::resolve(project, "dev").unwrap();
         std::fs::write(project.join("dev.yaml"), "hw:\n  cpus: 1\n").unwrap();
-        let dry_run = dry_run_args(TRUST_ANY);
 
         let held = bx.lock_run().unwrap();
-        let err = format!(
-            "{:#}",
-            run(&dry_run, Some("./dev.yaml"), &project, &project, false)
-                .await
-                .expect_err("a held box must be refused")
-        );
-        assert!(err.contains("locked by another terra command"), "{err}");
-        drop(held);
-
-        assert_eq!(
-            run(&dry_run, Some("./dev.yaml"), &project, &project, false)
-                .await
-                .unwrap(),
-            ExitCode::SUCCESS
-        );
+        BoxRef::mark_running(&held).unwrap();
+        let before = snapshot(&bx);
+        let error = run(&setup_args(NO_TRUST), Some("dev"), project, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is running - stop it first"), "{error}");
+        let preview = run(&dry_run_args(NO_TRUST), Some("dev"), project, false).await;
+        assert_eq!(preview.unwrap(), ExitCode::SUCCESS);
+        assert_eq!(snapshot(&bx), before);
     }
 }

@@ -399,10 +399,10 @@ acceptance still requires running it on the affected host.
 
 Root and volume images start from formatted ext4 files. Setup decompresses and
 sizes a new root image, empties setup-lifetime images and keeps box-lifetime
-ones. `reconfigure` only grows images and creates missing ones. Workload boots
-recreate boot-lifetime images. The guest grows the root filesystem on writable
-boots and volume filesystems on each boot. Runtime hosts need no formatting
-tools or image downloads.
+ones. `reconfigure` only grows images. Workload boots recreate boot-lifetime
+images. The guest grows the root filesystem on writable boots and volume
+filesystems on each boot. Runtime hosts need no formatting tools or image
+downloads.
 
 The read-only boot filesystem has no journal. Each boot uses the kernel and
 boot disk from the binary that starts it.

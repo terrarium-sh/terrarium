@@ -45,56 +45,41 @@ writable parent. See [mounts](recipe.md#mounts).
 
 Keep recipes and `terra.yaml` out of writable shares. A guest that can edit
 either file can request more access or change commands. Bare `--trust-recipe`
-approves those edits without prompting. Check all writable shares for paths
-to those files, even if a separate mount provides read-only access.
+and `--trust-manifest` each trust the current contents of their respective
+file. Check all writable shares for paths to those files, even if a separate
+mount provides read-only access.
 
 Terra trusts the applied `recipe.yaml` in the box's host state. Direct edits
 can bypass review. Edit the source recipe and
-[apply it](recipe.md#applying-changes) with `setup` or `reconfigure`. In a
-project without a manifest, pass the recipe path. Passing only the box name
-there reuses the applied recipe.
+[apply it](recipe.md#applying-changes) with `setup` or `reconfigure`.
 
-`setup` and `reconfigure` require approval for a new or changed recipe and for
-changes to resolved workload mount or `env_file` paths. Workload boots verify
-that these paths still match the approved paths. Every setup checks and
-approves setup mount targets, and asks before it replaces a finished root.
-Replacing a directory at the same path keeps its approval. A changed command
+Pin a recipe with `--trust-recipe=HASH` and a project manifest with
+`--trust-manifest=HASH`. Each is the SHA-256 of the exact file bytes before
+variable expansion. Comments, formatting and edits to any box in `terra.yaml`
+affect the corresponding hash. The recipe hash uses the saved recipe's bytes
+when Terra falls back to it, or the embedded recipe bytes on import. File
+hashes exclude inferred defaults, resolved paths, symlink targets, mount
+contents, `env_file` contents and imported disk images.
+
+`terra <box> setup --dry-run` previews the recipe and prints the applicable
+flags with hashes. `show --diff` prints them with pending changes. Without a
+terminal, reviews hide inline `env` values. They still show variables expanded
+into commands or paths. Check the source before pinning the hashes. Someone who
+knows the rest of a file can use its hash to test guesses for a hidden value.
+Keep secrets in an `env_file` outside writable shares. See
+[unattended runs](usage.md#trust-files-in-unattended-runs).
+
+Terra validates host paths and reports symlink targets and warnings even for
+trusted files. Trust flags let `setup` and `reconfigure` accept the current
+paths, including changed targets. Check resolved paths in a dry run before
+trusting the files. Every setup resolves its setup mounts again and shows their
+targets for approval. Workload boots refuse workload mounts and `env_file` paths
+that moved since approval.
+Replacing a directory at the same path keeps its approval. Relative paths in
+another project grant access to that project's directories. A changed command
 runs with all grants for its phase.
 
-In an unattended run, both commands refuse an unapproved change and print the
-review and hash with inline `env:` values hidden. Review those values in a
-terminal with `setup --dry-run` or at the `reconfigure` prompt before pinning
-the hash. Use bare `--trust-recipe` only for a trusted recipe
-whose contents and host paths are under your control.
-
-The hash covers the normalized recipe, including inline `env:` values. Terra
-expands variables, normalizes guest paths, trims `workload.sudo` entries, and
-fills in hardware, component, and network defaults. A change to a default can
-invalidate a pinned hash. Anyone who knows the rest of the recipe can use the
-hash to test guesses for a hidden inline value. Keep secrets in an `env_file`
-outside writable shares.
-
-Host paths appear as written. Terra checks for symlink redirects below the
-project directory for relative paths, below the home directory for `~/` paths,
-and below the first directory for absolute paths. In `/data/src`, a symlink at
-`src` adds its absolute target to the review and the hash. A symlink at `/data`
-alone leaves the hash unchanged. The hash includes setup mount redirects for
-`reconfigure` too, although it does not use those mounts.
-
-**A matching hash can approve a different host path.** If the `/data` symlink
-changes target, Terra reports the old and new mount targets when it has a
-previous approval to compare. With a matching `--trust-recipe=HASH`, it accepts
-the change without prompting.
-
-The box name and action are outside the hash. **Relative paths in another
-project grant access to that project's directories.** Moving a project can
-change the hash if a symlink's absolute target changes. With
-`--trust-recipe=HASH`, Terra refuses a mismatch even for an applied recipe.
-Use `setup --dry-run` to review a pending recipe change and `show` to view
-the applied recipe of an existing box.
-
-The hash excludes mount contents, `env_file` contents and imported disk
-images. Values from `env_file` override matching `env:` values at each boot.
+Values from `env_file` override matching `env:` values at each boot.
 `setup`, `reconfigure` and import compare paths and refuse a recipe if a
 writable mount in either phase contains its `env_file`. A refusal leaves the
 applied recipe in place. Hard links, case-insensitive filesystems, and other

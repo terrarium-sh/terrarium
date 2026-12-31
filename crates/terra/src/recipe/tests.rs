@@ -1,12 +1,16 @@
 use super::*;
 
+/// `text` parsed, with its host paths made absolute against `project_dir`.
+pub(crate) fn parse_in_project(text: &str, project_dir: &Path, source: &Path) -> Result<Recipe> {
+    resolve_host_paths(parse_recipe(text, source)?, project_dir)
+}
+
 /// The two directories a load spends: the shell's, which finds the recipe
 /// file, and the box's, which its mounts are relative to.
 fn load_from(arg: &str, cwd: &Path, project_dir: &Path) -> Result<Recipe> {
     let recipe = crate::recipe::resolve::read_recipe(arg, &vars::Vars::new(), cwd)?
-        .ok_or_else(|| crate::recipe::resolve::build_missing_recipe_error(arg, arg, cwd))
         .context("resolving the recipe")?;
-    parse_recipe(&recipe.text, project_dir, &recipe.from)
+    parse_in_project(&recipe.text, project_dir, &recipe.from)
 }
 
 fn load(arg: &str, cwd: &Path) -> Result<Recipe> {
@@ -15,7 +19,7 @@ fn load(arg: &str, cwd: &Path) -> Result<Recipe> {
 
 fn read_fully(text: &str, project_dir: &Path, source: &Path) -> Result<Recipe> {
     let project_dir = std::fs::canonicalize(project_dir)?;
-    let mut recipe = parse_recipe(text, &project_dir, source)?;
+    let mut recipe = parse_in_project(text, &project_dir, source)?;
     merge_env_file(&mut recipe)?;
     Ok(recipe)
 }
@@ -53,7 +57,7 @@ fn parsing_a_recipe_does_not_touch_the_host_paths_it_names() {
     let project = dir.path();
     let yaml = "workload:\n  mounts:\n    - ./gone:/work:rw\n";
 
-    let mut recipe = parse_recipe(yaml, project, Path::new("r.yaml")).unwrap();
+    let mut recipe = parse_in_project(yaml, project, Path::new("r.yaml")).unwrap();
     assert_eq!(
         recipe.workload.mounts[0].host,
         project.join("gone"),
@@ -151,7 +155,8 @@ fn network_mode_parses_from_yaml_scalar() {
 
 #[test]
 fn local_only_networking_is_explicit_and_refuses_host_grants() {
-    let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
+    let try_parse =
+        |yaml: &str| parse_in_project(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     assert!(Network::default().enabled);
     let defaults = try_parse("{setup: {network: {}}, workload: {network: {}}}").unwrap();
     assert!(defaults.setup.network.enabled && defaults.workload.network.enabled);
@@ -179,7 +184,8 @@ fn local_only_networking_is_explicit_and_refuses_host_grants() {
 
 #[test]
 fn network_belongs_to_a_phase() {
-    let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
+    let try_parse =
+        |yaml: &str| parse_in_project(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     let error = format!(
         "{:#}",
         try_parse("network: {enabled: false}\n").unwrap_err()
@@ -286,7 +292,7 @@ fn a_deleted_env_file_does_not_stop_the_recipe_parsing() {
     let dir = tempfile::tempdir().unwrap();
     let recipe = "workload:\n  mounts:\n    - .:/work:rw\nenv_file: ./gone.env\n";
 
-    let mut recipe = parse_recipe(recipe, dir.path(), Path::new("r.yaml"))
+    let mut recipe = parse_in_project(recipe, dir.path(), Path::new("r.yaml"))
         .expect("a missing env_file is not a parse failure");
     assert_eq!(
         recipe.workload.mounts[0].host,
@@ -357,7 +363,7 @@ fn another_users_home_is_refused_not_silently_made_relative() {
     );
 
     // …and it reaches the recipe, which is where anyone would meet it.
-    let err = parse_recipe(
+    let err = parse_in_project(
         "workload:\n  mounts:\n    - \"~alice/data:/work:rw\"\n",
         Path::new("/proj"),
         Path::new("r.yaml"),
@@ -381,7 +387,7 @@ fn env_the_guest_cannot_export_is_refused() {
         "env:\n  \"FOO BAR\": x\n",
         "env:\n  \"FOO\\tBAR\": x\n",
     ] {
-        let err = parse_recipe(yaml, Path::new("/proj"), Path::new("r.yaml"))
+        let err = parse_in_project(yaml, Path::new("/proj"), Path::new("r.yaml"))
             .unwrap_err()
             .to_string();
         assert!(
@@ -390,7 +396,7 @@ fn env_the_guest_cannot_export_is_refused() {
         );
     }
     // A value may contain `=`; only names are restricted.
-    let ok = parse_recipe(
+    let ok = parse_in_project(
         "env:\n  API_KEY: sk-with=equals\n",
         Path::new("/proj"),
         Path::new("r.yaml"),
@@ -399,30 +405,11 @@ fn env_the_guest_cannot_export_is_refused() {
     assert_eq!(ok.env["API_KEY"], "sk-with=equals");
 }
 
-/// A manifest entry names its recipe by path: a bare word
-/// would read as a box name, one argument meaning two things. Refused with
-/// the spelling that works - and only a manifest that is not there at all
-/// reads as "none", so an unreadable one cannot silently change what a
-/// bare name means.
+/// Only a manifest that is not there at all reads as "none", so an unreadable one cannot
+/// silently change what a bare name means.
 #[test]
-fn a_manifest_reference_must_be_a_recipe_path() {
+fn a_manifest_that_cannot_be_read_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(MANIFEST_FILE), "boxes:\n  dev: example\n").unwrap();
-    let err = load_manifest(dir.path()).unwrap_err().to_string();
-    assert!(err.contains("not a recipe path"), "{err}");
-    assert!(
-        err.contains("./example.yaml"),
-        "the fix is spelled out: {err}"
-    );
-
-    std::fs::write(
-        dir.path().join(MANIFEST_FILE),
-        "boxes:\n  dev: {recipe: example, vars: {a: 1}}\n",
-    )
-    .unwrap();
-    let err = load_manifest(dir.path()).unwrap_err().to_string();
-    assert!(err.contains("not a recipe path"), "{err}");
-
     std::fs::write(
         dir.path().join(MANIFEST_FILE),
         "boxes:\n  dev: {recipe: ./dev.yaml, var: {a: 1}}\n",
@@ -475,7 +462,8 @@ fn unknown_keys_and_missing_required_fields_are_refused() {
 
 #[test]
 fn fields_outside_their_phase_are_refused() {
-    let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
+    let try_parse =
+        |yaml: &str| parse_in_project(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     for (yaml, field) in [
         ("mounts: [.:/work:rw]\n", "mounts"),
         ("daemons: [echo ready]\n", "daemons"),
@@ -548,7 +536,8 @@ fn both_phases_require_a_mount_mode_and_read_it() {
 
 #[test]
 fn validate_volume_names() {
-    let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
+    let try_parse =
+        |yaml: &str| parse_in_project(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     assert!(try_parse("volumes:\n  - {name: data, guest: /data, size_mib: 64}\n").is_ok());
     // The name is required - it keys the image file.
     assert!(try_parse("volumes:\n  - {guest: /data, size_mib: 64}\n").is_err());
@@ -613,7 +602,8 @@ fn a_root_or_volume_too_small_for_its_filesystem_is_refused() {
 /// grant rather than widening any.
 #[test]
 fn sudo_entries_are_normalized_to_bare_commands() {
-    let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
+    let try_parse =
+        |yaml: &str| parse_in_project(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     assert_eq!(
         try_parse("workload: {sudo: [apk]}\n")
             .unwrap()
@@ -655,7 +645,8 @@ fn sudo_entries_are_normalized_to_bare_commands() {
 /// and listed that very rule on the page the approving `y` was given to.
 #[test]
 fn a_network_section_the_gateway_is_refused_by_fails_the_recipe() {
-    let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
+    let try_parse =
+        |yaml: &str| parse_in_project(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     for phase in ["setup", "workload"] {
         for (network, wanted) in [
             ("allow: [\"10.0.0.0/33\"]", "prefix length"),
@@ -695,7 +686,8 @@ fn a_network_section_the_gateway_is_refused_by_fails_the_recipe() {
 /// memory dies part-way through its kernel, which reads as a hang.
 #[test]
 fn hardware_a_vm_cannot_be_built_from_is_refused() {
-    let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
+    let try_parse =
+        |yaml: &str| parse_in_project(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     let err = try_parse("hw:\n  cpus: 0\n").unwrap_err().to_string();
     assert!(err.contains("hw.cpus"), "{err}");
 
@@ -723,7 +715,8 @@ fn hardware_a_vm_cannot_be_built_from_is_refused() {
 /// across the kinds, where a volume lands on top of a share.
 #[test]
 fn one_guest_path_carries_one_thing() {
-    let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
+    let try_parse =
+        |yaml: &str| parse_in_project(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     for clash in [
         "workload:\n  mounts:\n    - ./a:/work:rw\n    - ./b:/work:rw\n",
         "setup:\n  mounts:\n    - ./a:/setup:rw\n    - ./b:/setup:rw\n",
@@ -751,7 +744,8 @@ fn one_guest_path_carries_one_thing() {
 /// volumes; component prefixes and different phases remain independent.
 #[test]
 fn guest_mount_paths_do_not_overlap_within_a_phase() {
-    let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
+    let try_parse =
+        |yaml: &str| parse_in_project(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     for (first, second) in [("/work", "/work/cache"), ("/work/cache", "/work")] {
         for phase in ["setup", "workload"] {
             for recipe in [
@@ -826,14 +820,6 @@ fn malformed_mount_entries_are_refused() {
 }
 
 #[test]
-fn missing_recipe_names_the_path() {
-    let err = load("no-such-profile-xyz", Path::new("/proj"))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("resolving the recipe"), "{err}");
-}
-
-#[test]
 fn recipes_and_manifests_have_a_bounded_read() {
     let dir = tempfile::tempdir().unwrap();
     let oversized = dir.path().join("large.yaml");
@@ -841,7 +827,7 @@ fn recipes_and_manifests_have_a_bounded_read() {
         .unwrap()
         .set_len(MAX_RECIPE_BYTES + 1)
         .unwrap();
-    let recipe = format!("{:#}", load_path(&oversized, dir.path()).unwrap_err());
+    let recipe = format!("{:#}", read_recipe_text(&oversized).unwrap_err());
     assert!(recipe.contains("larger than"), "{recipe}");
     std::fs::rename(&oversized, dir.path().join(MANIFEST_FILE)).unwrap();
     let manifest = format!("{:#}", load_manifest(dir.path()).unwrap_err());
@@ -869,7 +855,7 @@ fn a_shell_line_with_a_nul_is_refused() {
     ] {
         let err = format!(
             "{:#}",
-            parse_recipe(recipe, &cwd, Path::new("t.yaml")).unwrap_err()
+            parse_in_project(recipe, &cwd, Path::new("t.yaml")).unwrap_err()
         );
         assert!(
             err.contains(&format!("{field} cannot contain a NUL")),
@@ -877,7 +863,7 @@ fn a_shell_line_with_a_nul_is_refused() {
         );
     }
     let multi_line = "workload:\n  run: |\n    set -e\n    echo ok\n";
-    parse_recipe(multi_line, &cwd, Path::new("t.yaml")).expect("a multi-line run is a script");
+    parse_in_project(multi_line, &cwd, Path::new("t.yaml")).expect("a multi-line run is a script");
 }
 
 /// A guest path: a relative one has no host cwd to mean and would silently
@@ -885,19 +871,20 @@ fn a_shell_line_with_a_nul_is_refused() {
 #[test]
 fn a_relative_workdir_is_refused() {
     let cwd = std::env::temp_dir();
-    let err = parse_recipe("workload:\n  workdir: work\n", &cwd, Path::new("t.yaml")).unwrap_err();
+    let err =
+        parse_in_project("workload:\n  workdir: work\n", &cwd, Path::new("t.yaml")).unwrap_err();
     let err = format!("{err:#}");
     assert!(err.contains("workload.workdir"), "{err}");
     assert!(err.contains("guest path must be absolute"), "{err}");
 
-    let ok = parse_recipe("workload:\n  workdir: /work\n", &cwd, Path::new("t.yaml")).unwrap();
+    let ok = parse_in_project("workload:\n  workdir: /work\n", &cwd, Path::new("t.yaml")).unwrap();
     assert_eq!(ok.workload.workdir.unwrap(), Path::new("/work"));
 
-    let err = parse_recipe("setup:\n  workdir: work\n", &cwd, Path::new("t.yaml")).unwrap_err();
+    let err = parse_in_project("setup:\n  workdir: work\n", &cwd, Path::new("t.yaml")).unwrap_err();
     let err = format!("{err:#}");
     assert!(err.contains("setup.workdir"), "{err}");
     assert!(err.contains("guest path must be absolute"), "{err}");
-    let ok = parse_recipe("setup:\n  workdir: /setup\n", &cwd, Path::new("t.yaml")).unwrap();
+    let ok = parse_in_project("setup:\n  workdir: /setup\n", &cwd, Path::new("t.yaml")).unwrap();
     assert_eq!(ok.setup.workdir.unwrap(), Path::new("/setup"));
 }
 
@@ -951,7 +938,8 @@ fn guest_paths_with_a_nul_are_refused_before_normalization() {
 
 #[test]
 fn component_memory_defaults_overrides_and_validation() {
-    let try_parse = |yaml: &str| parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
+    let try_parse =
+        |yaml: &str| parse_in_project(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"));
     let defaults = try_parse("{}").unwrap();
     assert_eq!(defaults.components.memory_mib, 16);
     let custom = try_parse("components: {memory_mib: 32}").unwrap();
@@ -993,25 +981,12 @@ fn recipe_reads_reject_fifos_and_device_symlinks() {
 }
 
 #[test]
-fn manifest_reference_errors_escape_terminal_controls() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join(MANIFEST_FILE),
-        "boxes:\n  dev: \"bad\\e\\a\"\n",
-    )
-    .unwrap();
-    let error = load_manifest(dir.path()).unwrap_err().to_string();
-    assert!(!error.contains(['\x1b', '\x07']), "{error:?}");
-    assert!(error.contains("not a recipe path"), "{error}");
-}
-
-#[test]
 fn yaml_errors_escape_terminal_controls() {
     let dir = tempfile::tempdir().unwrap();
     let yaml = "\"\\e]52;c;payload\\a\": true\n";
     std::fs::write(dir.path().join(MANIFEST_FILE), yaml).unwrap();
     for error in [
-        parse_recipe(yaml, dir.path(), Path::new("r.yaml")).unwrap_err(),
+        parse_in_project(yaml, dir.path(), Path::new("r.yaml")).unwrap_err(),
         load_manifest(dir.path()).unwrap_err(),
     ] {
         let message = format!("{error:#}");
@@ -1032,7 +1007,7 @@ fn validation_errors_escape_terminal_controls() {
     ] {
         let error = format!(
             "{:#}",
-            parse_recipe(yaml, dir.path(), Path::new("r.yaml")).unwrap_err()
+            parse_in_project(yaml, dir.path(), Path::new("r.yaml")).unwrap_err()
         );
         assert!(!error.contains(['\x1b', '\x07']), "{error:?}");
     }
@@ -1164,7 +1139,7 @@ fn volume_lifetimes_reject_unknown_values() {
 }
 
 fn try_parse_recipe(yaml: &str) -> Result<Recipe> {
-    parse_recipe(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"))
+    parse_in_project(yaml, Path::new("/proj"), Path::new("/proj/r.yaml"))
 }
 
 const OVERLAY_HW: &str = "hw: {rootfs_readonly: true}\n";
@@ -1276,7 +1251,7 @@ fn a_manifests_vars_are_typed_yaml_values() {
         let vars = &entry.vars;
         let recipe = crate::recipe::resolve::read_recipe(&entry.recipe_path, vars, dir.path())?;
         let recipe = recipe.unwrap();
-        parse_recipe(&recipe.text, dir.path(), &recipe.from)
+        parse_in_project(&recipe.text, dir.path(), &recipe.from)
     };
     let recipe = read_box_recipe("ci").unwrap();
     assert_eq!(recipe.hw.cpus, 2);
@@ -1312,7 +1287,6 @@ fn a_manifests_vars_are_typed_yaml_values() {
             "boxes:\n  dev: ./box.yaml\n  dev: ./box.yaml\n",
             "duplicate entry with key \"dev\"",
         ),
-        ("boxes:\n  dev: !!binary Li9h\n", "not a recipe path"),
         (
             "boxes:\n  dev: {recipe: ./box.yaml, vars: {3.10: x}}\n",
             "a var name is not text; quote it",

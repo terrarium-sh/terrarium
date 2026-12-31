@@ -58,8 +58,8 @@ pub async fn connect_to_agent(
         if hint_at.is_some_and(|at| Instant::now() > at) {
             hint_at = None;
             eprintln!(
-                "terra: still waiting for {bx}'s {what} - `{} --diagnostics --follow` shows the guest boot",
-                bx.build_logs_command()
+                "terra: still waiting for {bx}'s {what} - `{}` shows the guest boot",
+                bx.build_box_command("logs --diagnostics --follow")
             );
         }
         if let Err(error) = still_waiting() {
@@ -85,8 +85,8 @@ pub async fn connect_to_agent(
                     anyhow::ensure!(
                         hello == protocol::AGENT_HELLO,
                         "the agent in {bx} does not speak this terra's protocol - \
-                     `terra {name} stop` and start it again on this build",
-                        name = bx.get_name()
+                     `{}` and start it again on this build",
+                        bx.build_box_command("stop")
                     );
                     if protocol::write_frame_async(&mut stream, &service)
                         .await
@@ -106,45 +106,57 @@ pub async fn connect_to_running_agent(
     verb: &str,
     service: AgentService,
     what: &str,
-    timeout: Option<u64>,
+    timeout: Option<Duration>,
 ) -> Result<AsyncLocalStream> {
     ensure_running(bx, verb)?;
-    connect_to_agent(bx, service, what, wait_while_running(bx, timeout)).await
+    wait_for_agent(bx, service, what, timeout, || Ok(())).await
 }
 
 pub fn still_serving(bx: &BoxRef, stopped: &str) -> Result<()> {
-    match bx.get_holder()? {
-        Holder::Running => Ok(()),
-        Holder::SettingUp => Err(bx.setup_holds_it()),
-        Holder::Free => Err(anyhow::anyhow!("{bx} {stopped}")),
-    }
+    anyhow::ensure!(
+        bx.ensure_free_or_running()? == Holder::Running,
+        "{bx} {stopped}"
+    );
+    Ok(())
 }
 
 fn ensure_running(bx: &BoxRef, verb: &str) -> Result<()> {
     still_serving(
         bx,
         &format!(
-            "is not running - `terra {verb}` talks to the live agent \
-             (`terra {} -d` first)",
-            bx.get_name()
+            "is not running - `{verb}` needs a running box (`{}` first)",
+            bx.build_box_command("-d")
         ),
     )
 }
 
-pub(crate) fn wait_while_running(bx: &BoxRef, timeout: Option<u64>) -> impl FnMut() -> Result<()> {
-    let deadline =
-        timeout.map(|secs| (crate::sys::deadline_after(Duration::from_secs(secs)), secs));
-    move || {
-        still_serving(bx, "stopped before its agent answered")?;
-        if let Some((deadline, secs)) = deadline {
-            anyhow::ensure!(
-                Instant::now() < deadline,
-                "{bx}'s agent did not answer within the --agent-timeout of {secs}s \
-                 (still booting, or being set up?)"
-            );
-        }
-        Ok(())
+fn ensure_still_running(bx: &BoxRef) -> Result<()> {
+    still_serving(bx, "stopped before its agent answered")
+}
+
+pub(crate) async fn wait_for_agent(
+    bx: &BoxRef,
+    service: AgentService,
+    what: &str,
+    timeout: Option<Duration>,
+    mut check_vm: impl FnMut() -> Result<()>,
+) -> Result<AsyncLocalStream> {
+    let connect = connect_to_agent(bx, service, what, || {
+        ensure_still_running(bx)?;
+        check_vm()
+    });
+    let Some(limit) = timeout else {
+        return connect.await;
+    };
+    if !limit.is_zero()
+        && let Ok(result) = tokio::time::timeout(limit, connect).await
+    {
+        return result;
     }
+    anyhow::bail!(
+        "{bx}'s agent did not answer within --agent-timeout {} (still booting?)",
+        humantime::format_duration(limit)
+    )
 }
 
 /// Sends one session-control request and reads its one reply, named by `reply` in errors.
@@ -152,7 +164,7 @@ async fn request_control(
     bx: &BoxRef,
     verb: &str,
     request: &protocol::SessionControlRequest,
-    agent_timeout: Option<u64>,
+    agent_timeout: Option<Duration>,
     reply: &str,
 ) -> Result<SessionControlReply> {
     let mut stream = connect_to_running_agent(
@@ -180,7 +192,10 @@ fn answered_another_request(reply: &str) -> anyhow::Error {
     anyhow::anyhow!("the agent answered another request instead of sending {reply}")
 }
 
-pub async fn list_clients(bx: &BoxRef, agent_timeout: Option<u64>) -> Result<Vec<SessionClient>> {
+pub async fn list_clients(
+    bx: &BoxRef,
+    agent_timeout: Option<Duration>,
+) -> Result<Vec<SessionClient>> {
     const REPLY: &str = "the session listing";
     match request_control(
         bx,
@@ -198,7 +213,11 @@ pub async fn list_clients(bx: &BoxRef, agent_timeout: Option<u64>) -> Result<Vec
     }
 }
 
-pub async fn detach_client(bx: &BoxRef, client_id: u64, agent_timeout: Option<u64>) -> Result<()> {
+pub async fn detach_client(
+    bx: &BoxRef,
+    client_id: u64,
+    agent_timeout: Option<Duration>,
+) -> Result<()> {
     const REPLY: &str = "the detach reply";
     match request_control(
         bx,
@@ -219,7 +238,7 @@ pub async fn detach_client(bx: &BoxRef, client_id: u64, agent_timeout: Option<u6
     }
 }
 
-pub async fn detach_all(bx: &BoxRef, agent_timeout: Option<u64>) -> Result<u64> {
+pub async fn detach_all(bx: &BoxRef, agent_timeout: Option<Duration>) -> Result<u64> {
     const REPLY: &str = "the detach replies";
     match request_control(
         bx,
@@ -732,6 +751,7 @@ mod tests {
         let bx = BoxRef::resolve(project_dir, "dev").unwrap();
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         let lock = bx.lock_run().unwrap();
+        BoxRef::mark_running(&lock).unwrap();
         let listener = LocalListener::bind(bx.get_dir().join(crate::state::AGENT_SOCKET)).unwrap();
         let reply = protocol::encode_frame(reply).unwrap();
         let agent = std::thread::spawn(move || {
@@ -781,6 +801,28 @@ mod tests {
                 "{error}"
             );
             agent.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_timeout_bounds_a_silent_handshake() {
+        let home = crate::sys::TestHome::new();
+        let bx = BoxRef::resolve(home.get_path(), "dev").unwrap();
+        let lock = bx.lock_run().unwrap();
+        BoxRef::mark_running(&lock).unwrap();
+        let _listener = LocalListener::bind(bx.get_dir().join(crate::state::AGENT_SOCKET)).unwrap();
+        for (limit, printed) in [(Duration::ZERO, "0s"), (Duration::from_millis(25), "25ms")] {
+            let error =
+                tokio::time::timeout(AGENT_HELLO_WAIT_TIMEOUT, list_clients(&bx, Some(limit)))
+                    .await
+                    .expect("client waited out the full handshake timeout")
+                    .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("--agent-timeout {printed}")),
+                "{error}"
+            );
         }
     }
 
@@ -910,7 +952,7 @@ mod tests {
 
         let err = list_clients(&bx, None).await.unwrap_err().to_string();
         assert!(err.contains("is not running"), "{err}");
-        assert!(err.contains("terra dev -d"), "{err}");
+        assert!(err.contains(&bx.build_box_command("-d")), "{err}");
         assert!(detach_client(&bx, 1, None).await.is_err());
         assert!(detach_all(&bx, None).await.is_err());
     }
@@ -934,17 +976,24 @@ mod tests {
         let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         let lock = bx.lock_run().unwrap();
+        assert_eq!(
+            ensure_running(&bx, "exec").unwrap_err().to_string(),
+            bx.another_command_holds_it().to_string()
+        );
 
+        BoxRef::mark_running(&lock).unwrap();
         assert!(ensure_running(&bx, "exec").is_ok());
-        let mut still_waiting = wait_while_running(&bx, None);
-        assert!(still_waiting().is_ok(), "a served box is waited on");
+        assert!(
+            ensure_still_running(&bx).is_ok(),
+            "a served box is waited on"
+        );
 
         BoxRef::mark_setting_up(&lock).unwrap();
         for verb in ["exec", "put", "get"] {
             let err = ensure_running(&bx, verb).unwrap_err().to_string();
             assert_eq!(err, bx.setup_holds_it().to_string(), "{verb}");
         }
-        let err = still_waiting()
+        let err = ensure_still_running(&bx)
             .expect_err("a setup that took the box mid-wait was waited out")
             .to_string();
         assert_eq!(err, bx.setup_holds_it().to_string());
@@ -955,7 +1004,7 @@ mod tests {
         // microseconds out so the box reads as stopped.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         assert!(bx.wait_until_free(deadline).unwrap());
-        let err = still_waiting().unwrap_err().to_string();
+        let err = ensure_still_running(&bx).unwrap_err().to_string();
         assert!(err.contains("stopped before its agent answered"), "{err}");
     }
 

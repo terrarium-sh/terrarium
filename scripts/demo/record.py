@@ -33,7 +33,7 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 
 # Each step types its keys, waits for the prompt that marks it done, then pauses for reading.
 STEPS = [
-    ("terra ./dev.yaml setup\r", "[y/N] ", 6.0),
+    ("terra dev setup\r", "[y/N] ", 6.0),
     ("y\r", HOST_PROMPT, 3.5),
     ("terra\r", GUEST_PROMPT, 2.0),
     ("ls\r", GUEST_PROMPT, 2.0),

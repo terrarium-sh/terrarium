@@ -3,15 +3,16 @@
 use super::FileError;
 use terra_limits::MAX_LINK_TARGET_BYTES;
 
-pub const MAX_LEAF_BYTES: usize = 255;
+const MAX_LEAF_BYTES: usize = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeafRules {
+pub(super) enum LeafRules {
+    #[cfg(any(unix, test, kani))]
     Unix,
     Windows,
 }
 
-pub fn validate_leaf_for(name: &str, rules: LeafRules) -> Result<(), FileError> {
+pub(super) fn validate_leaf_for(name: &str, rules: LeafRules) -> Result<(), FileError> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes == b"." || bytes == b".." {
         return Err(FileError::Invalid);
@@ -49,7 +50,7 @@ pub(super) fn is_dos_device_name(name: &str) -> bool {
             && matches!(bytes[3..], [b'1'..=b'9'] | [0xC2, 0xB2 | 0xB3 | 0xB9]))
 }
 
-pub fn validate_target(target: &str) -> Result<(), FileError> {
+pub(super) fn validate_target(target: &str) -> Result<(), FileError> {
     let bytes = target.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_LINK_TARGET_BYTES || bytes.contains(&0) {
         return Err(FileError::Invalid);

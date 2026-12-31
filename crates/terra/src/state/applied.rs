@@ -1,59 +1,43 @@
 //! A box's applied recipe: the recipe it was set up from, and the host paths that recipe was approved for.
 
 use super::BoxRef;
-use crate::recipe::{Recipe, mount_host_paths, read_recipe_text};
+use crate::recipe::{Recipe, read_recipe_text};
+use crate::staging::{StagedFile, stage_file};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The one user-authored file in a box's state dir.
 pub const RECIPE_FILE: &str = "recipe.yaml";
 
 pub const PINNED_PATHS_FILE: &str = "pinned-paths.yaml";
 
+/// The host paths a boot shares. Setup mounts are not here: every setup asks about them again.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct PinnedPaths {
-    /// `None` when no setup approval is recorded on this host: an imported box, or pins rewritten after loss.
-    pub(crate) setup_mounts: Option<Vec<PathBuf>>,
     pub(crate) mounts: Vec<PathBuf>,
     pub(crate) env_file: Option<PathBuf>,
 }
 
 impl PinnedPaths {
-    pub(crate) fn new(recipe: &Recipe, setup_mounts: Option<Vec<PathBuf>>) -> Self {
+    /// `recipe` must have its workload paths resolved.
+    pub(crate) fn new(recipe: &Recipe) -> Self {
         Self {
-            setup_mounts,
-            mounts: mount_host_paths(&recipe.workload.mounts).cloned().collect(),
+            mounts: recipe
+                .workload
+                .mounts
+                .iter()
+                .map(|mount| mount.host.clone())
+                .collect(),
             env_file: recipe.env_file.clone(),
         }
-    }
-
-    pub(crate) fn for_setup(recipe: &Recipe) -> Self {
-        Self::new(
-            recipe,
-            Some(mount_host_paths(&recipe.setup.mounts).cloned().collect()),
-        )
-    }
-
-    pub(crate) fn for_kept_root(recipe: &Recipe, existing: Option<&Self>) -> Self {
-        let setup_mounts = existing.and_then(|pins| pins.setup_mounts.clone());
-        Self::new(recipe, setup_mounts)
-    }
-
-    fn matches_workload(&self, recipe: &Recipe) -> bool {
-        self.env_file == recipe.env_file
-            && mount_host_paths(&recipe.workload.mounts).eq(&self.mounts)
     }
 }
 
 impl BoxRef {
     pub(crate) fn has_applied_recipe(&self) -> bool {
         self.get_dir().join(RECIPE_FILE).exists()
-    }
-
-    pub(crate) fn load_applied_recipe(&self) -> Result<Recipe> {
-        crate::recipe::load_path(&self.get_dir().join(RECIPE_FILE), self.get_project_dir())
     }
 
     pub(crate) fn load_pinned_paths(&self) -> Result<Option<PinnedPaths>> {
@@ -70,37 +54,36 @@ impl BoxRef {
     pub(crate) fn verify_workload_pins(&self, recipe: &Recipe) -> Result<()> {
         let pinned = self.load_pinned_paths()?.with_context(|| {
             format!(
-                "{PINNED_PATHS_FILE} is missing - run `terra {} reconfigure` to approve the host paths",
-                self.get_name()
+                "{PINNED_PATHS_FILE} is missing - run `{}` to approve the host paths",
+                self.build_box_command("reconfigure")
             )
         })?;
         anyhow::ensure!(
-            pinned.matches_workload(recipe),
-            "a share or env_file moved since the last approval - run `terra {} reconfigure` to approve it",
-            self.get_name()
+            pinned == PinnedPaths::new(recipe),
+            "a share or env_file moved since the last approval - run `{}` to approve it",
+            self.build_box_command("reconfigure")
         );
         Ok(())
     }
-}
 
-/// Write the applied recipe files that change into `dir`.
-pub(crate) fn write_applied_recipe(
-    dir: &Path,
-    recipe: Option<&str>,
-    pinned_paths: Option<&PinnedPaths>,
-) -> Result<()> {
-    if let Some(paths) = pinned_paths {
-        let path = dir.join(PINNED_PATHS_FILE);
-        crate::vm::image::staged_write(&path, |out| {
-            yaml_serde::to_writer(&mut *out, paths).context("serializing pinned paths")
-        })?;
+    /// Stage the files an approval changes, the recipe first: a commit that stops between them
+    /// leaves a recipe its pins refuse, see `an_old_recipe_never_meets_newly_approved_paths`.
+    pub(crate) fn stage_applied_recipe(
+        &self,
+        recipe: Option<&str>,
+        pinned_paths: Option<&PinnedPaths>,
+    ) -> Result<Vec<StagedFile>> {
+        let recipe = recipe.map(|text| {
+            stage_file(&self.get_dir().join(RECIPE_FILE), |out| {
+                out.write_all(text.as_bytes())
+                    .context("recording the recipe")
+            })
+        });
+        let pinned_paths = pinned_paths.map(|paths| {
+            stage_file(&self.get_dir().join(PINNED_PATHS_FILE), |out| {
+                yaml_serde::to_writer(out, paths).context("serializing pinned paths")
+            })
+        });
+        recipe.into_iter().chain(pinned_paths).collect()
     }
-    if let Some(text) = recipe {
-        let path = dir.join(RECIPE_FILE);
-        crate::vm::image::staged_write(&path, |out| {
-            out.write_all(text.as_bytes())
-                .with_context(|| format!("recording {}", path.display()))
-        })?;
-    }
-    Ok(())
 }

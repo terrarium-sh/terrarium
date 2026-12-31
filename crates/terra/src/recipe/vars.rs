@@ -312,7 +312,7 @@ mod tests {
     }
 
     fn parse(text: &str) -> Result<Recipe> {
-        crate::recipe::parse_recipe(text, Path::new("/p"), "r.yaml".as_ref())
+        crate::recipe::tests::parse_in_project(text, Path::new("/p"), "r.yaml".as_ref())
     }
 
     fn render_error(text: &str, overrides: &str) -> String {

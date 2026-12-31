@@ -7,16 +7,15 @@ use std::path::{Path, PathBuf};
 mod applied;
 mod images;
 mod lock;
-mod replacement;
 mod setup_state;
 
+pub(crate) use applied::PinnedPaths;
 pub use applied::{PINNED_PATHS_FILE, RECIPE_FILE};
-pub(crate) use applied::{PinnedPaths, write_applied_recipe};
-pub(crate) use images::ROOTFS_FILE;
+pub(crate) use images::{ROOTFS_FILE, list_required_images};
 pub(crate) use lock::{HOST_PID_FILE, PID_FILE, SUPERVISOR_PID_FILE};
 pub use lock::{Holder, ProcessIdentity};
 pub use setup_state::{BoxSetupState, BoxState};
-pub(crate) use setup_state::{SETUP_STAMP, is_project_dir_gone};
+pub(crate) use setup_state::{RecipeUpdate, SETUP_STAMP, is_project_dir_gone};
 
 const BOX_HOME: &str = "box";
 
@@ -114,28 +113,37 @@ impl BoxRef {
         Ok(())
     }
 
-    pub fn build_logs_command(&self) -> String {
+    /// `terra <box> <arguments>` for a hint, with `--project` only when the box belongs to
+    /// another directory than the current one.
+    pub(crate) fn build_box_command(&self, arguments: &str) -> String {
+        self.build_box_command_from(std::env::current_dir().ok().as_deref(), arguments)
+    }
+
+    fn build_box_command_from(&self, cwd: Option<&Path>, arguments: &str) -> String {
+        let mut command = String::from("terra ");
+        if cwd != Some(self.project_dir.as_path()) {
+            let project = crate::render::quote_shell_word(&self.project_dir);
+            command = format!("{command}--project {project} ");
+        }
+        command.push_str(&crate::render::quote_shell_word(&self.name));
+        if !arguments.is_empty() {
+            command.push(' ');
+            command.push_str(arguments);
+        }
+        command
+    }
+
+    pub(crate) fn describe_setup_fix(&self) -> String {
         format!(
-            "terra {} logs --project {}",
-            self.name,
-            crate::render::quote_shell_word(&self.project_dir)
+            "run `{}`, which replaces the root filesystem and empties `lifetime: setup` volumes",
+            self.build_box_command("setup")
         )
     }
 
-    pub(crate) fn build_box_command(&self, selector: Option<&str>, cwd: &Path) -> String {
-        let argument = crate::render::quote_shell_word(selector.unwrap_or(&self.name));
-        if self.project_dir == cwd {
-            format!("terra {argument}")
-        } else {
-            let project = crate::render::quote_shell_word(&self.project_dir);
-            format!("terra --project {project} {argument}")
-        }
-    }
-
-    pub(crate) fn report_ready(&self, cwd: &Path) {
+    pub(crate) fn report_ready(&self) {
         eprintln!(
             "terra: {self} is ready - `{}` boots it",
-            self.build_box_command(None, cwd)
+            self.build_box_command("")
         );
     }
 
@@ -167,7 +175,7 @@ impl BoxRef {
                 )
                 .collect::<Vec<_>>()
         };
-        crate::vm::image::staged_write(&project.join(ORIGIN_FILE), |file| {
+        crate::staging::staged_write(&project.join(ORIGIN_FILE), |file| {
             Ok(file.write_all(&bytes)?)
         })
         .context("recording project origin")
@@ -259,7 +267,9 @@ pub fn list_boxes_in(project_state_dir: &Path) -> Result<Vec<(String, PathBuf)>>
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !name.starts_with('.') && name == crate::name::normalize_box_name(&name) {
+        if name == crate::name::normalize_box_name(&name)
+            && crate::name::validate_box_name(&name).is_ok()
+        {
             boxes.push((name, entry.path()));
         }
     }
@@ -594,7 +604,16 @@ pub(crate) mod tests {
         let _home = TestHome::new();
         let dir = tempfile::tempdir().unwrap();
         let project = get_project_state_dir(dir.path()).unwrap();
-        std::fs::create_dir_all(project.join("Dev")).unwrap();
+        for invalid in [
+            "Dev",
+            ".partial",
+            "terra",
+            "reconfigure",
+            "dev.yaml",
+            "two words",
+        ] {
+            std::fs::create_dir_all(project.join(invalid)).unwrap();
+        }
         std::fs::create_dir_all(project.join("ci")).unwrap();
         assert_eq!(list_existing_names(dir.path()).unwrap(), ["ci"]);
     }
@@ -724,6 +743,23 @@ pub(crate) mod tests {
             lengths.iter().all(|n| *n == lengths[0]),
             "socket names must stay the same length: {lengths:?}"
         );
+    }
+
+    #[test]
+    fn a_box_hint_names_the_project_only_from_outside_it() {
+        let _home = TestHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let bx = resolve_box_ref(dir.path());
+        let inside = Some(dir.path());
+        assert_eq!(bx.build_box_command_from(inside, ""), "terra dev");
+        assert_eq!(bx.build_box_command_from(inside, "stop"), "terra dev stop");
+        let project = crate::render::quote_shell_word(dir.path());
+        for cwd in [Some(Path::new("/elsewhere")), None] {
+            assert_eq!(
+                bx.build_box_command_from(cwd, "rm --force"),
+                format!("terra --project {project} dev rm --force")
+            );
+        }
     }
 
     /// Two spellings of one name are one box - one lock, one applied recipe, one root -

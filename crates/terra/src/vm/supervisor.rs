@@ -241,7 +241,7 @@ async fn supervise(
                 }
                 stop_deadline = Some(
                     tokio::time::Instant::now()
-                        + Duration::from_secs(crate::cli::DEFAULT_STOP_TIMEOUT_SECS),
+                        + crate::cli::DEFAULT_STOP_TIMEOUT,
                 );
             }
             () = &mut vm_exited => {
@@ -609,7 +609,7 @@ mod tests {
             boot.mode = mode;
             let error = spawn(&bx, &boot, &lock, &executable).err().unwrap();
             assert!(
-                error.to_string().contains("emptying volume image"),
+                error.to_string().contains("preparing volume image"),
                 "{error:#}"
             );
         }

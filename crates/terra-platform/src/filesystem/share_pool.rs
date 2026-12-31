@@ -302,16 +302,15 @@ impl Descriptors {
         self.0.get(&identity).and_then(Weak::upgrade)
     }
 
-    /// Tracks a new descriptor, refusing one past [`MAX_LIVE_DESCRIPTORS`] live ones.
-    fn insert(&mut self, descriptor: &Arc<Descriptor>) -> Result<(), FileError> {
+    /// Refuses an operation that may add a descriptor past [`MAX_LIVE_DESCRIPTORS`], before it
+    /// changes the host. Operations running side by side can each still add one.
+    fn ensure_room(&mut self) -> Result<(), FileError> {
         if self.0.len() >= MAX_LIVE_DESCRIPTORS {
             self.0.retain(|_, entry| entry.strong_count() > 0);
             if self.0.len() >= MAX_LIVE_DESCRIPTORS {
                 return Err(FileError::LogicalCapacity);
             }
         }
-        self.0
-            .insert(descriptor.identity, Arc::downgrade(descriptor));
         Ok(())
     }
 
@@ -400,7 +399,8 @@ impl Descriptor {
     pub fn lookup(self: &Arc<Self>, name: &str) -> Result<(Arc<Self>, Stat), FileError> {
         let directory = self.resolve_directory()?;
         let stat = self.size_link(&directory, name, directory.stat_at(name)?);
-        Ok((self.intern_child(&stat, name)?, stat))
+        lock(&self.share.descriptors).ensure_room()?;
+        Ok((self.intern_child(&stat, name), stat))
     }
 
     pub fn stat(self: &Arc<Self>) -> Result<Stat, FileError> {
@@ -455,19 +455,21 @@ impl Descriptor {
             return Err(FileError::NotPermitted);
         }
         let directory = self.resolve_directory()?;
+        lock(&self.share.descriptors).ensure_room()?;
         let charge = self.share.pool.charge()?;
         let (file, mut stat) = directory.create_open_at(name, access, disposition, mode)?;
         if truncate {
             file.set_size(0)?;
             stat = file.stat()?;
         }
-        let created = self.intern_child(&stat, name)?;
+        let created = self.intern_child(&stat, name);
         let opened = created.track_open(access, Arc::new(HostFile::Charged(file, charge)));
         Ok((created, stat, opened))
     }
 
     pub fn mkdir(self: &Arc<Self>, name: &str, mode: u32) -> Result<(Arc<Self>, Stat), FileError> {
         let directory = self.resolve_directory()?;
+        lock(&self.share.descriptors).ensure_room()?;
         let charge = self.share.pool.charge()?;
         directory.create_directory_at(name, mode)?;
         let file = open_walkable_directory(&directory, name)?;
@@ -481,7 +483,7 @@ impl Descriptor {
         if stat.kind != Kind::Directory {
             return Err(FileError::Stale);
         }
-        let created = self.intern_child(&stat, name)?;
+        let created = self.intern_child(&stat, name);
         self.share
             .pool
             .keep_resident(&created, 0, HostFile::Charged(file, charge));
@@ -566,13 +568,14 @@ impl Descriptor {
         target: &str,
     ) -> Result<(Arc<Self>, Stat), FileError> {
         let directory = self.resolve_directory()?;
+        lock(&self.share.descriptors).ensure_room()?;
         self.share.root.symlink_at(&directory, name, target)?;
         let stat = directory.stat_at(name).map_err(map_record_error)?;
         if stat.kind != Kind::SymbolicLink {
             return Err(FileError::Stale);
         }
         let stat = self.size_link(&directory, name, stat);
-        Ok((self.intern_child(&stat, name)?, stat))
+        Ok((self.intern_child(&stat, name), stat))
     }
 
     /// Links this object under `parent` as `name`, where it is then looked for first.
@@ -601,10 +604,7 @@ impl Descriptor {
         let overwritten = self
             .cached_directory_at(&new_directory, new_name)
             .filter(|overwritten| overwritten.identity != moved.identity);
-        let moved_directory = lock(&self.share.descriptors)
-            .find(moved.identity)
-            .filter(|descriptor| descriptor.kind == Kind::Directory);
-        self.close_idle_residents_below([moved_directory.as_ref(), overwritten.as_ref()]);
+        self.close_idle_residents_below(Some(moved.identity), overwritten.as_ref());
         directory.rename_at(name, &new_directory, new_name)?;
         lock(&self.share.descriptors).relocate(moved.identity, new_parent, new_name);
         if let Some(overwritten) = overwritten {
@@ -621,7 +621,7 @@ impl Descriptor {
     pub fn rmdir(self: &Arc<Self>, name: &str) -> Result<(), FileError> {
         let directory = self.resolve_directory()?;
         let removed = self.cached_directory_at(&directory, name);
-        self.close_idle_residents_below([removed.as_ref()]);
+        self.close_idle_residents_below(None, removed.as_ref());
         directory.remove_directory_at(name)?;
         if let Some(removed) = removed {
             self.evict_removed_directory(&removed);
@@ -645,13 +645,19 @@ impl Descriptor {
             .filter(|descriptor| descriptor.kind == Kind::Directory)
     }
 
-    /// On Windows, closes the idle resident directories at or below each of `roots`, whose open
-    /// handles would make a rename or removal of `roots` fail.
-    fn close_idle_residents_below<const N: usize>(&self, roots: [Option<&Arc<Self>>; N]) {
-        if !cfg!(windows) || roots.iter().all(Option::is_none) {
+    /// On Windows, open directory handles can block a rename or removal of an ancestor.
+    fn close_idle_residents_below(&self, moved: Option<FileId>, removed: Option<&Arc<Self>>) {
+        if !cfg!(windows) {
             return;
         }
         let descriptors = lock(&self.share.descriptors);
+        let moved_directory = moved
+            .and_then(|id| descriptors.find(id))
+            .filter(|descriptor| descriptor.kind == Kind::Directory);
+        let roots = [moved_directory.as_ref(), removed];
+        if roots.iter().all(Option::is_none) {
+            return;
+        }
         let candidates = descriptors
             .0
             .values()
@@ -786,15 +792,15 @@ impl Descriptor {
     }
 
     /// The descriptor of the object `stat` found at `name`; a live one moves here, so its
-    /// children follow it.
-    fn intern_child(self: &Arc<Self>, stat: &Stat, name: &str) -> Result<Arc<Self>, FileError> {
+    /// children follow it. Callers check [`Descriptors::ensure_room`] first.
+    fn intern_child(self: &Arc<Self>, stat: &Stat, name: &str) -> Arc<Self> {
         let mut descriptors = lock(&self.share.descriptors);
         if let Some(child) = descriptors
             .find(stat.identity)
             .filter(|child| child.kind == stat.kind)
         {
             descriptors.relocate(stat.identity, self, name);
-            return Ok(child);
+            return child;
         }
         let child = Arc::new(Self {
             share: Arc::clone(&self.share),
@@ -808,8 +814,8 @@ impl Descriptor {
             })),
             open_files: Mutex::default(),
         });
-        descriptors.insert(&child)?;
-        Ok(child)
+        descriptors.0.insert(child.identity, Arc::downgrade(&child));
+        child
     }
 
     fn track_open(self: &Arc<Self>, access: Access, file: Arc<HostFile>) -> Arc<Opened> {

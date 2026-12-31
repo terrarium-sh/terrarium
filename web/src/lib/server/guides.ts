@@ -49,8 +49,9 @@ const extractDescription = (markdown: string) => {
 	return sentenceEnd > 0 ? clipped.slice(0, sentenceEnd + 1) : `${clipped.slice(0, clipped.lastIndexOf(' '))}…`;
 };
 
-const rewriteLink = (href: string) => {
-	if (href.startsWith('#') || /^(?:[a-z]+:|\/)/i.test(href)) return href;
+const rewriteLink = (href: string, idPrefix: string) => {
+	if (href.startsWith('#')) return `#${idPrefix}${href.slice(1)}`;
+	if (/^(?:[a-z]+:|\/)/i.test(href)) return href;
 
 	const [path, anchor = ''] = href.split('#', 2);
 	const name = path.replace(/\.md$/, '');
@@ -102,7 +103,7 @@ const renderGuide = (markdown: string, idPrefix = '') =>
 			async: false,
 			renderer,
 			walkTokens(token) {
-				if (token.type === 'link') token.href = rewriteLink(token.href);
+				if (token.type === 'link') token.href = rewriteLink(token.href, idPrefix);
 			}
 		}),
 		idPrefix

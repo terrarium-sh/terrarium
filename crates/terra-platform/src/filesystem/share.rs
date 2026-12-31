@@ -5,6 +5,7 @@ use std::{fs::File, io, path::Path};
 
 use super::{AccessMode, FilesystemStat, positional};
 use crate::guest_runs::total_len;
+use names::{LeafRules, validate_leaf_for, validate_target};
 
 pub fn open_share_root(root: &Path) -> io::Result<File> {
     native::open_share_root(root)
@@ -155,8 +156,6 @@ pub struct DirectoryEntry {
     pub name: String,
     pub kind: Kind,
 }
-
-pub use names::{LeafRules, MAX_LEAF_BYTES, validate_leaf_for, validate_target};
 
 /// Which share root a handle descends from; every root gets its own, even over the same directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

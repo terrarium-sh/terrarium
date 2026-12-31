@@ -336,9 +336,7 @@ mod tests {
         assert!(create_regular_file(directory.path()).is_err());
     }
 
-    /// `-t`/`--timeout` and `--agent-timeout` take any u64, and `Instant + Duration`
-    /// panics on overflow - so `terra stop -t 18446744073709551615` must
-    /// clamp to "forever" rather than take terra down mid-stop.
+    /// Adding a duration like `stop -t 18446744073709551615s` to an Instant can overflow.
     #[test]
     fn an_absurd_wait_becomes_a_far_deadline_not_a_panic() {
         let now = std::time::Instant::now();

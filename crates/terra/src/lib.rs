@@ -27,6 +27,7 @@ mod render;
 #[doc(hidden)]
 pub mod role;
 mod session;
+mod staging;
 mod state;
 mod sys;
 mod vm;
@@ -79,35 +80,30 @@ pub async fn run() -> Result<ExitCode> {
     let is_at_a_terminal = sys::is_at_a_terminal();
 
     let args = cli::parse_or_exit();
-    let read_cwd = || std::env::current_dir().context("could not read current directory");
     let project = args
         .project
         .as_deref()
         .map(std::path::absolute)
         .transpose()
         .context("resolving --project")?;
-    let resolve_project_dir = || project.clone().map_or_else(read_cwd, Ok);
+    let resolve_project_dir = || {
+        project.clone().map_or_else(
+            || std::env::current_dir().context("could not read current directory"),
+            Ok,
+        )
+    };
     // The box is the command line's first word for every verb that takes one,
     // so it is read here rather than eight times over.
     let name = args.name.as_deref();
     match &args.cmd {
-        None => {
-            cmd::start::run(
-                name,
-                &args.boot,
-                &resolve_project_dir()?,
-                &read_cwd()?,
-                is_at_a_terminal,
-            )
-            .await
-        }
+        None => cmd::start::run(name, &args.boot, &resolve_project_dir()?, is_at_a_terminal).await,
         Some(Cmd::Setup(a)) => {
             let project_dir = resolve_project_dir()?;
-            cmd::setup::run(a, name, &project_dir, &read_cwd()?, is_at_a_terminal).await
+            cmd::setup::run(a, name, &project_dir, is_at_a_terminal).await
         }
         Some(Cmd::Reconfigure(a)) => {
             let project_dir = resolve_project_dir()?;
-            cmd::reconfigure::run(a, name, &project_dir, &read_cwd()?, is_at_a_terminal)
+            cmd::reconfigure::run(a, name, &project_dir, is_at_a_terminal)
         }
         Some(Cmd::Exec(a)) => {
             cmd::exec::run(a, name, &resolve_project_dir()?, is_at_a_terminal).await
@@ -119,7 +115,7 @@ pub async fn run() -> Result<ExitCode> {
             cmd::storage::run(a, name, &resolve_project_dir()?, is_at_a_terminal)
         }
         Some(Cmd::Rm(a)) => cmd::rm::run(a, name, &resolve_project_dir()?),
-        Some(Cmd::Show(a)) => cmd::show::run(a, name, &resolve_project_dir()?, &read_cwd()?),
+        Some(Cmd::Show(a)) => cmd::show::run(a, name, &resolve_project_dir()?),
         Some(Cmd::Ls(a)) => {
             let project_dir = if a.all {
                 None

@@ -15,9 +15,14 @@ fn assets_dir() -> PathBuf {
     )
 }
 
+/// Copy `recipe` into `project`, where its file name names the box, and return the setup arguments.
 fn setup_args<'a>(recipe: &'a Path, project: &'a str) -> [&'a str; 5] {
+    let in_project = Path::new(project).join(recipe.file_name().unwrap());
+    if in_project != recipe {
+        std::fs::copy(recipe, in_project).unwrap();
+    }
     [
-        recipe.to_str().unwrap(),
+        recipe.file_stem().unwrap().to_str().unwrap(),
         "setup",
         "--trust-recipe",
         "--project",
@@ -1658,25 +1663,17 @@ fn run_boot_suite() {
         "setup:\n  run:\n    - touch /leftover\n    - \"false\"\n",
     )
     .unwrap();
-    let flaky_args = setup_args(&flaky, flaky_project.to_str().unwrap());
-    assert_ne!(
-        s.run_terra_status(&flaky_args).1,
-        0,
-        "a failing setup.run passed setup"
-    );
+    let set_up_flaky = || s.run_terra_status(&setup_args(&flaky, flaky_project.to_str().unwrap()));
+    assert_ne!(set_up_flaky().1, 0, "a failing setup.run passed setup");
     let flaky_files = s.get_box_files_path("flaky");
     assert!(flaky_files.join("rootfs.img").exists());
-    assert!(!flaky_files.join("setup-finished").exists());
+    assert!(!flaky_files.join("setup-complete").exists());
     std::fs::write(
         &flaky,
         "setup:\n  run:\n    - test ! -e /leftover\n    - echo cleaned > /baked\nworkload:\n  run: exec /bin/cat /baked\n",
     )
     .unwrap();
-    assert_eq!(
-        s.run_terra_status(&flaky_args).1,
-        0,
-        "setup did not start from a clean root"
-    );
+    assert_eq!(set_up_flaky().1, 0, "setup did not start from a clean root");
     let flaky_boot = s.run_terra_command(&[
         "flaky",
         "--foreground",
@@ -1687,12 +1684,8 @@ fn run_boot_suite() {
 
     // == a failed setup of a finished box leaves it unable to start ==
     std::fs::write(&flaky, "setup:\n  run:\n    - \"false\"\n").unwrap();
-    assert_ne!(
-        s.run_terra_status(&flaky_args).1,
-        0,
-        "a failing setup.run passed setup"
-    );
-    assert!(!flaky_files.join("setup-finished").exists());
+    assert_ne!(set_up_flaky().1, 0, "a failing setup.run passed setup");
+    assert!(!flaky_files.join("setup-complete").exists());
     let refused =
         s.run_terra_output(&["flaky", "-d", "--project", flaky_project.to_str().unwrap()]);
     let reason = String::from_utf8_lossy(&refused.stderr);
@@ -1950,8 +1943,7 @@ fn run_mount_boot_suite() {
     assert_eq!(Suite::read_file_uid(&prj.join("wf")), Some(s.host_uid));
 
     // == a guest repository keeps Git metadata, links, mmap writes, and atomic replaces ==
-    let repository = s.get_work_dir().join("mount-repository");
-    std::fs::create_dir(&repository).unwrap();
+    let repository = s.create_project_dir("shared-repository");
     let out = s.boot_with_repository_mount(
         "mount-repository",
         &repository,
@@ -2192,21 +2184,25 @@ workload:
 #[test]
 #[ignore = "requires a native hypervisor"]
 fn retargeting_a_setup_mount_takes_effect_at_the_next_approved_setup() {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
     let suite = Suite::new();
     let project = suite.create_project_dir("retarget");
     let source = project.join("sdk");
-    let recipe = suite.get_work_dir().join("retarget.yaml");
-    std::fs::write(
-        &recipe,
-        "setup:
+    let recipe = "setup:
   network: {enabled: false}
   mounts: [./sdk:/sdk:ro]
   run: [cp /sdk/seed /baked-seed]
 workload: {network: {enabled: false}, run: cat /baked-seed}
-",
-    )
-    .unwrap();
+";
+    std::fs::write(project.join("retarget.yaml"), recipe).unwrap();
+    let mut pin = String::from("--trust-recipe=");
+    for byte in Sha256::digest(recipe) {
+        write!(pin, "{byte:02x}").unwrap();
+    }
     let project = project.to_str().unwrap();
+    let setup = ["retarget", "setup", &pin, "--project", project];
     let set_source = |seed: &str| {
         let directory = suite.get_work_dir().join(seed);
         std::fs::create_dir(&directory).unwrap();
@@ -2220,7 +2216,7 @@ workload: {network: {enabled: false}, run: cat /baked-seed}
         assert!(output.contains(seed), "{output}");
     };
     set_source("FIRST_SOURCE");
-    let (output, code) = suite.run_terra_status(&setup_args(&recipe, project));
+    let (output, code) = suite.run_terra_status(&setup);
     assert_eq!(code, 0, "{output}");
 
     std::fs::remove_file(&source).unwrap();
@@ -2232,11 +2228,16 @@ workload: {network: {enabled: false}, run: cat /baked-seed}
     let refused = suite.run_terra_output(&["retarget", "setup", "--project", project]);
     assert!(!refused.status.success(), "{refused:?}");
     let reason = String::from_utf8_lossy(&refused.stderr);
-    for expected in ["setup.mounts[0] target changed", "--trust-recipe"] {
+    for expected in ["resolves to", "SECOND_SOURCE", "--trust-recipe"] {
         assert!(reason.contains(expected), "{reason}");
     }
-    let (output, code) = suite.run_terra_status(&setup_args(&recipe, project));
-    assert_eq!(code, 0, "{output}");
+    let output = suite.run_terra_output(&setup);
+    assert!(output.status.success(), "{output:?}");
+    let reason = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        reason.contains("setup.mounts[0] resolves to") && reason.contains("SECOND_SOURCE"),
+        "{reason}"
+    );
     assert_baked_seed("SECOND_SOURCE");
 }
 
@@ -2372,7 +2373,7 @@ setup:
         "{setup}"
     );
     let files = suite.get_box_files_path("busy-volume");
-    assert!(!files.join("setup-finished").exists());
+    assert!(!files.join("setup-complete").exists());
     assert_clean_ext4_image(&files.join("vol-free.img"));
     assert_clean_ext4_image(&files.join("rootfs.img"));
 }
@@ -2520,15 +2521,13 @@ fn setup_reports_mount_and_workdir_failures_on_the_console_and_in_diagnostics() 
             .split('`')
             .find(|word| word.starts_with("terra --project "));
         assert!(
-            retry
-                .is_some_and(|command| command.contains(&format!("{name}.yaml"))
-                    && command.ends_with(" setup")),
+            retry.is_some_and(|command| command.ends_with(&format!(" {name} setup"))),
             "{stderr}"
         );
         assert!(
             !suite
                 .get_box_files_path(name)
-                .join("setup-finished")
+                .join("setup-complete")
                 .exists()
         );
     }
@@ -3063,7 +3062,7 @@ fn grown_filesystems_span_their_devices_after_restart() {
     let suite = Suite::new();
     let project = suite.create_project_dir("grow");
     let project = project.to_str().unwrap();
-    let recipe = suite.get_work_dir().join("grow.yaml");
+    let recipe = Path::new(project).join("grow.yaml");
     let apply = |verb: &str, rootfs_mib: u64, volume_mib: u64| {
         std::fs::write(
             &recipe,
@@ -3072,9 +3071,8 @@ fn grown_filesystems_span_their_devices_after_restart() {
             ),
         )
         .unwrap();
-        let recipe = recipe.to_str().unwrap();
         suite
-            .run_terra_status(&[recipe, verb, "--trust-recipe", "--project", project])
+            .run_terra_status(&["grow", verb, "--trust-recipe", "--project", project])
             .1
     };
     let boot_and_measure = || {
@@ -3523,7 +3521,7 @@ fn bwrap_enforces_vm_and_vcpu_threads() {
 
     assert_eq!(
         suite
-            .run_terra_status(&["server", "stop", "--timeout", "0", "--project", project])
+            .run_terra_status(&["server", "stop", "--timeout", "0s", "--project", project])
             .1,
         0
     );
@@ -3948,12 +3946,11 @@ fn userspace_wireguard_tunnels_through_direct_udp_with_explicit_root() {
         .replace("{wireguard_port}", &allowed_port)
         .replace("{wireguard_denied_port}", &denied_port);
     std::fs::write(&recipe, recipe_source).unwrap();
+    let project_arg = project.to_str().unwrap();
     for args in [
-        vec![recipe.to_str().unwrap(), "setup", "--trust-recipe"],
-        vec!["wireguard", "-d"],
+        setup_args(&recipe, project_arg).to_vec(),
+        vec!["wireguard", "-d", "--project", project_arg],
     ] {
-        let mut args = args;
-        args.extend(["--project", project.to_str().unwrap()]);
         let (out, code) = suite.run_terra_status(&args);
         assert_eq!(code, 0, "{args:?}: {out}");
     }
@@ -4027,13 +4024,7 @@ mod containers {
             recipe["workload"]["run"] = "exec /bin/sleep infinity".into();
             std::fs::write(&path, yaml_serde::to_string(&recipe).unwrap()).unwrap();
             for args in [
-                vec![
-                    path.to_str().unwrap(),
-                    "setup",
-                    "--trust-recipe",
-                    "--project",
-                    project,
-                ],
+                setup_args(&path, project).to_vec(),
                 vec![name, "-d", "--project", project],
             ] {
                 let (out, code) = suite.run_terra_status(&args);

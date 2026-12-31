@@ -3,14 +3,15 @@
 A recipe is a YAML file that defines a box's resources, host access, network
 and workload. `terra <box> setup` builds a box from it and saves it as the
 applied recipe for future starts. After an edit, `reconfigure` or `setup`
-[applies the change](#applying-changes). To use recipes by box name, add them
-to the project's [manifest](manifest.md).
+[applies the change](#applying-changes). For a standalone recipe, use the
+lowercase box name with a `.yaml` extension. A [project manifest](manifest.md)
+can declare any exact recipe path.
 
 Recipe files are limited to 2 MiB, including after YAML alias expansion and
 variable substitution. Each key may appear only once per mapping.
 
 Keep recipes and manifests outside writable mounts so the guest cannot edit
-them. `setup` and `reconfigure` ask for approval before applying a new or
+them. Every `setup` asks for approval, and `reconfigure` asks before applying a
 changed recipe. See [where recipes live](security.md#where-recipes-live).
 
 An empty recipe gives the box 2 vCPUs, 1024 MiB of RAM, a 512 MiB root
@@ -116,13 +117,16 @@ and keeps the old image until `terra <box> storage prune` removes it. To empty
 
 `terra <box> storage export` saves the applied recipe, including inline `env`
 values, with the root image and the `box` and `setup` volume images.
-`storage import` asks for approval before applying the recipe. To approve an
-unattended import, review the recipe and pass the reported hash with
-`--trust-recipe=HASH`. Relative host paths in `workload.mounts` and `env_file`
-resolve against the importing project. Their targets must exist on the new
-host. Import leaves the box stopped. Run `terra <box>` to start it. Terra
-uses the imported root image. The first local `setup` replaces it and asks for
-approval of `setup.network`, `setup.run` and the local `setup.mounts` targets.
+`storage import` asks for approval before applying the embedded recipe. To
+approve an unattended import, review the recipe and pass the reported
+`--trust-recipe=HASH`, which pins the embedded recipe bytes. Relative host
+paths in `workload.mounts` and `env_file` resolve against the importing
+project. Their targets must exist on the new host. Import leaves the box
+stopped. Run `terra <box>` to start it from the imported root image. A later
+`setup` replaces that image and needs the `setup.mounts` directories.
+
+Both commands require the root image and every `box` and `setup` volume image
+the recipe names. An import also refuses duplicate and unexpected images.
 
 ### Read-only root
 
@@ -180,8 +184,9 @@ your home directory. A Windows drive letter is part of `HOST`, as in
 `C:\src:/src:ro`.
 
 Every setup checks the `setup.mounts` host directories, including a dry run.
-`terra <box> show` displays the declarations without checking them. Workload
-boots, imports and `reconfigure` do not need them.
+`terra <box> show` verifies the applied workload mounts and can display the
+setup mount declarations after their host directories are gone. Workload
+boots, imports and `reconfigure` can also run without those directories.
 
 Mount and volume paths inside the guest must be distinct and non-nested
 within each phase. A guest path can appear in both mount lists. Use a symlink
@@ -221,9 +226,10 @@ memory-mapped files can keep cached contents.
 ## Environment
 
 `env` sets literal environment variables for guest processes in both phases.
-Interactive reviews and `terra <box> show` display the inline values.
-Unattended approval errors hide the values, and their review hash still
-covers them.
+`terra <box> show` displays applied values. Interactive reviews can display
+proposed values. Unattended dry runs, unattended approval errors and
+`show --diff` hide the values. File hashes cover the values written in the
+recipe or manifest.
 
 `env_file` names a dotenv file whose `KEY=VALUE` lines override `env`. Use
 blank lines or lines starting with `#` for comments. Relative paths start at
@@ -470,10 +476,14 @@ access restrictions on destinations inside the tunnel. See
 
 ## Applying changes
 
-Stop the box and try `reconfigure` first. Use `terra dev reconfigure` for a
-[manifest entry](manifest.md) or `terra ./dev.yaml reconfigure` for a
-standalone recipe. With no manifest entry, `terra dev reconfigure` reuses
-the saved recipe and skips your file edits.
+Run `terra dev show --diff` to see which fields changed and which command
+can apply the edit. You can do this while the box runs. Use
+`terra dev show` to inspect the applied recipe and `terra dev setup --dry-run`
+for a full review of the proposal.
+
+Stop the box before applying edits. Both commands read the `dev`
+[manifest entry](manifest.md), or `dev.yaml` in a project without a manifest.
+If there is no such entry or file, they reuse the saved recipe.
 
 | Change | Command | What happens to your data |
 | --- | --- | --- |
@@ -489,19 +499,28 @@ direction with `reconfigure` because each boot creates it afresh.
 
 `reconfigure` requires a finished setup. It runs no VM. Changes take effect
 on the next start. If an edit needs a fresh root, Terra names the field and
-the setup command and leaves the box unchanged. When the manifest's recipe
-differs from the applied copy, `terra dev` and `terra dev show` also suggest
-how to apply the edit.
+the setup command and leaves the box unchanged. If growing an image fails,
+fix the cause and run `reconfigure` again.
+
+Starting a box uses the applied recipe and ignores later edits to the
+project's files.
 
 Comments, formatting and writing out defaults such as `cpus: 2` leave the
-recipe unchanged. Even then, `reconfigure` asks about workload paths that
-moved or lost their approval. It also creates an empty image for a `box` or
-`setup` volume whose image is missing.
+effective recipe unchanged. They still change the recipe file's hash. With
+nothing to change or approve, `reconfigure` says so and exits without asking.
+Workload paths that moved or lost their approval still need approval.
+
+`reconfigure` refuses a box whose `box` or `setup` volume image is missing.
+Restore the image, or run `setup`, which creates it empty and also replaces the
+root and empties `lifetime: setup` volumes.
 
 Run `setup` with an unchanged recipe when setup has to see a new CPU count or
 memory size, changed values in the same `env_file`, changed files or a new
-symlink target in a setup mount, or to install fresh packages. Setup asks
-before it replaces a finished root and names the volumes it empties. Add
-`--dry-run` to check the recipe and see what setup would do.
+symlink target in a setup mount, or to install fresh packages. Every setup
+shows the full recipe, names the volumes it empties and asks for approval. Add
+`--dry-run` to check the recipe and see what setup would do without applying
+it. Use the printed `--trust-recipe=HASH` and, for a manifest entry,
+`--trust-manifest=HASH` to
+[approve an unattended rebuild](usage.md#trust-files-in-unattended-runs).
 
 See [usage](usage.md) and [security](security.md) for granting host access.

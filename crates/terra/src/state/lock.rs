@@ -11,8 +11,11 @@ pub(crate) const HOST_PID_FILE: &str = "host.pid";
 pub(crate) const SUPERVISOR_PID_FILE: &str = "supervisor.pid";
 
 const SETUP_MARK: &str = "setup";
+const RUNNING_MARK: &str = "running";
+const MAX_LOCK_MARK_BYTES: u64 = 8;
+const _: () = assert!((SETUP_MARK.len() as u64) < MAX_LOCK_MARK_BYTES);
+const _: () = assert!((RUNNING_MARK.len() as u64) < MAX_LOCK_MARK_BYTES);
 
-/// POSIX record locks would let an unrelated close of the pid file unlock a running box.
 const LOCK_CONTENTION_GRACE: Duration = Duration::from_millis(500);
 const FREE_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -30,6 +33,7 @@ pub struct ProcessIdentity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Holder {
     Free,
+    Busy,
     SettingUp,
     Running,
 }
@@ -68,10 +72,10 @@ impl BoxRef {
         Ok(lock)
     }
 
-    pub(crate) fn lock_finished(&self, command: &str) -> Result<File> {
+    pub(crate) fn lock_finished(&self) -> Result<File> {
         match self.lock_if_present()? {
             Some(lock) if self.get_setup_state()? == BoxSetupState::SetUp => Ok(lock),
-            Some(_) | None => bail!("{self} is not set up - run `{command} setup`"),
+            Some(_) | None => bail!(self.describe_missing_setup()),
         }
     }
 
@@ -117,8 +121,20 @@ impl BoxRef {
             .with_context(|| format!("asking {self} to stop"))
     }
 
-    fn is_marked_setting_up(&self) -> bool {
-        std::fs::read_to_string(self.dir.join(PID_FILE)).is_ok_and(|line| line == SETUP_MARK)
+    fn classify_held_lock(&self) -> Holder {
+        use std::io::Read as _;
+
+        let mut mark = String::new();
+        let read_mark = File::open(self.dir.join(PID_FILE))
+            .and_then(|file| file.take(MAX_LOCK_MARK_BYTES).read_to_string(&mut mark));
+        match read_mark.map(|_| mark.as_str()) {
+            Ok(SETUP_MARK) => Holder::SettingUp,
+            Ok(RUNNING_MARK) => Holder::Running,
+            _ if self.read_vm_process().is_some() || self.read_supervisor_process().is_some() => {
+                Holder::Running
+            }
+            _ => Holder::Busy,
+        }
     }
 
     fn rewrite_in_place(mut file: &File, line: &str) -> std::io::Result<()> {
@@ -143,19 +159,25 @@ impl BoxRef {
         {
             return Ok(Holder::Free);
         }
-        if self.is_marked_setting_up() {
-            return Ok(Holder::SettingUp);
+        Ok(self.classify_held_lock())
+    }
+
+    pub(crate) fn ensure_free_or_running(&self) -> Result<Holder> {
+        match self.get_holder()? {
+            Holder::Busy => Err(self.another_command_holds_it()),
+            Holder::SettingUp => Err(self.setup_holds_it()),
+            holder @ (Holder::Free | Holder::Running) => Ok(holder),
         }
-        Ok(Holder::Running)
     }
 
     /// `Ok(false)` when the box is still held at `deadline`.
     pub(crate) fn wait_until_free(&self, deadline: Instant) -> Result<bool> {
         while self.get_holder()?.holds() {
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Ok(false);
             }
-            std::thread::sleep(FREE_CHECK_INTERVAL);
+            std::thread::sleep(FREE_CHECK_INTERVAL.min(remaining));
         }
         Ok(true)
     }
@@ -164,10 +186,21 @@ impl BoxRef {
         Self::rewrite_in_place(lock, SETUP_MARK)
     }
 
+    pub(crate) fn mark_running(lock: &File) -> std::io::Result<()> {
+        Self::rewrite_in_place(lock, RUNNING_MARK)
+    }
+
+    pub(crate) fn another_command_holds_it(&self) -> anyhow::Error {
+        anyhow!(
+            "{self} is locked by another terra command, such as a storage export or an \
+             open approval prompt - try again when it finishes"
+        )
+    }
+
     pub fn setup_holds_it(&self) -> anyhow::Error {
         anyhow!(
             "{self} is being set up - follow progress with `{logs}` and try again when setup finishes",
-            logs = self.build_logs_command()
+            logs = self.build_box_command("logs")
         )
     }
 
@@ -175,12 +208,6 @@ impl BoxRef {
     /// lives. The OS drops it when the process dies, so it never goes stale.
     #[must_use = "the box is locked only while this File lives"]
     pub fn lock_run(&self) -> Result<File> {
-        let file = self.lock_without_recovery()?;
-        self.finish_replacement()?;
-        Ok(file)
-    }
-
-    pub(crate) fn lock_without_recovery(&self) -> Result<File> {
         let path = self.dir.join(PID_FILE);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -201,24 +228,17 @@ impl BoxRef {
                     .with_context(|| format!("truncating lock {}", path.display()))?;
                 self.clear_published_pids()
                     .with_context(|| format!("clearing stale pids in {}", self.dir.display()))?;
-                crate::vm::image::sweep_staging_temps(&self.dir);
+                crate::staging::sweep_staging_temps(&self.dir);
                 Ok(file)
             }
-            Err(TryLockError::WouldBlock) => {
-                if self.is_marked_setting_up() {
-                    return Err(self.setup_holds_it());
-                }
-                if self.read_vm_process().is_some() {
-                    bail!(
-                        "{self} is running - stop it first with `terra {} stop`",
-                        self.name
-                    );
-                }
-                bail!(
-                    "{self} is locked by another terra command, such as a storage export or an \
-                     open approval prompt - try again when it finishes"
-                )
-            }
+            Err(TryLockError::WouldBlock) => Err(match self.classify_held_lock() {
+                Holder::SettingUp => self.setup_holds_it(),
+                Holder::Running => anyhow!(
+                    "{self} is running - stop it first with `{}`",
+                    self.build_box_command("stop")
+                ),
+                Holder::Busy | Holder::Free => self.another_command_holds_it(),
+            }),
             Err(TryLockError::Error(e)) => {
                 Err(e).with_context(|| format!("locking {}", path.display()))
             }
@@ -301,8 +321,7 @@ mod tests {
     }
 
     /// Only a running VM is there to stop: a setup or a storage export legitimately keeps the box
-    /// for minutes, so the refusal then says to wait. A published pid means a running VM, because
-    /// taking the lock clears a dead one's.
+    /// for minutes, so the refusal then says to wait.
     #[test]
     fn contention_advises_a_stop_only_for_a_running_box() {
         let _home = TestHome::new();
@@ -316,10 +335,13 @@ mod tests {
         assert!(held.contains("locked by another terra command"), "{held}");
         assert!(!held.contains("dev stop"), "{held}");
 
-        publish_host_pid(&b, std::process::id());
+        BoxRef::mark_running(&lock).unwrap();
         let running = refusal();
         assert!(running.contains("is running"), "{running}");
-        assert!(running.contains("`terra dev stop`"), "{running}");
+        assert!(
+            running.contains(&format!("`{}`", b.build_box_command("stop"))),
+            "{running}"
+        );
 
         BoxRef::mark_setting_up(&lock).unwrap();
         let setting_up = refusal();
@@ -351,10 +373,8 @@ mod tests {
         );
         drop(in_flight);
 
-        // …and a box that really is held still reads as running, which is the
-        // half a probe that always answered "no" would also satisfy.
         let held = b.lock_run().unwrap();
-        assert_eq!(b.get_holder().unwrap(), Holder::Running);
+        assert_eq!(b.get_holder().unwrap(), Holder::Busy);
         drop(held);
         assert!(
             b.wait_until_free(Instant::now() + Duration::from_secs(5))
@@ -377,7 +397,7 @@ mod tests {
         let b = resolve_box_ref(dir.path());
         std::fs::create_dir_all(b.get_dir()).unwrap();
 
-        for line in ["", "  ", "nonsense", SETUP_MARK] {
+        for line in ["", "  ", "nonsense", SETUP_MARK, RUNNING_MARK] {
             std::fs::write(b.get_dir().join(PID_FILE), line).unwrap();
             assert_eq!(
                 b.get_holder().unwrap(),
@@ -389,9 +409,11 @@ mod tests {
         let lock = b.lock_run().unwrap();
         assert_eq!(
             b.get_holder().unwrap(),
-            Holder::Running,
-            "a killed setup's mark outlived its lock"
+            Holder::Busy,
+            "a previous holder's mark outlived its lock"
         );
+        BoxRef::rewrite_in_place(&lock, "running extra").unwrap();
+        assert_eq!(b.get_holder().unwrap(), Holder::Busy);
 
         // Still the same inode being locked, not a fresh file beside it.
         assert!(b.get_dir().join(PID_FILE).exists());
@@ -480,10 +502,9 @@ mod tests {
     }
 
     /// The VM worker holds the run lock writable, so the lock's line holds whatever pid the
-    /// worker writes there, while `host.pid` is the supervisor's. With `host.pid` missing, as
-    /// after `rm --force` removed a wedged box without its lock, or empty, as while the
-    /// supervisor spawns the worker, the VM process is still not read from the line, or a stop
-    /// would kill whichever process the worker chose.
+    /// worker writes there, while `host.pid` is the supervisor's. With `host.pid` missing or
+    /// empty, as while the supervisor spawns the worker, the VM process is still not read from
+    /// the line, or a stop would kill whichever process the worker chose.
     #[test]
     fn the_run_lock_line_is_never_read_as_the_vm_process() {
         let dir = tempfile::tempdir().unwrap();
@@ -494,6 +515,20 @@ mod tests {
         for host_pid in ["", "nonsense"] {
             std::fs::write(bx.get_dir().join(HOST_PID_FILE), host_pid).unwrap();
             assert_eq!(bx.read_vm_process(), None, "{host_pid:?}");
+        }
+    }
+
+    /// The worker can overwrite its lock line. The supervisor still identifies a VM to stop.
+    #[test]
+    fn a_published_vm_keeps_the_running_state_without_a_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let bx = BoxRef::from_state_dir(dir.path().to_owned(), dir.path());
+        let lock = bx.lock_run().unwrap();
+        BoxRef::mark_running(&lock).unwrap();
+        publish_host_pid(&bx, std::process::id());
+        for line in ["", "forged by a worker"] {
+            BoxRef::rewrite_in_place(&lock, line).unwrap();
+            assert_eq!(bx.get_holder().unwrap(), Holder::Running);
         }
     }
 
@@ -589,7 +624,7 @@ mod tests {
         assert!(refusal.contains("being set up"), "{refusal}");
         assert!(refusal.contains(b.get_name()), "which box: {refusal}");
         assert!(
-            refusal.contains(&b.build_logs_command()),
+            refusal.contains(&b.build_box_command("logs")),
             "the way to watch it: {refusal}"
         );
     }
@@ -605,25 +640,25 @@ mod tests {
         let rootfs = bx.get_dir().join(state::ROOTFS_FILE);
         let stamp = bx.get_dir().join(state::SETUP_STAMP);
         let refusal = || {
-            bx.lock_finished("terra dev")
+            bx.lock_finished()
                 .expect_err("an unfinished setup must not boot")
                 .to_string()
         };
 
-        assert!(refusal().contains("terra dev setup"));
+        assert!(refusal().contains(&bx.build_box_command("setup")));
         std::fs::write(&stamp, b"").unwrap();
         assert!(
-            refusal().contains("terra dev setup"),
+            refusal().contains(&bx.build_box_command("setup")),
             "stamp without a root image"
         );
         std::fs::remove_file(&stamp).unwrap();
         std::fs::write(&rootfs, b"").unwrap();
         assert!(
-            refusal().contains("terra dev setup"),
+            refusal().contains(&bx.build_box_command("setup")),
             "root image without a stamp"
         );
         bx.write_setup_stamp().unwrap();
-        bx.lock_finished("terra dev").unwrap();
+        bx.lock_finished().unwrap();
     }
 
     /// A set-up box whose project directory is gone is listed as `gone`, so
@@ -635,14 +670,11 @@ mod tests {
         let project = dir.path().join("project");
         std::fs::create_dir(&project).unwrap();
         let bx = BoxRef::resolve(&project, "dev").unwrap();
-        std::fs::create_dir_all(bx.get_dir()).unwrap();
-        std::fs::write(bx.get_dir().join(state::ROOTFS_FILE), b"").unwrap();
-        std::fs::write(bx.get_dir().join(state::RECIPE_FILE), "{}").unwrap();
-        bx.write_setup_stamp().unwrap();
+        bx.write_finished_setup("{}");
         std::fs::remove_dir(&project).unwrap();
 
         let refusal = bx
-            .lock_finished("terra dev")
+            .lock_finished()
             .expect_err("a box without its project directory must not boot")
             .to_string();
 

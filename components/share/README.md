@@ -21,3 +21,20 @@ guest RAM.
 See [the transport](src/transport.rs) for request handling,
 [wire.rs](src/wire.rs) for the wire format, and [share.wit](wit/share.wit) for
 the host interface.
+
+## Remounting a share
+
+When Linux removes the last mount of a share, `virtio_fs_conn_destroy`
+drains the virtio-fs queues. By the time the next mount sends `INIT`,
+all requests from the previous mount have finished.
+
+A modified guest can send `INIT` while a request is still running. The same
+node ID might then refer to a different file. When the request finishes,
+the component checks `MountIdentity` before updating the node or handle
+table.
+
+The share's root directory and permissions stay the same across mounts, so
+`INIT` can proceed without waiting for host I/O. For example, if `INIT`
+arrives during a `CREATE`, the host can still finish creating the file.
+The guest then gets `ENODEV` because the component can't add the old
+request's handle to the new mount.

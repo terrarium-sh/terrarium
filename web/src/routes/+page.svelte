@@ -170,13 +170,13 @@
   </div>
   <div class="setup-run">
     <h3 class="step-heading"><span>03</span> Step inside</h3>
-    <div class="copyable-block"><pre><code bind:this={setupCode}>terra ./dev.yaml setup
+    <div class="copyable-block"><pre><code bind:this={setupCode}>terra dev setup
 terra</code></pre><CopyButton text={() => setupCode?.textContent?.trimEnd() ?? ''} label="Copy setup commands" /></div>
     <a class="text-link" href={resolve('docs/usage/')}>Where to go from here <span aria-hidden="true">→</span></a>
   </div>
-  <aside class="status-notice" aria-label="Project status">
-    <strong><span class="status-dot" aria-hidden="true"></span> Ready to try.</strong>
-    <span>The CLI should stay stable. Internal protocols and on-disk storage can still change in breaking ways, though less often over time.</span>
+  <aside class="status-notice" aria-label="Applying recipe changes">
+    <strong><span class="status-dot" aria-hidden="true"></span> Editing a recipe?</strong>
+    <span>Run <code>terra dev show --diff</code> to preview changes. <code>reconfigure</code> keeps your files. <code>setup</code> replaces the root filesystem. <a href={resolve('docs/recipe/#applying-changes')}>Which command should I use?</a></span>
   </aside>
 </section>
 </div>

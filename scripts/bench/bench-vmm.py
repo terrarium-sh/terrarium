@@ -537,11 +537,13 @@ def run_binary(
                 mount.mkdir()
                 for file_index in range(1000):
                     (mount / f"seed-{file_index:04}").touch()
-                recipe_path = run_directory / "bench.yaml"
+                recipe_path = project / "bench.yaml"
                 recipe_path.write_text(recipe(int(case["cpus"]), int(case["mem_mib"]), mount))
                 env = os.environ | {"HOME": str(home)}
+                # Older binaries take the recipe's path, newer ones the box name.
+                target = str(recipe_path) if label == "legacy" else "bench"
                 setup = timed_command(
-                    [str(binary), str(recipe_path), "setup", "--trust-recipe", "--project", str(project)],
+                    [str(binary), target, "setup", "--trust-recipe", "--project", str(project)],
                     env,
                     run_directory / "setup",
                     sample_ms,

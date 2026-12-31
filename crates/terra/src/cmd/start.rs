@@ -6,7 +6,7 @@ use crate::recipe::resolve;
 use crate::session::DETACH_KEY_NAME;
 use crate::state::{BoxRef, Holder};
 use crate::vm::boot::{self, BootMode};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -22,25 +22,24 @@ pub(crate) enum StartPlan {
 }
 
 fn build_start_plan(bx: &BoxRef, args: &BootArgs, is_at_a_terminal: bool) -> Result<StartPlan> {
-    match bx.get_holder()? {
-        Holder::Free => return Ok(StartPlan::Boot),
-        Holder::SettingUp => return Err(bx.setup_holds_it()),
-        Holder::Running => {}
+    if bx.ensure_free_or_running()? == Holder::Free {
+        return Ok(StartPlan::Boot);
     }
     if args.root {
         anyhow::bail!(
             "{bx} is already running, so it cannot be started as root - \
-             `terra {name} exec --root -- …` runs a command as root in it, or \
-             `terra {name} stop` first to boot it as root",
-            name = bx.get_name()
+             `{}` runs a command as root in it, or \
+             `{}` first to boot it as root",
+            bx.build_box_command("exec --root -- …"),
+            bx.build_box_command("stop")
         );
     }
     if args.foreground {
         anyhow::bail!(
             "{bx} is already running, so there is no VM to start in the foreground - \
-             `terra {name} stop` first to start it, or omit --foreground \
+             `{}` first to start it, or omit --foreground \
              to attach to the one that is up",
-            name = bx.get_name()
+            bx.build_box_command("stop")
         );
     }
     if args.detach {
@@ -74,16 +73,15 @@ pub async fn run(
     name: Option<&str>,
     args: &BootArgs,
     project_dir: &Path,
-    cwd: &Path,
     is_at_a_terminal: bool,
 ) -> Result<ExitCode> {
-    let target = resolve::resolve_recipe(name, project_dir, resolve::Purpose::Boot)?;
+    let bx = resolve::resolve_box(name, project_dir, resolve::Existence::MustExist)?;
 
-    match build_start_plan(&target.bx, args, is_at_a_terminal)? {
+    match build_start_plan(&bx, args, is_at_a_terminal)? {
         // One line for both: a script tells them apart by the exit code, not
         // the wording.
         outcome @ (StartPlan::AlreadyRunning | StartPlan::NothingToDo) => {
-            eprintln!("terra: {} is already running", target.bx);
+            eprintln!("terra: {bx} is already running");
             return Ok(if outcome == StartPlan::NothingToDo {
                 ExitCode::from(EXIT_VM_ALREADY_RUNNING)
             } else {
@@ -91,11 +89,8 @@ pub async fn run(
             });
         }
         StartPlan::Attach => {
-            eprintln!(
-                "terra: {} is already running - attaching ({} detaches)",
-                target.bx, DETACH_KEY_NAME
-            );
-            return boot::attach(&target.bx, args.agent.agent_timeout).await;
+            eprintln!("terra: {bx} is already running - attaching ({DETACH_KEY_NAME} detaches)");
+            return boot::attach(&bx, args.agent.agent_timeout).await;
         }
         StartPlan::Boot => {}
     }
@@ -103,13 +98,12 @@ pub async fn run(
     let mode = choose_boot_mode(args, is_at_a_terminal)?;
     // Locked before the applied recipe is read - a setup finishing in between would
     // otherwise boot the old recipe on the root it set up for the new one.
-    let command = target.bx.build_box_command(None, cwd);
-    let lock = target.bx.lock_finished(&command)?;
-    target.report_manifest_change(&command);
-    let (bx, recipe) = target.load_applied_recipe()?;
+    let lock = bx.lock_finished()?;
+    let recipe = bx.load_applied_recipe()?;
     let project_dir = bx.get_project_dir().to_path_buf();
     let spec = boot::BootSpec::resolve(recipe, args, project_dir, mode);
     crate::vm::encode_boot_plan(&spec, bx.get_name())?;
+    BoxRef::mark_running(&lock).context("marking the box as running")?;
     boot::start(&spec, &bx, mode, lock, args.agent.agent_timeout).await
 }
 
@@ -119,18 +113,16 @@ mod tests {
     use crate::sys::TestHome;
     use clap::Parser;
 
-    /// Start never applies: a recipe path or a box nobody set up is sent to setup.
+    /// Start never applies a recipe, so either way it leaves no box behind.
     #[tokio::test]
-    async fn a_recipe_path_or_a_missing_box_is_sent_to_setup() {
+    async fn a_start_refuses_a_recipe_path_and_a_box_nobody_set_up() {
         let _home = TestHome::new();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("dev.yaml"), "{}").unwrap();
         let args = build_boot_args(&["--foreground"]);
-        for name in ["./dev.yaml", "dev"] {
-            let error = run(Some(name), &args, dir.path(), dir.path(), false)
-                .await
-                .unwrap_err();
-            assert!(format!("{error:#}").contains("setup"), "{name}: {error:#}");
+        for (name, fix) in [("./dev.yaml", "is a recipe file"), ("dev", "dev setup`")] {
+            let error = run(Some(name), &args, dir.path(), false).await.unwrap_err();
+            assert!(format!("{error:#}").contains(fix), "{name}: {error:#}");
         }
         assert!(
             !BoxRef::resolve(dir.path(), "dev")
@@ -156,7 +148,11 @@ mod tests {
         let home = TestHome::new();
         let bx = BoxRef::resolve(dir, "dev").unwrap();
         std::fs::create_dir_all(bx.get_dir()).unwrap();
-        let lock = running.then(|| bx.lock_run().unwrap());
+        let lock = running.then(|| {
+            let lock = bx.lock_run().unwrap();
+            BoxRef::mark_running(&lock).unwrap();
+            lock
+        });
         (bx, lock, home)
     }
 
@@ -210,6 +206,27 @@ mod tests {
         }
     }
 
+    /// Only a workload may satisfy a start request that cannot take the box.
+    #[tokio::test]
+    async fn starting_a_box_held_for_review_reports_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bx, _lock, _home) = create_box_in(dir.path(), false);
+        bx.write_finished_setup("{}");
+        let _held = bx.lock_run().unwrap();
+
+        for (flags, is_at_a_terminal) in [(&["-d"][..], false), (&[][..], true)] {
+            let error = run(
+                Some("dev"),
+                &build_boot_args(flags),
+                dir.path(),
+                is_at_a_terminal,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.to_string(), bx.another_command_holds_it().to_string());
+        }
+    }
+
     /// Ordinary clients must not attach to a setup VM as though it were a running workload.
     #[test]
     fn a_box_being_set_up_is_not_offered_as_a_session_to_join() {
@@ -254,7 +271,7 @@ mod tests {
         // A session that silently is not the root one that was asked for.
         let err = refused(&["--root"], false);
         assert!(err.contains("as root"), "{err}");
-        assert!(err.contains("terra dev exec --root"), "{err}");
+        assert!(err.contains(&bx.build_box_command("exec --root")), "{err}");
 
         // `--foreground` is refused from either side of the terminal question:
         // off one it used to be the 125 an already-running box answers, and at
@@ -262,7 +279,8 @@ mod tests {
         for is_at_a_terminal in [false, true] {
             let err = refused(&["--foreground"], is_at_a_terminal);
             assert!(err.contains("no VM to start in the foreground"), "{err}");
-            assert!(err.contains("terra dev stop"), "the way to do it: {err}");
+            let stop = bx.build_box_command("stop");
+            assert!(err.contains(&stop), "the way to do it: {err}");
         }
 
         // …and `-d`, which shapes nothing about the workload, is not refused:

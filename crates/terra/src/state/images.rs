@@ -1,7 +1,9 @@
 //! A box's disk images: the root filesystem and its volumes.
 use super::BoxRef;
-use crate::recipe::Volume;
+use crate::recipe::{Recipe, Volume};
+use crate::vm::image::BYTES_PER_MIB;
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub(crate) const ROOTFS_FILE: &str = "rootfs.img";
@@ -23,8 +25,7 @@ impl BoxRef {
 
     #[must_use]
     pub fn get_volume_image_path(&self, name: &str) -> PathBuf {
-        self.dir
-            .join(format!("{VOLUME_PREFIX}{name}{VOLUME_SUFFIX}"))
+        self.dir.join(to_volume_image_name(name))
     }
 
     /// Every volume image the box has, whatever its recipe names.
@@ -71,86 +72,49 @@ impl BoxRef {
             .collect())
     }
 
-    /// The volumes whose data a setup discards.
-    pub(crate) fn list_volumes_setup_empties<'a>(&self, volumes: &'a [Volume]) -> Vec<&'a str> {
+    /// Why a box with these volumes cannot boot or be exported, naming the first image it lacks.
+    pub(crate) fn describe_missing_volume_image(&self, volumes: &[Volume]) -> Option<String> {
         volumes
             .iter()
-            .filter(|volume| !volume.lifetime.survives_a_setup())
-            .map(|volume| volume.name.as_str())
-            .filter(|name| self.get_volume_image_path(name).exists())
-            .collect()
+            .filter(|volume| volume.lifetime.survives_a_boot())
+            .map(|volume| self.get_volume_image_path(&volume.name))
+            .find(|image| !image.exists())
+            .map(|image| {
+                format!(
+                    "volume image {} is missing - restore it, or {}",
+                    crate::render::escape_printable_path(&image),
+                    self.describe_setup_fix()
+                )
+            })
     }
+}
 
-    /// The image `name` addresses in this box, or `None` for a name that is
-    /// not one terra puts there.
-    pub fn find_image_named(&self, name: &str) -> Option<PathBuf> {
-        if name == ROOTFS_FILE {
-            return Some(self.dir.join(ROOTFS_FILE));
-        }
-        let volume = name
-            .strip_prefix(VOLUME_PREFIX)?
-            .strip_suffix(VOLUME_SUFFIX)?;
-        let plain =
-            !volume.is_empty() && !matches!(volume, "." | "..") && !volume.contains(['/', '\\']);
-        plain.then(|| self.get_volume_image_path(volume))
-    }
+/// The image files a finished box needs, with the largest size `recipe` allows each.
+pub(crate) fn list_required_images(recipe: &Recipe) -> BTreeMap<String, u64> {
+    let volumes = recipe
+        .volumes
+        .iter()
+        .filter(|volume| volume.lifetime.survives_a_boot())
+        .map(|volume| (to_volume_image_name(&volume.name), volume.size_mib));
+    std::iter::once((ROOTFS_FILE.to_string(), recipe.hw.rootfs_mib))
+        .chain(volumes)
+        .map(|(name, size_mib)| (name, u64::from(size_mib) * BYTES_PER_MIB))
+        .collect()
+}
+
+fn to_volume_image_name(volume: &str) -> String {
+    format!("{VOLUME_PREFIX}{volume}{VOLUME_SUFFIX}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::resolve_box_ref;
-    use crate::state::{LOG_FILE, PID_FILE, RECIPE_FILE};
+    use crate::state::{LOG_FILE, RECIPE_FILE};
     use crate::sys::TestHome;
 
     fn declare_volume(name: &str) -> Volume {
         yaml_serde::from_str(&format!("{{name: {name}, guest: /data, size_mib: 8}}")).unwrap()
-    }
-
-    /// The names in a storage artifact were written on another machine, so an
-    /// image is addressed by matching what this box would have called one of
-    /// its own - a name that could leave the box's directory answers `None`
-    /// rather than a path outside it.
-    #[test]
-    fn only_a_name_this_box_would_have_given_an_image_addresses_one() {
-        let _home = TestHome::new();
-        let dir = tempfile::tempdir().unwrap();
-        let b = resolve_box_ref(dir.path());
-
-        assert_eq!(
-            b.find_image_named(ROOTFS_FILE),
-            Some(b.get_dir().join(ROOTFS_FILE))
-        );
-        assert_eq!(
-            b.find_image_named("vol-data.img"),
-            Some(b.get_volume_image_path("data"))
-        );
-        for outside in [
-            "../../.ssh/authorized_keys",
-            "/etc/passwd",
-            "vol-../../evil.img",
-            "vol-..img",
-            "vol-.img",
-            "vol-/evil.img",
-            RECIPE_FILE,
-            PID_FILE,
-            "",
-        ] {
-            assert_eq!(
-                b.find_image_named(outside),
-                None,
-                "{outside} addressed a file"
-            );
-        }
-        // …and whatever it does answer is inside the box, by construction.
-        for name in [ROOTFS_FILE, "vol-data.img", "vol-x.y.img"] {
-            let path = b.find_image_named(name).unwrap();
-            assert_eq!(
-                path.parent(),
-                Some(b.get_dir()),
-                "{name} escaped the state dir"
-            );
-        }
     }
 
     /// A renamed or dropped volume leaves its image behind, and this walk is

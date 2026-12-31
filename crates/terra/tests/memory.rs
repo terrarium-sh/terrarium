@@ -40,7 +40,7 @@ impl RunningBox {
             "exec",
             "-T",
             "--agent-timeout",
-            "15",
+            "15s",
             "--project",
             self.project.to_str().unwrap(),
             "--",
@@ -71,7 +71,7 @@ impl Drop for RunningBox {
         let _ = run_command(
             &self.terra,
             &self.home,
-            &["stop", "-t", "5", "--project", project],
+            &["stop", "-t", "5s", "--project", project],
             Duration::from_secs(10),
         );
     }
@@ -253,18 +253,11 @@ fn start_memory_box() -> RunningBox {
     )
     .unwrap();
 
-    let recipe_path = recipe.to_str().unwrap();
     let project_path = project.to_str().unwrap();
     let setup = run_command(
         &terra,
         &home,
-        &[
-            recipe_path,
-            "setup",
-            "--trust-recipe",
-            "--project",
-            project_path,
-        ],
+        &["mem", "setup", "--trust-recipe", "--project", project_path],
         Duration::from_mins(1),
     );
     assert!(

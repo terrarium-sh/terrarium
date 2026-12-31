@@ -29,28 +29,34 @@ network access. Grant only the access the workload needs. Check
    | CPU, memory and root filesystem size | `hw` |
    | Commands the workload can run as guest root | `workload.sudo` |
 
-2. **Choose how to reference the recipe.** If the project has a `terra.yaml`
-   manifest, add or update the box entry and use its name.
-   Without a manifest, use the recipe path for `setup` and `reconfigure`, as in
-   `terra ./box.yaml setup --dry-run`. Use the box name (`box` here) for
-   other commands.
+2. **Name the recipe.** If the project has a `terra.yaml` manifest, add or
+   update the box entry with the recipe's exact path. Without a manifest,
+   use the lowercase box name and `.yaml` extension. Pass the box name to
+   Terra commands.
 
-3. **Choose the command and review the recipe.** For an existing box,
-   compare the proposal with `terra <box> show`, then stop the box.
+3. **Choose the command and review the recipe.** Review changes before
+   stopping a running box.
 
-   - **Existing box.** Try `terra <box> reconfigure` first. It keeps the
-     root and volumes. If the edit requires setup, Terra names the field
-     and leaves the box unchanged.
-   - **New box or rebuild.** Run `terra <box> setup --dry-run` to check the
-     recipe and setup mounts. **Every setup replaces the root and empties
-     `lifetime: setup` volumes.** Check that the user wants a rebuild.
+   - **Existing box.** Run `terra <box> show --diff --json`. Check the
+     changes. The diff hides inline `env` values and provides `recipe_hash`,
+     plus `manifest_hash` when a `terra.yaml` entry is used. An `action` of
+     `none` means no recipe edits need applying. Use `reconfigure` when
+     indicated to keep the root and volumes. Use `terra <box> show` to inspect
+     the applied recipe.
+   - **New box or rebuild.** Run `terra <box> setup --dry-run` to review the
+     proposed recipe and setup mounts and get the trust flags. The dry run
+     succeeds when checks pass, even without a terminal. **Every setup replaces
+     the root and empties `lifetime: setup` volumes.** Check that the user
+     wants a rebuild.
 
-4. **Apply the reviewed change.** Without a terminal, both commands refuse
-   changes that need approval and print the review hash. Check the host
-   paths, symlink redirects and hidden inline `env` values in the source.
-   Pass `--trust-recipe=HASH` with that hash to the chosen command, omitting
-   `--dry-run` for setup. The hash excludes the contents of referenced
-   files. If `reconfigure` already succeeded, continue to testing.
+4. **Apply the reviewed change.** Stop a running box first. Check the resolved
+   host paths and symlink targets in the review. Check any hidden inline
+   `env` values and manifest overrides in the source. For unattended runs,
+   pass `--trust-recipe=HASH` and, when a `terra.yaml` entry is used,
+   `--trust-manifest=HASH` to the chosen command. The hashes pin the exact
+   bytes of the recipe and the whole manifest. Host path resolution is checked
+   separately. Run setup without `--dry-run` when applying. A trusted setup
+   rebuilds without prompting even if the hashes are unchanged.
 
 5. **Test the box.** Start it with `terra <box> -d` and run a representative
    check with `terra <box> exec -- CMD`. Allow time for `workload.on_start`
@@ -83,8 +89,9 @@ network access. Grant only the access the workload needs. Check
 - **Recipe approval.** Keep recipes and `terra.yaml` outside writable mounts
   so the guest cannot edit them. For example, put them in a sibling project
   directory, mount `../app:/work:rw` and run Terra from that directory or
-  with `--project DIR`. Bare `--trust-recipe` approves whatever Terra reads.
-  Use it only when the trusted recipe cannot change after review.
+  with `--project DIR`. Bare `--trust-recipe` and `--trust-manifest` each
+  approve the corresponding file Terra reads. Use them only when those files
+  are under your control.
 - **Secrets.** Use `env_file` outside every writable mount. Keep secrets
   out of committed recipes. The guest can read every value it receives.
 - **Privileges.** The workload, daemons and `exec` default to `terri`
@@ -94,6 +101,8 @@ network access. Grant only the access the workload needs. Check
   restart on failure. A service published through `ports` must listen on
   all guest interfaces (for example, `0.0.0.0`). A listener bound only to
   `127.0.0.1` is unreachable from the host.
+- **Timeouts.** Pass explicit units to `--timeout`, `-t` and `--agent-timeout`,
+  such as `30s`, `5m` or `500ms`.
 - **Network access.** Prefer `allowlist` with specific host and port pairs.
   `*.example.com` excludes `example.com`. Use `unrestricted-public` only if
   the user accepts outbound access to public addresses.
@@ -144,12 +153,14 @@ boxes:
 
 ### Review and test
 
-For a new box without a terminal, the first dry run exits with a review
-request. Review the recipe and replace `HASH` before continuing.
+The dry run prints the proposed recipe and both trust flags with hashes
+before the first setup. Without a terminal, check any hidden inline `env`
+values or manifest overrides in the source. Use the reviewed hashes when
+applying.
 
 ```sh
 terra py setup --dry-run
-terra py setup --trust-recipe=HASH
+terra py setup --trust-recipe=RECIPE_HASH --trust-manifest=MANIFEST_HASH
 terra py -d
 terra py exec -- sh -ec '
   python3 -m venv ~/venv

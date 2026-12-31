@@ -181,6 +181,12 @@ function Assert-Contains($Text, $Needle) {
     }
 }
 
+function Assert-Absent($Text, $Needle) {
+    if ("$Text".Contains($Needle)) {
+        throw "unexpected output containing '$Needle'"
+    }
+}
+
 function Assert-Listed($Name, $State) {
     Assert-Contains (Get-TerraOutput @("ls", "--state", $State, "--quiet")) $Name
 }
@@ -250,41 +256,60 @@ try {
         Write-Text "$recipe.yaml" $text
     }
 
-    Start-Step "setup bakes only the reviewed recipe, and asks before it replaces the root"
-    $refused = Get-TerraOutput @("./probe.yaml", "setup", "--dry-run") -Fails
-    if ($refused -notmatch '(?s).*--trust-recipe=([0-9a-f]{64})') { throw "the refusal printed no hash" }
-    $hash = $Matches[1]
+    Start-Step "setup previews a new recipe and accepts its file hash"
+    $dryRun = Get-TerraOutput @("probe", "setup", "--dry-run")
+    $hash = (Get-FileSha256 "probe.yaml").ToLowerInvariant()
+    Assert-Contains $dryRun "--trust-recipe=$hash"
+    Assert-Absent $dryRun "--trust-manifest"
+    Assert-Contains $dryRun "setup would build probe"
+    Assert-Contains $dryRun "No changes were made."
+    Assert-Contains $dryRun "RECIPE_ENV:"
+    Assert-Contains $dryRun "(redacted)"
+    Assert-Absent $dryRun "recipe-value"
+    Assert-Unlisted "probe"
     $probe = Join-Path $project "probe.yaml"
     $reviewed = Join-Path $project "probe.reviewed"
     Copy-Item -LiteralPath $probe -Destination $reviewed
-    [IO.File]::AppendAllText($probe, "components:`n  memory_mib: 32`n")
-    Assert-Contains (Get-TerraOutput @("./probe.yaml", "setup", "--trust-recipe=$hash") -Fails) "another review"
+    [IO.File]::AppendAllText($probe, "`n# Formatting edit`n")
+    $stale = Get-TerraOutput @("probe", "setup", "--trust-recipe=$hash") -Fails
+    Assert-Contains $stale "--trust-recipe"
+    Assert-Contains $stale "does not match"
+    Assert-Absent $stale ((Get-FileSha256 "probe.yaml").ToLowerInvariant())
+    Assert-Absent $stale "RECIPE_ENV"
     Move-Item -Force -LiteralPath $reviewed -Destination $probe
-    Assert-Contains (Get-TerraOutput @("./probe.yaml", "setup", "--trust-recipe=$hash")) "BAKE_OK"
+    Assert-Contains (Get-TerraOutput @("probe", "setup", "--trust-recipe=$hash")) "BAKE_OK"
     Assert-Contains (Get-TerraOutput @("probe", "setup") -Fails) "--trust-recipe"
+    Assert-Contains (Get-TerraOutput @("probe", "setup", "--trust-recipe=$hash")) "BAKE_OK"
     Assert-Listed "probe" "stopped"
     Complete-Step
 
-    Start-Step "show prints the hash setup asserts"
+    Start-Step "show prints the applied recipe without file pins"
+    $shown = Get-TerraOutput @("probe", "show")
+    Assert-Absent $shown "review hash"
+    Assert-Absent $shown $hash
     $shown = Get-TerraOutput @("probe", "show", "--json") -StdoutOnly | ConvertFrom-Json
     Assert-Equal $shown.recipe.env.RECIPE_ENV "recipe-value"
-    $pinned = $shown.review_hash
-    Assert-Contains (Get-TerraOutput @("probe", "setup", "--dry-run", "--trust-recipe=$pinned")) $pinned
-    Assert-Contains (Get-TerraOutput @("probe", "setup", "--dry-run", "--trust-recipe=$pinned")) "would rebuild"
+    if ($shown.PSObject.Properties.Name -match "^(review|recipe|manifest)_hash$") { throw "show printed a file hash" }
+    $dryRun = Get-TerraOutput @("probe", "setup", "--dry-run", "--trust-recipe=$hash")
+    Assert-Contains $dryRun "--trust-recipe=$hash"
+    Assert-Contains $dryRun "setup would build probe"
     Assert-Listed "probe" "stopped"
-    Assert-Contains (Get-TerraOutput @("probe", "setup", "--dry-run", "--trust-recipe=$('0' * 64)") -Fails) "another review"
+    $refused = Get-TerraOutput @("probe", "setup", "--dry-run", "--trust-recipe=$('0' * 64)") -Fails
+    Assert-Contains $refused "--trust-recipe"
+    Assert-Contains $refused "does not match"
+    Assert-Absent $refused $hash
     Complete-Step
 
     Start-Step "setup refuses an env_file a writable mount reaches"
     New-Item -ItemType Directory -Path (Join-Path $project "env-share") | Out-Null
     Write-Text "env-share/box.env" "A=1`n"
     Write-Text "env-file.yaml" "env_file: ./env-share/box.env`nworkload:`n  mounts: [./env-share:/work:rw]`n"
-    Assert-Contains (Get-TerraOutput @("./env-file.yaml", "setup", "--dry-run", "--trust-recipe") -Fails) "inside the writable mount"
+    Assert-Contains (Get-TerraOutput @("env-file", "setup", "--dry-run") -Fails) "inside the writable mount"
     Complete-Step
 
     Start-Step "setup mounts: read-write, read-only, phase isolation"
     Write-Text "work/runtime-only-seed" "RUNTIME_ONLY"
-    Assert-Contains (Get-TerraOutput @("./setup-mounts.yaml", "setup", "--trust-recipe")) "SETUP_MOUNTS_OK"
+    Assert-Contains (Get-TerraOutput @("setup-mounts", "setup", "--trust-recipe")) "SETUP_MOUNTS_OK"
     if (Test-Path -LiteralPath (Join-Path $project "suite/forbidden")) { throw "a read-only setup mount accepted a write" }
     Assert-Equal (Read-Text "setup-work/setup-result") "SETUP_WROTE"
     Invoke-Terra @("setup-mounts", "-d")
@@ -299,7 +324,7 @@ try {
     if ($shown.recipe.setup.mounts -cnotcontains "./suite:/work:ro") { throw "expected a read-only setup mount ./suite:/work:ro" }
     Complete-Step
 
-    Start-Step "storage import defers setup sources and local approval"
+    Start-Step "storage import leaves setup sources to the next setup"
     $setupArtifact = Join-Path $work "setup-mounts.terra"
     Invoke-Terra @("setup-mounts", "storage", "export", $setupArtifact)
     Invoke-Terra @("setup-mounts", "storage", "import", "--trust-recipe", $setupArtifact)
@@ -308,16 +333,14 @@ try {
     Invoke-Terra @("setup-mounts", "exec", "--no-tty", "--", "sh", "-ec", 'grep -qx SETUP_COPY /setup-output')
     Invoke-Terra @("setup-mounts", "stop")
     New-Item -ItemType Directory -Path (Join-Path $project "setup-work") | Out-Null
-    $refused = Get-TerraOutput @("setup-mounts", "setup") -Fails
-    Assert-Contains $refused "no setup approval is recorded"
-    Assert-Contains $refused "--trust-recipe"
+    Assert-Contains (Get-TerraOutput @("setup-mounts", "setup") -Fails) "--trust-recipe"
     Assert-Contains (Get-TerraOutput @("setup-mounts", "setup", "--trust-recipe")) "SETUP_MOUNTS_OK"
     Complete-Step
 
     Start-Step "setup workdirs: created in the root, and a file is refused"
-    Invoke-Terra @("./setup-workdir.yaml", "setup", "--trust-recipe")
+    Invoke-Terra @("setup-workdir", "setup", "--trust-recipe")
     Assert-Contains (Get-TerraOutput @("setup-workdir", "--foreground")) "SETUP_WORKDIR_OK"
-    $failed = Get-TerraOutput @("./setup-bad-workdir.yaml", "setup", "--trust-recipe") -Fails
+    $failed = Get-TerraOutput @("setup-bad-workdir", "setup", "--trust-recipe") -Fails
     Assert-Contains $failed "terra-agent: setup failed: creating setup workdir /etc/passwd"
     Assert-Contains $failed "setup failed - fix the recipe"
     Assert-Listed "setup-bad-workdir" "needs_setup"
@@ -329,28 +352,69 @@ try {
     Copy-Item -LiteralPath (Join-Path $project "suite/recipes/vars.yaml") -Destination (Join-Path $varsProject "box.yaml")
     [IO.File]::WriteAllText((Join-Path $varsProject "terra.yaml"),
         "boxes:`n  small: ./box.yaml`n  big: {recipe: ./box.yaml, vars: {cpus: 2, greeting: big}}`n")
+    $failed = Get-TerraOutput @("--project", $varsProject, "small", "show", "--json") -Fails
+    Assert-Contains $failed "no applied recipe"
+    Assert-Contains $failed "small setup --dry-run"
+    Invoke-Terra @("--project", $varsProject, "small", "setup", "--trust-recipe", "--trust-manifest")
     $varsShown = Get-TerraOutput @("--project", $varsProject, "small", "show", "--json")
     Assert-Contains $varsShown '"cpus": 1'
     Assert-Contains $varsShown '"echo VARS_SPREAD"'
     Assert-Contains $varsShown '"echo VARS_AFTER"'
-    Invoke-Terra @("--project", $varsProject, "big", "setup", "--trust-recipe")
+    $recipeHash = (Get-Sha256 (Join-Path $varsProject "box.yaml")).ToLowerInvariant()
+    $manifestPath = Join-Path $varsProject "terra.yaml"
+    $manifestHash = (Get-Sha256 $manifestPath).ToLowerInvariant()
+    Invoke-Terra @("--project", $varsProject, "big", "setup", "--trust-recipe=$recipeHash", "--trust-manifest=$manifestHash")
     Assert-Contains (Get-TerraOutput @("--project", $varsProject, "big", "--foreground")) "VARS_OK 2 big"
     Complete-Step
 
-    Start-Step "a project with terra.yaml refuses a recipe path"
+    Start-Step "a terra.yaml entry needs trust in both files, each pinned"
+    [IO.File]::WriteAllText($manifestPath, ([IO.File]::ReadAllText($manifestPath) -replace "greeting: big", "greeting: manifest-override-value"))
+    $manifestHash = (Get-Sha256 $manifestPath).ToLowerInvariant()
+    $refused = Get-TerraOutput @("--project", $varsProject, "big", "setup", "--dry-run", "--trust-manifest") -Fails
+    Assert-Contains $refused "--trust-recipe"
+    $dryRun = Get-TerraOutput @("--project", $varsProject, "big", "setup", "--dry-run", "--trust-recipe=$recipeHash")
+    Assert-Contains $dryRun "--trust-recipe=$recipeHash"
+    Assert-Contains $dryRun "--trust-manifest=$manifestHash"
+    Assert-Contains $dryRun "manifest-override-value"
+    Assert-Contains $dryRun "VARS_SPREAD"
+    $refused = Get-TerraOutput @("--project", $varsProject, "big", "reconfigure", "--trust-recipe=$recipeHash") -Fails
+    Assert-Contains $refused "--trust-manifest=$manifestHash"
+    Assert-Contains $refused "manifest-override-value"
+    Assert-Contains $refused "VARS_SPREAD"
+    $preview = Get-TerraOutput @("--project", $varsProject, "big", "show", "--diff")
+    Assert-Contains $preview "--trust-recipe=$recipeHash"
+    Assert-Contains $preview "--trust-manifest=$manifestHash"
+    $diff = Get-TerraOutput @("--project", $varsProject, "big", "show", "--diff", "--json") -StdoutOnly | ConvertFrom-Json
+    Assert-Equal $diff.recipe_hash $recipeHash
+    Assert-Equal $diff.manifest_hash $manifestHash
+    if ($diff.PSObject.Properties.Name -contains "review_hash") { throw "show diff printed a review hash" }
+    [IO.File]::WriteAllText($manifestPath, ([IO.File]::ReadAllText($manifestPath) -replace '(?m)^  small:.*\n', ''))
+    $refused = Get-TerraOutput @("--project", $varsProject, "small", "setup", "--dry-run", "--trust-recipe", "--trust-manifest") -Fails
+    Assert-Contains $refused "--trust-manifest"
+    $stale = Get-TerraOutput @("--project", $varsProject, "big", "reconfigure", "--trust-recipe=$recipeHash", "--trust-manifest=$manifestHash") -Fails
+    $manifestHash = (Get-Sha256 $manifestPath).ToLowerInvariant()
+    Assert-Contains $stale "--trust-manifest"
+    Assert-Contains $stale "does not match"
+    Assert-Absent $stale $manifestHash
+    Assert-Absent $stale "VARS_SPREAD"
+    Invoke-Terra @("--project", $varsProject, "big", "reconfigure", "--trust-recipe=$recipeHash", "--trust-manifest=$manifestHash")
+    Assert-Contains (Get-TerraOutput @("--project", $varsProject, "big", "--foreground")) "VARS_OK 2 manifest-override-value"
+    Complete-Step
+
+    Start-Step "a recipe path is not a box name"
     $failed = Get-TerraOutput @("--project", $varsProject, "./box.yaml", "setup") -Fails
-    Assert-Contains $failed "names this project's boxes (big, small)"
+    Assert-Contains $failed "is a recipe file, not a box name"
     Complete-Step
 
     Start-Step "nested mount targets are refused before setup"
-    $failed = Get-TerraOutput @("./nested-mounts.yaml", "setup", "--trust-recipe") -Fails
+    $failed = Get-TerraOutput @("nested-mounts", "setup", "--trust-recipe") -Fails
     Assert-Contains $failed "overlap in setup"
     Assert-Contains $failed "mount at separate paths"
     Assert-Unlisted "nested-mounts"
     Complete-Step
 
     Start-Step "overlapping mount host directories are refused before setup"
-    $failed = Get-TerraOutput @("./overlapping-mounts.yaml", "setup", "--trust-recipe") -Fails
+    $failed = Get-TerraOutput @("overlapping-mounts", "setup", "--trust-recipe") -Fails
     Assert-Contains $failed "overlap on the host"
     Assert-Contains $failed "Mount separate host directories"
     Assert-Unlisted "overlapping-mounts"
@@ -364,7 +428,7 @@ try {
     Complete-Step
 
     Start-Step "exec: user, root, hostname, env, workdir, status, streams"
-    Assert-Equal (Get-TerraOutput @("probe", "exec", "--no-tty", "--", "id", "-u")) "1000"
+    Assert-Equal (Get-TerraOutput @("probe", "exec", "--no-tty", "--agent-timeout", "30s", "--", "id", "-u")) "1000"
     Assert-Equal (Get-TerraOutput @("probe", "exec", "--no-tty", "--root", "--", "id", "-u")) "0"
     Assert-Equal (Get-TerraOutput @("probe", "exec", "--no-tty", "--", "hostname")) "probe"
     Invoke-Terra @("probe", "exec", "--no-tty", "--env", "PROBE=exec-value", "--workdir", "/tmp", "--",
@@ -431,14 +495,14 @@ try {
     Complete-Step
 
     Start-Step "network: setup and workload follow their own allowlists"
-    $setupOutput = Get-TerraOutput @("./isolated.yaml", "setup", "--trust-recipe")
+    $setupOutput = Get-TerraOutput @("isolated", "setup", "--trust-recipe")
     Assert-Contains $setupOutput "SETUP_REACHED"
     Assert-Contains $setupOutput "SETUP_PUBLISHED"
     Assert-Contains (Get-TerraOutput @("isolated", "--foreground")) "ISOLATED_OK"
     Complete-Step
 
     Start-Step "network: a box with networking off keeps loopback"
-    Invoke-Terra @("./offline.yaml", "setup", "--trust-recipe")
+    Invoke-Terra @("offline", "setup", "--trust-recipe")
     Invoke-Terra @("offline", "-d")
     Assert-Contains (Get-TerraOutput @("offline", "exec", "--no-tty", "--",
         "sh", "-e", "/suite/guest/local-only.sh")) "LOCAL_ONLY_OK"
@@ -447,7 +511,7 @@ try {
     Complete-Step
 
     Start-Step "network: podman's published port reaches the host"
-    Invoke-Terra @("./podman.yaml", "setup", "--trust-recipe")
+    Invoke-Terra @("podman", "setup", "--trust-recipe")
     Invoke-Terra @("podman", "-d")
     Invoke-Terra @("podman", "exec", "--no-tty", "--", "sh", "-e", "/suite/guest/podman-publish.sh")
     Assert-Equal (Read-Http $podmanPort 30) "CONTAINER_NETWORK"
@@ -455,7 +519,7 @@ try {
     Complete-Step
 
     Start-Step "network: wireguard-go encrypts IPv4 and IPv6 through direct UDP sockets"
-    Invoke-Terra @("./wireguard.yaml", "setup", "--trust-recipe")
+    Invoke-Terra @("wireguard", "setup", "--trust-recipe")
     Invoke-Terra @("wireguard", "-d")
     Assert-Contains (Get-TerraOutput @("wireguard", "exec", "--no-tty", "--",
         "sh", "-e", "/suite/guest/wireguard.sh")) "WIREGUARD_UNPRIVILEGED_OK"
@@ -465,7 +529,7 @@ try {
     Complete-Step
 
     Start-Step "a read-only root prepares workdirs and refuses writes; boot-lifetime volumes start empty"
-    Invoke-Terra @("./readonly.yaml", "setup", "--trust-recipe")
+    Invoke-Terra @("readonly", "setup", "--trust-recipe")
     Invoke-Terra @("readonly", "-d")
     Assert-Equal (Get-TerraOutput @("readonly", "exec", "--no-tty", "--", "pwd")) "/prepared/deep"
     Assert-Contains (Get-TerraOutput @("readonly", "exec", "--no-tty", "--root", "--",
@@ -483,19 +547,19 @@ try {
     Start-Step "a dropped volume retains its data through setup"
     $originalReadonlyRecipe = Read-Text "readonly.yaml"
     Write-Text "readonly.yaml" ($originalReadonlyRecipe -creplace '(?m)^  - [{]name: kept,[^\r\n]*\r?\n', '')
-    Invoke-Terra @("./readonly.yaml", "setup", "--trust-recipe")
+    Invoke-Terra @("readonly", "setup", "--trust-recipe")
     $storage = Get-TerraOutput @("readonly", "storage", "show", "--json") -StdoutOnly | ConvertFrom-Json
     $keptImage = $storage.images | Where-Object { $_.name -ceq "vol-kept.img" }
     if ($keptImage.is_unused -ne $true) { throw "expected vol-kept.img to be unused" }
     Write-Text "readonly.yaml" $originalReadonlyRecipe
-    Invoke-Terra @("./readonly.yaml", "setup", "--trust-recipe")
+    Invoke-Terra @("readonly", "setup", "--trust-recipe")
     Invoke-Terra @("readonly", "-d")
     Assert-Equal (Get-TerraOutput @("readonly", "exec", "--no-tty", "--", "cat", "/kept/value")) "KEPT"
     Invoke-Terra @("readonly", "stop")
     Complete-Step
 
     Start-Step "a rootfs overlay makes a read-only root writable for one boot"
-    Invoke-Terra @("./overlay.yaml", "setup", "--trust-recipe")
+    Invoke-Terra @("overlay", "setup", "--trust-recipe")
     Invoke-Terra @("overlay", "-d")
     Invoke-Terra @("overlay", "exec", "--no-tty", "--root", "--", "sh", "-ec", "echo CHANGED > /etc/overlay-probe")
     Assert-Equal (Get-TerraOutput @("overlay", "exec", "--no-tty", "--", "cat", "/etc/overlay-probe")) "CHANGED"
@@ -548,14 +612,14 @@ try {
     Complete-Step
 
     Start-Step "a failing bake fails setup and is diagnosable"
-    Assert-Contains (Get-TerraOutput @("./bad-bake.yaml", "setup", "--trust-recipe") -Fails) "FAILED_BAKE"
+    Assert-Contains (Get-TerraOutput @("bad-bake", "setup", "--trust-recipe") -Fails) "FAILED_BAKE"
     Assert-Contains (Get-TerraOutput @("bad-bake", "logs", "--diagnostics")) "init failed"
     Assert-Listed "bad-bake" "needs_setup"
     Complete-Step
 
     Start-Step "setup --timeout stops a setup that hangs"
     Write-Text "bad-bake.yaml" ((Read-Text "bad-bake.yaml") -replace "exit 9", "sleep 600")
-    $late = Get-TerraOutput @("./bad-bake.yaml", "setup", "--trust-recipe", "--timeout", "15s") -Fails
+    $late = Get-TerraOutput @("bad-bake", "setup", "--trust-recipe", "--timeout", "15s") -Fails
     Assert-Contains $late "did not finish within --timeout 15s"
     if ($late.Contains("host log:")) {
         throw "the timeout printed terra's internal logs"
@@ -564,26 +628,56 @@ try {
     Complete-Step
 
     Start-Step "reconfigure applies run-time changes in place and refuses setup changes"
-    Assert-Contains (Get-TerraOutput @("./rebuild.yaml", "setup", "--trust-recipe")) "BAKED_ONE"
+    Assert-Contains (Get-TerraOutput @("rebuild", "setup", "--trust-recipe")) "BAKED_ONE"
     Invoke-Terra @("rebuild", "-d")
     Invoke-Terra @("rebuild", "exec", "--no-tty", "--",
         "sh", "-ec", 'echo KEPT > /data/value; echo KEPT > /cache/value; echo KEPT > ~/value')
-    Invoke-Terra @("rebuild", "stop")
     Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") -replace "(?m)^hw: .*", "hw: {cpus: 2, mem_mib: 512, rootfs_mib: 1024}" -replace "size_mib: 8", "size_mib: 64")
-    Assert-Contains (Get-TerraOutput @("./rebuild.yaml", "reconfigure") -Fails) "--trust-recipe"
-    Invoke-Terra @("./rebuild.yaml", "reconfigure", "--trust-recipe")
+    $preview = Get-TerraOutput @("rebuild", "show", "--diff")
+    $recipeHash = (Get-FileSha256 "rebuild.yaml").ToLowerInvariant()
+    Assert-Contains $preview "hw.cpus: 1 -> 2"
+    Assert-Contains $preview "terra rebuild reconfigure"
+    Assert-Contains $preview "--trust-recipe=$recipeHash"
+    $diff = Get-TerraOutput @("rebuild", "show", "--diff", "--json") -StdoutOnly | ConvertFrom-Json
+    Assert-Equal $diff.action "reconfigure"
+    Assert-Equal $diff.recipe_hash $recipeHash
+    if ($diff.PSObject.Properties.Name -match "^(review|manifest)_hash$") { throw "show diff printed an unexpected hash" }
+    Assert-Contains (Get-TerraOutput @("rebuild", "show")) "cpus: 1"
+    Assert-Contains (Get-TerraOutput @("rebuild", "setup", "--dry-run", "--trust-recipe")) "setup would build rebuild"
+    Assert-Listed "rebuild" "running"
+    Invoke-Terra @("rebuild", "stop")
+    $refused = Get-TerraOutput @("rebuild", "reconfigure") -Fails
+    Assert-Contains $refused "--trust-recipe"
+    Assert-Contains $refused "cpus: 2"
+    Invoke-Terra @("rebuild", "reconfigure", "--trust-recipe")
+    Assert-Contains (Get-TerraOutput @("rebuild", "reconfigure")) "nothing changed"
     Invoke-Terra @("rebuild", "-d")
     Invoke-Terra @("rebuild", "exec", "--no-tty", "--", "sh", "-ec",
         'test $(nproc) = 2; set -- $(grep MemTotal /proc/meminfo); test $2 -gt 262144; set -- $(df -m / | tail -n 1); test $2 -gt 600; set -- $(df -m /data | tail -n 1); test $2 -gt 40; set -- $(df -m /cache | tail -n 1); test $2 -gt 40; grep -qx KEPT /data/value; grep -qx KEPT /cache/value; grep -qx KEPT ~/value')
     Invoke-Terra @("rebuild", "stop")
     Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") -replace "BAKED_ONE", "BAKED_TWO")
-    Assert-Contains (Get-TerraOutput @("./rebuild.yaml", "reconfigure", "--trust-recipe") -Fails) '`setup.run` changed - run `terra ./rebuild.yaml setup`'
+    Assert-Contains (Get-TerraOutput @("rebuild", "show", "--diff", "--json")) '"action": "setup"'
+    Assert-Contains (Get-TerraOutput @("rebuild", "reconfigure", "--trust-recipe") -Fails) '`setup.run` changed - run `terra rebuild setup`'
     Assert-Listed "rebuild" "stopped"
     Complete-Step
 
+    Start-Step "reconfigure refuses a missing volume and names setup's cost"
+    $rebuildRecipe = Read-Text "rebuild.yaml"
+    Write-Text "rebuild.yaml" ($rebuildRecipe -replace "BAKED_TWO", "BAKED_ONE")
+    $dataImage = (Get-Item -Path (Join-Path $env:HOME ".terra/box/*/rebuild/vol-data.img")).FullName
+    Move-Item -LiteralPath $dataImage -Destination (Join-Path $work "vol-data.img")
+    $refused = Get-TerraOutput @("rebuild", "reconfigure", "--trust-recipe") -Fails
+    Assert-Contains $refused "vol-data.img is missing"
+    Assert-Contains $refused 'run `terra rebuild setup`, which replaces the root filesystem'
+    if (Test-Path -LiteralPath $dataImage) { throw "reconfigure created an empty volume image" }
+    Move-Item -LiteralPath (Join-Path $work "vol-data.img") -Destination $dataImage
+    Assert-Contains (Get-TerraOutput @("rebuild", "reconfigure")) "nothing changed"
+    Write-Text "rebuild.yaml" $rebuildRecipe
+    Complete-Step
+
     Start-Step "setup starts from scratch: it empties setup volumes and keeps box volumes"
-    $setupOutput = Get-TerraOutput @("./rebuild.yaml", "setup", "--trust-recipe")
-    Assert-Contains $setupOutput "deletes the data in these volumes: cache."
+    $setupOutput = Get-TerraOutput @("rebuild", "setup", "--trust-recipe")
+    Assert-Contains $setupOutput "deletes any data in these volumes: cache."
     Assert-Contains $setupOutput "BAKED_TWO"
     Invoke-Terra @("rebuild", "-d")
     Invoke-Terra @("rebuild", "exec", "--no-tty", "--",
@@ -593,19 +687,19 @@ try {
 
     Start-Step "a failed setup leaves a finished box in need of setup"
     Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") -replace "echo BAKED_TWO", "exit 9")
-    $failed = Get-TerraOutput @("./rebuild.yaml", "setup", "--trust-recipe") -Fails
+    $failed = Get-TerraOutput @("rebuild", "setup", "--trust-recipe") -Fails
     Assert-Contains $failed "setup failed - fix the recipe"
-    Assert-Contains $failed '`terra ./rebuild.yaml setup`'
+    Assert-Contains $failed '`terra rebuild setup`'
     Assert-Listed "rebuild" "needs_setup"
     Assert-Contains (Get-TerraOutput @("rebuild", "-d") -Fails) "is not set up"
-    Assert-Contains (Get-TerraOutput @("rebuild", "setup", "--dry-run")) "deletes the data in these volumes: cache"
+    Assert-Contains (Get-TerraOutput @("rebuild", "setup", "--dry-run")) "deletes any data in these volumes: cache."
     Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") -replace "exit 9", "echo BAKED_THREE")
-    Assert-Contains (Get-TerraOutput @("./rebuild.yaml", "setup", "--trust-recipe")) "BAKED_THREE"
+    Assert-Contains (Get-TerraOutput @("rebuild", "setup", "--trust-recipe")) "BAKED_THREE"
     Complete-Step
 
     Start-Step "a foreground workload's exit status is terra's"
     Write-Text "rebuild.yaml" ((Read-Text "rebuild.yaml") -replace "exec sleep 600", "exit 7")
-    Invoke-Terra @("./rebuild.yaml", "reconfigure", "--trust-recipe")
+    Invoke-Terra @("rebuild", "reconfigure", "--trust-recipe")
     Invoke-Terra @("rebuild", "--foreground") -ExitCode 7
     Complete-Step
 
@@ -614,7 +708,7 @@ try {
         $goneProject = Join-Path $work $goneBox
         New-Item -ItemType Directory -Path $goneProject | Out-Null
         Set-Content -LiteralPath (Join-Path $goneProject "$goneBox.yaml") -Value "setup: {network: {enabled: false}}"
-        Invoke-Terra @("--project", $goneProject, (Join-Path $goneProject "$goneBox.yaml"), "setup", "--trust-recipe")
+        Invoke-Terra @("--project", $goneProject, $goneBox, "setup", "--trust-recipe")
         Remove-Item -LiteralPath $goneProject -Recurse -Force
     }
     $before = (Get-TerraOutput @("ls", "--all", "--tsv")) -split "`n"
@@ -649,7 +743,7 @@ try {
         Set-Location -LiteralPath $project
         $ErrorActionPreference = "Continue"
         foreach ($name in $boxes) {
-            & $Terra $name rm --force --purge --timeout 5 *> $null
+            & $Terra $name rm --force --purge --timeout 5s *> $null
         }
     }
     Pop-Location

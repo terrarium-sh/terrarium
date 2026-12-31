@@ -132,7 +132,7 @@ def main():
                                 client = [probe]
                                 target, certificates = address, str(fixture)
                             else:
-                                recipe = root / "http3.yaml"
+                                recipe = project / "http3.yaml"
                                 recipe.write_text(json.dumps({
                                     "hw": {"cpus": 2, "mem_mib": 512},
                                     "workload": {
@@ -143,7 +143,7 @@ def main():
                                     },
                                 }))
                                 cell["recipe"] = json.loads(recipe.read_text())
-                                run([binary, recipe, "setup", "--trust-recipe", "--project", project], env)
+                                run([binary, "http3", "setup", "--trust-recipe", "--project", project], env)
                                 setup = True
                                 run([binary, "http3", "-d", "--project", project], env)
                                 client = [binary, "http3", "exec", "--project", project, "-T", "--", "/probe/" + probe.name]

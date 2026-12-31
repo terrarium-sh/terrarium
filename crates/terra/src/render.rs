@@ -82,8 +82,8 @@ pub fn redact_recipe_env(recipe: &Recipe) -> Recipe {
     redacted
 }
 
-/// A `#` comment terra ends the line of a rendered value with: `at` joins
-/// that value's keys and list indexes with dots.
+/// A `#` comment terra ends the line of a rendered value with: `at` names
+/// that value as `workload.mounts[0]` does.
 #[derive(serde::Serialize)]
 pub(crate) struct Note {
     at: String,
@@ -123,17 +123,24 @@ pub(crate) fn build_review_notes(recipe: &Recipe, detours: &[Detour]) -> Vec<Not
         ));
     }
     for detour in detours {
-        let target = detour.resolved.as_os_str();
-        let text = match target.to_str() {
-            Some(path) => format!("resolves to {} through a symlink", escape_printable(path)),
-            None => format!(
-                "symlink target (escaped bytes): {}",
-                target.as_encoded_bytes().escape_ascii()
-            ),
-        };
-        notes.push(Note::new(&detour.at, text));
+        notes.push(Note::new(&detour.at, describe_target(detour)));
     }
     notes
+}
+
+fn describe_target(detour: &Detour) -> String {
+    let target = detour.resolved.as_os_str();
+    match target.to_str() {
+        Some(path) => format!("resolves to {} through a symlink", escape_printable(path)),
+        None => format!(
+            "symlink target (escaped bytes): {}",
+            target.as_encoded_bytes().escape_ascii()
+        ),
+    }
+}
+
+pub(crate) fn describe_redirect(detour: &Detour) -> String {
+    format!("{} {}", detour.at, describe_target(detour))
 }
 
 /// `value` as block YAML that parses back to it, with `notes` as `#` comments.
@@ -171,7 +178,7 @@ fn write_block(out: &mut String, value: &Value, indent: usize, at: &str, notes: 
         }
         Value::Sequence(items) => {
             for (index, item) in items.iter().enumerate() {
-                let at = format!("{at}.{index}");
+                let at = format!("{at}[{index}]");
                 if is_block(item) {
                     let mut block = String::new();
                     write_block(&mut block, item, indent + 2, &at, notes);
@@ -216,7 +223,7 @@ fn is_block(value: &Value) -> bool {
 }
 
 /// `value` on one line, as a flow collection when it is one.
-fn format_inline(value: &Value) -> String {
+pub(crate) fn format_inline(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(bool) => bool.to_string(),
@@ -533,15 +540,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_non_utf8_symlink_target_shows_the_bytes_in_the_review_hash() {
+    fn a_non_utf8_symlink_target_shows_escaped_bytes() {
         use std::os::unix::ffi::OsStrExt as _;
 
         let detour = Detour {
-            at: "workload.mounts.0".to_string(),
+            at: "workload.mounts[0]".to_string(),
             resolved: std::ffi::OsStr::from_bytes(b"/mnt/\xff\x1b").into(),
         };
         let notes = build_review_notes(&Recipe::default(), &[detour]);
-        let note = notes.iter().find(|n| n.at == "workload.mounts.0").unwrap();
+        let note = notes.iter().find(|n| n.at == "workload.mounts[0]").unwrap();
         assert_eq!(note.text, r"symlink target (escaped bytes): /mnt/\xff\x1b");
     }
 
@@ -558,7 +565,7 @@ mod tests {
         )
         .unwrap();
         let detour = Detour {
-            at: "workload.mounts.0".to_string(),
+            at: "workload.mounts[0]".to_string(),
             resolved: PathBuf::from("/mnt/big/data"),
         };
         let memory = format!("  memory_mib: {}", Components::default().memory_mib);

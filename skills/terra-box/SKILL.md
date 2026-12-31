@@ -30,28 +30,34 @@ network access. Grant only the access the workload needs. Check
    | CPU, memory and root filesystem size | `hw` |
    | Commands the workload can run as guest root | `workload.sudo` |
 
-2. **Choose how to reference the recipe.** If the project has a `terra.yaml`
-   manifest, add or update the box entry and use its name.
-   Without a manifest, use the recipe path for `setup` and `reconfigure`, as in
-   `terra ./box.yaml setup --dry-run`. Use the box name (`box` here) for
-   other commands.
+2. **Name the recipe.** If the project has a `terra.yaml` manifest, add or
+   update the box entry with the recipe's exact path. Without a manifest,
+   use the lowercase box name and `.yaml` extension. Pass the box name to
+   Terra commands.
 
-3. **Choose the command and review the recipe.** For an existing box,
-   compare the proposal with `terra <box> show`, then stop the box.
+3. **Choose the command and review the recipe.** Review changes before
+   stopping a running box.
 
-   - **Existing box.** Try `terra <box> reconfigure` first. It keeps the
-     root and volumes. If the edit requires setup, Terra names the field
-     and leaves the box unchanged.
-   - **New box or rebuild.** Run `terra <box> setup --dry-run` to check the
-     recipe and setup mounts. **Every setup replaces the root and empties
-     `lifetime: setup` volumes.** Check that the user wants a rebuild.
+   - **Existing box.** Run `terra <box> show --diff --json`. Check the
+     changes. The diff hides inline `env` values and provides `recipe_hash`,
+     plus `manifest_hash` when a `terra.yaml` entry is used. An `action` of
+     `none` means no recipe edits need applying. Use `reconfigure` when
+     indicated to keep the root and volumes. Use `terra <box> show` to inspect
+     the applied recipe.
+   - **New box or rebuild.** Run `terra <box> setup --dry-run` to review the
+     proposed recipe and setup mounts and get the trust flags. The dry run
+     succeeds when checks pass, even without a terminal. **Every setup replaces
+     the root and empties `lifetime: setup` volumes.** Check that the user
+     wants a rebuild.
 
-4. **Apply the reviewed change.** Without a terminal, both commands refuse
-   changes that need approval and print the review hash. Check the host
-   paths, symlink redirects and hidden inline `env` values in the source.
-   Pass `--trust-recipe=HASH` with that hash to the chosen command, omitting
-   `--dry-run` for setup. The hash excludes the contents of referenced
-   files. If `reconfigure` already succeeded, continue to testing.
+4. **Apply the reviewed change.** Stop a running box first. Check the resolved
+   host paths and symlink targets in the review. Check any hidden inline
+   `env` values and manifest overrides in the source. For unattended runs,
+   pass `--trust-recipe=HASH` and, when a `terra.yaml` entry is used,
+   `--trust-manifest=HASH` to the chosen command. The hashes pin the exact
+   bytes of the recipe and the whole manifest. Host path resolution is checked
+   separately. Run setup without `--dry-run` when applying. A trusted setup
+   rebuilds without prompting even if the hashes are unchanged.
 
 5. **Test the box.** Start it with `terra <box> -d` and run a representative
    check with `terra <box> exec -- CMD`. Allow time for `workload.on_start`
@@ -84,8 +90,9 @@ network access. Grant only the access the workload needs. Check
 - **Recipe approval.** Keep recipes and `terra.yaml` outside writable mounts
   so the guest cannot edit them. For example, put them in a sibling project
   directory, mount `../app:/work:rw` and run Terra from that directory or
-  with `--project DIR`. Bare `--trust-recipe` approves whatever Terra reads.
-  Use it only when the trusted recipe cannot change after review.
+  with `--project DIR`. Bare `--trust-recipe` and `--trust-manifest` each
+  approve the corresponding file Terra reads. Use them only when those files
+  are under your control.
 - **Secrets.** Use `env_file` outside every writable mount. Keep secrets
   out of committed recipes. The guest can read every value it receives.
 - **Privileges.** The workload, daemons and `exec` default to `terri`
@@ -95,6 +102,8 @@ network access. Grant only the access the workload needs. Check
   restart on failure. A service published through `ports` must listen on
   all guest interfaces (for example, `0.0.0.0`). A listener bound only to
   `127.0.0.1` is unreachable from the host.
+- **Timeouts.** Pass explicit units to `--timeout`, `-t` and `--agent-timeout`,
+  such as `30s`, `5m` or `500ms`.
 - **Network access.** Prefer `allowlist` with specific host and port pairs.
   `*.example.com` excludes `example.com`. Use `unrestricted-public` only if
   the user accepts outbound access to public addresses.
@@ -145,12 +154,14 @@ boxes:
 
 ### Review and test
 
-For a new box without a terminal, the first dry run exits with a review
-request. Review the recipe and replace `HASH` before continuing.
+The dry run prints the proposed recipe and both trust flags with hashes
+before the first setup. Without a terminal, check any hidden inline `env`
+values or manifest overrides in the source. Use the reviewed hashes when
+applying.
 
 ```sh
 terra py setup --dry-run
-terra py setup --trust-recipe=HASH
+terra py setup --trust-recipe=RECIPE_HASH --trust-manifest=MANIFEST_HASH
 terra py -d
 terra py exec -- sh -ec '
   python3 -m venv ~/venv
@@ -169,14 +180,15 @@ disables Python bytecode and pytest cache writes to the source directory.
 A recipe is a YAML file that defines a box's resources, host access, network
 and workload. `terra <box> setup` builds a box from it and saves it as the
 applied recipe for future starts. After an edit, `reconfigure` or `setup`
-[applies the change](#applying-changes). To use recipes by box name, add them
-to the project's [manifest](https://terrarium.sh/docs/manifest/).
+[applies the change](#applying-changes). For a standalone recipe, use the
+lowercase box name with a `.yaml` extension. A [project manifest](https://terrarium.sh/docs/manifest/)
+can declare any exact recipe path.
 
 Recipe files are limited to 2 MiB, including after YAML alias expansion and
 variable substitution. Each key may appear only once per mapping.
 
 Keep recipes and manifests outside writable mounts so the guest cannot edit
-them. `setup` and `reconfigure` ask for approval before applying a new or
+them. Every `setup` asks for approval, and `reconfigure` asks before applying a
 changed recipe. See [where recipes live](https://terrarium.sh/docs/security/#where-recipes-live).
 
 An empty recipe gives the box 2 vCPUs, 1024 MiB of RAM, a 512 MiB root
@@ -282,13 +294,16 @@ and keeps the old image until `terra <box> storage prune` removes it. To empty
 
 `terra <box> storage export` saves the applied recipe, including inline `env`
 values, with the root image and the `box` and `setup` volume images.
-`storage import` asks for approval before applying the recipe. To approve an
-unattended import, review the recipe and pass the reported hash with
-`--trust-recipe=HASH`. Relative host paths in `workload.mounts` and `env_file`
-resolve against the importing project. Their targets must exist on the new
-host. Import leaves the box stopped. Run `terra <box>` to start it. Terra
-uses the imported root image. The first local `setup` replaces it and asks for
-approval of `setup.network`, `setup.run` and the local `setup.mounts` targets.
+`storage import` asks for approval before applying the embedded recipe. To
+approve an unattended import, review the recipe and pass the reported
+`--trust-recipe=HASH`, which pins the embedded recipe bytes. Relative host
+paths in `workload.mounts` and `env_file` resolve against the importing
+project. Their targets must exist on the new host. Import leaves the box
+stopped. Run `terra <box>` to start it from the imported root image. A later
+`setup` replaces that image and needs the `setup.mounts` directories.
+
+Both commands require the root image and every `box` and `setup` volume image
+the recipe names. An import also refuses duplicate and unexpected images.
 
 #### Read-only root
 
@@ -346,8 +361,9 @@ your home directory. A Windows drive letter is part of `HOST`, as in
 `C:\src:/src:ro`.
 
 Every setup checks the `setup.mounts` host directories, including a dry run.
-`terra <box> show` displays the declarations without checking them. Workload
-boots, imports and `reconfigure` do not need them.
+`terra <box> show` verifies the applied workload mounts and can display the
+setup mount declarations after their host directories are gone. Workload
+boots, imports and `reconfigure` can also run without those directories.
 
 Mount and volume paths inside the guest must be distinct and non-nested
 within each phase. A guest path can appear in both mount lists. Use a symlink
@@ -387,9 +403,10 @@ memory-mapped files can keep cached contents.
 ### Environment
 
 `env` sets literal environment variables for guest processes in both phases.
-Interactive reviews and `terra <box> show` display the inline values.
-Unattended approval errors hide the values, and their review hash still
-covers them.
+`terra <box> show` displays applied values. Interactive reviews can display
+proposed values. Unattended dry runs, unattended approval errors and
+`show --diff` hide the values. File hashes cover the values written in the
+recipe or manifest.
 
 `env_file` names a dotenv file whose `KEY=VALUE` lines override `env`. Use
 blank lines or lines starting with `#` for comments. Relative paths start at
@@ -636,10 +653,14 @@ access restrictions on destinations inside the tunnel. See
 
 ### Applying changes
 
-Stop the box and try `reconfigure` first. Use `terra dev reconfigure` for a
-[manifest entry](https://terrarium.sh/docs/manifest/) or `terra ./dev.yaml reconfigure` for a
-standalone recipe. With no manifest entry, `terra dev reconfigure` reuses
-the saved recipe and skips your file edits.
+Run `terra dev show --diff` to see which fields changed and which command
+can apply the edit. You can do this while the box runs. Use
+`terra dev show` to inspect the applied recipe and `terra dev setup --dry-run`
+for a full review of the proposal.
+
+Stop the box before applying edits. Both commands read the `dev`
+[manifest entry](https://terrarium.sh/docs/manifest/), or `dev.yaml` in a project without a manifest.
+If there is no such entry or file, they reuse the saved recipe.
 
 | Change | Command | What happens to your data |
 | --- | --- | --- |
@@ -655,20 +676,29 @@ direction with `reconfigure` because each boot creates it afresh.
 
 `reconfigure` requires a finished setup. It runs no VM. Changes take effect
 on the next start. If an edit needs a fresh root, Terra names the field and
-the setup command and leaves the box unchanged. When the manifest's recipe
-differs from the applied copy, `terra dev` and `terra dev show` also suggest
-how to apply the edit.
+the setup command and leaves the box unchanged. If growing an image fails,
+fix the cause and run `reconfigure` again.
+
+Starting a box uses the applied recipe and ignores later edits to the
+project's files.
 
 Comments, formatting and writing out defaults such as `cpus: 2` leave the
-recipe unchanged. Even then, `reconfigure` asks about workload paths that
-moved or lost their approval. It also creates an empty image for a `box` or
-`setup` volume whose image is missing.
+effective recipe unchanged. They still change the recipe file's hash. With
+nothing to change or approve, `reconfigure` says so and exits without asking.
+Workload paths that moved or lost their approval still need approval.
+
+`reconfigure` refuses a box whose `box` or `setup` volume image is missing.
+Restore the image, or run `setup`, which creates it empty and also replaces the
+root and empties `lifetime: setup` volumes.
 
 Run `setup` with an unchanged recipe when setup has to see a new CPU count or
 memory size, changed values in the same `env_file`, changed files or a new
-symlink target in a setup mount, or to install fresh packages. Setup asks
-before it replaces a finished root and names the volumes it empties. Add
-`--dry-run` to check the recipe and see what setup would do.
+symlink target in a setup mount, or to install fresh packages. Every setup
+shows the full recipe, names the volumes it empties and asks for approval. Add
+`--dry-run` to check the recipe and see what setup would do without applying
+it. Use the printed `--trust-recipe=HASH` and, for a manifest entry,
+`--trust-manifest=HASH` to
+[approve an unattended rebuild](https://terrarium.sh/docs/usage/#trust-files-in-unattended-runs).
 
 See [usage](https://terrarium.sh/docs/usage/) and [security](https://terrarium.sh/docs/security/) for granting host access.
 
@@ -676,6 +706,7 @@ See [usage](https://terrarium.sh/docs/usage/) and [security](https://terrarium.s
 
 `terra.yaml` is an optional manifest that maps box names to recipe files.
 Commit it with the project's recipes so each clone can set up the same boxes.
+Without a manifest, box `dev` uses `dev.yaml` in the project directory.
 
 ```yaml
 boxes:
@@ -684,26 +715,32 @@ boxes:
 ```
 
 Box names are case-insensitive, so `Dev` and `dev` refer to the same box.
-Relative recipe paths resolve against the project directory. A leading `~/`
-expands to your home directory.
+Terra follows each entry's exact recipe path. Relative paths resolve against
+the project directory. A leading `~/` expands to your home directory.
 
-Terra considers both manifest entries and boxes already set up in the project
-when choosing a default box. If there is exactly one box, `terra setup`
-selects it automatically. For a project with several boxes, name the box to
-set up and start.
+You can omit the box name when the project has exactly one box, counting
+manifest entries and boxes already set up. With several boxes, name the one
+to set up and start.
 
 ```sh
 terra dev setup
 terra dev
 ```
 
-Before running unattended setup, run `terra ci setup --dry-run` in a terminal.
-Review the recipe, including inline `env` values, and use the review hash
-Terra prints in place of `HASH`.
+Before running unattended setup, run `terra ci setup --dry-run` and review
+the proposed recipe, which has the entry's variables filled in. The dry run
+prints the SHA-256 hashes of the recipe and the whole `terra.yaml`, including
+other entries. Without a terminal, the review hides inline `env` values, so
+check those in the source. Use both printed flags to apply.
 
 ```sh
-terra ci setup --trust-recipe=HASH
+terra ci setup --trust-recipe=RECIPE_HASH --trust-manifest=MANIFEST_HASH
 ```
+
+This builds a fresh root on every run. Use `terra ci reconfigure` to apply
+edits while keeping the root. With only `--trust-recipe`, Terra still asks
+you to approve the full recipe, because the manifest chooses the recipe and
+its variables.
 
 ### Override recipe variables
 
@@ -722,19 +759,21 @@ boxes:
 ### Apply changes
 
 Terra boots the box with its applied recipe. After changing the manifest or
-recipe, run [`reconfigure` or `setup`](https://terrarium.sh/docs/recipe/#applying-changes). For a box
-already set up, `terra <box> show` displays its applied recipe and reports when
-the manifest resolves to a different recipe.
+recipe, run [`reconfigure` or `setup`](https://terrarium.sh/docs/recipe/#applying-changes).
+`terra <box> show` displays the applied recipe. Use `show --diff` to see the
+effect of an edit to either file, or `setup --dry-run` to review the full
+proposed recipe with the manifest's variables filled in.
 
-In a project with a manifest, setup takes a box name. `terra dev setup` loads
-the recipe from the `dev` entry and fails if the entry points to a missing
-file. If a box is already set up and has no entry, setup reuses its applied
-recipe. Add an entry to read the source recipe again. `reconfigure` finds its
-recipe the same way.
+`show --diff`, `setup` and `reconfigure` all use the manifest's entry for
+the selected box. If the manifest has no entry for that box, Terra uses
+its saved recipe when available and says so, even if a file matches the
+box name. Use only `--trust-recipe` for the saved recipe. Add an entry to
+read a source recipe again.
 
-In a project without a manifest, `terra ./dev.yaml setup` reads the recipe
-relative to the current directory and names the box `dev`. If Terra cannot
-read or parse a manifest, it warns and proceeds as if the file were absent.
+Before reviewing or applying a project recipe from a manifest, make sure
+the manifest is readable and valid and the selected entry points to an
+existing file. You can still inspect a saved recipe with `show`, start
+the box, stop it and read its logs.
 
 Keep the manifest and its recipes outside writable mounts so the guest cannot
 edit them. See [where recipes live](https://terrarium.sh/docs/security/#where-recipes-live).

@@ -12,9 +12,9 @@ and run the box.
 [![Latest release](https://img.shields.io/github/v/release/terrarium-sh/terrarium)](https://github.com/terrarium-sh/terrarium/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-> [!NOTE]
-> We expect the CLI to remain stable. Internal protocols and on-disk formats
-> may still change in ways that break compatibility.
+> [!IMPORTANT]
+> **Every setup builds a fresh root filesystem.** To keep your files when
+> [applying recipe edits](docs/recipe.md#applying-changes), use `reconfigure`.
 
 ![Terminal demo: set up a box from dev.yaml, enter it, reach an allowed host, get blocked on another, detach.](docs/demo.gif)
 
@@ -100,7 +100,7 @@ allows both phases to reach the npm registry. The workload opens a shell in
 that contains `dev.yaml`.
 
 ```sh
-terra ./dev.yaml setup   # review the recipe and build the box
+terra dev setup          # review the recipe and build the box
 terra                    # open a shell in the box at /work
 ```
 
@@ -110,14 +110,17 @@ terra                    # open a shell in the box at /work
 | --- | --- |
 | `terra` | Reattach to the running shell |
 | `terra exec -- node --version` | Check the Node.js version in the running box |
+| `terra show` | Inspect the applied recipe, even after editing `dev.yaml` |
 | `terra stop` | Stop the box and keep its files |
 | `terra rm` | Delete the box's storage and keep the applied recipe |
 
-**4. Apply an edit.** After changing `dev.yaml`, stop the box and run
-`terra ./dev.yaml reconfigure`. This keeps your files. If the change needs a
-new root filesystem, Terra tells you which field changed. Run
-`terra ./dev.yaml setup` only when you're ready to replace the root and
-empty any `lifetime: setup` volumes.
+**4. Apply an edit.** After changing `dev.yaml`, run `terra dev show --diff`
+while the box is still running. Terra lists the edits and tells you which
+command can apply them. For a change such as adding a network destination,
+run `terra dev stop`, then `terra dev reconfigure` to keep your files.
+
+Run `terra dev setup` only when you're ready to replace the root and empty
+any `lifetime: setup` volumes.
 
 See the [recipe reference](docs/recipe.md) for all options and
 [terrarium_examples](https://github.com/terrarium-sh/terrarium_examples)

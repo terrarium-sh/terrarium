@@ -15,6 +15,7 @@ enum StopAttempt {
     NeedsForce(StopTarget),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct StopTarget {
     process: ProcessIdentity,
     role: Role,
@@ -34,19 +35,34 @@ fn locate_stop_target(bx: &BoxRef) -> Option<StopTarget> {
     }
 }
 
+fn ensure_same_owner(bx: &BoxRef, owner: StopTarget) -> Result<()> {
+    anyhow::ensure!(
+        locate_stop_target(bx) == Some(owner),
+        "another terra command took over {bx} while this one waited for it to stop - \
+         run this again to stop that one too"
+    );
+    Ok(())
+}
+
 fn request_stop(bx: &BoxRef, deadline: Instant, setup_action: SetupAction) -> Result<StopAttempt> {
+    // Read before asking: afterwards the box may already belong to another command.
+    let mut owner = None;
     loop {
-        match bx.get_holder()? {
-            Holder::Free => return Ok(StopAttempt::AlreadyStopped),
-            Holder::SettingUp if matches!(setup_action, SetupAction::Refuse) => {
-                return Err(bx.setup_holds_it());
-            }
-            Holder::SettingUp => {
-                return locate_stop_target(bx)
-                    .map(StopAttempt::NeedsForce)
-                    .ok_or_else(|| bx.setup_holds_it());
-            }
-            Holder::Running => {}
+        let holder = bx.get_holder()?;
+        match (holder, setup_action) {
+            (Holder::Free, _) => return Ok(StopAttempt::AlreadyStopped),
+            (Holder::Busy, _) => return Err(bx.another_command_holds_it()),
+            (Holder::SettingUp, SetupAction::Refuse) => return Err(bx.setup_holds_it()),
+            (Holder::SettingUp, SetupAction::Stop) | (Holder::Running, _) => {}
+        }
+        match owner {
+            Some(owner) => ensure_same_owner(bx, owner)?,
+            None => owner = locate_stop_target(bx),
+        }
+        if holder == Holder::SettingUp {
+            return owner
+                .map(StopAttempt::NeedsForce)
+                .ok_or_else(|| bx.setup_holds_it());
         }
         match bx.request_stop() {
             Ok(()) => {
@@ -56,21 +72,20 @@ fn request_stop(bx: &BoxRef, deadline: Instant, setup_action: SetupAction) -> Re
             Err(error) if can_retry_stop(&error) => {}
             Err(error) => return Err(error),
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
-        std::thread::sleep(sys::POLL);
+        std::thread::sleep(sys::POLL.min(remaining));
     }
     if bx.wait_until_free(deadline)? {
         return Ok(StopAttempt::StoppedGracefully);
     }
-    locate_stop_target(bx)
-        .map(StopAttempt::NeedsForce)
-        .with_context(|| {
-            format!(
-                "{bx} is running but its owner published no pid to signal before the wait ran out"
-            )
-        })
+    let owner = owner.with_context(|| {
+        format!("{bx} is running but its owner published no pid to signal before the wait ran out")
+    })?;
+    ensure_same_owner(bx, owner)?;
+    Ok(StopAttempt::NeedsForce(owner))
 }
 
 fn can_retry_stop(error: &anyhow::Error) -> bool {
@@ -92,11 +107,6 @@ pub(crate) enum StopOutcome {
     AlreadyStopped,
     StoppedGracefully,
     Killed,
-    /// The published pid did not identify the process holding this box.
-    IdentityUnknown,
-    /// Still holding the box after `SIGKILL` - a VM process wedged in the
-    /// kernel.
-    Wedged,
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +115,8 @@ pub(crate) enum SetupAction {
     Stop,
 }
 
+/// `Ok` means the box was free when this returned; a process that cannot be identified or killed is
+/// an error.
 pub(crate) fn stop_and_wait(
     bx: &BoxRef,
     grace: Duration,
@@ -130,14 +142,16 @@ pub(crate) fn stop_and_wait(
                 owner.pid
             )
         })?;
-    if signal_result == sys::SignalResult::IdentityUnknown {
-        return Ok(StopOutcome::IdentityUnknown);
-    }
-    Ok(if bx.wait_until_free(Instant::now() + KILL_REAP_WAIT)? {
-        StopOutcome::Killed
-    } else {
-        StopOutcome::Wedged
-    })
+    let is_free = bx.wait_until_free(Instant::now() + KILL_REAP_WAIT)?;
+    anyhow::ensure!(
+        is_free || signal_result != sys::SignalResult::IdentityUnknown,
+        "{bx} is still held but its owner process identity is unknown"
+    );
+    anyhow::ensure!(
+        is_free,
+        "{bx} is still running after SIGKILL - its owner process is wedged in the kernel"
+    );
+    Ok(StopOutcome::Killed)
 }
 
 pub fn run(
@@ -150,17 +164,9 @@ pub fn run(
         project_dir,
         crate::recipe::resolve::Existence::MustExist,
     )?;
-    let stopped = stop_and_wait(bx, Duration::from_secs(args.timeout), SetupAction::Refuse)
-        .context("could not stop the box - `terra rm --force` takes it away regardless")?;
-    match stopped {
+    match stop_and_wait(bx, args.timeout, SetupAction::Refuse)? {
         StopOutcome::AlreadyStopped => eprintln!("terra: {bx} is already stopped"),
         StopOutcome::StoppedGracefully | StopOutcome::Killed => eprintln!("terra: {bx} stopped"),
-        StopOutcome::IdentityUnknown => {
-            anyhow::bail!("{bx} is still held but its owner process identity is unknown")
-        }
-        StopOutcome::Wedged => anyhow::bail!(
-            "{bx} is still running after SIGKILL - its owner process is wedged in the kernel"
-        ),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -193,6 +199,7 @@ mod tests {
     #[cfg(unix)]
     fn spawn_vm_child(bx: &BoxRef, shell: &str) -> Child {
         let lock = bx.lock_run().unwrap();
+        BoxRef::mark_running(&lock).unwrap();
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg(shell).stdout(Stdio::piped());
         let inheritance = sys::pass_lock(&mut cmd, &lock).unwrap();
@@ -234,6 +241,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_box_held_by_another_command_has_no_workload_to_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bx, _home) = create_box_in(dir.path());
+        let _held = bx.lock_run().unwrap();
+        let err = stop_and_wait(&bx, Duration::ZERO, SetupAction::Refuse)
+            .expect_err("a maintenance holder must report what holds the box")
+            .to_string();
+        assert_eq!(err, bx.another_command_holds_it().to_string());
+    }
+
     /// A box held by a VM that never published a pid has nothing to signal, and
     /// that is not the same as a box that is stopped - `terra rm --force` reads
     /// the two apart to decide whether it is taking a box away from a live VM.
@@ -242,8 +260,8 @@ mod tests {
     fn a_holder_that_published_no_pid_is_waited_out_and_then_named() {
         let dir = tempfile::tempdir().unwrap();
         let (bx, _home) = create_box_in(dir.path());
-        // `lock_run` empties the file, so this is a box held with no pid in it.
-        let _held = bx.lock_run().unwrap();
+        let held = bx.lock_run().unwrap();
+        BoxRef::mark_running(&held).unwrap();
         assert_eq!(bx.read_vm_process(), None);
 
         let err = stop_and_wait(&bx, Duration::from_millis(200), SetupAction::Refuse)
@@ -273,8 +291,10 @@ mod tests {
         assert!(err.contains("being set up"), "{err}");
     }
 
+    /// The lock here is this test's own, so the box stays held once the setup process is gone, as
+    /// it does for a process that outlives `SIGKILL`.
     #[test]
-    fn a_setup_with_a_published_pid_refuses_stop_but_allows_forced_removal() {
+    fn a_setup_is_killed_only_for_a_removal_which_fails_while_the_box_stays_held() {
         let dir = tempfile::tempdir().unwrap();
         let (bx, _home) = create_box_in(dir.path());
         let lock = bx.lock_run().unwrap();
@@ -286,8 +306,9 @@ mod tests {
             .expect_err("stop must leave setup running");
         assert!(error.to_string().contains("being set up"));
         assert!(child.try_wait().unwrap().is_none());
-        let outcome = stop_and_wait(&bx, Duration::ZERO, SetupAction::Stop).unwrap();
-        assert_matches!(outcome, StopOutcome::Wedged);
+        let error = stop_and_wait(&bx, Duration::ZERO, SetupAction::Stop)
+            .expect_err("a box still held after the kill is not stopped");
+        assert!(error.to_string().contains("after SIGKILL"), "{error}");
         assert!(!child.wait().unwrap().success());
     }
 
@@ -307,6 +328,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (bx, _home) = create_box_in(dir.path());
             let lock = bx.lock_run().unwrap();
+            BoxRef::mark_running(&lock).unwrap();
             std::fs::write(bx.get_dir().join(crate::state::HOST_PID_FILE), &pid_line).unwrap();
             let path = bx.get_dir().join(crate::state::CONTROL_SOCKET);
             let server = std::thread::spawn(move || {
@@ -327,40 +349,45 @@ mod tests {
         }
     }
 
+    /// Another command can take the box while this one waits. Nobody asked for its process to stop,
+    /// so it must survive, whether the old owner took the request or had no socket left to ask on.
     #[test]
-    fn forced_stop_reads_pid_metadata_after_the_grace_period() {
+    fn a_box_taken_over_during_the_wait_is_not_forced() {
         use std::io::Read as _;
         use terra_platform::local_socket::LocalListener;
 
-        let dir = tempfile::tempdir().unwrap();
-        let (bx, _home) = create_box_in(dir.path());
-        let lock = bx.lock_run().unwrap();
-        let host_pid = bx.get_dir().join(crate::state::HOST_PID_FILE);
-        std::fs::write(&host_pid, "100 1").unwrap();
-        let listener =
-            LocalListener::bind(bx.get_dir().join(crate::state::CONTROL_SOCKET)).unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut byte = [0];
-            stream.read_exact(&mut byte).unwrap();
-            assert_eq!(byte, [terra_protocol::STOP_SIGNAL]);
-            std::fs::write(&host_pid, "200 1").unwrap();
-            lock
-        });
-        let attempt = request_stop(
-            &bx,
-            sys::deadline_after(Duration::from_millis(200)),
-            SetupAction::Refuse,
-        )
-        .unwrap();
-        let _lock = server.join().unwrap();
-        assert!(matches!(
-            attempt,
-            StopAttempt::NeedsForce(StopTarget {
-                process: ProcessIdentity { pid: 200, .. },
-                role: Role::Vm
-            })
-        ));
+        for has_control_socket in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (bx, _home) = create_box_in(dir.path());
+            let lock = bx.lock_run().unwrap();
+            BoxRef::mark_running(&lock).unwrap();
+            let supervisor_pid = bx.get_dir().join(crate::state::SUPERVISOR_PID_FILE);
+            std::fs::write(&supervisor_pid, "100 1").unwrap();
+            let listener = has_control_socket.then(|| {
+                LocalListener::bind(bx.get_dir().join(crate::state::CONTROL_SOCKET)).unwrap()
+            });
+            let takeover = std::thread::spawn(move || {
+                if let Some(listener) = listener {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    assert_eq!(byte, [terra_protocol::STOP_SIGNAL]);
+                } else {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                std::fs::write(&supervisor_pid, "200 1").unwrap();
+                BoxRef::mark_setting_up(&lock).unwrap();
+                lock
+            });
+            let attempt = request_stop(
+                &bx,
+                sys::deadline_after(Duration::from_secs(1)),
+                SetupAction::Stop,
+            );
+            let _lock = takeover.join().unwrap();
+            let error = attempt.err().expect("the new owner must not be a target");
+            assert!(error.to_string().contains("took over"), "{error:#}");
+        }
     }
 
     /// An unavailable control socket still permits identity-bound forced termination.

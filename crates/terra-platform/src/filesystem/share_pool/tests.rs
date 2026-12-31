@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{Descriptor, MIN_OPERATION_DESCRIPTORS, Opened, SharePool, capacity_for_limit, lock};
+use super::{
+    Descriptor, MAX_LIVE_DESCRIPTORS, MIN_OPERATION_DESCRIPTORS, Opened, SharePool,
+    capacity_for_limit, lock,
+};
 use crate::filesystem::AccessMode;
 use crate::filesystem::positional::tests::{guest_bytes, host_bytes};
 use crate::filesystem::share::{
-    Access, DirectoryEntry, Disposition, FileError as Error, Kind, ShareHandle, Time,
+    Access, DirectoryEntry, Disposition, FileError as Error, FileId, Kind, ShareHandle, Time,
     open_share_root,
 };
 
@@ -382,6 +385,56 @@ fn a_truncating_open_without_write_access_is_refused() {
     let mounted = Mounted::new(AccessMode::ReadWrite);
     let file = create_file(&mounted.root, "file");
     assert_eq!(err(file.open(Access::Read, true)), Error::NotPermitted);
+}
+
+/// An operation without room for its descriptor is refused before it changes the host, and dead
+/// descriptors make room again.
+#[test]
+fn operations_past_the_live_descriptor_limit_change_nothing() {
+    let mounted = Mounted::new(AccessMode::ReadWrite);
+    let root = &mounted.root;
+    std::fs::write(mounted.base.join("kept"), "contents").unwrap();
+    let filler = mounted.dir("filler");
+    let mut descriptors = lock(&root.share.descriptors);
+    for low in 0.. {
+        if descriptors.0.len() == MAX_LIVE_DESCRIPTORS - 1 {
+            break;
+        }
+        let identity = FileId {
+            volume: u64::MAX,
+            high: u64::MAX,
+            low,
+        };
+        descriptors.0.insert(identity, Arc::downgrade(&filler));
+    }
+    drop(descriptors);
+    let _last = root.mkdir("last", 0o755).unwrap();
+
+    let create = |name, truncate| {
+        root.create(
+            name,
+            Access::ReadWrite,
+            Disposition::Create,
+            truncate,
+            0o644,
+        )
+    };
+    assert_eq!(err(root.mkdir("directory", 0o755)), Error::LogicalCapacity);
+    assert_eq!(err(root.symlink("link", "kept")), Error::LogicalCapacity);
+    assert_eq!(err(create("file", false)), Error::LogicalCapacity);
+    assert_eq!(err(create("kept", true)), Error::LogicalCapacity);
+    assert_eq!(err(root.lookup("kept")), Error::LogicalCapacity);
+    let mut names: Vec<_> = std::fs::read_dir(&mounted.base)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["filler", "kept", "last"]);
+    let kept = std::fs::read(mounted.base.join("kept")).unwrap();
+    assert_eq!(kept, b"contents");
+
+    drop(filler);
+    root.mkdir("directory", 0o755).unwrap();
 }
 
 #[test]

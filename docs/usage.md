@@ -8,15 +8,15 @@ Run `terra` from the project directory. Put the box name before the command.
 If the project has only one box, you can omit its name.
 
 ```sh
-terra ./dev.yaml setup   # Create dev from a standalone recipe
+terra dev setup          # Create dev from dev.yaml
 terra dev -d             # Start the box in the background
 terra dev exec -- npm test
 terra dev stop
 ```
 
-If your project has a [manifest](manifest.md), use `terra dev setup` to read
-the `dev` entry from `terra.yaml`. See the [quickstart](../README.md#quickstart)
-for a complete Node.js recipe.
+Box `dev` reads its recipe from `dev.yaml` in the project directory, or from
+the `dev` entry if the project has a [manifest](manifest.md). See the
+[quickstart](../README.md#quickstart) for a complete Node.js recipe.
 
 Use `--project DIR` to work in another project. By default, `ls` lists the
 current project's boxes and `prune` checks every project.
@@ -43,7 +43,8 @@ default.
    permissions, mounts, workload and network rules. Environment variable
    values are hidden.
 
-Run `terra ./agent.yaml setup` to build the box, then `terra agent` to start it.
+Save the recipe as `agent.yaml`. Run `terra agent setup` to build the box, then
+`terra agent` to start it.
 
 `terra <box> logs` shows network denials as `egress: blocked` lines. To keep
 the agent running across host restarts, use the
@@ -60,7 +61,7 @@ Use `:ro` for read-only mounts and allow the APIs the tools call in
 For ready-made recipes, see
 [terrarium_examples](https://github.com/terrarium-sh/terrarium_examples).
 
-Run `terra ./dev.yaml setup` to build the box, then `terra dev` to start it.
+Run `terra dev setup` to build the box, then `terra dev` to start it.
 Press `Ctrl-\` to detach, run `terra dev` to rejoin, or use `terra dev exec`
 for one-off commands.
 
@@ -141,13 +142,17 @@ powershell -ExecutionPolicy Bypass -File terra\install.ps1
 
 | Project | Command | Recipe Terra reads |
 | --- | --- | --- |
-| `terra.yaml` declares `dev` | `terra dev setup` | The entry's recipe with any variable overrides |
-| No manifest | `terra ./dev.yaml setup` | The file at that path |
-| Existing box without a manifest entry | `terra dev setup` | The recipe already applied to the box |
+| `terra.yaml` declares `dev` | `terra dev setup` | The recipe at the entry's exact path, with any variable overrides |
+| No manifest | `terra dev setup` | `dev.yaml` in the project directory |
+| Set-up box with no such entry or file | `terra dev setup` | The box's saved recipe, and Terra says so |
 
-`reconfigure` reads the same source as `setup`. To apply edits, stop the
-box and pass the manifest entry's name or, without a manifest, the recipe
-path. Starting the box uses the saved copy, called the **applied recipe**.
+Pass the box name to commands. For automatic lookup, use the lowercase box
+name and `.yaml` extension. Declare other paths in `terra.yaml`.
+To address a box of another directory, pass `--project DIR`.
+
+`reconfigure` and `show --diff` read the same source as `setup`. Starting a box
+uses the saved copy, called the **applied recipe**, and ignores later edits to
+the project's files.
 
 - `setup` builds a new root filesystem every time and runs `setup.run` in an
   isolated VM with `setup.mounts` and the box's volumes. It empties
@@ -155,53 +160,88 @@ path. Starting the box uses the saved copy, called the **applied recipe**.
 - `reconfigure` applies changes that need no new root, such as CPU, memory or
   `workload.network`, and keeps the root and volumes.
 
-See [applying changes](recipe.md#applying-changes) for what each applies. Both
-show a new or changed recipe and ask for approval. `setup` also asks before it
-replaces a finished root.
+See [applying changes](recipe.md#applying-changes) for what each applies.
+Without trust flags, both show the full effective recipe with its warnings and
+ask for approval. `setup` always asks. If nothing changed, `reconfigure` exits
+without asking.
 
 ### Review before applying
 
-`terra <box> show` displays the applied recipe and its review hash. For a new
-box or a recipe path, it shows the proposed recipe. YAML and JSON output
-include inline `env` values and omit `env_file` contents. Host paths appear
-as written. The notes list symlink redirects covered by the hash.
-`show --json` returns `recipe`, `notes` and `review_hash`. Omitted recipe
-fields use their defaults.
+You can review changes while the box runs. Stop it before applying them.
 
-Use `setup --dry-run` to check the proposed recipe without applying it or
-building the root filesystem. A successful dry run prints the review hash.
-For example, to review and apply the `dev` entry in `terra.yaml`, run the
-first command in a terminal and replace `HASH` with the value you reviewed.
+| Command | What it shows |
+| --- | --- |
+| `terra dev show` | The applied recipe and notes |
+| `terra dev show --diff` | Changed fields, how to apply the edit and the proposed trust flags |
+| `terra dev setup --dry-run` | The proposed recipe, setup checks and trust flags, including for a new box |
+
+`show` displays the saved recipe even if the project's manifest or recipe
+is broken. It verifies the applied workload mounts and `env_file` path.
+The output includes inline `env` values and omits `env_file` contents.
+Host paths appear as written, with symlink redirects in the notes. Add
+`--json` for `recipe` and `notes`. Omitted recipe fields use their defaults.
+
+`show --diff` compares normalized recipes, hides inline `env` values and
+prints `--trust-recipe=HASH` plus `--trust-manifest=HASH` when a manifest
+entry supplies the recipe. A field change looks like `hw.cpus: 2 -> 1`.
+`show --diff --json` returns `action` (`none`, `reconfigure` or `setup`),
+`changes` (each with `field`, `before` and `after`), `advice`, `recipe_hash`
+and, when applicable, `manifest_hash`. The comparison covers the recipes only.
+It leaves out symlink targets and the contents of mounted directories and
+`env_file`. If an approved workload path moved, the box refuses to start until
+`reconfigure` approves the new target.
+
+Both `show` views require an applied recipe. `setup --dry-run` works before
+the first setup. It checks the recipe and host paths without asking for
+approval or changing box state. When the checks pass, it prints the
+applicable trust flags with hashes on stderr and exits `0`, including in CI.
+Validation errors and mismatched hashes fail even on a dry run.
+
+### Trust files in unattended runs
+
+`setup` and `reconfigure` accept `--trust-recipe[=HASH]` and
+`--trust-manifest[=HASH]`. Each hash is the SHA-256 of the exact file bytes,
+including comments and formatting. A bare flag trusts the corresponding
+file Terra reads on that run. `--trust-manifest` requires `--trust-recipe`
+and a selected entry in `terra.yaml`. For a standalone recipe, use only
+`--trust-recipe`. When Terra falls back to the saved recipe, supply its hash
+with `--trust-recipe`.
+
+After reviewing a standalone recipe, copy the printed flag to approve setup.
 
 ```sh
 terra dev setup --dry-run
 terra dev setup --trust-recipe=HASH
 ```
 
-Without a terminal, `setup`, `reconfigure` and dry runs refuse wherever they
-would ask, and print the recipe and hash with inline `env` values hidden.
-Review those values in a terminal. You can pass `--trust-recipe=HASH` to any of
-them. Terra checks the hash even for an unchanged recipe. A successful dry run
-with a hash confirms the proposed recipe matches it, even for a new box.
-To review changes in place, run `reconfigure` in a terminal and check the
-proposal before answering. Press Enter to decline. This works even if the
-setup mount directories are no longer available.
+When a manifest entry supplies the recipe, pass both flags printed by the dry
+run. With `--trust-recipe` alone, Terra still asks for approval. Without a
+terminal, it refuses any operation that needs approval. See the
+[manifest example](manifest.md).
 
-**Check host paths in each project.** A review hash can match even when
-host paths differ. Relative paths in the recipe start at the project
-directory. Check
-[what the review covers](security.md#where-recipes-live) before reusing a hash
-elsewhere. Bare `--trust-recipe` approves whatever recipe Terra reads. Use it
-only for a trusted recipe that cannot have changed since review.
+Without a terminal, a recipe review hides inline `env` values. Check them in
+the source. Expanded variables in commands and paths remain visible. Keep
+secrets in an `env_file`.
+
+**Every `setup` rebuilds the root, even with the same hashes.** A failed
+rebuild leaves the box in `needs_setup`. [Export the stopped box](#export-and-import)
+first if you need a backup.
+
+**Check host paths in each project.** Relative paths in the recipe start at
+the project directory. Terra checks resolved paths separately from the file
+hashes. See [what the hashes cover](security.md#where-recipes-live).
 
 ### Setup timeouts and errors
+
+All timeout options take a duration with units, such as `30s`, `5m` or `500ms`.
 
 Setup has no time limit by default. Pass a positive duration to `--timeout`.
 For example, `terra <box> setup --timeout 30m` gives boot and `setup.run` a
 total of 30 minutes. The timer starts at VM launch, after approval. A timeout
 stops the setup VM and leaves the box in `needs_setup`.
 
-If the setup VM cannot mount a share or volume or enter `setup.workdir`, the
+If the setup VM fails to open its console, check the host log with
+`terra <box> logs`. If it cannot mount a share or volume or enter `setup.workdir`, the
 setup console shows the path and reason. To read the error later, run
 `terra <box> logs --diagnostics`.
 
@@ -242,6 +282,12 @@ terra dev logs -f
 - `logs` shows the host log. Use `logs --diagnostics` for guest diagnostics.
   Both are replayed after a failed boot. Attach to the session to see workload
   output.
+
+Use `--agent-timeout 5s` to bound the wait for the guest agent when
+attaching, running `exec`, copying files, listing sessions or detaching
+clients. By default, Terra waits while the box runs. `--agent-timeout 0s`
+times out immediately. The limit covers connecting and waiting for the
+agent's handshake. New VM boots have a separate agent readiness deadline.
 
 ### Copy files
 
@@ -291,13 +337,15 @@ terra ls --all --state running --json
 | State | Meaning |
 | --- | --- |
 | `running` | The workload VM is running. |
+| `busy` | Another command holds the box, for example during review or export. Wait for it to finish. |
 | `setting_up` | Setup is in progress. |
 | `stopped` | The box is ready to start. |
-| `needs_setup` | A root filesystem exists, but its setup did not finish. |
+| `needs_setup` | A root filesystem exists without a valid setup marker. |
 | `not_created` | The box has no root filesystem. |
 | `gone` | The box is inactive and its project directory is missing. |
 
-For `needs_setup`, run [setup](#set-up-and-start) again.
+For `needs_setup`, run [setup](#set-up-and-start) again. If an import was
+interrupted, [import](#export-and-import) again.
 
 Repeat `--state` or separate states with commas to match any of them.
 
@@ -311,8 +359,8 @@ Repeat `--state` or separate states with commas to match any of them.
 
 Run `setup` once for a new box. **Every setup replaces the root filesystem
 and empties `lifetime: setup` volumes.** In a script or service, start the
-box directly to use its saved recipe. To apply edits at startup, run
-`reconfigure` first, as in the [systemd unit](../packaging/README.md).
+box directly to use its applied recipe, as the
+[systemd unit](../packaging/README.md) does. Review and apply edits yourself.
 
 Each boot uses the kernel and agent bundled with the CLI. After updating
 Terra, stop and start the box to load them. Guest package updates leave
@@ -321,6 +369,9 @@ the kernel unchanged.
 ## Stop, storage and removal
 
 `terra <box> stop` runs `workload.pre_stop` during shutdown.
+Terra waits up to `65s` for a graceful shutdown by default. Use `-t` or
+`--timeout` to set the wait, as in `terra <box> stop -t 30s`. Use `0s`
+to skip the graceful-stop wait.
 
 ### Inspect storage
 
@@ -341,29 +392,34 @@ access, or files from a guest on the host.
 
 `terra <box> storage export FILE` exports a stopped box after setup. The file
 contains the applied recipe, root filesystem and the `box` and `setup` volume
-images.
+images. If an image is missing or empty, Terra refuses the export.
 **The export includes inline `env` values.** Supply any `env_file` separately.
 
 `terra <box> storage import FILE` restores an export to a new or stopped box.
 Make sure `workload.mounts` and `env_file` paths exist in the destination
 project. Every import requires recipe approval. Without a terminal, Terra
-refuses the import and prints the recipe and review hash with inline `env`
-values hidden. Review the recipe before passing `--trust-recipe=HASH`.
+refuses an unapproved import and prints the recipe and `--trust-recipe=HASH`
+with inline `env` values hidden. Review the recipe before passing that flag.
+The hash covers the recipe bytes embedded in the export. Import uses only
+`--trust-recipe`.
 
 Run `terra <box>` to start the imported box. If host paths move, approve them
 with `terra <box> reconfigure`, which keeps the imported root. `setup` replaces
-that root, and the first one asks for approval of the setup network, commands
-and local setup mount targets.
+that root.
 
-If unpacking fails, the existing box stays intact. If replacement is
-interrupted, the next command that locks the box retries the replacement.
+The file must hold exactly the images its recipe names. Terra refuses an import
+with missing, empty, duplicate or unexpected images. If unpacking fails, the existing
+box stays intact. If Terra is killed while it moves the unpacked files into
+place, the box cannot start. Run the import again.
 
 ### Remove a box
 
 `terra <box> rm` deletes storage, logs and sockets. It keeps the applied
 recipe so you can set the box up again. Add `--purge` to delete that copy too.
 Use `--force` to stop a running box before removal. Terra tries a graceful
-shutdown first. To remove a box from another project, run
+shutdown first, with the same `-t` and `--timeout` options as `stop`. If the VM
+cannot be stopped, or another command holds the box, nothing is removed.
+To remove a box from another project, run
 `terra --project ~/old/app dev rm --purge`.
 
 ### Clean up missing projects

@@ -1,17 +1,11 @@
 //! How far a box's setup got, and the state `terra ls` reports for it.
 use super::{BoxRef, Holder, RECIPE_FILE, ROOTFS_FILE};
 use crate::recipe::{self, Mount, Recipe, Setup, Volume, VolumeLifetime, Workload};
-use crate::vm::image::ImageGrowth;
+use crate::vm::image::{ImageGrowth, ImageResize};
 use anyhow::{Context, Result};
 use std::path::Path;
 
-pub(crate) const SETUP_STAMP: &str = "setup-finished";
-
-fn parse_normalized_recipe(text: &str) -> Result<Recipe> {
-    let mut recipe = recipe::read_recipe_yaml(text)?;
-    recipe::normalize_guest_settings(&mut recipe)?;
-    Ok(recipe)
-}
+pub(crate) const SETUP_STAMP: &str = "setup-complete";
 
 fn list_changed_setup_inputs(applied: &Recipe, wanted: &Recipe) -> Vec<&'static str> {
     let Recipe {
@@ -77,11 +71,18 @@ fn list_volumes_without_sizes(volumes: &[Volume]) -> impl Iterator<Item = impl P
     )
 }
 
+/// How a set-up box takes an edited recipe.
+pub(crate) enum RecipeUpdate {
+    Reconfigure(Vec<ImageGrowth>),
+    /// Why only a setup applies the recipe, ending with [`BoxRef::describe_setup_fix`].
+    Setup(String),
+}
+
 /// How far a box's setup got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxSetupState {
     Missing,
-    /// The last setup did not finish; the next one builds a new root.
+    /// The last setup or import did not finish; the next setup builds a new root.
     NeedsSetup,
     SetUp,
 }
@@ -93,8 +94,9 @@ pub enum BoxSetupState {
 pub enum BoxState {
     Running,
     SettingUp,
+    Busy,
     Stopped,
-    /// A root image exists, but its setup did not finish.
+    /// A root image exists, but its setup or import did not finish.
     NeedsSetup,
     NotCreated,
     /// State remains, but the project directory is gone.
@@ -108,6 +110,7 @@ impl std::fmt::Display for BoxState {
         f.pad(match self {
             BoxState::Running => "running",
             BoxState::SettingUp => "setting_up",
+            BoxState::Busy => "busy",
             BoxState::Stopped => "stopped",
             BoxState::NeedsSetup => "needs_setup",
             BoxState::NotCreated => "not_created",
@@ -118,18 +121,14 @@ impl std::fmt::Display for BoxState {
 
 impl BoxRef {
     pub fn get_setup_state(&self) -> Result<BoxSetupState> {
-        let root = self.dir.join(ROOTFS_FILE);
-        if !root
-            .try_exists()
-            .with_context(|| format!("checking {}", root.display()))?
-        {
-            return Ok(BoxSetupState::Missing);
-        }
-        let stamp = self.dir.join(SETUP_STAMP);
-        let is_finished = stamp
-            .try_exists()
-            .with_context(|| format!("checking {}", stamp.display()))?;
-        Ok(if is_finished {
+        let exists = |file_name: &str| {
+            let path = self.dir.join(file_name);
+            path.try_exists()
+                .with_context(|| format!("checking {}", path.display()))
+        };
+        Ok(if !exists(ROOTFS_FILE)? {
+            BoxSetupState::Missing
+        } else if exists(SETUP_STAMP)? {
             BoxSetupState::SetUp
         } else {
             BoxSetupState::NeedsSetup
@@ -140,96 +139,89 @@ impl BoxRef {
         let mut growth = Vec::new();
         for volume in volumes {
             if volume.lifetime.survives_a_setup() {
-                growth.extend(ImageGrowth::plan_volume(
-                    self,
-                    volume,
-                    "choose a new volume name",
-                )?);
+                match ImageResize::plan_volume(self, volume)? {
+                    ImageResize::Keep => {}
+                    ImageResize::Grow(image) => growth.push(image),
+                    ImageResize::TooSmall(reason) => {
+                        anyhow::bail!("{reason}, or choose a new volume name")
+                    }
+                }
             }
         }
         Ok(growth)
     }
 
-    pub(crate) fn plan_reconfigure(
+    /// An error is an edit no command can apply.
+    pub(crate) fn plan_recipe_update(
         &self,
+        applied: &Recipe,
         wanted: &Recipe,
-        command: &str,
-    ) -> Result<Vec<ImageGrowth>> {
-        let run_setup = format!("run `{command} setup`");
-        let applied = self.read_normalized_recipe()?;
+    ) -> Result<RecipeUpdate> {
+        if self.get_setup_state()? != BoxSetupState::SetUp {
+            return Ok(RecipeUpdate::Setup(self.describe_missing_setup()));
+        }
         let mut growth = self.plan_box_volume_growth(&wanted.volumes)?;
-        let changed_inputs = list_changed_setup_inputs(&applied, wanted);
-        anyhow::ensure!(
-            changed_inputs.is_empty(),
-            "{} changed - {run_setup} to rebuild the root",
-            changed_inputs.join(", ")
-        );
-        let recreate = format!("{run_setup} to recreate it");
-        let root = self.dir.join(ROOTFS_FILE);
-        growth.extend(ImageGrowth::plan(
-            root,
+        let changed_inputs = list_changed_setup_inputs(applied, wanted);
+        if !changed_inputs.is_empty() {
+            return Ok(RecipeUpdate::Setup(format!(
+                "{} changed - {}",
+                changed_inputs.join(", "),
+                self.describe_setup_fix()
+            )));
+        }
+        if let Some(reason) = self.describe_missing_volume_image(&wanted.volumes) {
+            return Ok(RecipeUpdate::Setup(reason));
+        }
+        let root = ImageResize::plan(
+            self.dir.join(ROOTFS_FILE),
             "`hw.rootfs_mib`",
             wanted.hw.rootfs_mib,
-            &recreate,
-        )?);
-        for volume in &wanted.volumes {
-            if volume.lifetime == VolumeLifetime::Setup {
-                growth.extend(ImageGrowth::plan_volume(self, volume, &recreate)?);
+        );
+        let setup_volumes = wanted
+            .volumes
+            .iter()
+            .filter(|volume| volume.lifetime == VolumeLifetime::Setup)
+            .map(|volume| ImageResize::plan_volume(self, volume));
+        for resize in std::iter::once(root).chain(setup_volumes) {
+            match resize? {
+                ImageResize::Keep => {}
+                ImageResize::Grow(image) => growth.push(image),
+                ImageResize::TooSmall(reason) => {
+                    return Ok(RecipeUpdate::Setup(format!(
+                        "{reason}, or {}",
+                        self.describe_setup_fix()
+                    )));
+                }
             }
         }
-        Ok(growth)
+        Ok(RecipeUpdate::Reconfigure(growth))
     }
 
-    /// `Ok(None)` when `text` is the applied recipe.
-    pub(crate) fn describe_how_to_apply(
-        &self,
-        text: &str,
-        command: &str,
-    ) -> Result<Option<String>> {
-        let wanted = parse_normalized_recipe(text)?;
-        if self.read_normalized_recipe()? == wanted {
-            return Ok(None);
-        }
-        recipe::validate(&wanted)?;
-        Ok(Some(if !self.is_set_up() {
-            format!("Run `{command} setup` to apply the change")
-        } else if let Err(refusal) = self.plan_reconfigure(&wanted, command) {
-            format!("{refusal:#}")
-        } else {
-            format!("Run `{command} reconfigure` to apply the change in place")
-        }))
-    }
-
-    pub(crate) fn matches_applied_recipe(&self, written: &Recipe) -> bool {
-        self.read_normalized_recipe()
-            .is_ok_and(|applied| applied == *written)
-    }
-
-    fn read_normalized_recipe(&self) -> Result<Recipe> {
-        recipe::read_recipe_text(&self.dir.join(RECIPE_FILE))
+    pub(crate) fn read_applied_recipe(&self) -> Result<Recipe> {
+        let path = self.dir.join(RECIPE_FILE);
+        recipe::read_recipe_text(&path)
             .map_err(anyhow::Error::from)
-            .and_then(|text| parse_normalized_recipe(&text))
+            .and_then(|text| recipe::parse_recipe(&text, &path))
             .with_context(|| format!("reading {self}'s applied recipe"))
     }
 
-    pub fn is_set_up(&self) -> bool {
-        matches!(self.get_setup_state(), Ok(BoxSetupState::SetUp))
+    pub(crate) fn describe_missing_setup(&self) -> String {
+        format!("{self} is not set up - {}", self.describe_setup_fix())
     }
 
     pub fn write_setup_stamp(&self) -> Result<()> {
-        crate::vm::image::staged_write(&self.dir.join(SETUP_STAMP), |_| Ok(()))
+        crate::staging::staged_write(&self.dir.join(SETUP_STAMP), |_| Ok(()))
     }
 
     pub fn remove_setup_stamp(&self) -> Result<()> {
-        let stamp = self.dir.join(SETUP_STAMP);
-        crate::sys::remove_file_if_present(&stamp)
-            .with_context(|| format!("removing {}", stamp.display()))
+        crate::staging::remove_durably(&self.dir.join(SETUP_STAMP))
     }
 
     pub fn get_state(&self) -> Result<BoxState> {
         Ok(match self.get_holder()? {
             Holder::Running => BoxState::Running,
             Holder::SettingUp => BoxState::SettingUp,
+            Holder::Busy => BoxState::Busy,
             // "Stopped" would invite booting a box whose project directory is gone.
             Holder::Free if is_project_dir_gone(&self.project_dir) => BoxState::Gone,
             Holder::Free => match self.get_setup_state()? {
@@ -260,17 +252,30 @@ mod tests {
     use std::time::{Duration, Instant};
 
     impl BoxRef {
+        pub(crate) fn is_set_up(&self) -> bool {
+            self.get_setup_state().unwrap() == BoxSetupState::SetUp
+        }
+
         pub(crate) fn is_recipe_applied(&self, text: &str) -> bool {
-            self.matches_applied_recipe(&normalize(text))
+            self.read_applied_recipe()
+                .is_ok_and(|applied| applied == parse(text))
+        }
+
+        /// Leave the files a finished setup of `recipe` would, with an empty root image.
+        pub(crate) fn write_finished_setup(&self, recipe: &str) {
+            std::fs::create_dir_all(self.get_dir()).unwrap();
+            std::fs::write(self.get_dir().join(RECIPE_FILE), recipe).unwrap();
+            std::fs::write(self.get_dir().join(ROOTFS_FILE), b"").unwrap();
+            self.write_setup_stamp().unwrap();
         }
     }
 
-    fn normalize(text: &str) -> Recipe {
-        parse_normalized_recipe(text).unwrap()
+    fn parse(text: &str) -> Recipe {
+        recipe::parse_recipe(text, "dev.yaml".as_ref()).unwrap()
     }
 
     fn needs_new_root(baked: &str, wanted: &str) -> bool {
-        !list_changed_setup_inputs(&normalize(baked), &normalize(wanted)).is_empty()
+        !list_changed_setup_inputs(&parse(baked), &parse(wanted)).is_empty()
     }
 
     /// Every state is one word. `terra ls --tsv` is read by scripts that split
@@ -300,6 +305,7 @@ mod tests {
             serde_json::to_string(&BoxState::SettingUp).unwrap(),
             "\"setting_up\""
         );
+        assert_eq!(serde_json::to_string(&BoxState::Busy).unwrap(), "\"busy\"");
         assert_eq!(
             serde_json::to_string(&BoxState::Stopped).unwrap(),
             "\"stopped\""
@@ -325,8 +331,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            normalize(&filled),
-            normalize("hw: {cpus: 3}\nworkload: {run: echo hi}\n")
+            parse(&filled),
+            parse("hw: {cpus: 3}\nworkload: {run: echo hi}\n")
         );
     }
 
@@ -337,7 +343,7 @@ mod tests {
             "workload: {workdir: /home/terri}",
             "setup: {workdir: /}\nworkload: {workdir: /home/terri}",
         ] {
-            assert_eq!(normalize("{}"), normalize(recipe), "{recipe}");
+            assert_eq!(parse("{}"), parse(recipe), "{recipe}");
         }
     }
 
@@ -365,10 +371,7 @@ mod tests {
         assert!(needs_new_root(work, "workload: {mounts: [./a:/data:rw]}"));
 
         let volume = "volumes: [{name: v, guest: /v, size_mib: 8}]";
-        for size_mib in [1, 16] {
-            let resized = volume.replace('8', &size_mib.to_string());
-            assert!(!needs_new_root(volume, &resized), "{resized}");
-        }
+        assert!(!needs_new_root(volume, &volume.replace('8', "16")));
         assert!(needs_new_root(volume, &volume.replace("/v", "/w")));
         let recreated = volume.replace("8}", "8, lifetime: setup}");
         assert!(needs_new_root(volume, &recreated));
@@ -385,7 +388,6 @@ mod tests {
         }
     }
 
-    /// Replacing a finished root requires approval even if its recipe was edited or lost.
     #[test]
     fn the_setup_state_reads_the_image_and_its_stamp() {
         let _home = TestHome::new();
@@ -414,33 +416,9 @@ mod tests {
         assert!(b.is_set_up());
     }
 
-    /// With nothing to compare against, `reconfigure` cannot tell what changed.
+    /// The holder's activity takes precedence over a box's state on disk.
     #[test]
-    fn an_unreadable_applied_recipe_is_not_reconfigured() {
-        let _home = TestHome::new();
-        let dir = tempfile::tempdir().unwrap();
-        let b = resolve_box_ref(dir.path());
-        std::fs::create_dir_all(b.get_dir()).unwrap();
-        std::fs::write(b.get_dir().join(ROOTFS_FILE), b"").unwrap();
-        b.write_setup_stamp().unwrap();
-        for recipe in [None, Some("hw: [")] {
-            if let Some(text) = recipe {
-                std::fs::write(b.get_dir().join(RECIPE_FILE), text).unwrap();
-            }
-            let Err(error) = b.plan_reconfigure(&Recipe::default(), "terra dev") else {
-                panic!("{recipe:?} was reconfigured")
-            };
-            assert!(error.to_string().contains("applied recipe"), "{error:#}");
-            assert!(b.describe_how_to_apply("{}", "terra dev").is_err());
-        }
-    }
-
-    /// Every state a caller can meet is one of [`Holder`]'s, and only a box
-    /// nobody holds falls through to what is on disk. `terra ls` reported a box
-    /// mid-`terra setup` as plain `running`, which reads as a box there is
-    /// something to talk to in.
-    #[test]
-    fn a_box_being_set_up_is_its_own_state_not_running() {
+    fn a_held_box_reports_the_holders_activity() {
         let _home = TestHome::new();
         let dir = tempfile::tempdir().unwrap();
         let b = resolve_box_ref(dir.path());
@@ -455,6 +433,9 @@ mod tests {
         assert_matches!(b.get_state().unwrap(), BoxState::Stopped);
 
         let lock = b.lock_run().unwrap();
+        assert_matches!(b.get_state().unwrap(), BoxState::Busy);
+        assert_eq!(b.get_state().unwrap().to_string(), "busy");
+        BoxRef::mark_running(&lock).unwrap();
         assert_matches!(b.get_state().unwrap(), BoxState::Running);
         BoxRef::mark_setting_up(&lock).unwrap();
         assert_matches!(b.get_state().unwrap(), BoxState::SettingUp);

@@ -1,7 +1,7 @@
 //! `terra logs` - print or follow the box's log. The writing side is
 //! [`crate::logs`]'s.
 
-use crate::sys;
+use crate::{state::Holder, sys};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -153,7 +153,7 @@ fn write_log(
     }
 
     loop {
-        let alive = bx.get_holder()?.holds();
+        let alive = matches!(bx.get_holder()?, Holder::Running | Holder::SettingUp);
         if crate::logs::resume_after_rewrite(&mut f, &mut marker).context("following log")? {
             text.finish(&mut out)?;
         }

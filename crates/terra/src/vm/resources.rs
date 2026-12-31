@@ -5,22 +5,16 @@ use crate::recipe::VolumeLifetime;
 use crate::state::BoxRef;
 
 pub(super) fn prepare_volumes(spec: &BootSpec, bx: &BoxRef) -> Result<()> {
+    if let Some(reason) = bx.describe_missing_volume_image(&spec.recipe.volumes) {
+        anyhow::bail!(reason);
+    }
     for volume in &spec.recipe.volumes {
-        let path = bx.get_volume_image_path(&volume.name);
-        match volume.lifetime {
-            VolumeLifetime::Boot => {
-                crate::sys::remove_file_if_present(&path)
-                    .with_context(|| format!("emptying volume image {}", path.display()))?;
-                super::image::install_volume_image(&path, volume.size_mib)
-                    .with_context(|| format!("preparing volume image {}", path.display()))?;
-            }
-            VolumeLifetime::Box | VolumeLifetime::Setup => anyhow::ensure!(
-                path.exists(),
-                "volume image {} is missing - `terra {} reconfigure` creates an empty one",
-                path.display(),
-                bx.get_name()
-            ),
+        if volume.lifetime != VolumeLifetime::Boot {
+            continue;
         }
+        let path = bx.get_volume_image_path(&volume.name);
+        super::image::install_volume_image(&path, volume.size_mib)
+            .with_context(|| format!("preparing volume image {}", path.display()))?;
     }
     Ok(())
 }
@@ -132,11 +126,11 @@ mod tests {
             foreground: false,
             broker_listeners: None,
         };
-        // Setup would wipe the root to make a kept volume's image, so the refusal names reconfigure.
         for name in ["kept", "cache"] {
             let missing = prepare_volumes(&spec, &bx).unwrap_err().to_string();
             assert!(missing.contains(&format!("vol-{name}.img")), "{missing}");
-            assert!(missing.contains("terra state reconfigure"), "{missing}");
+            assert!(missing.contains(&bx.describe_setup_fix()), "{missing}");
+            assert!(!bx.get_volume_image_path("scratch").exists());
             super::super::image::install_volume_image(&bx.get_volume_image_path(name), 8).unwrap();
         }
 

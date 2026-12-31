@@ -52,7 +52,7 @@ fn parse_port_mappings_and_reject_invalid_entries() {
         assert!(parse_port_mappings(&ports).is_err());
     }
 
-    let refused = crate::recipe::parse_recipe(
+    let refused = crate::recipe::tests::parse_in_project(
         "workload:\n  network:\n    ports: [\"8080\", \"8080:90\"]\n",
         std::path::Path::new("/proj"),
         std::path::Path::new("/proj/r.yaml"),
@@ -77,7 +77,7 @@ fn published_mapping_limit_counts_host_listeners_even_for_one_guest_port() {
         "workload:\n  network:\n    ports: {}",
         serde_json::to_string(&ports).unwrap()
     );
-    let error = crate::recipe::parse_recipe(
+    let error = crate::recipe::tests::parse_in_project(
         &yaml,
         std::path::Path::new("/proj"),
         std::path::Path::new("/proj/r.yaml"),

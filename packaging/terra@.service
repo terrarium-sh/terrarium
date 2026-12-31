@@ -10,21 +10,18 @@ Wants=network-online.target
 
 [Service]
 Type=exec
-# Applies recipe edits on every start; an edit that needs `setup` fails here.
-# --trust-recipe is safe because no box can share ~/.terra, where the recipe lives.
-ExecStartPre=/usr/local/bin/terra %S/terra/.terra/%i.yaml reconfigure --trust-recipe
 ExecStart=/usr/local/bin/terra %i --foreground
 
 User=terra
 Group=terra
 SupplementaryGroups=kvm
 
-StateDirectory=terra terra/%i
+StateDirectory=terra terra/.terra
 StateDirectoryMode=0700
 Environment=HOME=%S/terra
-# A box is keyed by its project directory, so a shared one would make every
-# instance the same box.
-WorkingDirectory=%S/terra/%i
+# Every instance shares this project directory, where box %i reads %i.yaml: a box is
+# keyed by its project directory and its name.
+WorkingDirectory=%S/terra/.terra
 
 # Stop signals only the CLI, which asks the guest to shut down; the escalation
 # SIGKILL still reaches every process in the unit.
