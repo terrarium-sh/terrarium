@@ -2,19 +2,14 @@
 
 **Give your agent room to work. Decide what it can touch.**
 
-Terrarium runs agents and their tools in lightweight virtual machines called
-**boxes**. Each box has its own Linux kernel and filesystem.
-A YAML recipe defines what to install, which host directories to share and
-which network destinations the box can reach. Use the `terra` CLI to set up
-and run the box.
+Terrarium runs agents and their tools in lightweight Linux virtual machines
+called **boxes**. Each box has its own kernel and root filesystem. In a YAML
+**recipe**, you choose what to install, which host directories to share and
+where the box can connect. Use the `terra` command to build and run the box.
 
 [![CI](https://github.com/terrarium-sh/terrarium/actions/workflows/build.yml/badge.svg)](https://github.com/terrarium-sh/terrarium/actions)
 [![Latest release](https://img.shields.io/github/v/release/terrarium-sh/terrarium)](https://github.com/terrarium-sh/terrarium/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-
-> [!IMPORTANT]
-> **Every setup builds a fresh root filesystem.** To keep your files when
-> [applying recipe edits](docs/recipe.md#applying-changes), use `reconfigure`.
 
 ![Terminal demo: set up a box from dev.yaml, enter it, reach an allowed host, get blocked on another, detach.](docs/demo.gif)
 
@@ -23,9 +18,8 @@ and run the box.
 - [Give an agent its own workspace](docs/usage.md#a-terrarium-for-agents).
   For example, a research agent can read a folder of papers, query selected
   APIs and save summaries in a separate output folder.
-- Keep an agent running across host restarts with
-  [systemd](packaging/README.md#running-terra-under-systemd). The box keeps
-  its tools and files between boots.
+- [Start a box automatically with systemd](packaging/README.md#running-terra-under-systemd)
+  when the host boots. The box keeps its installed tools and files between boots.
 - [Run a coding agent](docs/usage.md#a-development-vm-for-coding-tools)
   with access to a single project directory. [Try the quickstart](#quickstart).
 - Try unfamiliar installers, builds and scripts in a box without sharing
@@ -36,10 +30,10 @@ and run the box.
 
 ## Install
 
-Terrarium supports Linux (x86-64 and ARM64), macOS on Apple silicon and
-Windows (x86-64 and ARM64). Linux requires access to `/dev/kvm`. On Windows,
-enable Windows Hypervisor Platform. See the
-[platform requirements](packaging/README.md#native-host-builds).
+Terrarium runs on Linux and Windows on x86-64 or ARM64, and on macOS 15 or
+later on Apple silicon. On Linux, your user needs read and write access to
+`/dev/kvm`. On Windows, enable Windows Hypervisor Platform. See the
+[platform requirements](packaging/README.md#platform-requirements).
 
 **Linux and macOS**
 
@@ -47,8 +41,10 @@ enable Windows Hypervisor Platform. See the
 curl -fsSL https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.sh | sudo sh
 ```
 
-This installs to `/usr/local/bin`. To install without root, or to verify the
-release with your GitHub CLI login, choose a directory on your `PATH`.
+This installs to `/usr/local/bin`. If the GitHub CLI (`gh`) is installed, the
+installer also uses it to verify the release, which needs a `gh` login for the
+user running the installer. To use your own login, or to install without root,
+choose a directory on your `PATH`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/terrarium-sh/terrarium/main/install.sh | TERRA_INSTALL_DIR="$HOME/.local/bin" sh
@@ -65,23 +61,21 @@ the [usage guide](docs/usage.md#installation-options).
 
 ## Quickstart
 
-This example creates a Node.js box named `dev` without a
-[project manifest](docs/manifest.md).
+This example creates a Node.js box named `dev`. It shares a single directory
+with the host and limits outbound traffic to the package registries it needs.
 
-**1. Write a recipe.** Save `dev.yaml` next to your project directory.
-This example uses `app/`. Replace `./app` with your directory name or run
-`mkdir app` to start with an empty workspace.
+**1. Write a recipe.** In a new directory, run `mkdir app` and save the
+following as `dev.yaml` alongside `app/`. To use an existing project, save
+`dev.yaml` in its parent directory and replace `./app` with the project path.
 
 ```yaml
-vars:
-  npm: registry.npmjs.org:443
 hw:
   cpus: 2
   mem_mib: 2048
   rootfs_mib: 4096
 setup:
   network:
-    allow: [cdn.alpinelinux.org:443, "${{ npm }}"]
+    allow: [cdn.alpinelinux.org:443]
   run:
     - apk add --no-cache nodejs npm git
 workload:
@@ -89,14 +83,13 @@ workload:
   mounts:
     - ./app:/work:rw
   network:
-    allow: ["${{ npm }}"]
-  # run: exec npm start   # what the box runs; defaults to a shell
+    allow: [registry.npmjs.org:443]
 ```
 
-The box gets 2 vCPUs, 2 GiB of RAM and a 4 GiB root filesystem. Setup
-installs Node.js, npm and Git from Alpine. The [`npm` variable](docs/recipe.md#variables)
-allows both phases to reach the npm registry. The workload opens a shell in
-`/work` and can reach only that registry.
+The box gets 2 vCPUs, 2 GiB of RAM and a 4 GiB root filesystem. During
+**setup**, Terra installs Node.js, npm and Git from Alpine. On subsequent
+boots, the **workload** starts in `/work`. It defaults to an interactive
+shell and can connect only to the npm registry.
 
 > [!IMPORTANT]
 > The box can edit files in `app/`. Keep `dev.yaml` outside that directory
@@ -107,27 +100,39 @@ allows both phases to reach the npm registry. The workload opens a shell in
 that contains `dev.yaml`.
 
 ```sh
-terra dev setup          # review the recipe and build the box
-terra                    # open a shell in the box at /work
+terra dev setup          # Review the recipe and build the box
+terra dev                # Start the box and attach to its shell
 ```
 
-**3. Leave and come back.** Press `Ctrl-\` to detach. The box keeps running.
+In the guest shell, run `node --version` to check the installation. Files
+you create in `/work` appear in `app/` on the host.
+
+**3. Detach and reconnect.** Press `Ctrl-\` to return to the host shell.
+The box keeps running. When the project has only one box, you can omit
+its name from these commands.
 
 | Command | What it does |
 | --- | --- |
 | `terra` | Reattach to the running shell |
-| `terra exec -- node --version` | Check the Node.js version in the running box |
+| `terra exec -- node --version` | Run a command alongside the shared shell |
 | `terra show` | Inspect the applied recipe, even after editing `dev.yaml` |
 | `terra stop` | Stop the box and keep its files |
-| `terra rm` | Delete the box's storage and keep the applied recipe |
 
-**4. Apply an edit.** After changing `dev.yaml`, run `terra dev show --diff`
-while the box is still running. Terra lists the edits and tells you which
-command can apply them. For a change such as adding a network destination,
-run `terra dev stop`, then `terra dev reconfigure` to keep your files.
+**4. Apply an edit.** Try changing `cpus: 2` to `cpus: 1` in `dev.yaml`.
+Run `show --diff` while the box is running to see whether you can
+[apply the change in place](docs/recipe.md#applying-changes). For this edit,
+stop the box and use `reconfigure`.
 
-Run `terra dev setup` only when you're ready to replace the root and empty
-any `lifetime: setup` volumes.
+```sh
+terra dev show --diff
+terra dev stop
+terra dev reconfigure
+terra dev
+```
+
+The box now has one vCPU and still has the tools you installed. Changing
+the packages in `setup.run` requires a fresh `setup`, which **replaces the
+root filesystem** and empties any `lifetime: setup` volumes.
 
 See the [recipe reference](docs/recipe.md) for all options and
 [terrarium_examples](https://github.com/terrarium-sh/terrarium_examples)
@@ -138,16 +143,17 @@ for more recipes.
 - **Explicit access.** By default, a box has no host mounts or external network
   access. You choose which directories it can read or write and which hostnames,
   IP addresses, ranges and ports it can reach.
-- **Hardware virtualization.** Every box runs its own kernel, and guest root
-  privileges apply inside the box.
-- **Process isolation.** The code that handles the box's device requests
-  runs in separate WebAssembly sandboxes. The host also confines the VM
-  process and network broker using Bubblewrap and seccomp on Linux, Seatbelt
-  on macOS, or Less-Privileged AppContainers on Windows.
+- **Hardware virtualization.** Each box runs its own Linux kernel using
+  KVM on Linux, Hypervisor.framework on macOS or Windows Hypervisor Platform.
+- **Device isolation.** Each virtual device runs in its own WebAssembly
+  sandbox inside the VM worker.
+- **Process isolation.** The host confines the VM worker and network broker
+  separately using Bubblewrap and seccomp on Linux, Seatbelt on macOS, or
+  Less-Privileged AppContainers on Windows.
 - **One executable.** `terra` bundles the guest kernel, Alpine base system and
   VM components for your host architecture.
-- **Persistent storage.** The root filesystem and box volumes persist across
-  restarts by default.
+- **Persistent storage.** By default, the root filesystem and volumes keep
+  their contents when you stop and restart a box.
 
 To learn what Terrarium protects against and where it stops, read the
 [security model](docs/security.md).

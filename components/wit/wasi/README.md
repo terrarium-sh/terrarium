@@ -1,7 +1,7 @@
 # WASI interface provenance
 
-These interfaces come from [WebAssembly/WASI v0.3.1 at
-`59e48bfe3fae9bf2480eb15abd8f55999eb3b395`](https://github.com/WebAssembly/WASI/tree/59e48bfe3fae9bf2480eb15abd8f55999eb3b395/proposals).
+These interfaces come from [WebAssembly/WASI v0.3.3 at
+`b21c0a17b777e13af68e2a34dd4e3b4ec4523b3e`](https://github.com/WebAssembly/WASI/tree/b21c0a17b777e13af68e2a34dd4e3b4ec4523b3e/proposals).
 
 Each package combines the upstream `wit/*.wit` files in filename order, keeps
 one package declaration, and trims trailing whitespace. It preserves the

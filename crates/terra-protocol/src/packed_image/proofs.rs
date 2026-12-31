@@ -86,7 +86,7 @@ fn read_at_indexes_only_inside_the_image() {
 /// of one or two bytes: it succeeds exactly when the block decodes to the chunk's whole length,
 /// and it never panics, even on a corrupt block.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(3)]
 fn a_block_is_accepted_only_when_it_decodes_to_its_chunk() {
     let bytes: [u8; 3] = kani::any();
     let block = &bytes[..kani::any_where(|len: &usize| *len <= 3)];

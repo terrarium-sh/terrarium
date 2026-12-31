@@ -152,7 +152,7 @@ mod tests {
         let component = wasmtime::component::Component::new(
             &engine,
             r#"(component
-            (import "wasi:clocks/monotonic-clock@0.3.1" (instance
+            (import "wasi:clocks/monotonic-clock@0.3.3" (instance
                 (export "wait-for" (func async (param "duration" u64))))))"#,
         )
         .unwrap();

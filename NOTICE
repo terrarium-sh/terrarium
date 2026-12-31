@@ -13,8 +13,8 @@ Copyright 2024-2025 smolvm contributors; licensed under Apache-2.0.
 The upstream license is in packaging/licenses/smolvm-network-Apache-2.0.txt.
 
 This product includes WASI socket, clock, and random interface
-specifications from WebAssembly/WASI v0.3.1, commit
-59e48bfe3fae9bf2480eb15abd8f55999eb3b395
+specifications from WebAssembly/WASI v0.3.3, commit
+b21c0a17b777e13af68e2a34dd4e3b4ec4523b3e
 (https://github.com/WebAssembly/WASI). The upstream license notice is included
 in packaging/licenses/WASI-W3C.txt.
 
@@ -23,7 +23,7 @@ macOS Apple Silicon releases use applevisor 1.0.0
 license is in packaging/licenses/applevisor-MIT.txt. It links Apple's
 Hypervisor.framework and does not include Apple framework code.
 
-Windows releases use windows-sys 0.61 (https://github.com/microsoft/windows-rs),
+Windows releases use windows-sys 0.101 (https://github.com/microsoft/windows-rs),
 Copyright (c) Microsoft Corporation, under Apache-2.0. It supplies generated
 Windows Hypervisor Platform bindings and does not include a third-party
 hypervisor backend.

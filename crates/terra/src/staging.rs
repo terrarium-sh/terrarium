@@ -52,10 +52,16 @@ pub(crate) fn remove_durably(path: &Path) -> Result<()> {
 /// An empty file beside `destination`, private to its owner, for [`StagedFile::finish`].
 pub(crate) fn create_staging_file(destination: &Path) -> Result<NamedTempFile> {
     let dir = get_parent_dir(destination);
+    // TempPath::persist passes long paths straight to Win32. Use an ordinary file so
+    // std::fs::rename can install it without leaving FILE_ATTRIBUTE_TEMPORARY set.
+    let mut options = File::options();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     tempfile::Builder::new()
         .prefix(STAGING_FILE_PREFIX)
         .suffix(STAGING_FILE_SUFFIX)
-        .tempfile_in(dir)
+        .make_in(dir, |path| options.open(path))
         .with_context(|| format!("creating a staging file in {}", dir.display()))
 }
 
@@ -76,11 +82,10 @@ impl StagedFile {
         })
     }
 
-    pub(crate) fn commit(self) -> Result<()> {
-        self.temporary
-            .persist(&self.destination)
-            .map_err(|refused| refused.error)
+    pub(crate) fn commit(mut self) -> Result<()> {
+        std::fs::rename(&self.temporary, &self.destination)
             .with_context(|| format!("installing {}", self.destination.display()))?;
+        self.temporary.disable_cleanup(true);
         sync_parent_dir(&self.destination)
     }
 }
@@ -139,13 +144,17 @@ mod tests {
         })
         .expect("an uneventful write installs");
         assert_eq!(std::fs::read(&target).unwrap(), b"fresh bytes");
+        let metadata = std::fs::metadata(&target).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
+            assert_eq!(metadata.file_attributes() & FILE_ATTRIBUTE_TEMPORARY, 0);
         }
 
         let targets = tempfile::tempdir().unwrap();

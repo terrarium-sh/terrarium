@@ -180,7 +180,7 @@ $(KERNEL_PATCH_STAMP): $(KERNEL_TARBALL) $(KERNEL_INPUTS)
 	echo '$(KERNEL_SHA256)  $(KERNEL_TARBALL)' | sha256sum -c -
 	rm -rf $(KERNEL_SOURCE) $(KERNEL_OUTPUT)
 	tar -xf $(KERNEL_TARBALL) -C $(BUILD)
-	set -e; for patch in $(abspath $(KERNEL_PATCHES)); do git apply --directory=$(KERNEL_SOURCE) --check $$patch && git apply --directory=$(KERNEL_SOURCE) $$patch; done
+	set -e; for patch in $(abspath $(KERNEL_PATCHES)); do git apply --directory=$(KERNEL_SOURCE) $$patch; done
 	cp -a kernel/overlay/. $(KERNEL_SOURCE)/
 	sha256sum $(KERNEL_PATCHES) $(KERNEL_OVERLAY) > $@
 

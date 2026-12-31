@@ -777,13 +777,13 @@
   "wasi:cli@0.3.0/terminal-stdout#get-terminal-stdout": {
     "trusted": "isolated_wasi_ctx(): wasmtime-wasi's defaults give an empty environment, a closed stdin and discarded stdout and stderr"
   },
-  "wasi:clocks@0.3.1/monotonic-clock#now": {
+  "wasi:clocks@0.3.3/monotonic-clock#now": {
     "trusted": "reads the host clock; acts on nothing"
   },
-  "wasi:clocks@0.3.1/monotonic-clock#wait-for": {
+  "wasi:clocks@0.3.3/monotonic-clock#wait-for": {
     "trusted": "sleeps the calling task; acts on nothing"
   },
-  "wasi:clocks@0.3.1/system-clock#now": {
+  "wasi:clocks@0.3.3/system-clock#now": {
     "trusted": "reads the host clock; acts on nothing"
   }
 }

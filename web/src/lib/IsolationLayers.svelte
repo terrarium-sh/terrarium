@@ -13,11 +13,11 @@
   const ISO_X = Math.cos(Math.PI / 6);
 
   const layers = [
-    { title: 'Hardware VM', text: 'Your agent and tools run on a guest Linux kernel inside a hardware VM: KVM, Hypervisor.framework, or WHP.' },
-    { title: 'Wasm components', text: 'Each blue case is a separate Wasm store with isolated memory. The vCPU reaches each device directly; the VMM only boots and runs vCPUs.' },
-    { title: 'Thin host API', text: 'Each Wasm store gets only its scoped host imports: VM handles, guest memory, disks, shares, or broker operations.' },
-    { title: 'OS sandbox', text: 'The VM worker always runs in an OS sandbox without host networking: Bubblewrap and seccomp, Seatbelt, or AppContainer.' },
-    { title: 'Network broker', text: 'A separate process owns host sockets and enforces egress policy, one stream per guest socket. Sandboxed on every host: Bubblewrap, Seatbelt, or an AppContainer whose sockets come from a trusted launcher.' }
+    { title: 'Hardware VM', text: 'Each box runs its own Linux kernel. Terra uses KVM on Linux, Hypervisor.framework on macOS and Windows Hypervisor Platform on Windows.' },
+    { title: 'Wasm components', text: 'Each blue block represents a WebAssembly component with its own memory. The virtual machine monitor runs the virtual CPUs. The host routes device requests directly to the corresponding component.' },
+    { title: 'Thin host API', text: 'Each component can call only the host functions granted to it. For example, a disk device can read and write only the disk image assigned to it.' },
+    { title: 'OS sandbox', text: 'The host OS blocks direct network access from the VM worker. Terra uses Bubblewrap and seccomp on Linux, Seatbelt on macOS and a Less-Privileged AppContainer on Windows.' },
+    { title: 'Network broker', text: 'When networking is enabled, a separate sandboxed process manages host sockets and checks network requests against the recipe. On Windows, a trusted launcher opens its outbound sockets.' }
   ];
 
   const icons = {
@@ -261,7 +261,7 @@
         class="iso"
         viewBox="{viewBox.x.toFixed(1)} {viewBox.y.toFixed(1)} {viewBox.w.toFixed(1)} {viewBox.h.toFixed(1)}"
         role="img"
-        aria-label="Your workload runs in a hardware VM. Its devices, VMM, host agent, and, on Windows x86, interrupt controller each run inside an individual Wasm enclosure on a thin host API inside an OS-sandboxed VM worker; the vCPU reaches each device directly rather than through the VMM, and network traffic leaves through a separate broker process with one stream per guest socket."
+        aria-label="The VM worker runs the guest VM and isolated WebAssembly components for the virtual devices, virtual machine monitor and host agent. The host routes device requests directly to the components. A separate network broker handles external traffic."
       >
         <defs>
           <pattern id="iso-api-grid" width="24" height="24" patternUnits="userSpaceOnUse" patternTransform="matrix({ISO_X} 0.5 {-ISO_X} 0.5 0 0)">

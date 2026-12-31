@@ -290,9 +290,10 @@ html:has(.home-page) { scroll-padding-block: var(--home-header-height) var(--hom
 .prose h3 { margin-top: 2rem; }
 .prose img { max-width: 100%; height: auto; }
 .prose table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-size: 0.85rem; }
-.prose th, .prose td { border-bottom: 1px solid var(--frost-border-color); padding: 0.65rem; text-align: left; }
+.prose th, .prose td { border-bottom: 1px solid var(--frost-border-color); padding: 0.65rem; text-align: left; vertical-align: top; }
 .prose blockquote { border-left: 3px solid var(--accent); padding-left: 1rem; margin-left: 0; color: var(--hint-color); }
 .prose :not(pre) > code { overflow-wrap: anywhere; }
+.prose table code { overflow-wrap: break-word; }
 /* Text diagrams draw connected tree lines, which the default code line height breaks apart. */
 .prose pre:has(> code.language-text) { line-height: 1.25; }
 
@@ -367,6 +368,7 @@ html:has(.home-page) { scroll-padding-block: var(--home-header-height) var(--hom
   .page-intro nav a { display: inline-flex; align-items: center; min-height: 44px; }
   pre { padding: 1rem; line-height: 1.6; }
   .prose { margin-block: 1.5rem; padding: 0; background: none; border: 0; }
+  .prose th, .prose td { padding-inline: 0.35rem; }
   .recipe-preview pre { padding: 1.1rem 1.25rem; }
   .recipe-preview p, .code-heading { padding-inline: 1.25rem; }
 }

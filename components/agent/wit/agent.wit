@@ -21,7 +21,7 @@ interface api {
 world role {
     import host-service;
     import terra:vsock/role-stream@0.1.0;
-    import wasi:clocks/monotonic-clock@0.3.1;
-    import wasi:clocks/system-clock@0.3.1;
+    import wasi:clocks/monotonic-clock@0.3.3;
+    import wasi:clocks/system-clock@0.3.3;
     export api;
 }

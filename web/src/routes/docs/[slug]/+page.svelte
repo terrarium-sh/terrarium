@@ -18,7 +18,7 @@
 	</nav>
 </div>
 
-<p class="docs-notice">Development guide, built from the current repository. Features may differ from {releaseTag ?? 'the published release'}; consult the <a href={resolve('commands/')}>command reference</a> for the binary documented on this site.</p>
+<p class="docs-notice">This guide follows the current source code. Some features may be newer than {releaseTag ?? 'the published release'}. Check the <a href={resolve('commands/')}>command reference</a> for the version documented on this site.</p>
 
 {#key data.guide.slug}
 	<article class="prose" {@attach copyGuideCode}>{@html data.guide.html}</article>

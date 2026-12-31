@@ -1,136 +1,153 @@
 # Windows sandboxing
 
-Each worker gets a Less-Privileged AppContainer with a unique profile and
-package SID. A trusted wrapper creates the worker suspended and assigns it to a
-single-process job. After the wrapper resumes it, the worker verifies its
-confinement before initializing. See
-[Host process sandboxing](sandboxing.md) for what each role can access.
+Each worker runs in a Less-Privileged AppContainer (LPAC) with a unique
+profile and package security identifier (SID). A trusted wrapper creates
+the worker suspended and attaches it to a single-process job at creation.
+The wrapper resumes the worker, which checks its confinement before
+initializing.
 
 ## Process layout
 
 ```text
-terra.exe (CLI)             your user, unconfined
-└─ terra.exe __supervisor   unconfined; binds published listeners
-   ├─ __sandbox_launcher    trusted wrapper: DACL grants, console
-   │  │                     relay, guest symlinks
-   │  └─ __vm               AppContainer and job; HypervisorPlatform,
-   │                        registryRead; granted box files, shares
-   └─ __sandbox_launcher    trusted wrapper: opens TCP and UDP
-      │                     sockets for the broker
-      └─ __network          AppContainer and job, 512-MiB commit
-                            limit; internetClient, registryRead
+terra.exe (CLI)
+└─ terra.exe __supervisor   Holds the run lock and binds listeners
+   ├─ __sandbox_launcher    Grants file access and serves symlink requests
+   │  └─ __vm               VM worker in an AppContainer and job
+   └─ __sandbox_launcher    Opens outbound sockets on request
+      └─ __network          Network broker in an AppContainer and job
+                            with a 512-MiB commit limit
 
 __vm ◄── socket pair ──► __network
 __supervisor ── startup channel ──► __network
+__supervisor ── local listeners and run lock ──► __vm
 __network ── socket requests ──► wrapper ── sockets ──► __network
 __vm ── symlink requests ──► wrapper
-terra.exe (CLI) ── agent and control sockets ──► __vm
+terra.exe (CLI) ── local agent and control connections ──► __vm
 ```
 
 ## Capabilities
 
-| Worker | Capabilities | Files | Networking | Other limits |
-| --- | --- | --- | --- | --- |
-| VM | `HypervisorPlatform`, `registryRead` | Approved grants | None | Dynamic code allowed for Wasmtime's AOT components |
-| Broker | `internetClient`, `registryRead` | Its executable and system files open to AppContainers | Sockets opened by its wrapper, published sockets from the supervisor, name resolution | 512 MiB commit limit, dynamic code disabled |
+Both workers can read system files accessible to their AppContainer.
+
+- The **VM worker** has `HypervisorPlatform` and `registryRead`. It can
+  access the [files granted to the VM](#vm-grants) and has no direct access
+  to the host network.
+- The **network broker** has `internetClient` and `registryRead`. It can read
+  its executable, resolve names and use [sockets](#broker-sockets) supplied
+  by its wrapper and the supervisor.
 
 ## Job and process mitigations
 
-The job object terminates the worker when the last job handle closes, prevents
-child processes and blocks access to the desktop, clipboard, global atoms and
-USER handles. Process mitigations block Win32k calls, force ASLR with high entropy,
-enforce permanent strict handle checks, terminate on heap corruption, protect
-modules from tampering, restrict indirect branch prediction and disable
-speculative store bypass. Workers load DLLs from System32 first and cannot load
-legacy extension DLLs, non-system fonts or images from remote shares or with a
-low integrity label.
+The job object ends the worker when the last job handle closes. It prevents
+child processes and restricts access to desktops, the clipboard, global
+atoms and USER handles. It also caps the network broker's commit at 512 MiB.
+Process creation policy separately prohibits child processes and blocks
+Win32k calls.
 
-Workers have no console. The wrapper supplies `NUL` as input and replaces
-control characters in output, preventing a worker from queueing keystrokes for
-the user's shell or sending terminal escape sequences. Before initializing,
-each worker verifies its AppContainer token, the exact capabilities for its
-role, membership in its job and the lack of a reachable console. A failed
-check aborts startup.
+Both workers use forced image relocation, bottom-up and high-entropy ASLR,
+strict handle checks, heap corruption termination, module tampering
+protection, restricted indirect branch prediction and speculative store
+bypass protection. They prefer DLLs from System32 and block legacy extension
+points, non-system fonts, and images from remote shares or with low integrity
+labels. The network broker also blocks dynamic code. The VM worker permits
+executable memory for Wasmtime's ahead-of-time compiled components.
+
+Workers run detached from the console. The wrapper substitutes `NUL` for
+console input and relays console output through pipes, replacing control
+characters before they reach the terminal. This prevents a worker from
+injecting keystrokes or passing terminal escape sequences through its console
+output. Before initializing, each worker checks for an AppContainer token
+with the exact capabilities for its role, verifies job membership and
+checks that it cannot open the console. A failed check aborts startup.
 
 ## VM grants
 
-Terra adds only the VM worker's package SID to approved file DACLs and removes
-the grants and profile on orderly exit. Read-only grants explicitly deny
-writing, deletion and permission changes. Writable directory grants omit
-`FILE_DELETE_CHILD`.
+Terra adds file access control entries for the VM worker's package SID to
+each approved object's discretionary access control list (DACL). It removes
+the entries and profile on orderly exit. Read-only grants explicitly deny
+writes, deletion and permission changes. Writable directory grants omit
+`FILE_DELETE_CHILD` so they leave read-only children protected.
 
-The worker receives grants on the root disk and approved shares and can write
-configured volumes and `runtime-logs/`. The configuration determines whether
-the root disk is writable. Box metadata grants are read-only.
-The box directory itself receives no grant. Traversal grants access to guest
-symlinks without following their targets and skips all other reparse points. Share
-roots cannot be reparse points. Guest filesystem operations resolve paths
-within an approved share. To bound the traversal, a launch may grant at most
-16,384 objects. See [Guest symlinks](#symlinks).
+The VM worker receives grants on its root disk, configured volumes,
+`runtime-logs/`, approved shares and read-only box metadata. The volumes and
+runtime logs are writable. The boot configuration determines whether the
+root disk is writable. Terra grants access to individual box files and
+directories and leaves the box directory itself ungranted.
+
+When applying file grants, Terra opens [guest symlinks](#symlinks) without
+following their targets and skips all other reparse points. Share roots must
+be ordinary directories. Guest file operations resolve paths within an approved
+share. To bound the traversal, a launch may grant at most 16,384 objects.
 
 ## WHP
 
-The VM worker uses `HypervisorPlatform` to access Windows Hypervisor Platform
-(WHP). The `registryRead` capability lets Winsock initialize for inherited IPC.
-A WHP failure aborts the launch.
+The VM worker needs `HypervisorPlatform` to access Windows Hypervisor Platform
+(WHP) and `registryRead` to initialize Winsock for inherited IPC. A WHP
+failure aborts the launch.
 
 ## Broker sockets
 
-AppContainer isolation blocks host loopback on a worker's own sockets. The
-broker uses TCP and UDP sockets bound by the supervisor for published ports.
-Published TCP listeners use `SO_EXCLUSIVEADDRUSE` to reserve their ports from
-other local processes.
+AppContainer isolation blocks host loopback access on the network broker's own
+sockets. It receives published sockets from the supervisor. The supervisor
+sets `SO_EXCLUSIVEADDRUSE` on published TCP listeners to reserve their ports
+from other local processes.
 
-An inherited channel lets the broker request outbound IPv4 or IPv6 sockets
-from its wrapper, including connections to destinations covered by
-`HOST_LOOPBACK` rules. The wrapper connects TCP sockets to peers the broker
-has approved and binds UDP sockets to ephemeral ports. It completes TCP
-connections within 30 seconds and at most 64 at a time, then duplicates the
-sockets into the broker. The broker cannot open TCP listeners
-on its own, and the VM worker uses bounded IPC for network operations without
-receiving native network sockets.
+The network broker can use an inherited channel to request IPv4 and IPv6
+sockets from its wrapper. The wrapper connects TCP sockets to peers the
+broker has approved, including host loopback destinations allowed by the
+box's network policy. It completes TCP connection attempts within 30 seconds
+and at most 64 at a time. For UDP it binds sockets to ephemeral ports. The
+wrapper duplicates the resulting sockets into the network broker.
+
+The network broker accepts TCP only on listeners granted by the supervisor.
+The VM worker makes network requests through bounded IPC and receives no
+native network sockets.
 
 ## Lifetime
 
-The wrapper stops the worker if the supervisor exits. Workers inherit only
-standard I/O, IPC sockets, the broker's socket channel, the VM's symlink
-channel, approved listeners and the run-lock handle as applicable. If the
-wrapper is killed, the job still terminates the worker, leaving DACL and profile
-cleanup incomplete. Terra assigns a new profile name for each launch.
+The wrapper monitors the supervisor. If the supervisor exits, the wrapper
+closes its job handle and waits for the worker to terminate. Workers inherit
+only the handles needed for their role, including standard I/O, IPC,
+approved listeners, the run lock and the relevant wrapper channel.
+
+Killing the wrapper closes the job and terminates the worker. The wrapper
+may leave DACL entries and its AppContainer profile behind if killed. Terra
+assigns a new profile name for each launch.
 
 ## Symlinks
 
-Terra stores guest symlinks in shared directories using WSL's
-`IO_REPARSE_TAG_LX_SYMLINK` format. AppContainer cannot read or set reparse
-points, so the VM worker sends link requests to its wrapper over an inherited
-channel. Each request names a share validated by the supervisor and a path
-beneath it. The wrapper reads links beneath any share and creates links only
-beneath writable shares. It refuses absolute targets.
+Terra stores guest symlinks on shares in the Windows Subsystem for Linux
+(WSL) format, with the `IO_REPARSE_TAG_LX_SYMLINK` tag. The VM worker relies on
+the wrapper to read and set these reparse points. Each request identifies a
+share validated by the supervisor and a path beneath it. The wrapper reads
+guest symlinks on approved shares and creates them only on writable shares.
+New guest symlinks require relative targets.
 
-Windows does not follow WSL links. Tools outside WSL see files they cannot
-open, so guest-created links cannot redirect host programs. The guest can also
-read existing Windows symlinks in a share.
+Windows does not follow WSL links, so guest-created links cannot redirect
+native Windows file opens. The guest can also read existing Windows
+symlinks within a share.
 
 ## Limits
 
-AppContainer and the job object provide confinement without mount, PID or user
-namespaces or seccomp. A compromised broker can request wrapper connections
-outside the guest's network policy, including connections to host loopback.
-It can also receive on the UDP sockets supplied by the wrapper.
+The AppContainer and job object impose process, file and network restrictions.
+A compromised network broker can request wrapper connections outside the
+guest's network policy, including connections to host loopback. It can also
+receive on the UDP sockets supplied by the wrapper.
 
 ## Validation
 
-The native probe launches both workers under their policies and reads back their
-process mitigations. It checks VM grants, WHP access, symlinks through the
-wrapper and denial of VM networking.
+The native sandbox probe launches both workers and reads back their process
+mitigations. It checks VM file grants, WHP access, symlinks through the
+wrapper, denial of VM TCP, UDP and Unix socket access on the host, and
+broker access to sockets opened by its wrapper.
 
 ```powershell
 $env:TERRA_BIN = (Resolve-Path dist\terra.exe).Path
-cargo test -p terra-sandbox --lib windows::tests::native_roles_enforce_vm_grants_and_broker_job -- --ignored
+cargo test -p terra-sandbox --lib windows::tests::native_roles_enforce_vm_grants_and_broker_job -- --ignored --exact
 ```
 
-Native validation must also verify that broker IPC works while VM TCP and UDP
-fail for loopback, private and public destinations. Check that the VM worker
-cannot connect through host `AF_UNIX` paths in shares or replace the PID files.
-Killing the supervisor or wrapper at any phase must leave no worker or live
-socket.
+For end-to-end coverage, check that broker IPC works while VM worker TCP and
+UDP attempts to host loopback, private and public destinations fail. Verify
+that the VM worker cannot replace the PID files and that killing the
+supervisor or a wrapper during startup or operation leaves no worker or
+live socket.

@@ -22,9 +22,9 @@
         { kind: 'output', text: 'terra: build agent (~/agents) from scratch with this recipe? [y/N] y' },
         { kind: 'output', text: 'terra: agent (~/agents) is ready - `terra agent` boots it' },
         { kind: 'command', text: 'terra agent', note: '# the agent is the workload' },
-        { text: '', note: '# Ctrl-\\ detaches; the box keeps running' },
+        { text: '', note: '# Ctrl-\\ leaves the box running' },
         { kind: 'command', text: 'terra agent stop', note: '# its files stay' },
-        { kind: 'command', text: 'terra agent', note: '# back where it left off' }
+        { kind: 'command', text: 'terra agent', note: '# starts the agent again' }
       ],
       link: { label: 'Set one up', href: resolve('docs/usage/#a-terrarium-for-agents'), arrow: '→' }
     },
@@ -44,8 +44,8 @@
       link: { label: 'Browse example recipes', href: 'https://github.com/terrarium-sh/terrarium_examples', arrow: '↗' }
     },
     {
-      title: 'Nothing until you allow it',
-      text: 'A new box sees no host files and reaches no network. You name the folders, hosts and ports it gets, separately for setup and for normal runs. Network denials appear in the log.',
+      title: 'Choose what the box can reach',
+      text: 'By default, a box has no shared host directories or external network access. Choose directories, destinations and ports separately for setup and the workload. Blocked requests appear in the host log.',
       icon: 'M5 11h14v10H5ZM8 11V7a4 4 0 0 1 8 0v4M12 15v2',
       screen: 'network',
       lines: [
@@ -70,7 +70,7 @@
     },
     {
       title: 'A real VM, devices in Wasm',
-      text: 'Each box runs its own Linux kernel under hardware virtualization. Every device runs in its own WebAssembly sandbox, inside an OS-sandboxed process.',
+      text: 'Each box runs its own Linux kernel under hardware virtualization. Its virtual devices run in separate WebAssembly sandboxes inside the VM worker. The host OS restricts what that process can do.',
       icon: 'M12 3 2 8l10 5 10-5ZM2 12.5l10 5 10-5M2 17l10 5 10-5',
       screen: 'isolation',
       lines: [
@@ -84,8 +84,8 @@
       link: { label: 'See every layer', href: '#isolation-heading', arrow: '↓' }
     },
     {
-      title: 'One binary, every platform',
-      text: 'The kernel, Alpine base and VM parts ship inside terra. No daemon or OCI images to manage. Use the same recipe on Linux, macOS on Apple Silicon and Windows.',
+      title: 'One binary per platform',
+      text: 'The Terra executable includes the Linux kernel, Alpine base system and VM components. You can use the same recipe on Linux, macOS on Apple silicon and Windows.',
       icon: 'M12 2 3 7v10l9 5 9-5V7ZM3 7l9 5 9-5M12 12v10',
       screen: 'install',
       lines: [
@@ -94,14 +94,14 @@
         { kind: 'output', text: 'terra: build dev (~/app) from scratch with this recipe? [y/N] y' },
         { text: '' },
         { kind: 'key', text: 'Linux  ', note: ' KVM                    x86_64 · ARM64' },
-        { kind: 'key', text: 'macOS  ', note: ' Hypervisor.framework   Apple Silicon' },
+        { kind: 'key', text: 'macOS  ', note: ' Hypervisor.framework   Apple silicon' },
         { kind: 'key', text: 'Windows', note: ' WHP                    x86_64 · ARM64' }
       ],
       link: { label: 'Install Terra', href: '#start', arrow: '→' }
     },
     {
       title: 'Built online, run offline',
-      text: 'Set up a box where there is network and export it to one file. Import it on an air-gapped machine: it boots with its tools installed and downloads nothing.',
+      text: 'Install tools on a connected host and export the stopped box to one file. Import it on an air-gapped host with the same CPU architecture. The installed tools are ready to use offline.',
       icon: 'M12 3v11M7 9.5l5 5 5-5M4 15v5h16v-5',
       screen: 'air gap',
       lines: [

@@ -12,20 +12,23 @@ token with `read:packages` scope to `web/.npmrc`. Git ignores this file.
 //npm.pkg.github.com/:_authToken=TOKEN
 ```
 
-From the repository root, build the CLI and start the development server.
+The site generates its command reference from the `terra` executable on
+your `PATH`. To document a local build, follow the
+[build instructions](../README.dev.md#build) and set
+`export TERRA_BIN="$PWD/dist/terra"` from the repository root.
+
+Start the development server from the repository root.
 
 ```sh
-cargo build -p terra
 cd web
 pnpm install --frozen-lockfile
-TERRA_BIN=../target/debug/terra pnpm dev
+pnpm dev
 ```
 
-Point `TERRA_BIN` to the Terra executable you want to document. If you omit it,
-generation uses `terra` from `PATH`. Run the remaining commands from `web/`.
+Run the remaining commands from `web/` with the same `TERRA_BIN` setting.
 
 ```sh
-TERRA_BIN=../target/debug/terra pnpm build
+pnpm build
 pnpm check
 pnpm test
 pnpm preview
@@ -36,6 +39,10 @@ pnpm preview
 Edit `usage.md`, `recipe.md`, `manifest.md`, `security.md`, `sandboxing.md`, or
 `sandbox-policy.md` in [docs/](../docs) to update the guides.
 The sandboxing guide also includes `sandboxing-{linux,macos,windows}.md`.
+The site serves [the generated agent skill](../skills/terra-box/SKILL.md)
+at `/skill.md`. Run `make skill` from the repository root after changing
+[the skill template](../packaging/agent-skill.md), the recipe reference or
+the manifest guide.
 
 Both `pnpm dev` and `pnpm build` run `pnpm generate` to build the command
 reference from the CLI's `--version` and `--help` output. After rebuilding the

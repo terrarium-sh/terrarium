@@ -312,6 +312,7 @@ pub(crate) mod tests {
         assert!(!error.contains(['\x1b', '\x07']), "{error:?}");
     }
 
+    /// Windows permits the C1 control CSI (U+009B) in a filename but rejects ESC before lookup.
     #[test]
     fn missing_recipe_errors_escape_terminal_controls() {
         let _home = crate::sys::TestHome::new();
@@ -319,11 +320,12 @@ pub(crate) mod tests {
         write(
             dir.path(),
             MANIFEST_FILE,
-            "boxes:\n  dev: \"./bad\\e]0;title\\a.yaml\"\n",
+            "boxes:\n  dev: \"./bad\\u009b31m.yaml\"\n",
         );
         let error = error_of(dir.path());
         assert!(error.contains("recipe not found"), "{error:?}");
-        assert!(!error.contains(['\x1b', '\x07']), "{error:?}");
+        assert!(error.contains(r"bad\u{9b}31m.yaml"), "{error:?}");
+        assert!(!error.contains('\u{9b}'), "{error:?}");
     }
 
     #[test]
@@ -495,7 +497,7 @@ pub(crate) mod tests {
             assert!(error.contains("failed to parse"), "{error}");
             let recipe = dir.path().join("dev.yaml");
             std::fs::remove_file(&recipe).unwrap();
-            crate::sys::symlink_dir(dir.path().join("gone"), &recipe).unwrap();
+            crate::sys::symlink_file(dir.path().join("gone"), &recipe).unwrap();
             let error = error_of(dir.path());
             let problem = match manifest {
                 None => "links to a missing file",
@@ -582,7 +584,7 @@ pub(crate) mod tests {
         for is_dangling in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             if is_dangling {
-                crate::sys::symlink_dir(dir.path().join("gone"), dir.path().join(MANIFEST_FILE))
+                crate::sys::symlink_file(dir.path().join("gone"), dir.path().join(MANIFEST_FILE))
                     .unwrap();
             } else {
                 write(dir.path(), MANIFEST_FILE, "boxes: [not, a, map\n");

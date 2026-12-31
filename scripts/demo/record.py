@@ -2,7 +2,7 @@
 """Record docs/demo.gif: type the README quickstart into a real terminal and render it with agg.
 
 Needs /dev/kvm, a built dist/terra, and agg:
-cargo install --locked --git https://github.com/asciinema/agg --tag v1.7.0
+cargo install --locked --git https://github.com/asciinema/agg --tag v1.9.0
 """
 
 import argparse

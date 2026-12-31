@@ -5,9 +5,9 @@ description: Write, check and test Terrarium recipes and project manifests. Use 
 
 # Build a Terra box
 
-A box is a lightweight virtual machine (VM) that Terra builds from a YAML
-recipe. By default, the guest has no shared host directories or external
-network access. Grant only the access the workload needs. Check
+A box is a lightweight Linux virtual machine built from a YAML recipe.
+By default, the guest has no shared host directories or external network
+access. Grant access separately for setup and for the workload. Check
 `terra --help` for the installed version's options.
 
 ## Workflow
@@ -34,36 +34,35 @@ network access. Grant only the access the workload needs. Check
    use the lowercase box name and `.yaml` extension. Pass the box name to
    Terra commands.
 
-3. **Choose the command and review the recipe.** Review changes before
-   stopping a running box.
+3. **Review the change.** You can do this while the box runs.
 
-   - **Existing box.** Run `terra <box> show --diff --json`. Check the
-     changes. The diff hides inline `env` values and provides `recipe_hash`,
-     plus `manifest_hash` when a `terra.yaml` entry is used. An `action` of
-     `none` means no recipe edits need applying. Use `reconfigure` when
-     indicated to keep the root and volumes. Use `terra <box> show` to inspect
-     the applied recipe.
-   - **New box or rebuild.** Run `terra <box> setup --dry-run` to review the
-     proposed recipe and setup mounts and get the trust flags. The dry run
-     succeeds when checks pass, even without a terminal. **Every setup replaces
-     the root and empties `lifetime: setup` volumes.** Check that the user
-     wants a rebuild.
+   - **Existing box.** Run `terra <box> show --diff --json`. Check `changes`
+     and `action`. Use `reconfigure` when indicated to keep the root
+     filesystem and volumes. An action of `none` means no recipe edit needs
+     applying. Check host paths separately. The diff omits symlink targets
+     and hides inline `env` values. Plain `show` prints the applied values,
+     so read the proposed ones in the recipe and manifest.
+   - **New box or rebuild.** Run `terra <box> setup --dry-run` to check the
+     proposed recipe, resolved paths and setup mounts. **Every setup
+     replaces the root filesystem and empties `lifetime: setup` volumes.**
+     Check that the user wants a rebuild.
 
 4. **Apply the reviewed change.** Stop a running box first. Check the resolved
    host paths and symlink targets in the review. Check any hidden inline
    `env` values and manifest overrides in the source. For unattended runs,
-   pass `--trust-recipe=HASH` and, when a `terra.yaml` entry is used,
-   `--trust-manifest=HASH` to the chosen command. The hashes pin the exact
-   bytes of the recipe and the whole manifest. Host path resolution is checked
-   separately. Run setup without `--dry-run` when applying. A trusted setup
-   rebuilds without prompting even if the hashes are unchanged.
+   use the flags from the dry run or the hashes in the JSON diff. Pass
+   `--trust-recipe=HASH` with `recipe_hash`. When the diff includes
+   `manifest_hash`, also pass `--trust-manifest=HASH` with that value.
+   The hashes cover the exact bytes of the recipe before expansion and
+   the whole manifest. A trusted setup rebuilds without prompting even
+   if the hashes are unchanged.
 
 5. **Test the box.** Start it with `terra <box> -d` and run a representative
    check with `terra <box> exec -- CMD`. Allow time for `workload.on_start`
    to finish if the check depends on it. Inspect `terra <box> logs` for
-   `egress: blocked` lines. If a required destination is missing, stop the
-   box, add it to `workload.network.allow` and `reconfigure`, or to
-   `setup.network.allow` and run `setup`, reviewing as above.
+   `egress: blocked` lines. If the task needs a blocked destination, update
+   the affected phase and review the change. Editing `workload.network.allow`
+   permits `reconfigure`. Editing `setup.network.allow` requires a rebuild.
 
 6. **Report the result.** Explain what the box can read, write and reach.
    Include the test result and the commands to attach (`terra <box>`),
@@ -83,17 +82,17 @@ network access. Grant only the access the workload needs. Check
 - **Mounts.** Share the narrowest directory for each phase. End every mount
   with `:ro` (for example, `./src:/work:ro`) or `:rw` if writes are essential.
   Never mount the entire home directory, SSH keys, cloud credentials or
-  unrelated projects. A workload mount's host path or mode changes with
-  `reconfigure`; other mount changes need `setup`. Also run `setup` after
-  changing files in a setup mount or redirecting its source symlink.
+  unrelated projects. Use `reconfigure` to change a workload mount's host
+  path or access mode. Other mount edits require `setup`. Rebuild if setup
+  must read new files or a new symlink target in a setup mount.
 - **Recipe approval.** Keep recipes and `terra.yaml` outside writable mounts
   so the guest cannot edit them. For example, put them in a sibling project
   directory, mount `../app:/work:rw` and run Terra from that directory or
   with `--project DIR`. Bare `--trust-recipe` and `--trust-manifest` each
   approve the corresponding file Terra reads. Use them only when those files
   are under your control.
-- **Secrets.** Use `env_file` outside every writable mount. Keep secrets
-  out of committed recipes. The guest can read every value it receives.
+- **Secrets.** Keep `env_file` outside shared directories. Keep secrets out
+  of committed recipes. Both setup and the workload receive the values.
 - **Privileges.** The workload, daemons and `exec` default to `terri`
   (UID 1000, home `/home/terri`). Setup and lifecycle commands run as guest
   root. Grant `workload.sudo` or use `exec --root` only when required.
@@ -112,12 +111,13 @@ network access. Grant only the access the workload needs. Check
 Allow only the destinations needed in each phase. Check the host log for
 blocked requests.
 
-- npm: `registry.npmjs.org:443`
-- PyPI: `pypi.org:443`, `files.pythonhosted.org:443`
-- crates.io: `index.crates.io:443`, `static.crates.io:443`
-- Go modules: `proxy.golang.org:443`, `sum.golang.org:443`
-- GitHub over HTTPS: `github.com:443`, `codeload.github.com:443`, and
-  `*.githubusercontent.com:443` for raw files and release downloads
+| Source | Common destinations |
+| --- | --- |
+| npm | `registry.npmjs.org:443` |
+| PyPI | `pypi.org:443`, `files.pythonhosted.org:443` |
+| crates.io | `index.crates.io:443`, `static.crates.io:443` |
+| Go modules | `proxy.golang.org:443`, `sum.golang.org:443` |
+| GitHub over HTTPS | `github.com:443`, `codeload.github.com:443`, `*.githubusercontent.com:443` for raw files and release downloads |
 
 ## Example
 
