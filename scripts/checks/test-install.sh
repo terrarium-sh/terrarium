@@ -145,7 +145,7 @@ for installer in "$root/install.sh" "$tmp/extracted/install.sh"; do
     echo "$installer ignored a failed mkdir" >&2
     exit 1
   fi
-  grep -q 'mkdir.*not-a-directory' "$tmp/errors"
+  grep -q '^mkdir:' "$tmp/errors"
   ! grep -q '^installed' "$tmp/output" || exit 1
 
   if PATH="$tmp/broken:$PATH" INSTALL_ARCH=aarch64 sh "$installer" > "$tmp/output" 2> "$tmp/errors"; then
