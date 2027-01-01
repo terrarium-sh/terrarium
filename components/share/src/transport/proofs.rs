@@ -1,24 +1,5 @@
-use super::codec::{create_flags, guest_inode, open_flags, prune_reply};
+use super::codec::{create_flags, guest_inode, open_flags};
 use super::{GuestBytes, SplitRingDescriptor, host, wire};
-
-/// Every list of up to 32 node IDs encodes as the kernel's fixed 264-byte prune reply: the
-/// count, zero padding, each ID little endian in order, and every unused slot zero.
-#[kani::proof]
-#[kani::unwind(35)]
-fn prune_replies_hold_exactly_their_ids() {
-    let ids: [u64; wire::MAX_PRUNE_NODES] = kani::any();
-    let length = kani::any_where(|length: &usize| *length <= wire::MAX_PRUNE_NODES);
-    let reply = prune_reply(&ids[..length]);
-    assert!(reply.len() == 264);
-    assert!(u32::from_le_bytes([reply[0], reply[1], reply[2], reply[3]]) as usize == length);
-    assert!(reply[4..8].iter().all(|byte| *byte == 0));
-    for slot in 0..wire::MAX_PRUNE_NODES {
-        let expected = if slot < length { ids[slot] } else { 0 };
-        assert!(reply[8 + 8 * slot..16 + 8 * slot] == expected.to_le_bytes());
-    }
-    kani::cover!(length == 0, "an empty list encodes");
-    kani::cover!(length == wire::MAX_PRUNE_NODES, "a full list encodes");
-}
 
 /// The guest's readdir hides inode 0. Single-word identities keep their value except for
 /// zero, which maps to `u64::MAX`.
@@ -42,8 +23,8 @@ fn directory_entry_inodes_are_never_zero() {
 }
 
 /// Every flag word maps exactly onto host access, both when opening and when creating. The
-/// access-mode bits alone pick the access, so a read-only open never asks the host for write
-/// access. Truncation follows O_TRUNC, and exclusive creation follows O_EXCL. Any other bit,
+/// access-mode bits pick the access, so a read-only open never asks the host for write access
+/// unless O_TRUNC makes it change the file. Truncation follows O_TRUNC, and exclusive creation follows O_EXCL. Any other bit,
 /// such as O_PATH, O_TMPFILE or O_DIRECTORY, and access mode 3 are refused with EINVAL. The
 /// flag values are the Linux UAPI's, written out to pin the guest kernel's ABI.
 #[kani::proof]
@@ -51,6 +32,7 @@ fn directory_entry_inodes_are_never_zero() {
 fn flags_map_exactly_onto_host_access() {
     let flags: u32 = kani::any();
     let access = match flags & 0o3 {
+        0 if flags & 0o1000 != 0 => Some(host::Access::ReadWrite),
         0 => Some(host::Access::Read),
         1 => Some(host::Access::Write),
         2 => Some(host::Access::ReadWrite),

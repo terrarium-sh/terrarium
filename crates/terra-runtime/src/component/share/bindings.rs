@@ -1,8 +1,7 @@
 //! Share component bindings.
 
-/// The store entries behind the `descriptor` and `opened` resources; `with` takes only paths.
-pub type DescriptorEntry = std::sync::Arc<terra_platform::filesystem::share_pool::Descriptor>;
-pub type OpenedEntry = std::sync::Arc<terra_platform::filesystem::share_pool::Opened>;
+/// The store entry behind the `opened` resource; `with` takes only paths.
+pub type OpenedEntry = std::sync::Arc<terra_platform::filesystem::share::Opened>;
 
 wasmtime::component::bindgen!({
     world: "device",
@@ -12,7 +11,6 @@ wasmtime::component::bindgen!({
         "terra:host/memory@0.1.0": crate::component::bindings::memory,
         "terra:host/interrupt@0.1.0": crate::component::bindings::interrupt,
         "terra:mmio/types@0.1.0": crate::component::mmio::bindings::canonical::types,
-        "terra:share/host.descriptor": DescriptorEntry,
         "terra:share/host.opened": OpenedEntry,
     },
 });

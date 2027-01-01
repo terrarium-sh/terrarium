@@ -6,7 +6,7 @@ use terra_runtime::box_runtime::{BoxHost, BoxRuntime};
 use terra_runtime::component::AccessMode;
 use terra_runtime::component::agent::Agent;
 use terra_runtime::component::context::DeviceContext;
-use terra_runtime::component::share::{ShareGrant, ShareHost, SharePool, root_handles};
+use terra_runtime::component::share::{OpenFiles, ShareGrant, ShareHost};
 use terra_runtime::component::vsock::streams::StreamEndpoint;
 use terra_runtime::engine::device_engine;
 use terra_runtime::memory::GuestRam;
@@ -77,10 +77,10 @@ async fn every_device_resets_and_closes_in_one_box_runtime() {
     )
     .expect("block");
     let grant = ShareGrant::new(&mount, AccessMode::ReadWrite).expect("mount grant");
-    let pool = SharePool::new(root_handles(&[grant])).expect("share pool");
+    let open_files = OpenFiles::for_shares(1).expect("open files");
     let share = terra_runtime::component::share::register_device(
         &mut runtime,
-        ShareHost::new(DeviceContext::with_ram(ram.clone()), pool, 0),
+        ShareHost::new(DeviceContext::with_ram(ram.clone()), &grant, open_files),
         &share_component,
         "test",
         u32::try_from(terra_limits::MAX_SHARE_NODES).expect("MAX_SHARE_NODES fits u32"),

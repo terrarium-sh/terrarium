@@ -1285,13 +1285,11 @@ mod linux_share_descriptor_tests {
         read_linux_process_identity(&suite.get_box_files_path(name).join("host.pid"))
     }
 
-    /// Host descriptors on a share follow the directories the guest walks, not the file nodes it
-    /// caches, and idle directory descriptors close a few seconds later. A file the guest holds
-    /// open still costs one host descriptor each. The walk passes the share's node limit, so it
-    /// completes only if the guest kernel prunes nodes the device names (kernel patch 0002).
+    /// The guest can read more files than the node table holds, and the host keeps a handle only
+    /// on those the guest has open.
     #[test]
     #[ignore = "boots a real microVM - requires a native hypervisor: cargo test --test boot -- --ignored"]
-    fn share_host_descriptors_follow_directories_not_cached_files() {
+    fn share_host_descriptors_follow_open_files() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         fn count_share_descriptors(pid: u32, shared: &Path) -> usize {
@@ -1307,8 +1305,6 @@ mod linux_share_descriptor_tests {
         const FILES_PER_DIRECTORY: usize = 150;
         const FILES: usize = DIRECTORIES * FILES_PER_DIRECTORY;
         const HOLD_FILES: usize = 40;
-        // The share root is opened for the grant; the margin covers that and the walk's own
-        // handles while still failing a second handle per file.
         const MARGIN: usize = 32;
         const IDLE_DESCRIPTOR_CEILING: usize = 4;
         const { assert!(FILES > terra_limits::MAX_SHARE_NODES) };
@@ -1377,12 +1373,11 @@ mod linux_share_descriptor_tests {
         });
         assert_eq!(code, 0, "{output}");
         assert!(
-            peak <= DIRECTORIES + MARGIN,
+            peak <= MARGIN,
             "the VM held {peak} host descriptors on the share while the guest read {FILES} files"
         );
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut held = count_share_descriptors(pid, &shared);
-        // Wait for cached directories to idle out before the held files add their own descriptors.
         while held > IDLE_DESCRIPTOR_CEILING && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
             held = count_share_descriptors(pid, &shared);
@@ -1411,7 +1406,6 @@ mod linux_share_descriptor_tests {
                 std::thread::sleep(Duration::from_millis(100));
                 held = count_share_descriptors(pid, &shared);
             }
-            // Count again once tail has opened every file, so a second descriptor per file shows.
             std::thread::sleep(Duration::from_secs(1));
             let held = count_share_descriptors(pid, &shared);
             let killed = suite.exec_in(

@@ -361,11 +361,12 @@ fn run_worker(
     let job = api::create_worker_job(policy.memory_limit_bytes)?;
     let profile = api::Profile::create(policy.role)?;
     let mut grants = acl::Grants::new(&profile);
-    let share_roots = apply_grants(&mut grants, spec)?;
+    apply_grants(&mut grants, spec)?;
     let socket_channel = (spec.role == Role::Network)
         .then(terra_platform::local_socket::create_local_pair)
         .transpose()?;
-    let symlink_channel = (spec.role == Role::Vm && !share_roots.is_empty())
+    let has_shares = spec.grants.iter().any(|grant| grant.identity.is_some());
+    let symlink_channel = (spec.role == Role::Vm && has_shares)
         .then(terra_platform::local_socket::create_local_pair)
         .transpose()?;
     let launcher_handles: Vec<_> = socket_channel
@@ -389,8 +390,8 @@ fn run_worker(
     let _launcher_sockets = socket_channel
         .map(|(launcher, _)| sockets::serve(launcher, worker.pid))
         .transpose()?;
-    let _symlink_broker = symlink_channel
-        .map(|(launcher, _)| symlink_broker::serve(launcher, share_roots))
+    symlink_channel
+        .map(|(launcher, _)| symlink_broker::serve(launcher, worker.process.try_clone()?))
         .transpose()?;
     if let Some(parent) = &parent {
         // SAFETY: parent remains live; a signaled handle prevents resuming the already job-confined child.
@@ -437,30 +438,19 @@ fn run_worker(
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
 }
 
-/// Grants the worker its paths and returns the share roots, each opened against the identity
-/// the supervisor validated.
-fn apply_grants(
-    grants: &mut acl::Grants,
-    spec: &WorkerSpec,
-) -> Result<Vec<symlink_broker::ShareRoot>> {
-    let mut share_roots = Vec::new();
+/// Grants the worker its paths, each share root only if it is still the one that the supervisor
+/// validated.
+fn apply_grants(grants: &mut acl::Grants, spec: &WorkerSpec) -> Result<()> {
     for grant in &spec.grants {
         if let Some(identity) = &grant.identity {
-            share_roots.push(symlink_broker::ShareRoot {
-                directory: terra_platform::filesystem::share::open_granted_share_root(
-                    &grant.path,
-                    identity.parse()?,
-                )?,
-                access: if grant.writable {
-                    terra_platform::filesystem::AccessMode::ReadWrite
-                } else {
-                    terra_platform::filesystem::AccessMode::ReadOnly
-                },
-            });
+            terra_platform::filesystem::share::open_granted_share_root(
+                &grant.path,
+                identity.parse()?,
+            )?;
         }
         grants.add(&grant.path, grant.writable)?;
     }
-    Ok(share_roots)
+    Ok(())
 }
 
 /// Closes the wrapper's duplicates of the handles the worker inherited.
@@ -514,6 +504,27 @@ fn wide(value: &OsStr) -> Result<Vec<u16>> {
 mod tests {
     use super::*;
     use std::path::Path;
+    use terra_platform::filesystem::AccessMode;
+    use terra_platform::filesystem::share::{FileError, Location, ShareHandle, open_share_root};
+
+    fn share_error(FileError(errno): FileError) -> anyhow::Error {
+        anyhow::anyhow!("share operation failed with Linux error {errno}")
+    }
+
+    fn whole_share(root: &ShareHandle) -> Result<Location<'_>> {
+        Ok(Location {
+            start: root,
+            path: "",
+            object: root.stat().map_err(share_error)?.object(),
+        })
+    }
+
+    /// A symlink as a guest leaves it in the share at `root`.
+    pub(super) fn create_guest_symlink(root: &Path, name: &str) -> Result<()> {
+        let root = ShareHandle::share_root(open_share_root(root)?, AccessMode::ReadWrite);
+        let link = whole_share(&root)?.symlink(name, "target");
+        link.map(drop).map_err(share_error)
+    }
 
     /// Resolves this computer's DNS host name through the system resolver, the
     /// path the broker's name lookups take.
@@ -649,19 +660,15 @@ mod tests {
         ensure!(wrapper.is_absolute(), "TERRA_BIN must be an absolute path");
         let executable = std::env::current_exe()?;
         let directory = tempfile::tempdir()?;
-        let directory_handle =
-            terra_platform::filesystem::share::open_share_root(&directory.path().canonicalize()?)?;
-        let directory_identity =
-            terra_platform::filesystem::share::file_identity(&directory_handle)?;
+        let directory_path = directory.path().canonicalize()?;
+        let directory_identity = terra_platform::filesystem::share::file_identity(
+            &terra_platform::filesystem::share::open_share_root(&directory_path)?,
+        )?;
         let protected = directory.path().join("protected");
         std::fs::write(&protected, b"read-only metadata")?;
-        let share_root = terra_platform::filesystem::share::ShareHandle::share_root(
-            directory_handle,
-            terra_platform::filesystem::AccessMode::ReadWrite,
-        );
-        share_root
-            .symlink_at(&share_root, "link-from-an-earlier-boot", "target")
-            .map_err(|error| anyhow::anyhow!("creating a guest symlink failed: {error:?}"))?;
+        let protected_directory = directory.path().join("protected-directory");
+        std::fs::create_dir(&protected_directory)?;
+        create_guest_symlink(&directory_path, "link-from-an-earlier-boot")?;
         let local_path = directory.path().join("host.sock");
         let local_listener = LocalListener::bind(&local_path)?;
         drop(LocalStream::connect(&local_path)?);
@@ -693,7 +700,11 @@ mod tests {
                 share.directory = Some(terra_platform::filesystem::share::open_share_root(
                     &directory.path().canonicalize()?,
                 )?);
-                grants.extend([share, Grant::new(&protected, Access::ReadOnly)]);
+                grants.extend([
+                    share,
+                    Grant::new(&protected, Access::ReadOnly),
+                    Grant::new(&protected_directory, Access::ReadOnly),
+                ]);
             }
             let mut prepared = prepare_launch(Launch {
                 role,
@@ -726,6 +737,10 @@ mod tests {
         ensure!(
             std::fs::read(&protected)? == b"read-only metadata",
             "Windows worker changed protected metadata"
+        );
+        ensure!(
+            std::fs::read_dir(&protected_directory)?.next().is_none(),
+            "Windows worker created a symlink in a read-only directory"
         );
         Ok(())
     }
@@ -910,64 +925,82 @@ mod tests {
     }
 
     fn probe_granted_share_mutations(directory: &Path) -> Result<()> {
-        use terra_platform::filesystem::AccessMode;
-        use terra_platform::filesystem::share::{Kind, ShareHandle};
-        fn share<T>(result: Result<T, terra_platform::filesystem::share::FileError>) -> Result<T> {
-            result.map_err(|error| anyhow::anyhow!("share operation failed: {error:?}"))
-        }
+        use terra_platform::filesystem::share::{EntryType, Kind, open_granted_share_root};
+
         let expected_directory = std::env::var("TERRA_WINDOWS_TEST_DIRECTORY_ID")?.parse()?;
-        let directory_handle = terra_platform::filesystem::share::open_granted_share_root(
-            directory,
-            expected_directory,
-        )?;
-        let root = ShareHandle::share_root(directory_handle.try_clone()?, AccessMode::ReadWrite);
+        let root = open_granted_share_root(directory, expected_directory)?;
+        let root = ShareHandle::share_root(root, AccessMode::ReadWrite);
+        let root = whole_share(&root)?;
+        let earlier_link = root
+            .remove("link-from-an-earlier-boot", EntryType::NonDirectory)
+            .map_err(share_error)?;
         ensure!(
-            share(root.stat_at("link-from-an-earlier-boot"))?.kind == Kind::SymbolicLink,
+            earlier_link.kind == Kind::SymbolicLink && earlier_link.size == "target".len() as u64,
             "AppContainer VM does not see an earlier boot's symlink as one"
         );
-        share(root.unlink_file_at("link-from-an-earlier-boot"))?;
-        share(root.create_directory_at("platform-ops", 0o755))?;
+        let operations = Location {
+            path: "platform-ops",
+            object: root
+                .mkdir("platform-ops", 0o755)
+                .map_err(share_error)?
+                .object(),
+            ..root
+        };
         std::fs::write(directory.join("platform-ops/source"), b"approved")?;
-        let operations = share(root.open_directory_at("platform-ops"))?;
-        share(operations.rename_at("source", &operations, "renamed"))?;
-        share(operations.link_at("renamed", &operations, "linked"))?;
-        share(operations.unlink_file_at("renamed"))?;
+        let renamed = operations
+            .rename("source", &operations, "renamed")
+            .map_err(share_error)?;
+        let renamed = Location {
+            path: "platform-ops/renamed",
+            object: renamed.moved,
+            ..root
+        };
+        renamed.link(&operations, "linked").map_err(share_error)?;
+        for name in ["renamed", "linked"] {
+            ensure!(
+                std::fs::read(directory.join("platform-ops").join(name))? == b"approved",
+                "AppContainer VM hard link lost its source content"
+            );
+            operations
+                .remove(name, EntryType::NonDirectory)
+                .map_err(share_error)?;
+        }
+        root.remove("platform-ops", EntryType::Directory)
+            .map_err(share_error)?;
         ensure!(
-            std::fs::read(directory.join("platform-ops/linked"))? == b"approved",
-            "AppContainer VM hard link lost its source content"
-        );
-        share(operations.unlink_file_at("linked"))?;
-        drop(operations);
-        share(root.remove_directory_at("platform-ops"))?;
-        ensure!(
-            root.create_directory_at("../escape", 0o755).is_err(),
+            root.mkdir("../escape", 0o755).is_err(),
             "AppContainer VM escaped its share through parent resolution"
         );
-        let broker = symlink_broker::SymlinkBroker::inherited()
-            .context("AppContainer VM with a writable share lacks its symlink channel")?;
-        broker.symlink_at(
-            &directory_handle,
-            &directory_handle,
-            Path::new("link"),
-            "target",
-        )?;
         ensure!(
-            broker.readlink_at(&directory_handle, &directory_handle, Path::new("link"))?
-                == Some("target".into()),
+            symlink_broker::SymlinkBroker::inherited().is_some(),
+            "AppContainer VM with a share lacks its symlink channel"
+        );
+        let protected_directory = Location {
+            path: "protected-directory",
+            object: root
+                .lookup("protected-directory")
+                .map_err(share_error)?
+                .object(),
+            ..root
+        };
+        ensure!(
+            protected_directory.symlink("link", "target").is_err(),
+            "AppContainer VM made a symlink in a read-only directory through its writable parent"
+        );
+        let link = Location {
+            path: "link",
+            object: root
+                .symlink("link", "target")
+                .map_err(share_error)?
+                .object(),
+            ..root
+        };
+        ensure!(
+            link.readlink().map_err(share_error)? == "target",
             "AppContainer VM cannot read its brokered symlink"
         );
-        share(root.unlink_file_at("link"))?;
-        ensure!(
-            broker
-                .symlink_at(
-                    &directory_handle,
-                    &directory_handle,
-                    Path::new("../escape"),
-                    "target",
-                )
-                .is_err(),
-            "AppContainer VM escaped its share through the symlink broker"
-        );
+        root.remove("link", EntryType::NonDirectory)
+            .map_err(share_error)?;
         Ok(())
     }
 }

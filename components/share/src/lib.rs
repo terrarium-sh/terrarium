@@ -24,7 +24,7 @@ struct Share;
 terra_device_transport::mmio_device!(
     Share,
     |offset, width| transport::DEVICE.mmio_read(offset, width),
-    |offset, width, value| transport::DEVICE.mmio_write(offset, width, value),
+    transport::mmio_write,
     transport::close
 );
 

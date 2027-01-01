@@ -114,12 +114,17 @@ pub(crate) struct ImageGrowth {
 pub(crate) enum ImageResize {
     /// The image is the wanted size, or missing.
     Keep,
-    Grow(ImageGrowth),
+    GrowAndSync(ImageGrowth),
     TooSmall(String),
 }
 
 impl ImageResize {
-    pub(crate) fn plan(path: PathBuf, size_field: &str, size_mib: u32) -> Result<Self> {
+    pub(crate) fn plan(
+        path: PathBuf,
+        size_field: &str,
+        size_mib: u32,
+        applied_size_mib: Option<u32>,
+    ) -> Result<Self> {
         let metadata = match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Keep),
             metadata => metadata.with_context(|| format!("checking {}", path.display()))?,
@@ -131,8 +136,10 @@ impl ImageResize {
         );
         let target_bytes = u64::from(size_mib) * BYTES_PER_MIB;
         Ok(match metadata.len().cmp(&target_bytes) {
-            Ordering::Less => Self::Grow(ImageGrowth { path, target_bytes }),
-            Ordering::Equal => Self::Keep,
+            Ordering::Equal if applied_size_mib == Some(size_mib) => Self::Keep,
+            Ordering::Less | Ordering::Equal => {
+                Self::GrowAndSync(ImageGrowth { path, target_bytes })
+            }
             Ordering::Greater => {
                 let current_mib = metadata.len().div_ceil(BYTES_PER_MIB);
                 Self::TooSmall(format!(
@@ -144,20 +151,37 @@ impl ImageResize {
         })
     }
 
-    pub(crate) fn plan_volume(bx: &BoxRef, volume: &Volume) -> Result<Self> {
+    pub(crate) fn plan_volume(
+        bx: &BoxRef,
+        volume: &Volume,
+        applied_volumes: &[Volume],
+    ) -> Result<Self> {
+        let applied_size_mib = applied_volumes
+            .iter()
+            .find(|applied| applied.name == volume.name)
+            .map(|applied| applied.size_mib);
         Self::plan(
             bx.get_volume_image_path(&volume.name),
             &format!("`size_mib` of volume '{}'", volume.name),
             volume.size_mib,
+            applied_size_mib,
         )
     }
 }
 
 impl ImageGrowth {
-    fn grow(&self) -> std::io::Result<()> {
+    fn grow_and_sync(
+        &self,
+        sync: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
         let image = crate::sys::open_regular_file_for_write(&self.path, false)?;
-        crate::sys::make_sparse(&image)?;
-        image.set_len(self.target_bytes)
+        let grew = image.metadata()?.len() < self.target_bytes;
+        if grew {
+            crate::sys::make_sparse(&image)?;
+            image.set_len(self.target_bytes)?;
+        }
+        sync(&image)?;
+        Ok(grew)
     }
 }
 
@@ -166,11 +190,15 @@ impl ImageGrowth {
 pub(crate) fn grow_images(images: &[ImageGrowth]) -> Result<()> {
     for image in images {
         let path = image.path.display();
-        image.grow().with_context(|| format!("growing {path}"))?;
-        eprintln!(
-            "terra: {path} grew to {} MiB - the guest expands it at its next writable boot",
-            image.target_bytes / BYTES_PER_MIB
-        );
+        if image
+            .grow_and_sync(File::sync_all)
+            .with_context(|| format!("growing and syncing {path}"))?
+        {
+            eprintln!(
+                "terra: {path} grew to {} MiB - the guest expands it at its next writable boot",
+                image.target_bytes / BYTES_PER_MIB
+            );
+        }
     }
     Ok(())
 }
@@ -204,7 +232,7 @@ mod tests {
     }
 
     fn plan_resize(path: &Path, size_mib: u32) -> Result<ImageResize> {
-        ImageResize::plan(path.to_path_buf(), "`size_mib`", size_mib)
+        ImageResize::plan(path.to_path_buf(), "`size_mib`", size_mib, Some(size_mib))
     }
 
     #[test]
@@ -221,7 +249,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(plan_resize(&img, 4).unwrap(), ImageResize::Keep));
-        let ImageResize::Grow(growth) = plan_resize(&img, 16).unwrap() else {
+        let ImageResize::GrowAndSync(growth) = plan_resize(&img, 16).unwrap() else {
             panic!("expected image growth")
         };
         grow_images(&[growth]).unwrap();
@@ -245,7 +273,7 @@ mod tests {
             [&first, &second]
                 .into_iter()
                 .filter_map(|image| match plan_resize(image, 1).unwrap() {
-                    ImageResize::Grow(growth) => Some(growth),
+                    ImageResize::GrowAndSync(growth) => Some(growth),
                     ImageResize::Keep => None,
                     ImageResize::TooSmall(reason) => panic!("{reason}"),
                 })
@@ -262,6 +290,59 @@ mod tests {
         assert_eq!(rest.len(), 1);
         grow_images(&rest).unwrap();
         assert!(plan().is_empty());
+    }
+
+    /// Once the file length changes, a failed sync still leaves that growth pending until the
+    /// new recipe can be published. This applies to the root and every persistent volume.
+    #[test]
+    fn reconfigure_retries_growth_whose_file_sync_failed() {
+        use crate::state::RecipeUpdate;
+
+        let _home = crate::sys::TestHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let original = "hw: {rootfs_mib: 64}
+setup: {network: {enabled: false}}
+workload: {network: {enabled: false}}
+volumes:
+  - {name: kept, guest: /data, size_mib: 8}
+  - {name: cache, guest: /cache, size_mib: 8, lifetime: setup}
+  - {name: scratch, guest: /scratch, size_mib: 8, lifetime: boot}
+";
+        let bx = crate::cmd::setup::tests::set_up_box(dir.path(), original);
+        let applied = bx.read_applied_recipe().unwrap();
+        let wanted = crate::recipe::parse_recipe(
+            &original
+                .replace("rootfs_mib: 64", "rootfs_mib: 65")
+                .replace("size_mib: 8", "size_mib: 9"),
+            &dir.path().join("dev.yaml"),
+        )
+        .unwrap();
+        let plan = |applied| {
+            let RecipeUpdate::Reconfigure(growth) =
+                bx.plan_recipe_update(applied, &wanted).unwrap()
+            else {
+                panic!("larger images can be applied in place");
+            };
+            growth
+        };
+        let growth = plan(&applied);
+        assert_eq!(growth.len(), 3);
+        for image in &growth {
+            let error = image
+                .grow_and_sync(|file| {
+                    assert_eq!(file.metadata().unwrap().len(), image.target_bytes);
+                    Err(std::io::Error::other("image sync failed"))
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "image sync failed");
+        }
+
+        let retry = plan(&applied);
+        assert_eq!(retry.len(), 3);
+        for image in &retry {
+            assert!(!image.grow_and_sync(File::sync_all).unwrap());
+        }
+        assert!(plan(&wanted).is_empty());
     }
 
     #[test]

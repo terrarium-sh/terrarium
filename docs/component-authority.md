@@ -27,7 +27,7 @@ clock. The other components build for `wasm32-unknown-unknown`.
 | VMM | VM and vCPU resources, lifecycle events and shutdown | The resources belong to the VM the host prepared for this box. |
 | Boot | None | Native code passes machine and kernel information to `stage`, then validates the returned layout before writing to guest RAM. |
 | Block | Guest RAM, interrupt, disk capacity, reads, writes, discard, and sync | One fixed-size disk and its device interrupt. The host checks every requested disk range. |
-| Share | Guest RAM, interrupt, share operations on `descriptor` and `opened` resources, monotonic clock `now` and `wait-for` | One directory from the recipe, with host descriptors from a VM-wide pool. The clock supports caching, pruning, and retry delays. |
+| Share | Guest RAM, interrupt, share operations on paths and `opened` resources, monotonic clock `wait-for` | One directory from the recipe, with a VM-wide budget of open files. The clock bounds the flush on close and paces retries when the host is out of open files. |
 | Memory | Guest RAM, interrupt, memory discard | Reclaims validated ranges in the device's own VM. |
 | Vsock frontend | Guest RAM, interrupt, agent pipe, broker TCP, UDP, and DNS operations, published ports, monotonic clock `wait-for` | One vsock device and its network streams. The broker checks outbound destinations and published port grants. |
 | Agent | Agent endpoint, authorized service streams, clocks, WASI CLI | The agent relays this box's sessions and diagnostics. WASI gets an empty environment and argument list, closed stdin, and sinks for stdout and stderr. |
@@ -53,12 +53,16 @@ its linear memory and resource table separate from other stores.
 - **Interrupts.** The host tracks pending interrupts, pulses device interrupt
   lines, and handles the guest's interrupt status and acknowledge registers.
   A component can raise or clear only its own device's interrupt.
-- **Share.** The host accepts `descriptor` and `opened` resources from the
-  share component's resource table. It resolves one path component at a time
-  from the granted directory handle without following host symlinks. Native
-  host code checks file types and access mode for each operation that needs
-  them. Dropping an `opened` resource schedules the file close on a blocking
-  worker.
+- **Share.** The component names an object by the identity it expects and a
+  path below the share root or below an `opened` resource from its resource
+  table. The host keeps nothing per looked-up object: it opens the path beneath
+  that directory for one call, from validated names, and refuses another object
+  as stale. The guest resolves symbolic links. Every open on the host refuses
+  links on the way: Linux uses `openat2` beneath the directory, macOS
+  `O_NOFOLLOW_ANY`, and Windows relative NT opens that do not follow reparse
+  points. `ShareHandle` enforces the grant on every
+  operation. A data open keeps its own requested rights and file identity
+  through rename and unlink.
 - **Network.** The frontend handles device interrupts, packet parsing, and
   control frames and calls the broker directly. The broker holds the host
   sockets and receives data and opaque resource handles over IPC. Guest RAM

@@ -234,9 +234,9 @@ non-UTF-8 names. File locks on mounts are local to the box.
 
 - **File events.** Guest `inotify` reports changes made inside the box.
   Configure file watchers to poll for host edits.
-- **Caching.** The guest caches names and attributes for up to one second.
-  Lookups and new opens see host changes within that interval. Open or
-  memory-mapped files can keep cached contents.
+- **Caching.** The guest caches names and attributes for up to one second, and
+  also that a name does not exist. Lookups and new opens see host changes within
+  that interval. Open or memory-mapped files can keep cached contents.
 - **Shutdown.** Terra passes guest writes to the host file as they arrive. At
   shutdown, it waits up to one second per mount to sync open writable files
   to disk. If the sync fails or times out, Terra reports an I/O error and the

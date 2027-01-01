@@ -122,7 +122,7 @@ sudo -Hu terra /usr/local/bin/terra --project /var/lib/terra/.terra example
 
 | Host | CPU | Requirements for running a box |
 | --- | --- | --- |
-| Linux | x86-64 or ARM64 | Read and write access to `/dev/kvm` and unprivileged user namespaces for [Bubblewrap](../docs/sandboxing-linux.md) |
+| Linux | x86-64 or ARM64 | Linux 5.8 or later, read and write access to `/dev/kvm` and unprivileged user namespaces for [Bubblewrap](../docs/sandboxing-linux.md) |
 | macOS | Apple silicon | macOS 15 or later and a signed Terra executable with the hypervisor entitlement |
 | Windows | x86-64 | Windows 10 version 1809 or later with Windows Hypervisor Platform enabled |
 | Windows | ARM64 | Windows 11 24H2 build 26100.3915 or later with Windows Hypervisor Platform enabled |

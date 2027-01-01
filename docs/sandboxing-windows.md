@@ -118,10 +118,11 @@ assigns a new profile name for each launch.
 
 Terra stores guest symlinks on shares in the Windows Subsystem for Linux
 (WSL) format, with the `IO_REPARSE_TAG_LX_SYMLINK` tag. The VM worker relies on
-the wrapper to read and set these reparse points. Each request identifies a
-share validated by the supervisor and a path beneath it. The wrapper reads
-guest symlinks on approved shares and creates them only on writable shares.
-New guest symlinks require relative targets.
+the wrapper to read and set these reparse points. It opens the link itself and
+sends the number of its handle, with the target if the link is new. The wrapper
+works on a duplicate of that handle, which Windows gives no more access than the
+worker's own has. So it reads only links the worker can open, and makes a link
+only of a file the worker can write. New guest symlinks require relative targets.
 
 Windows does not follow WSL links, so guest-created links cannot redirect
 native Windows file opens. The guest can also read existing Windows

@@ -341,11 +341,14 @@ volumes:
             .approve(ApprovalMode::Apply, &TRUST_ANY, ApplyEffect::Update, false)
             .unwrap();
 
-        for blocked in [state::RECIPE_FILE, state::PINNED_PATHS_FILE] {
-            fail_to_replace(blocked, &approved, &growth);
-            let error = bx.load_applied_recipe().unwrap_err().to_string();
-            assert!(error.contains("moved since the last approval"), "{error}");
-        }
+        fail_to_replace(state::PINNED_PATHS_FILE, &approved, &growth);
+        assert_eq!(bx.read_applied_recipe().unwrap(), applied);
+        let error = bx.load_applied_recipe().unwrap_err().to_string();
+        assert!(error.contains("moved since the last approval"), "{error}");
+
+        fail_to_replace(state::RECIPE_FILE, &approved, &growth);
+        let error = bx.load_applied_recipe().unwrap_err().to_string();
+        assert!(error.contains("pinned-paths.yaml is missing"), "{error}");
 
         reconfigure("dev", project, &TRUST_ANY).unwrap();
         bx.load_applied_recipe().unwrap();

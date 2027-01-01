@@ -26,7 +26,9 @@ pub async fn run(
         (ApprovalMode::Apply, target.bx.lock_if_present()?)
     };
     let review = review_recipe(target)?;
-    let growth = review.bx.plan_box_volume_growth(&review.written.volumes)?;
+    let growth = review
+        .bx
+        .plan_box_volume_growth(&review.written.volumes, &[])?;
     let approved = review.approve(mode, &args.trust, ApplyEffect::Setup, is_at_a_terminal)?;
     if args.dry_run {
         eprintln!(
@@ -170,7 +172,7 @@ pub(crate) mod tests {
         let _lock = approved.bx.lock_unless_gone()?;
         let growth = approved
             .bx
-            .plan_box_volume_growth(&approved.recipe.volumes)?;
+            .plan_box_volume_growth(&approved.recipe.volumes, &[])?;
         prepare_box(approved, &growth)
     }
 

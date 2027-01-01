@@ -62,6 +62,13 @@ impl RequestDevice {
         self.mmio(|mmio| mmio.read(offset, width))?
     }
 
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.registers()
+            .as_ref()
+            .is_some_and(|registers| registers.is_retired)
+    }
+
     pub fn mmio_write(&self, offset: u64, width: u8, value: u64) -> Result<(), DeviceError> {
         let mut registers = self.registers();
         let registers = registers.as_mut().ok_or(DeviceError::NotReady)?;

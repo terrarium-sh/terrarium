@@ -6,8 +6,8 @@ on the native host for each hypervisor under test.
 ## Filesystem and I/O correctness
 
 - [ ] **Define when changes to shared files become visible.** Shares send no
-  change notifications from the host to the guest. The guest can cache names
-  and attributes for up to one second. Specify how caching and writeback affect
+  change notifications from the host to the guest. The guest can cache names,
+  missing names and attributes for up to one second. Specify how caching and writeback affect
   open files, directory listings and memory mappings when the host or another
   box renames, truncates or syncs a file. Verify the behavior in share
   component tests and native VM tests. [Share component](../components/share)

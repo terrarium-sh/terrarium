@@ -207,14 +207,8 @@ fn the_broker_is_exclusive_to_vsock_frontend() {
 fn terra_share_resources_are_exclusive_to_share() {
     let engine = device_engine().expect("device engine");
     let interface = "terra:share/host@0.1.0";
-    for resource in ["descriptor", "opened"] {
-        let probe = build_resource_probe(&engine, interface, resource);
-        assert_eq!(
-            find_linkers_accepting(&engine, &probe),
-            ["share"],
-            "{interface}.{resource}"
-        );
-    }
+    let probe = build_resource_probe(&engine, interface, "opened");
+    assert_eq!(find_linkers_accepting(&engine, &probe), ["share"]);
     // Old WASI filesystem imports are denied everywhere, including share.
     for interface in [
         "wasi:filesystem/types@0.3.3",

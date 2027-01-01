@@ -9,7 +9,6 @@ ROOT = Path(__file__).resolve().parents[2]
 SOCKET_PATCH = '0004-terra-socket-vsock.patch'
 PATCH_NAMES = {
     '0001-x86-discard-unavailable-legacy-clockevent.patch',
-    '0002-fuse-virtiofs-prune.patch',
     SOCKET_PATCH,
 }
 
@@ -31,7 +30,7 @@ def validate_kernel_config(source):
 
 def validate_patch_series(patches):
     if set(patches) != PATCH_NAMES:
-        raise ValueError('Active kernel patches must be exactly 0001, 0002 and 0004-terra-socket-vsock.patch.')
+        raise ValueError('Active kernel patches must be exactly ' + ', '.join(sorted(PATCH_NAMES)) + '.')
 
 
 def validate_endpoints(kernel_source):

@@ -42,11 +42,20 @@ pub(crate) struct ApprovedRecipe {
 }
 
 impl ApprovedRecipe {
-    /// Grow first, so that repeating the command finishes a growth that failed.
     pub(crate) fn apply(&self, growth: &[image::ImageGrowth]) -> Result<()> {
+        self.prepare_update(growth)?
+            .into_iter()
+            .try_for_each(StagedFile::commit)
+    }
+
+    fn prepare_update(&self, growth: &[image::ImageGrowth]) -> Result<Vec<StagedFile>> {
         let staged = self.stage()?;
         image::grow_images(growth)?;
-        staged.into_iter().try_for_each(StagedFile::commit)
+        if self.changed_recipe.is_some() && self.changed_paths.is_some() {
+            // After a partial commit a symlink could return to its old target with new permissions.
+            crate::staging::remove_durably(&self.bx.get_dir().join(state::PINNED_PATHS_FILE))?;
+        }
+        Ok(staged)
     }
 
     pub(crate) fn changes_nothing(&self) -> bool {
@@ -499,6 +508,43 @@ pub(crate) mod tests {
             .rsplit_once("--trust-recipe=")
             .unwrap_or_else(|| panic!("no hash in: {refusal}"));
         hash[..64].to_string()
+    }
+
+    #[test]
+    fn an_interrupted_update_cannot_grant_new_permissions_to_an_old_target() {
+        let _home = crate::sys::TestHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let link = project.join("link");
+        let old = project.join("old");
+        let new = project.join("new");
+        for target in [&old, &new] {
+            std::fs::create_dir(target).unwrap();
+        }
+        crate::sys::symlink_dir(&old, &link).unwrap();
+        let recipe = "setup: {network: {enabled: false}}
+workload: {network: {enabled: false}, mounts: ['./link:/share:ro']}
+";
+        let bx = crate::cmd::setup::tests::set_up_box(project, recipe);
+        crate::sys::remove_directory_symlink(&link).unwrap();
+        crate::sys::symlink_dir(&new, &link).unwrap();
+        let edited = recipe.replace(":ro", ":rw");
+        let target = ResolvedRecipe::from_text(&bx, &edited);
+        let approved = review_recipe(target)
+            .unwrap()
+            .approve(ApprovalMode::Apply, &TRUST_ANY, ApplyEffect::Update, false)
+            .unwrap();
+        let staged = approved.prepare_update(&[]).unwrap();
+        assert_eq!(staged.len(), 2);
+        staged.into_iter().next().unwrap().commit().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(bx.get_dir().join(state::RECIPE_FILE)).unwrap(),
+            edited
+        );
+        crate::sys::remove_directory_symlink(&link).unwrap();
+        crate::sys::symlink_dir(&old, &link).unwrap();
+        let error = bx.load_applied_recipe().unwrap_err().to_string();
+        assert!(error.contains("pinned-paths.yaml is missing"), "{error}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use super::{EINVAL, INIT_PRUNE, init, request};
+use super::{BATCH_FORGET, EINVAL, FORGET, Request, for_each_forget, init, request};
 
 fn le16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
@@ -49,42 +49,85 @@ fn requests_are_framed_exactly_by_their_length() {
 
 /// Every INIT body of up to 20 bytes is accepted exactly when it holds the flags word and
 /// major version 7. The reply then offers minor version min(requested, 40); of the requested
-/// flags only INIT_EXT, BIG_WRITES and MAX_PAGES; pruning only when INIT_EXT and the prune
-/// flag were both requested; 256 KiB writes and readahead, 64-page reads, 64 background
+/// flags only ASYNC_READ, ATOMIC_O_TRUNC, BIG_WRITES, DO_READDIRPLUS, READDIRPLUS_AUTO,
+/// PARALLEL_DIROPS and MAX_PAGES; 256 KiB writes and readahead, 64-page reads, 64 background
 /// requests, a congestion threshold of 48 and 1 ns time granularity; and nothing in any other
-/// field. Anything else is EINVAL. Flag values are FUSE's, written out to pin the kernel ABI.
+/// field, the extended flags word included. Flag literals pin the kernel ABI.
 #[kani::proof]
-#[kani::unwind(30)]
+#[kani::unwind(34)]
 fn init_offers_only_requested_and_supported_features() {
     let bytes: [u8; 20] = kani::any();
     let received = kani::any_where(|received: &usize| *received <= bytes.len());
     let flags = le32(&bytes, 12);
+    let served = 1 | 1 << 3 | 1 << 5 | 1 << 13 | 1 << 14 | 1 << 18 | 1 << 22;
     let is_valid = received >= 16 && le32(&bytes, 0) == 7;
     match init(&bytes[..received]) {
         Ok(reply) => {
             assert!(is_valid && reply.len() == 64);
             assert!(le32(&reply, 0) == 7 && le32(&reply, 4) == le32(&bytes, 4).min(40));
             assert!(le32(&reply, 8) == 256 * 1024);
-            assert!(le32(&reply, 12) == flags & (1 << 30 | 1 << 22 | 1 << 5));
+            assert!(le32(&reply, 12) == flags & served);
             assert!(le16(&reply, 16) == 64 && le16(&reply, 18) == 48);
             assert!(le32(&reply, 20) == 256 * 1024 && le32(&reply, 24) == 1);
             assert!(le16(&reply, 28) == 64 && le16(&reply, 30) == 0);
-            let prune = if flags & 1 << 30 != 0 && received >= 20 {
-                le32(&bytes, 16) & INIT_PRUNE
-            } else {
-                0
-            };
-            assert!(le32(&reply, 32) == prune);
-            assert!(reply[36..].iter().all(|byte| *byte == 0));
+            assert!(reply[32..].iter().all(|byte| *byte == 0));
         }
         Err(error) => assert!(error == EINVAL && !is_valid),
     }
     kani::cover!(
-        is_valid && received == 20 && flags & 1 << 30 != 0 && le32(&bytes, 16) == INIT_PRUNE,
-        "pruning is offered when both requested"
+        is_valid && flags & 1 << 30 != 0 && received == 20,
+        "an extended offer is left unanswered"
     );
     kani::cover!(
         received == 20 && !is_valid,
         "a wrong major version is refused"
     );
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn forget_lists_are_validated_before_changing_references() {
+    let bytes: [u8; 40] = kani::any();
+    let len = kani::any_where(|len: &usize| *len <= bytes.len());
+    let opcode = if kani::any() { FORGET } else { BATCH_FORGET };
+    let node = kani::any();
+    let unread = kani::any();
+    let request = Request {
+        opcode,
+        unique: 1,
+        node,
+        body: &bytes[..len],
+        payload_len: unread,
+    };
+    let count = le32(&bytes, 0) as usize;
+    let expected = if unread != 0 {
+        None
+    } else if opcode == FORGET {
+        (len == 8).then_some(1)
+    } else {
+        (count <= 2 && len == 8 + count * 16).then_some(count)
+    };
+    let mut calls = 0;
+    let result = for_each_forget(&request, |entry_node, entry_count| {
+        assert!(calls < 2);
+        if opcode == FORGET {
+            assert!(entry_node == node);
+            assert!(entry_count == le64(&bytes, 0));
+        } else {
+            assert!(entry_node == le64(&bytes, 8 + 16 * calls));
+            assert!(entry_count == le64(&bytes, 16 + 16 * calls));
+        }
+        calls += 1;
+    });
+    match expected {
+        Some(entries) => {
+            assert!(result == Ok(()) && calls == entries);
+        }
+        None => {
+            assert!(result == Err(EINVAL) && calls == 0);
+        }
+    }
+    kani::cover!(opcode == FORGET && expected == Some(1));
+    kani::cover!(opcode == BATCH_FORGET && expected == Some(2));
+    kani::cover!(opcode == BATCH_FORGET && len == 40 && count == 3 && result == Err(EINVAL));
 }

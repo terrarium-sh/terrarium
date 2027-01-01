@@ -22,7 +22,7 @@ linker implements.
 | Component | Component-specific host capabilities |
 | --- | --- |
 | block | Bounded guest RAM, its interrupt, its disk grant |
-| share | Bounded guest RAM, its interrupt, Terra share host interface (`descriptor` and `opened` resources) for one mounted directory, monotonic clock for cache, prune, and retry timers |
+| share | Bounded guest RAM, its interrupt, Terra share host interface (`opened` resources) for one mounted directory, monotonic clock for bounded retries |
 | mem | Bounded guest RAM, its interrupt, bounded page discard |
 | vsock-frontend | Bounded guest RAM, its interrupt, fixed agent pipe, policy-controlled TCP/UDP and DNS, published ports, monotonic clock `wait-for` |
 | agent | Fixed agent stream, authorized local-client streams, boot plan, stop signal, and clocks |

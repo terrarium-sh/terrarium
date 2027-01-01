@@ -667,11 +667,11 @@ fn dropping_a_box_moves_filesystem_resource_cleanup_off_the_caller() {
         AccessMode::ReadWrite,
     )
     .unwrap();
-    let pool =
-        crate::component::share::SharePool::new(crate::component::share::root_handles(&[grant]))
-            .unwrap();
-    let mut filesystem =
-        crate::component::share::ShareHost::new(DeviceContext::new(4096).unwrap(), pool, 0);
+    let mut filesystem = crate::component::share::ShareHost::new(
+        DeviceContext::new(4096).unwrap(),
+        &grant,
+        crate::component::share::OpenFiles::for_shares(1).unwrap(),
+    );
     let (started, ready) = std::sync::mpsc::channel();
     let (release, blocked) = std::sync::mpsc::channel();
     filesystem

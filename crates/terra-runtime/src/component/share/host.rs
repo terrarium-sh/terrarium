@@ -1,21 +1,52 @@
 use std::sync::{Arc, atomic::AtomicU8};
 
-use terra_platform::filesystem::share::{self as platform, FileError, FileId, Kind, Stat, Time};
-use terra_platform::filesystem::share_pool::{Descriptor, Opened, SharePool};
+use terra_limits::errno::{EBADF, EINVAL, EIO, EMFILE};
+use terra_platform::filesystem::FilesystemStat;
+use terra_platform::filesystem::share::{
+    self as platform, DirectoryEntry, FileError, FileId, Kind, Location, MetadataChanges, ObjectId,
+    OpenFiles, Opened, RenameOutcome, ShareHandle, Stat, Time,
+};
 use tokio_util::task::AbortOnDropHandle;
 use wasmtime::component::{Accessor, HasSelf, Resource, ResourceTable};
 use wasmtime_wasi::{WasiCtxView, WasiView};
 
-use super::bindings::wit::share::host::{self as wit, Error};
+use super::ShareGrant;
+use super::bindings::wit::share::host as wit;
 use crate::component::bindings::memory::GuestRange;
 use crate::component::context::DeviceContext;
 
-const RESOURCE_TABLE_CAPACITY: usize = 16_384;
-
 pub struct ShareHost {
     pub device: DeviceContext,
-    root: Arc<Descriptor>,
+    root: Arc<ShareHandle>,
+    open_files: OpenFiles,
     pub(super) resources: ResourceTable,
+}
+
+/// The directory or file a [`HeldLocation`] keeps open while an operation runs on another thread.
+enum HeldStart {
+    Root(Arc<ShareHandle>),
+    Opened(Arc<Opened>),
+}
+
+/// A [`Location`] that keeps its handle open while an operation runs on another thread.
+struct HeldLocation {
+    start: HeldStart,
+    path: String,
+    object: ObjectId,
+}
+
+impl HeldLocation {
+    fn at(&self) -> Location<'_> {
+        let start = match &self.start {
+            HeldStart::Root(root) => &**root,
+            HeldStart::Opened(opened) => &**opened,
+        };
+        Location {
+            start,
+            path: &self.path,
+            object: self.object,
+        }
+    }
 }
 
 impl crate::box_runtime::store::StoreHost for ShareHost {
@@ -27,84 +58,47 @@ impl crate::box_runtime::store::StoreHost for ShareHost {
 }
 
 impl ShareHost {
+    /// Every share of one VM draws on the same `open_files`.
     #[must_use]
-    pub fn new(device: DeviceContext, pool: Arc<SharePool>, share: usize) -> Self {
-        Self::with_resource_capacity(device, pool, share, RESOURCE_TABLE_CAPACITY)
-    }
-
-    #[must_use]
-    pub fn with_resource_capacity(
-        device: DeviceContext,
-        pool: Arc<SharePool>,
-        share: usize,
-        capacity: usize,
-    ) -> Self {
+    pub fn new(device: DeviceContext, share: &ShareGrant, open_files: OpenFiles) -> Self {
         let mut resources = ResourceTable::new();
-        resources.set_max_capacity(capacity);
+        // Every entry holds an open file, so the descriptor budget refuses first.
+        resources.set_max_capacity(terra_limits::MAX_VM_OPEN_FILES);
         Self {
             device,
-            root: pool.root(share),
+            root: Arc::clone(&share.root),
+            open_files,
             resources,
         }
     }
 
-    /// Refuses a call when its `new_resources` would not fit in the resource table.
-    fn ensure_room(&self, new_resources: usize) -> Result<(), Error> {
-        if self.resources.len() + new_resources <= self.resources.max_capacity() {
-            Ok(())
-        } else {
-            Err(Error::LogicalCapacity)
-        }
+    fn opened(&self, resource: &Resource<Arc<Opened>>) -> Result<Arc<Opened>, i32> {
+        let opened = self.resources.get(resource);
+        opened.map(Arc::clone).map_err(|_| EBADF)
     }
 
-    fn resource<T: Send + Sync + 'static>(
-        &self,
-        resource: &Resource<Arc<T>>,
-    ) -> Result<Arc<T>, Error> {
-        self.resources
-            .get(resource)
-            .map(Arc::clone)
-            .map_err(|_| Error::BadDescriptor)
-    }
-
-    fn push<T: Send + 'static>(&mut self, value: T) -> Result<Resource<T>, Error> {
-        self.resources
-            .push(value)
-            .map_err(|_| Error::LogicalCapacity)
-    }
-
-    fn push_entry(
-        &mut self,
-        (descriptor, stat): (Arc<Descriptor>, Stat),
-    ) -> Result<wit::Entry, Error> {
-        Ok(wit::Entry {
-            descriptor: self.push(descriptor)?,
-            stat: file_stat(&stat),
+    fn hold(&self, at: wit::Location) -> Result<HeldLocation, i32> {
+        let start = match at.base {
+            Some(base) => HeldStart::Opened(self.opened(&base)?),
+            None => HeldStart::Root(Arc::clone(&self.root)),
+        };
+        Ok(HeldLocation {
+            start,
+            path: at.path,
+            object: at.object.into(),
         })
     }
 }
 
 impl wit::Host for ShareHost {}
 
-fn drop_blocking<T: Send + 'static>(value: T) {
-    match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => drop(runtime.spawn_blocking(move || drop(value))),
-        Err(_) => drop(value),
-    }
-}
-
-impl wit::HostDescriptor for ShareHost {
-    /// Releases the descriptor off the device worker so evicting a cached directory cannot block it.
-    fn drop(&mut self, resource: Resource<Arc<Descriptor>>) -> wasmtime::Result<()> {
-        drop_blocking(self.resources.delete(resource)?);
-        Ok(())
-    }
-}
-
 impl wit::HostOpened for ShareHost {
     /// Closes a file's host descriptor off the device worker, since a close can block.
     fn drop(&mut self, resource: Resource<Arc<Opened>>) -> wasmtime::Result<()> {
-        drop_blocking(self.resources.delete(resource)?);
+        let opened = self.resources.delete(resource)?;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn_blocking(move || drop(opened)));
+        }
         Ok(())
     }
 }
@@ -127,309 +121,228 @@ impl AsMut<ShareHost> for ShareHost {
     }
 }
 
+type ShareAccessor<T> = Accessor<T, HasSelf<ShareHost>>;
+
 /// Runs `operation` on a blocking thread, unless its request is dropped before it starts.
 async fn run_blocking<R: Send + 'static>(
     operation: impl FnOnce() -> Result<R, FileError> + Send + 'static,
-) -> Result<R, Error> {
+) -> Result<R, i32> {
     AbortOnDropHandle::new(tokio::task::spawn_blocking(operation))
         .await
-        .unwrap_or(Err(FileError::Io))
-        .map_err(share_error)
+        .unwrap_or(Err(FileError(EIO)))
+        .map_err(|FileError(errno)| errno)
 }
 
-/// Runs `operation` on a blocking thread with the entry `resource` names.
-async fn run_on<T: Send + 'static, E: Send + Sync + 'static, R: Send + 'static>(
-    accessor: &Accessor<T, HasSelf<ShareHost>>,
-    resource: Resource<Arc<E>>,
-    operation: impl FnOnce(Arc<E>) -> Result<R, FileError> + Send + 'static,
-) -> Result<R, Error> {
-    let entry = accessor.with(|mut access| access.get().resource(&resource))?;
-    run_blocking(move || operation(entry)).await
+/// Runs `operation` on a blocking thread with a location in the share.
+async fn run_at<T: Send + 'static, R: Send + 'static, W: From<R>>(
+    accessor: &ShareAccessor<T>,
+    at: wit::Location,
+    operation: impl FnOnce(Location<'_>) -> Result<R, FileError> + Send + 'static,
+) -> Result<W, i32> {
+    let held = accessor.with(|mut access| access.get().hold(at))?;
+    run_blocking(move || operation(held.at()))
+        .await
+        .map(W::from)
+}
+
+/// Like [`run_at`], with a second location.
+async fn run_between<T: Send + 'static, R: Send + 'static, W: From<R>>(
+    accessor: &ShareAccessor<T>,
+    at: wit::Location,
+    other: wit::Location,
+    operation: impl FnOnce(Location<'_>, &Location<'_>) -> Result<R, FileError> + Send + 'static,
+) -> Result<W, i32> {
+    let other = accessor.with(|mut access| access.get().hold(other))?;
+    run_at(accessor, at, move |at| operation(at, &other.at())).await
+}
+
+/// Runs `open` on a blocking thread if the handle it returns has a place in the budget.
+async fn run_open<T: Send + 'static, R: Send + 'static>(
+    accessor: &ShareAccessor<T>,
+    at: wit::Location,
+    open: impl FnOnce(Location<'_>) -> Result<(R, ShareHandle), FileError> + Send + 'static,
+) -> Result<(R, Resource<Arc<Opened>>), i32> {
+    let open_files = accessor.with(|mut access| access.get().open_files.clone());
+    let opened = run_at(accessor, at, move |at| open_files.open(|| open(at))).await;
+    let (result, opened): (R, Opened) = opened?;
+    accessor.with(|mut access| {
+        let resource = access.get().resources.push(Arc::new(opened));
+        Ok((result, resource.map_err(|_| EMFILE)?))
+    })
+}
+
+/// Runs `operation` on a blocking thread with the open file or directory `resource` names.
+async fn run_on_opened<T: Send + 'static, R: Send + 'static>(
+    accessor: &ShareAccessor<T>,
+    resource: Resource<Arc<Opened>>,
+    operation: impl FnOnce(&ShareHandle) -> Result<R, FileError> + Send + 'static,
+) -> Result<R, i32> {
+    let opened = accessor.with(|mut access| access.get().opened(&resource))?;
+    run_blocking(move || operation(&opened)).await
 }
 
 /// Runs `operation` on a blocking thread with an open file and the guest bytes it moves.
 async fn run_transfer<T: Send + 'static, R: Send + 'static>(
-    accessor: &Accessor<T, HasSelf<ShareHost>>,
+    accessor: &ShareAccessor<T>,
     opened: Resource<Arc<Opened>>,
     ranges: Vec<GuestRange>,
-    operation: impl FnOnce(&Opened, &[&[AtomicU8]]) -> Result<R, FileError> + Send + 'static,
-) -> Result<R, Error> {
+    operation: impl FnOnce(&ShareHandle, &[&[AtomicU8]]) -> Result<R, FileError> + Send + 'static,
+) -> Result<R, i32> {
     let ram = accessor.with(|mut access| access.get().device.guest_ram().clone());
-    run_on(accessor, opened, move |opened| {
-        let guest = ram.resolve_runs(&ranges).ok_or(FileError::Invalid)?;
-        operation(&opened, &guest)
+    run_on_opened(accessor, opened, move |opened| {
+        let guest = ram.resolve_runs(&ranges).ok_or(FileError(EINVAL))?;
+        operation(opened, &guest)
     })
     .await
 }
 
-fn share_error(error: FileError) -> Error {
-    match error {
-        FileError::Access => Error::Access,
-        FileError::NotPermitted => Error::NotPermitted,
-        FileError::ReadOnly => Error::ReadOnly,
-        FileError::Missing => Error::Missing,
-        FileError::Stale => Error::Stale,
-        FileError::NotDirectory => Error::NotDirectory,
-        FileError::IsDirectory => Error::IsDirectory,
-        FileError::Exists => Error::Exists,
-        FileError::NotEmpty => Error::NotEmpty,
-        FileError::Loop => Error::Loop,
-        FileError::Invalid => Error::Invalid,
-        FileError::NameTooLong => Error::NameTooLong,
-        FileError::Unsupported => Error::Unsupported,
-        FileError::CrossDevice => Error::CrossDevice,
-        FileError::Busy => Error::Busy,
-        FileError::NoSpace => Error::NoSpace,
-        FileError::TooManyLinks => Error::TooManyLinks,
-        FileError::BadDescriptor => Error::BadDescriptor,
-        FileError::Overflow => Error::Overflow,
-        FileError::DescriptorBudget => Error::DescriptorBudget,
-        FileError::LogicalCapacity => Error::LogicalCapacity,
-        FileError::OutOfMemory => Error::OutOfMemory,
-        FileError::FileTooLarge => Error::FileTooLarge,
-        FileError::TextFileBusy => Error::TextFileBusy,
-        FileError::Io => Error::Io,
-    }
-}
-
-/// Runs `operation` on a blocking thread and adds its resources to the table with `push`.
-async fn push_from<T: Send + 'static, R: Send + 'static, P>(
-    accessor: &Accessor<T, HasSelf<ShareHost>>,
-    descriptor: Resource<Arc<Descriptor>>,
-    new_resources: usize,
-    operation: impl FnOnce(Arc<Descriptor>) -> Result<R, FileError> + Send + 'static,
-    push: impl FnOnce(&mut ShareHost, R) -> Result<P, Error> + Send,
-) -> Result<P, Error> {
-    let descriptor = accessor.with(|mut access| {
-        let host = access.get();
-        host.ensure_room(new_resources)?;
-        host.resource(&descriptor)
-    })?;
-    let result = run_blocking(move || operation(descriptor)).await?;
-    accessor.with(|mut access| {
-        let host = access.get();
-        // Other calls may have filled the table while the operation ran.
-        if let Err(error) = host.ensure_room(new_resources) {
-            drop_blocking(result);
-            return Err(error);
-        }
-        push(host, result)
-    })
-}
-
 impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
-    async fn root(accessor: &Accessor<T, Self>) -> Result<wit::Entry, Error> {
-        let root = accessor.with(|mut access| {
-            let host = access.get();
-            host.ensure_room(1).map(|()| Arc::clone(&host.root))
-        })?;
-        let stat = run_blocking({
-            let root = Arc::clone(&root);
-            move || root.stat()
-        })
-        .await?;
-        accessor.with(|mut access| access.get().push_entry((root, stat)))
+    async fn root(accessor: &Accessor<T, Self>) -> Result<wit::Object, i32> {
+        let root = accessor.with(|mut access| Arc::clone(&access.get().root));
+        let stat = run_blocking(move || root.stat()).await?;
+        Ok(stat.object().into())
     }
 
     async fn lookup(
         accessor: &Accessor<T, Self>,
-        parent: Resource<Arc<Descriptor>>,
+        parent: wit::Location,
         name: String,
-    ) -> Result<wit::Entry, Error> {
-        let lookup = move |parent: Arc<Descriptor>| parent.lookup(&name);
-        push_from(accessor, parent, 1, lookup, ShareHost::push_entry).await
+    ) -> Result<wit::FileStat, i32> {
+        run_at(accessor, parent, move |parent| parent.lookup(&name)).await
     }
 
-    async fn stat(
-        accessor: &Accessor<T, Self>,
-        descriptor: Resource<Arc<Descriptor>>,
-    ) -> Result<wit::FileStat, Error> {
-        let stat = run_on(accessor, descriptor, |descriptor| descriptor.stat()).await?;
-        Ok(file_stat(&stat))
+    async fn stat(accessor: &Accessor<T, Self>, at: wit::Location) -> Result<wit::FileStat, i32> {
+        run_at(accessor, at, |at| at.stat()).await
     }
 
-    async fn identities_at(
+    async fn stats_at(
         accessor: &Accessor<T, Self>,
         opened: Resource<Arc<Opened>>,
         names: Vec<String>,
-    ) -> Result<Vec<Result<wit::Identity, Error>>, Error> {
-        run_on(accessor, opened, move |opened| {
-            Ok(names
-                .iter()
-                .map(|name| {
-                    opened
-                        .identity_at(name)
-                        .map(wit_identity)
-                        .map_err(share_error)
-                })
-                .collect())
+    ) -> Result<Vec<Result<wit::FileStat, i32>>, i32> {
+        run_on_opened(accessor, opened, move |opened| {
+            let stat_at = |name: &String| {
+                opened
+                    .stat_at(name)
+                    .map(wit::FileStat::from)
+                    .map_err(|FileError(errno)| errno)
+            };
+            Ok(names.iter().map(stat_at).collect())
         })
         .await
     }
 
     async fn open(
         accessor: &Accessor<T, Self>,
-        descriptor: Resource<Arc<Descriptor>>,
+        at: wit::Location,
         access: wit::Access,
         truncate: bool,
-    ) -> Result<Resource<Arc<Opened>>, Error> {
-        let open =
-            move |descriptor: Arc<Descriptor>| descriptor.open(file_access(access), truncate);
-        push_from(accessor, descriptor, 1, open, ShareHost::push).await
-    }
-
-    async fn open_directory(
-        accessor: &Accessor<T, Self>,
-        descriptor: Resource<Arc<Descriptor>>,
-    ) -> Result<Resource<Arc<Opened>>, Error> {
-        let open = |descriptor: Arc<Descriptor>| descriptor.open_directory();
-        push_from(accessor, descriptor, 1, open, ShareHost::push).await
+    ) -> Result<Resource<Arc<Opened>>, i32> {
+        let open = move |at: Location<'_>| Ok(((), at.open(access.into(), truncate)?));
+        let ((), opened) = run_open(accessor, at, open).await?;
+        Ok(opened)
     }
 
     async fn create(
         accessor: &Accessor<T, Self>,
-        parent: Resource<Arc<Descriptor>>,
+        parent: wit::Location,
         name: String,
         access: wit::Access,
         disposition: wit::Disposition,
         truncate: bool,
         mode: u32,
-    ) -> Result<(wit::Entry, Resource<Arc<Opened>>), Error> {
-        let disposition = match disposition {
-            wit::Disposition::Create => platform::Disposition::Create,
-            wit::Disposition::Exclusive => platform::Disposition::Exclusive,
-        };
-        let create = move |parent: Arc<Descriptor>| {
-            parent.create(&name, file_access(access), disposition, truncate, mode)
-        };
-        push_from(
-            accessor,
-            parent,
-            2,
-            create,
-            |host, (descriptor, stat, opened)| {
-                Ok((host.push_entry((descriptor, stat))?, host.push(opened)?))
-            },
-        )
-        .await
+    ) -> Result<(wit::FileStat, Resource<Arc<Opened>>), i32> {
+        let (stat, opened) = run_open(accessor, parent, move |parent| {
+            parent.create(&name, access.into(), disposition.into(), truncate, mode)
+        })
+        .await?;
+        Ok((stat.into(), opened))
     }
 
     async fn mkdir(
         accessor: &Accessor<T, Self>,
-        parent: Resource<Arc<Descriptor>>,
+        parent: wit::Location,
         name: String,
         mode: u32,
-    ) -> Result<wit::Entry, Error> {
-        let mkdir = move |parent: Arc<Descriptor>| parent.mkdir(&name, mode);
-        push_from(accessor, parent, 1, mkdir, ShareHost::push_entry).await
+    ) -> Result<wit::FileStat, i32> {
+        run_at(accessor, parent, move |parent| parent.mkdir(&name, mode)).await
     }
 
     async fn set_attributes(
         accessor: &Accessor<T, Self>,
-        descriptor: Resource<Arc<Descriptor>>,
+        at: wit::Location,
         changes: wit::AttributeChanges,
-    ) -> Result<wit::FileStat, Error> {
-        let stat = run_on(accessor, descriptor, move |descriptor| {
-            descriptor.set_attributes(
-                changes.mode,
-                changes.size,
-                changes.accessed.map(time),
-                changes.modified.map(time),
-            )
-        })
-        .await?;
-        Ok(file_stat(&stat))
+    ) -> Result<wit::FileStat, i32> {
+        let metadata = MetadataChanges {
+            mode: changes.mode,
+            accessed: changes.accessed.map(Time::from),
+            modified: changes.modified.map(Time::from),
+        };
+        let size = changes.size;
+        run_at(accessor, at, move |at| at.set_attributes(size, &metadata)).await
     }
 
-    async fn readlink(
-        accessor: &Accessor<T, Self>,
-        descriptor: Resource<Arc<Descriptor>>,
-    ) -> Result<String, Error> {
-        run_on(accessor, descriptor, |descriptor| descriptor.readlink()).await
+    async fn readlink(accessor: &Accessor<T, Self>, at: wit::Location) -> Result<String, i32> {
+        run_at(accessor, at, |at| at.readlink()).await
     }
 
     async fn symlink(
         accessor: &Accessor<T, Self>,
-        parent: Resource<Arc<Descriptor>>,
+        parent: wit::Location,
         name: String,
         target: String,
-    ) -> Result<wit::Entry, Error> {
-        let symlink = move |parent: Arc<Descriptor>| parent.symlink(&name, &target);
-        push_from(accessor, parent, 1, symlink, ShareHost::push_entry).await
+    ) -> Result<wit::FileStat, i32> {
+        run_at(accessor, parent, move |parent| {
+            parent.symlink(&name, &target)
+        })
+        .await
     }
 
     async fn link(
         accessor: &Accessor<T, Self>,
-        source: Resource<Arc<Descriptor>>,
-        parent: Resource<Arc<Descriptor>>,
+        source: wit::Location,
+        parent: wit::Location,
         name: String,
-    ) -> Result<wit::FileStat, Error> {
-        let (source, parent) = accessor.with(|mut access| {
-            let host = access.get();
-            Ok::<_, Error>((host.resource(&source)?, host.resource(&parent)?))
-        })?;
-        let stat = run_blocking(move || source.link(&parent, &name)).await?;
-        Ok(file_stat(&stat))
+    ) -> Result<wit::FileStat, i32> {
+        let link = move |source: Location<'_>, parent: &Location<'_>| source.link(parent, &name);
+        run_between(accessor, source, parent, link).await
     }
 
     async fn rename(
         accessor: &Accessor<T, Self>,
-        old_parent: Resource<Arc<Descriptor>>,
+        old_parent: wit::Location,
         old_name: String,
-        new_parent: Resource<Arc<Descriptor>>,
+        new_parent: wit::Location,
         new_name: String,
-    ) -> Result<(), Error> {
-        let (old_parent, new_parent) = accessor.with(|mut access| {
-            let host = access.get();
-            Ok::<_, Error>((host.resource(&old_parent)?, host.resource(&new_parent)?))
-        })?;
-        run_blocking(move || old_parent.rename(&old_name, &new_parent, &new_name)).await
+    ) -> Result<wit::RenameOutcome, i32> {
+        run_between(
+            accessor,
+            old_parent,
+            new_parent,
+            move |old_parent, new_parent| old_parent.rename(&old_name, new_parent, &new_name),
+        )
+        .await
     }
 
-    async fn unlink(
+    async fn remove(
         accessor: &Accessor<T, Self>,
-        parent: Resource<Arc<Descriptor>>,
+        parent: wit::Location,
         name: String,
-    ) -> Result<(), Error> {
-        run_on(accessor, parent, move |parent| parent.unlink(&name)).await
+        entry_type: wit::EntryType,
+    ) -> Result<wit::FileStat, i32> {
+        let remove = move |parent: Location<'_>| parent.remove(&name, entry_type.into());
+        run_at(accessor, parent, remove).await
     }
 
-    async fn rmdir(
-        accessor: &Accessor<T, Self>,
-        parent: Resource<Arc<Descriptor>>,
-        name: String,
-    ) -> Result<(), Error> {
-        run_on(accessor, parent, move |parent| parent.rmdir(&name)).await
-    }
-
-    async fn sync_data(
-        accessor: &Accessor<T, Self>,
-        opened: Resource<Arc<Opened>>,
-    ) -> Result<(), Error> {
-        run_on(accessor, opened, |opened| opened.sync_data()).await
-    }
-
-    async fn sync_directory(
-        accessor: &Accessor<T, Self>,
-        opened: Resource<Arc<Opened>>,
-    ) -> Result<(), Error> {
-        run_on(accessor, opened, |opened| opened.sync_directory()).await
+    async fn sync(accessor: &Accessor<T, Self>, opened: Resource<Arc<Opened>>) -> Result<(), i32> {
+        run_on_opened(accessor, opened, ShareHandle::sync).await
     }
 
     async fn statfs(
         accessor: &Accessor<T, Self>,
-        descriptor: Resource<Arc<Descriptor>>,
-    ) -> Result<wit::FilesystemStat, Error> {
-        let stat = run_on(accessor, descriptor, |descriptor| descriptor.statfs()).await?;
-        Ok(wit::FilesystemStat {
-            blocks: stat.blocks,
-            blocks_free: stat.blocks_free,
-            blocks_available: stat.blocks_available,
-            files: stat.files,
-            files_free: stat.files_free,
-            block_size: stat.block_size,
-            name_max: stat.name_max,
-        })
+        at: wit::Location,
+    ) -> Result<wit::FilesystemStat, i32> {
+        run_at(accessor, at, |at| at.statfs()).await
     }
 
     async fn read_into_guest(
@@ -437,7 +350,7 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
         opened: Resource<Arc<Opened>>,
         offset: u64,
         targets: Vec<GuestRange>,
-    ) -> Result<u64, Error> {
+    ) -> Result<u64, i32> {
         run_transfer(accessor, opened, targets, move |opened, guest| {
             opened.read_at(offset, guest).map(|read| read as u64)
         })
@@ -449,7 +362,7 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
         opened: Resource<Arc<Opened>>,
         offset: u64,
         sources: Vec<GuestRange>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), i32> {
         run_transfer(accessor, opened, sources, move |opened, guest| {
             opened.write_at(offset, guest)
         })
@@ -459,71 +372,131 @@ impl<T: Send + 'static> wit::HostWithStore<T> for HasSelf<ShareHost> {
     async fn read_directory(
         accessor: &Accessor<T, Self>,
         opened: Resource<Arc<Opened>>,
-    ) -> Result<Vec<wit::DirectoryEntry>, Error> {
-        run_on(accessor, opened, |opened| {
+    ) -> Result<Vec<wit::DirectoryEntry>, i32> {
+        run_on_opened(accessor, opened, |opened| {
             let entries = opened.read_directory()?;
-            let entry = |entry: platform::DirectoryEntry| wit::DirectoryEntry {
-                name: entry.name,
-                kind: file_kind(entry.kind),
-            };
-            Ok(entries.into_iter().map(entry).collect())
+            Ok(entries.into_iter().map(DirectoryEntry::into).collect())
         })
         .await
     }
 }
 
-fn file_stat(stat: &Stat) -> wit::FileStat {
-    wit::FileStat {
-        identity: wit_identity(stat.identity),
-        kind: file_kind(stat.kind),
-        mode: stat.mode,
-        link_count: stat.link_count,
-        size: stat.size,
-        accessed: stat.accessed.map(instant),
-        modified: stat.modified.map(instant),
-        changed: stat.changed.map(instant),
+macro_rules! convert_enum {
+    ($from:path => $to:path { $($variant:ident),+ $(,)? }) => {
+        impl From<$from> for $to {
+            fn from(value: $from) -> Self {
+                match value {
+                    $(<$from>::$variant => Self::$variant,)+
+                }
+            }
+        }
+    };
+}
+
+convert_enum!(Kind => wit::FileKind {
+    Directory, RegularFile, SymbolicLink, BlockDevice, CharacterDevice, Fifo, Socket, Other,
+});
+
+convert_enum!(wit::FileKind => Kind {
+    Directory, RegularFile, SymbolicLink, BlockDevice, CharacterDevice, Fifo, Socket, Other,
+});
+
+convert_enum!(wit::Access => platform::Access { Read, Write, ReadWrite });
+
+convert_enum!(wit::Disposition => platform::Disposition { Create, Exclusive });
+
+convert_enum!(wit::EntryType => platform::EntryType { NonDirectory, Directory });
+
+impl From<wit::Object> for ObjectId {
+    fn from(object: wit::Object) -> Self {
+        let wit::Identity { volume, high, low } = object.identity;
+        Self {
+            file: FileId { volume, high, low },
+            generation: object.generation,
+            kind: object.kind.into(),
+        }
     }
 }
 
-fn wit_identity(identity: FileId) -> wit::Identity {
-    wit::Identity {
-        volume: identity.volume,
-        high: identity.high,
-        low: identity.low,
+impl From<FileId> for wit::Identity {
+    fn from(FileId { volume, high, low }: FileId) -> Self {
+        Self { volume, high, low }
     }
 }
 
-fn file_kind(kind: Kind) -> wit::FileKind {
-    match kind {
-        Kind::Directory => wit::FileKind::Directory,
-        Kind::RegularFile => wit::FileKind::RegularFile,
-        Kind::SymbolicLink => wit::FileKind::SymbolicLink,
-        Kind::BlockDevice => wit::FileKind::BlockDevice,
-        Kind::CharacterDevice => wit::FileKind::CharacterDevice,
-        Kind::Fifo => wit::FileKind::Fifo,
-        Kind::Socket => wit::FileKind::Socket,
-        Kind::Other => wit::FileKind::Other,
+impl From<ObjectId> for wit::Object {
+    fn from(object: ObjectId) -> Self {
+        Self {
+            identity: object.file.into(),
+            generation: object.generation,
+            kind: object.kind.into(),
+        }
     }
 }
 
-fn file_access(access: wit::Access) -> platform::Access {
-    match access {
-        wit::Access::Read => platform::Access::Read,
-        wit::Access::Write => platform::Access::Write,
-        wit::Access::ReadWrite => platform::Access::ReadWrite,
+impl From<Stat> for wit::FileStat {
+    fn from(stat: Stat) -> Self {
+        Self {
+            object: stat.object().into(),
+            mode: stat.mode,
+            link_count: stat.link_count,
+            size: stat.size,
+            accessed: stat.accessed.map(Into::into),
+            modified: stat.modified.map(Into::into),
+            changed: stat.changed.map(Into::into),
+        }
     }
 }
 
-fn instant(time: Time) -> wit::Instant {
-    wit::Instant {
-        seconds: time.seconds,
-        nanoseconds: time.nanoseconds,
+impl From<RenameOutcome> for wit::RenameOutcome {
+    fn from(outcome: RenameOutcome) -> Self {
+        Self {
+            moved: outcome.moved.into(),
+            replaced: outcome.replaced.map(Into::into),
+        }
     }
 }
 
-fn time(instant: wit::Instant) -> Time {
-    Time {
-        seconds: instant.seconds,
-        nanoseconds: instant.nanoseconds,
+impl From<DirectoryEntry> for wit::DirectoryEntry {
+    fn from(entry: DirectoryEntry) -> Self {
+        Self {
+            name: entry.name,
+            kind: entry.kind.into(),
+        }
     }
 }
+
+impl From<FilesystemStat> for wit::FilesystemStat {
+    fn from(stat: FilesystemStat) -> Self {
+        Self {
+            blocks: stat.blocks,
+            blocks_free: stat.blocks_free,
+            blocks_available: stat.blocks_available,
+            files: stat.files,
+            files_free: stat.files_free,
+            block_size: stat.block_size,
+            name_max: stat.name_max,
+        }
+    }
+}
+
+impl From<Time> for wit::Instant {
+    fn from(time: Time) -> Self {
+        Self {
+            seconds: time.seconds,
+            nanoseconds: time.nanoseconds,
+        }
+    }
+}
+
+impl From<wit::Instant> for Time {
+    fn from(instant: wit::Instant) -> Self {
+        Self {
+            seconds: instant.seconds,
+            nanoseconds: instant.nanoseconds,
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs;

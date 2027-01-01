@@ -135,13 +135,17 @@ impl BoxRef {
         })
     }
 
-    pub(crate) fn plan_box_volume_growth(&self, volumes: &[Volume]) -> Result<Vec<ImageGrowth>> {
+    pub(crate) fn plan_box_volume_growth(
+        &self,
+        volumes: &[Volume],
+        applied_volumes: &[Volume],
+    ) -> Result<Vec<ImageGrowth>> {
         let mut growth = Vec::new();
         for volume in volumes {
             if volume.lifetime.survives_a_setup() {
-                match ImageResize::plan_volume(self, volume)? {
+                match ImageResize::plan_volume(self, volume, applied_volumes)? {
                     ImageResize::Keep => {}
-                    ImageResize::Grow(image) => growth.push(image),
+                    ImageResize::GrowAndSync(image) => growth.push(image),
                     ImageResize::TooSmall(reason) => {
                         anyhow::bail!("{reason}, or choose a new volume name")
                     }
@@ -160,7 +164,7 @@ impl BoxRef {
         if self.get_setup_state()? != BoxSetupState::SetUp {
             return Ok(RecipeUpdate::Setup(self.describe_missing_setup()));
         }
-        let mut growth = self.plan_box_volume_growth(&wanted.volumes)?;
+        let mut growth = self.plan_box_volume_growth(&wanted.volumes, &applied.volumes)?;
         let changed_inputs = list_changed_setup_inputs(applied, wanted);
         if !changed_inputs.is_empty() {
             return Ok(RecipeUpdate::Setup(format!(
@@ -176,16 +180,17 @@ impl BoxRef {
             self.dir.join(ROOTFS_FILE),
             "`hw.rootfs_mib`",
             wanted.hw.rootfs_mib,
+            Some(applied.hw.rootfs_mib),
         );
         let setup_volumes = wanted
             .volumes
             .iter()
             .filter(|volume| volume.lifetime == VolumeLifetime::Setup)
-            .map(|volume| ImageResize::plan_volume(self, volume));
+            .map(|volume| ImageResize::plan_volume(self, volume, &applied.volumes));
         for resize in std::iter::once(root).chain(setup_volumes) {
             match resize? {
                 ImageResize::Keep => {}
-                ImageResize::Grow(image) => growth.push(image),
+                ImageResize::GrowAndSync(image) => growth.push(image),
                 ImageResize::TooSmall(reason) => {
                     return Ok(RecipeUpdate::Setup(format!(
                         "{reason}, or {}",

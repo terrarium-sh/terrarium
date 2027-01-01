@@ -348,35 +348,39 @@ threads for blocking file operations. Independent requests can run
 concurrently, and the guest kernel orders requests that depend on each other.
 A stalled share leaves the other shares and disks free to run. Each disk
 handles up to `MAX_ACTIVE_DISK_REQUESTS` requests at a time. A blocking task
-closes a released file and holds its pool slot until the close completes.
+closes a released file and holds its place in the budget until the close
+completes.
 During shutdown, the share component waits up to one second to flush data
 from writable files it still has open.
 
-The guest notices host edits as the share's one-second name and attribute
-caches expire. Pages already mapped by the guest keep their cached data. Guest
-inotify reports only guest-side changes, so host edits raise no events. To
-bound its node table, the share component answers the guest kernel's pending
-`FUSE_TERRA_RECEIVE_PRUNE` request with up to 32 node IDs to drop. When
-reopening an object by name, the host checks its recorded identity. A rename or
-deletion on the host can return a stale handle until the guest looks up the
-path again.
+The share component keeps the guest's view: node IDs, names, lookup counts and
+open-file tables. The host keeps each share's root directory open and the files
+and directories the guest has open. A lookup returns metadata and identity
+without keeping a handle. Every other request names an object by its path below
+the root and the identity expected there. The host resolves the path for that
+call, refuses to leave the share, and answers `ESTALE` if it finds another
+object. See the [share component](components/share/README.md).
+
+Open files survive rename and unlink. A host-side rename or replacement makes
+an unopened node stale until the guest looks it up again. That includes the
+working directory of a guest process. The guest notices host edits as its
+one-second name and attribute caches expire. Pages already mapped by the guest
+keep their cached data. Guest inotify reports only guest-side changes.
 
 On Unix, the VM worker sets its soft open-file limit to the inherited hard
 `RLIMIT_NOFILE`, capped at `MAX_VM_OPEN_FILES`. Windows uses
-`MAX_VM_OPEN_FILES` as the basis for the share pool. The pool gets three
-quarters of the remaining budget after reserving 128 descriptors for other
-work. This gives it 2,976 slots at a limit of 4,096 and 7,584 at 10,240. A
-lower hard limit (`LimitNOFILE` or `ulimit -Hn`) shrinks the pool. Each mounted
-root takes one slot, and open files and cached directories share the rest. The
-pool closes a cached directory after three idle sweeps, which run once per
-second. It can evict an idle directory with no active borrower to serve another
-mount's open or lookup.
+`MAX_VM_OPEN_FILES` as the basis for the budget. All shares of a VM draw on one
+budget of open files. It gets three quarters of what remains after reserving 128
+descriptors for other work: 2,976 at a limit of 4,096 and 7,584 at 10,240. A
+lower hard limit (`LimitNOFILE` or `ulimit -Hn`) shrinks it. Each mounted root,
+open file and open directory takes one place and returns it when it closes.
+Lookups and changes take none. The handles one operation opens for itself come
+out of the reserve.
 
-The VM needs enough slots for every root and the minimum working set of one
-operation. Each mount can track up to 8,192 nodes, 2,048 open files, and
-2,048 open directories, with directory snapshots limited to 4 MiB. The
-guest sees `ENFILE` when the shared pool fills and `EMFILE` when a mount
-reaches one of its own limits or fills its Wasm resource table.
+Each mount can track up to 8,192 nodes, 2,048 open files, and 2,048 open
+directories, with directory snapshots limited to 4 MiB and paths of new names to
+8 KiB below the root. The guest sees `ENFILE` when the budget is used up and
+`EMFILE` when a mount reaches one of its own limits.
 
 ## Guest kernel and images
 

@@ -76,7 +76,7 @@ fn filesystems(
     input: &VmInput,
 ) -> Result<(), String> {
     use crate::component::context::DeviceContext;
-    use std::sync::Arc;
+    use crate::component::share::{OpenFiles, ShareHost, register_device, share_tag};
     if input.shares.is_empty() {
         return Ok(());
     }
@@ -86,20 +86,14 @@ fn filesystems(
         .deserialize(runtime.store.engine())
         .map_err(|error| error.to_string())?;
     let max_nodes = u32::try_from(terra_limits::MAX_SHARE_NODES).unwrap_or(u32::MAX);
-    let count = input.shares.len();
-    let pool = crate::component::share::SharePool::new(crate::component::share::root_handles(
-        &input.shares,
-    ))?;
-    for index in 0..count {
-        crate::component::share::register_device(
+    let open_files = OpenFiles::for_shares(input.shares.len())?;
+    for (index, share) in input.shares.iter().enumerate() {
+        let device = DeviceContext::with_ram(ram.clone());
+        register_device(
             runtime,
-            crate::component::share::ShareHost::new(
-                DeviceContext::with_ram(ram.clone()),
-                Arc::clone(&pool),
-                index,
-            ),
+            ShareHost::new(device, share, open_files.clone()),
             &component,
-            &crate::component::share::share_tag(index),
+            &share_tag(index),
             max_nodes,
         )
         .map_err(|error| error.to_string())?;

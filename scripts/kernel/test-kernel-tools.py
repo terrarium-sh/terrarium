@@ -89,6 +89,10 @@ class KernelSourceTests(unittest.TestCase):
             prepare()
             self.assertEqual(source.read_text(), "header\nchanged\nfooter\n")
 
+            patch.unlink()
+            prepare()
+            self.assertEqual(source.read_text(), "header\nbefore\nfooter\n")
+
 
 class KernelConfigTests(unittest.TestCase):
     def validate(self, config: str, fragment: str) -> None:

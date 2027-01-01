@@ -39,8 +39,9 @@ const TARGETS: [&[u8]; 7] = [
     b"/",
     b"/etc",
 ];
-const OPEN_FLAGS: [u32; 5] = [
+const OPEN_FLAGS: [u32; 6] = [
     fuse::O_RDONLY,
+    fuse::O_RDONLY | fuse::O_TRUNC,
     fuse::O_WRONLY,
     fuse::O_RDWR,
     fuse::O_WRONLY | fuse::O_TRUNC,
@@ -302,10 +303,20 @@ fuzz_target!(|operations: Vec<Operation>| {
             let directory_handle = u64::from_le_bytes(directory_handle);
             for (opcode, body) in [
                 (fuse::READDIR, fuse::io_body(directory_handle, 0, 4096)),
+                (fuse::READDIRPLUS, fuse::io_body(directory_handle, 0, 4096)),
                 (fuse::RELEASEDIR, fuse::release_body(directory_handle)),
             ] {
                 let listed = share.request(opcode, directory, &body);
                 assert!(listed.is_ok(), "{:?}", listed.err());
+                if opcode == fuse::READDIRPLUS
+                    && let Ok(listed) = listed
+                    && fuse::reply_error(&listed) == 0
+                {
+                    let entries = fuse::listed_entries(&listed);
+                    assert!(entries.is_some(), "malformed listing");
+                    let listed_nodes = entries.iter().flatten().map(fuse::ListedEntry::node);
+                    nodes.extend(listed_nodes.filter(|node| *node != 0));
+                }
             }
             assert_eq!(snapshot(&base, &share_path), before, "after {operation:?}");
             continue;
@@ -329,8 +340,9 @@ fuzz_target!(|operations: Vec<Operation>| {
         if is_entry
             && reply.get(4..8) == Some(&[0; 4])
             && let Some(Ok(entry)) = reply.get(16..24).map(<[u8; 8]>::try_from)
+            && let node @ 1.. = u64::from_le_bytes(entry)
         {
-            nodes.push(u64::from_le_bytes(entry));
+            nodes.push(node);
         }
     }
     let closed = share.close();

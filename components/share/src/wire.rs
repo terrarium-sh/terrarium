@@ -3,12 +3,6 @@
 pub const HEADER: usize = 40;
 pub const OUT_HEADER: usize = 16;
 pub const INIT: u32 = 26;
-pub const RECEIVE_PRUNE: u32 = 4096;
-pub const CANCEL_PRUNE: u32 = 4097;
-pub const MAX_PRUNE_NODES: usize = 32;
-/// `struct fuse_terra_prune_out`: a count, padding, then [`MAX_PRUNE_NODES`] node IDs.
-pub const PRUNE_REPLY_BYTES: usize = 8 + MAX_PRUNE_NODES * 8;
-pub const INIT_PRUNE: u32 = 1 << 31;
 pub const FORGET: u32 = 2;
 pub const LOOKUP: u32 = 1;
 pub const GETATTR: u32 = 3;
@@ -26,7 +20,6 @@ pub const WRITE: u32 = 16;
 pub const STATFS: u32 = 17;
 pub const RELEASE: u32 = 18;
 pub const FSYNC: u32 = 20;
-pub const FLUSH: u32 = 25;
 pub const OPENDIR: u32 = 27;
 pub const READDIR: u32 = 28;
 pub const RELEASEDIR: u32 = 29;
@@ -34,42 +27,29 @@ pub const FSYNCDIR: u32 = 30;
 pub const GETLK: u32 = 31;
 pub const SETLKW: u32 = 33;
 pub const CREATE: u32 = 35;
+pub const DESTROY: u32 = 38;
+pub const BATCH_FORGET: u32 = 42;
 pub const FALLOCATE: u32 = 43;
+pub const READDIRPLUS: u32 = 44;
 pub const RENAME2: u32 = 45;
 pub const LSEEK: u32 = 46;
 pub const SYNCFS: u32 = 50;
 pub const INIT_OUT: usize = 64;
-pub const EPERM: i32 = 1;
-pub const ENOENT: i32 = 2;
-pub const EIO: i32 = 5;
-pub const EBADF: i32 = 9;
-pub const ENOMEM: i32 = 12;
-pub const EACCES: i32 = 13;
-pub const EBUSY: i32 = 16;
-pub const EEXIST: i32 = 17;
-pub const EXDEV: i32 = 18;
-pub const ENODEV: i32 = 19;
-pub const ENOTDIR: i32 = 20;
-pub const EISDIR: i32 = 21;
-pub const EINVAL: i32 = 22;
-pub const ENFILE: i32 = 23;
-pub const EMFILE: i32 = 24;
-pub const ETXTBSY: i32 = 26;
-pub const EFBIG: i32 = 27;
-pub const ENOSPC: i32 = 28;
-pub const EROFS: i32 = 30;
-pub const EMLINK: i32 = 31;
-pub const ENAMETOOLONG: i32 = 36;
-pub const ENOSYS: i32 = 38;
-pub const ENOTEMPTY: i32 = 39;
-pub const ELOOP: i32 = 40;
-pub const EOVERFLOW: i32 = 75;
-pub const EILSEQ: i32 = 84;
-pub const EOPNOTSUPP: i32 = 95;
-pub const ESTALE: i32 = 116;
-const INIT_EXT: u32 = 1 << 30;
+pub use terra_limits::errno::*;
+const ASYNC_READ: u32 = 1 << 0;
+const ATOMIC_O_TRUNC: u32 = 1 << 3;
 const BIG_WRITES: u32 = 1 << 5;
+const DO_READDIRPLUS: u32 = 1 << 13;
+const READDIRPLUS_AUTO: u32 = 1 << 14;
+const PARALLEL_DIROPS: u32 = 1 << 18;
 const MAX_PAGES: u32 = 1 << 22;
+const SERVED_FEATURES: u32 = ASYNC_READ
+    | ATOMIC_O_TRUNC
+    | BIG_WRITES
+    | DO_READDIRPLUS
+    | READDIRPLUS_AUTO
+    | PARALLEL_DIROPS
+    | MAX_PAGES;
 /// The most pages one READ or WRITE moves. `init` caps the kernel's reads here, because
 /// the kernel zero-fills a short buffered reply and truncates its cached file size
 /// (`fuse_short_read`; this server negotiates no writeback cache).
@@ -82,6 +62,13 @@ pub const MAX_TRANSFER: u32 = terra_limits::MAX_GUEST_TRANSFER_BYTES as u32;
 pub const MAX_NAME_BYTES: usize = 1024;
 /// `struct fuse_write_in`, which precedes a WRITE's payload.
 pub const WRITE_IN: usize = 40;
+const BATCH_FORGET_HEADER_BYTES: usize = 8;
+const BATCH_FORGET_ENTRY_BYTES: usize = 16;
+const MAX_BATCH_FORGETS: usize = 4096;
+const _: () = assert!(
+    (BATCH_FORGET_HEADER_BYTES + MAX_BATCH_FORGETS * BATCH_FORGET_ENTRY_BYTES) as u64
+        <= WRITE_IN as u64 + terra_limits::MAX_GUEST_COPY_BYTES
+);
 
 pub struct Request<'a> {
     pub opcode: u32,
@@ -131,6 +118,35 @@ pub fn request(bytes: &[u8], sent_len: usize) -> Result<Request<'_>, i32> {
     })
 }
 
+pub fn for_each_forget(request: &Request<'_>, mut forget: impl FnMut(u64, u64)) -> Result<(), i32> {
+    if request.payload_len != 0 {
+        return Err(EINVAL);
+    }
+    if request.opcode == FORGET {
+        let count = request.body.try_into().map_err(|_| EINVAL)?;
+        forget(request.node, u64::from_le_bytes(count));
+        return Ok(());
+    }
+    let (header, body) = request
+        .body
+        .split_first_chunk::<BATCH_FORGET_HEADER_BYTES>()
+        .ok_or(EINVAL)?;
+    let count = usize::try_from(u32_at(header, 0)?).map_err(|_| EINVAL)?;
+    let (entries, trailing) = body.as_chunks::<BATCH_FORGET_ENTRY_BYTES>();
+    if request.opcode != BATCH_FORGET
+        || count != entries.len()
+        || count > MAX_BATCH_FORGETS
+        || !trailing.is_empty()
+    {
+        return Err(EINVAL);
+    }
+    for entry in entries {
+        let (node, count) = entry.split_first_chunk::<8>().ok_or(EINVAL)?;
+        forget(u64::from_le_bytes(*node), u64_at(count, 0)?);
+    }
+    Ok(())
+}
+
 /// Encodes a reply, whose header also counts `in_guest` bytes that follow `body` in guest RAM.
 #[must_use]
 pub fn reply(unique: u64, error: i32, body: &[u8], in_guest: usize) -> Vec<u8> {
@@ -151,20 +167,16 @@ pub fn init(body: &[u8]) -> Result<Vec<u8>, i32> {
     }
     let minor = u32_at(body, 4)?;
     let flags = u32_at(body, 12)?;
-    let extended = flags & INIT_EXT != 0;
     let mut out = vec![0; INIT_OUT];
     out[0..4].copy_from_slice(&7_u32.to_le_bytes());
     out[4..8].copy_from_slice(&minor.min(40).to_le_bytes());
     out[8..12].copy_from_slice(&MAX_TRANSFER.to_le_bytes());
-    out[12..16].copy_from_slice(&(flags & (INIT_EXT | BIG_WRITES | MAX_PAGES)).to_le_bytes());
+    out[12..16].copy_from_slice(&(flags & SERVED_FEATURES).to_le_bytes());
     out[16..18].copy_from_slice(&64_u16.to_le_bytes());
     out[18..20].copy_from_slice(&48_u16.to_le_bytes());
     out[20..24].copy_from_slice(&MAX_TRANSFER.to_le_bytes());
     out[24..28].copy_from_slice(&1_u32.to_le_bytes());
     out[28..30].copy_from_slice(&MAX_TRANSFER_PAGES.to_le_bytes());
-    if extended {
-        out[32..36].copy_from_slice(&(u32_at(body, 16).unwrap_or(0) & INIT_PRUNE).to_le_bytes());
-    }
     Ok(out)
 }
 
@@ -181,5 +193,31 @@ mod tests {
         assert_eq!(u32_at(&reply, 0), Ok(u32::try_from(OUT_HEADER).unwrap()));
         assert_eq!(i32::from_le_bytes(reply[4..8].try_into().unwrap()), -ENOSYS);
         assert_eq!(u64_at(&reply, 8), Ok(17));
+    }
+
+    #[test]
+    fn batch_forget_refuses_batches_over_the_entry_limit() {
+        let body = |count: usize| {
+            let mut body = vec![0; 8 + 16 * count];
+            body[..4].copy_from_slice(&u32::try_from(count).unwrap().to_le_bytes());
+            body
+        };
+        let accepted = body(MAX_BATCH_FORGETS);
+        let refused = body(MAX_BATCH_FORGETS + 1);
+        let mut request = Request {
+            opcode: BATCH_FORGET,
+            unique: 1,
+            node: 0,
+            body: &accepted,
+            payload_len: 0,
+        };
+        let mut calls = 0;
+        assert_eq!(for_each_forget(&request, |_, _| calls += 1), Ok(()));
+        assert_eq!(calls, MAX_BATCH_FORGETS);
+        request.body = &refused;
+        assert_eq!(
+            for_each_forget(&request, |_, _| unreachable!()),
+            Err(EINVAL)
+        );
     }
 }

@@ -1,5 +1,6 @@
 //! Host filesystem, local-socket, child-process, and code-memory operations.
 
+#![cfg_attr(kani, recursion_limit = "256")]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod code_memory;

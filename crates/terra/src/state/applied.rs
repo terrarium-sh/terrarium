@@ -66,8 +66,6 @@ impl BoxRef {
         Ok(())
     }
 
-    /// Stage the files an approval changes, the recipe first: a commit that stops between them
-    /// leaves a recipe its pins refuse, see `an_old_recipe_never_meets_newly_approved_paths`.
     pub(crate) fn stage_applied_recipe(
         &self,
         recipe: Option<&str>,

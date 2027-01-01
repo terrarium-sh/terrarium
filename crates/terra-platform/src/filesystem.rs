@@ -76,7 +76,6 @@ mod windows;
 pub mod disk;
 mod positional;
 pub mod share;
-pub mod share_pool;
 
 /// Drops bytes beyond the cap; concurrent writers must use independently opened append handles.
 pub fn append_capped(file: &mut File, bytes: &[u8], max_bytes: u64) -> io::Result<()> {

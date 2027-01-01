@@ -93,8 +93,8 @@ should not add elaborate defenses without a new threat-model requirement.
 *   **Every wait can end:** a wait on the guest or a peer ends with a deadline, a
     closed channel or shutdown. A retry that can fail again at once pauses first.
 *   **No recursion over a guest-controlled depth,** and that includes `Drop`: walk
-    it in a loop (`impl Drop for Descriptor` in `share_pool.rs`), because a stack
-    overflow cannot be handled.
+    it in a loop (`remove_if_unused` in the share component's `nodes.rs`), because
+    a stack overflow cannot be handled.
 *   **Overflow panics in releases too** (`overflow-checks = true`), so arithmetic
     on untrusted values uses `checked_*`, or `saturating_*` where the clamped
     value is correct; `wrapping_*` is for counters that wrap by design (virtio

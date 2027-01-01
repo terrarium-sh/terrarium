@@ -9,9 +9,10 @@ use wasmtime::component::{HasSelf, LinkerInstance, Resource, ResourceType};
 
 use super::ShareHost;
 use super::ShareLinker;
-use super::bindings::wit::share::host::{Access, GuestRange, HostWithStore as _};
-use super::bindings::{DescriptorEntry, OpenedEntry};
+use super::bindings::OpenedEntry;
+use super::bindings::wit::share::host::{Access, EntryType, HostWithStore as _, Location};
 use crate::box_runtime::store::StoreState;
+use crate::component::bindings::memory::GuestRange;
 
 /// Bounds a wait for a gated host call to start; a gated sync first runs a real fdatasync,
 /// which a busy disk can stretch past a few seconds.
@@ -29,6 +30,8 @@ struct IoGate {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GateMode {
     Stall(Operation),
+    /// Stalls before the real call, which then sees whatever changed meanwhile.
+    StallBefore(Operation),
     RetireDrops,
 }
 
@@ -71,16 +74,21 @@ fn share_host(state: &mut StoreState<ShareHost>) -> &mut ShareHost {
     state.as_mut()
 }
 
-/// Wraps a host function so that, once the real call succeeds, an armed gate stalls it.
-macro_rules! stall_after {
-    ($host:expr, $gate:expr, $name:literal, $method:ident, ($($arg:ident: $type:ty),+)) => {{
+/// Wraps a host function so that an armed gate stalls it, before the real call or once that
+/// call succeeds.
+macro_rules! stalled {
+    ($host:expr, $gate:expr, $is_before:expr, $name:literal, $method:ident, ($($arg:ident: $type:ty),+)) => {{
         let gate = Arc::clone($gate);
+        let is_before: bool = $is_before;
         $host.func_wrap_concurrent($name, move |accessor, ($($arg,)+): ($($type,)+)| {
             let gate = Arc::clone(&gate);
             Box::pin(async move {
+                if is_before {
+                    gate.stall_if_armed().await;
+                }
                 let share = accessor.with_getter::<HasSelf<ShareHost>>(share_host);
                 let result = HasSelf::<ShareHost>::$method(&share, $($arg),+).await;
-                if result.is_ok() {
+                if !is_before && result.is_ok() {
                     gate.stall_if_armed().await;
                 }
                 Ok((result,))
@@ -97,60 +105,77 @@ fn install_io_gate(
 ) -> wasmtime::Result<()> {
     linker.allow_shadowing(true);
     let mut host = linker.instance(SHARE_HOST_INTERFACE)?;
-    let operation = match mode {
+    let (operation, is_before) = match mode {
         GateMode::RetireDrops => return install_retiring_drop(&mut host, gate),
-        GateMode::Stall(operation) => operation,
+        GateMode::Stall(operation) => (operation, false),
+        GateMode::StallBefore(operation) => (operation, true),
     };
     match operation {
-        Operation::Open => stall_after!(
+        Operation::Open => stalled!(
             host,
             gate,
+            is_before,
             "open",
             open,
-            (descriptor: Resource<DescriptorEntry>, access: Access, truncate: bool)
+            (at: Location, access: Access, truncate: bool)
         ),
-        Operation::Read => stall_after!(
+        Operation::Read => stalled!(
             host,
             gate,
+            is_before,
             "read-into-guest",
             read_into_guest,
             (opened: Resource<OpenedEntry>, offset: u64, targets: Vec<GuestRange>)
         ),
         Operation::Write => {
-            stall_after!(
+            stalled!(
                 host,
                 gate,
+                is_before,
                 "write-from-guest",
                 write_from_guest,
                 (opened: Resource<OpenedEntry>, offset: u64, sources: Vec<GuestRange>)
             )?;
-            install_sync_gates(&mut host, gate)
+            stalled!(
+                host,
+                gate,
+                false,
+                "sync",
+                sync,
+                (opened: Resource<OpenedEntry>)
+            )
         }
-        Operation::Sync => install_sync_gates(&mut host, gate),
-        Operation::Lookup => stall_after!(
+        Operation::Sync => stalled!(
             host,
             gate,
+            is_before,
+            "sync",
+            sync,
+            (opened: Resource<OpenedEntry>)
+        ),
+        Operation::Lookup => stalled!(
+            host,
+            gate,
+            is_before,
             "lookup",
             lookup,
-            (parent: Resource<DescriptorEntry>, name: String)
+            (parent: Location, name: String)
         ),
-        Operation::Stat => stall_after!(
+        Operation::Stat => {
+            stalled!(host, gate, is_before, "stat", stat, (at: Location))
+        }
+        Operation::DirectoryRemoval => stalled!(
             host,
             gate,
-            "stat",
-            stat,
-            (descriptor: Resource<DescriptorEntry>)
+            is_before,
+            "remove",
+            remove,
+            (parent: Location, name: String, entry_type: EntryType)
         ),
-        Operation::DirectoryRemoval => stall_after!(
+        Operation::ReadDirectory => stalled!(
             host,
             gate,
-            "rmdir",
-            rmdir,
-            (parent: Resource<DescriptorEntry>, name: String)
-        ),
-        Operation::ReadDirectory => stall_after!(
-            host,
-            gate,
+            is_before,
             "read-directory",
             read_directory,
             (opened: Resource<OpenedEntry>)
@@ -158,50 +183,21 @@ fn install_io_gate(
     }
 }
 
-fn install_retiring_resource<T: Send + 'static>(
-    host: &mut LinkerInstance<'_, StoreState<ShareHost>>,
-    name: &str,
-    gate: &Arc<IoGate>,
-) -> wasmtime::Result<()> {
-    let gate = Arc::clone(gate);
-    host.resource(
-        name,
-        ResourceType::host::<T>(),
-        move |mut store, representation| {
-            let token = share_host(store.data_mut())
-                .resources
-                .delete(Resource::<T>::new_own(representation))?;
-            gate.retire(token);
-            Ok(())
-        },
-    )
-}
-
 fn install_retiring_drop(
     host: &mut LinkerInstance<'_, StoreState<ShareHost>>,
     gate: &Arc<IoGate>,
 ) -> wasmtime::Result<()> {
-    install_retiring_resource::<DescriptorEntry>(host, "descriptor", gate)?;
-    install_retiring_resource::<OpenedEntry>(host, "opened", gate)
-}
-
-fn install_sync_gates(
-    host: &mut LinkerInstance<'_, StoreState<ShareHost>>,
-    gate: &Arc<IoGate>,
-) -> wasmtime::Result<()> {
-    stall_after!(
-        host,
-        gate,
-        "sync-data",
-        sync_data,
-        (opened: Resource<OpenedEntry>)
-    )?;
-    stall_after!(
-        host,
-        gate,
-        "sync-directory",
-        sync_directory,
-        (opened: Resource<OpenedEntry>)
+    let gate = Arc::clone(gate);
+    host.resource(
+        "opened",
+        ResourceType::host::<OpenedEntry>(),
+        move |mut store, representation| {
+            let token = share_host(store.data_mut())
+                .resources
+                .delete(Resource::<OpenedEntry>::new_own(representation))?;
+            gate.retire(token);
+            Ok(())
+        },
     )
 }
 
@@ -296,7 +292,7 @@ mod tests {
 
     use wasmtime::component::{Component, HasSelf};
 
-    use super::super::{ShareGrant, SharePool, root_handles};
+    use super::super::ShareGrant;
     use super::*;
     use crate::component::AccessMode;
     use crate::component::block::BlockHost;
@@ -305,117 +301,47 @@ mod tests {
     use crate::engine::{device_engine, device_store};
     use crate::memory::GuestRam;
     use crate::test_support::fuse::{
-        self, CANCEL_PRUNE, CREATE, ENFILE, ENODEV, FORGET, FSYNC, GETATTR, LOOKUP, MountedShare,
-        O_RDWR, OPEN, OPENDIR, PendingRequest, READ, READDIR, RECEIVE_PRUNE, RELEASEDIR, RMDIR,
-        ROOT, ShareLayout, ShareLimits, WRITE,
+        self, CREATE, ENFILE, ENODEV, FORGET, FSYNC, GETATTR, LOOKUP, MountedShare, O_RDONLY,
+        O_RDWR, OPEN, OPENDIR, PendingRequest, READ, READDIR, RENAME, RMDIR, ROOT, Share,
+        ShareLayout, WRITE, open_shares,
     };
-    use terra_platform::filesystem::share_pool::MIN_OPERATION_DESCRIPTORS;
+    use terra_platform::filesystem::share::MIN_OPEN_FILES;
 
     type BodyForHandle = fn(u64) -> Vec<u8>;
     /// The `(opcode, node, body)` that a stalled metadata call is sent as, from the slow file's
     /// node and an open directory's handle.
     type MetadataRequest = fn(u64, u64) -> (u32, u64, Vec<u8>);
 
-    struct Mounted {
-        share: MountedShare,
+    async fn mount(share: Share, gate: Option<(Arc<IoGate>, GateMode)>) -> MountedShare {
+        let engine = device_engine().unwrap();
+        let component = Component::new(&engine, crate::test_fixtures::wasm::SHARE).unwrap();
+        let mut mounted = MountedShare::mount_with_linker(
+            &component,
+            &engine,
+            share,
+            "test",
+            ShareLayout::RING_128,
+            128,
+            move |linker| match &gate {
+                Some((gate, mode)) => install_io_gate(linker, gate, *mode),
+                None => Ok(()),
+            },
+        )
+        .await
+        .unwrap();
+        mounted.initialize().await;
+        mounted
     }
 
-    impl Mounted {
-        async fn new(
-            pool: Arc<SharePool>,
-            share_index: usize,
-            gate: Option<(Arc<IoGate>, GateMode)>,
-        ) -> Self {
-            let engine = device_engine().unwrap();
-            let component = Component::new(&engine, crate::test_fixtures::wasm::SHARE).unwrap();
-            let share = MountedShare::mount_with_linker(
-                &component,
-                &engine,
-                pool,
-                share_index,
-                "test",
-                ShareLayout::RING_128,
-                ShareLimits::UNLIMITED,
-                move |linker| match &gate {
-                    Some((gate, mode)) => install_io_gate(linker, gate, *mode),
-                    None => Ok(()),
-                },
-            )
-            .await
-            .unwrap();
-            let mut mounted = Self { share };
-            mounted.initialize_prune().await;
-            mounted
-        }
+    /// The node of `name` in the root, and a handle on it.
+    async fn open_file(mounted: &mut MountedShare, name: &str, flags: u32) -> (u64, u64) {
+        let node = mounted.lookup(ROOT, name).await;
+        (node, mounted.open(node, flags).await)
+    }
 
-        async fn initialize_prune(&mut self) {
-            let reply = self
-                .request(fuse::INIT, ROOT, &fuse::init_prune_body())
-                .await;
-            assert_eq!(fuse::reply_u32(&reply, 48), fuse::INIT_PRUNE);
-        }
-
-        fn submit(&mut self, slot: u16, opcode: u32, node: u64, body: &[u8]) -> PendingRequest {
-            self.share.submit(slot, opcode, node, body).unwrap()
-        }
-
-        async fn receive(&self, target: PendingRequest) -> Vec<u8> {
-            self.share
-                .try_receive(target, Duration::from_secs(3))
-                .await
-                .expect("a stalled operation must not block this request")
-        }
-
-        async fn request(&mut self, opcode: u32, node: u64, body: &[u8]) -> Vec<u8> {
-            self.request_with_error(opcode, node, body, 0).await
-        }
-
-        async fn request_with_error(
-            &mut self,
-            opcode: u32,
-            node: u64,
-            body: &[u8],
-            expected_error: i32,
-        ) -> Vec<u8> {
-            let target = self.submit(1, opcode, node, body);
-            let response = self.receive(target).await;
-            assert_eq!(
-                fuse::reply_error(&response),
-                expected_error,
-                "FUSE opcode {opcode} on node {node}"
-            );
-            response
-        }
-
-        async fn lookup(&mut self, name: &str) -> u64 {
-            let entry = self.request(LOOKUP, ROOT, &fuse::name_body(name)).await;
-            fuse::reply_u64(&entry, 16)
-        }
-
-        async fn open(&mut self, name: &str) -> (u64, u64) {
-            self.open_with_flags(name, fuse::O_RDONLY).await
-        }
-
-        async fn open_with_flags(&mut self, name: &str, flags: u32) -> (u64, u64) {
-            let node = self.lookup(name).await;
-            let opened = self.request(OPEN, node, &fuse::open_body(flags)).await;
-            (node, fuse::reply_u64(&opened, 16))
-        }
-
-        /// Looks `name` up in the root, then opens and releases it as a directory so the host
-        /// keeps it cached.
-        async fn cache_directory(&mut self, name: &str) -> u64 {
-            let node = self.lookup(name).await;
-            let opened = self.request(OPENDIR, node, &[0; 8]).await;
-            let handle = fuse::reply_u64(&opened, 16);
-            self.request(RELEASEDIR, node, &handle.to_le_bytes()).await;
-            node
-        }
-
-        /// The memory a request's reply would fill, which stays zero until the reply is published.
-        fn reply_header(&self, pending: PendingRequest) -> Vec<u8> {
-            self.share.ram().memory().read(pending.output, 16).unwrap()
-        }
+    /// The memory a request's reply would fill, which stays zero until the reply is published.
+    fn reply_header(mounted: &MountedShare, pending: PendingRequest) -> Vec<u8> {
+        mounted.ram().memory().read(pending.output, 16).unwrap()
     }
 
     /// A read of the first byte at `offset`.
@@ -435,7 +361,14 @@ mod tests {
         (root, path)
     }
 
-    async fn mount_gated(operation: Operation) -> (tempfile::TempDir, Mounted, Arc<IoGate>) {
+    async fn mount_gated(operation: Operation) -> (tempfile::TempDir, MountedShare, Arc<IoGate>) {
+        mount_with_gate(operation, GateMode::Stall(operation)).await
+    }
+
+    async fn mount_with_gate(
+        operation: Operation,
+        mode: GateMode,
+    ) -> (tempfile::TempDir, MountedShare, Arc<IoGate>) {
         let (root, path) = fixture_root();
         let gate = IoGate::new();
         let access = if operation == Operation::Read {
@@ -444,21 +377,21 @@ mod tests {
             AccessMode::ReadWrite
         };
         let grant = ShareGrant::new(&path, access).unwrap();
-        let pool = SharePool::with_capacity(root_handles(&[grant]), 1024).unwrap();
-        let mounted = Mounted::new(pool, 0, Some((gate.clone(), GateMode::Stall(operation)))).await;
+        let share = open_shares(&[grant], Some(1024)).remove(0);
+        let mounted = mount(share, Some((gate.clone(), mode))).await;
         (root, mounted, gate)
     }
 
-    /// Mounts a share whose descriptor drops the returned gate can hold, over a pool of
+    /// Mounts a share whose descriptor drops the returned gate can hold, over a budget of
     /// `capacity` descriptors.
     async fn mount_with_blockable_drops(
         capacity: usize,
-    ) -> (tempfile::TempDir, Mounted, Arc<IoGate>) {
+    ) -> (tempfile::TempDir, MountedShare, Arc<IoGate>) {
         let (root, path) = fixture_root();
         let gate = IoGate::new();
         let grant = ShareGrant::new(&path, AccessMode::ReadWrite).unwrap();
-        let pool = SharePool::with_capacity(root_handles(&[grant]), capacity).unwrap();
-        let mounted = Mounted::new(pool, 0, Some((gate.clone(), GateMode::RetireDrops))).await;
+        let share = open_shares(&[grant], Some(capacity)).remove(0);
+        let mounted = mount(share, Some((gate.clone(), GateMode::RetireDrops))).await;
         (root, mounted, gate)
     }
 
@@ -493,18 +426,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn stalled_read_allows_other_io_and_shutdown() {
         let (_root, mut mounted, gate) = mount_gated(Operation::Read).await;
-        let (slow_node, slow_handle) = mounted.open("slow").await;
-        let (fast_node, fast_handle) = mounted.open("fast").await;
+        let (slow_node, slow_handle) = open_file(&mut mounted, "slow", O_RDONLY).await;
+        let (fast_node, fast_handle) = open_file(&mut mounted, "fast", O_RDONLY).await;
         gate.arm(1);
         let slow = mounted.submit(0, READ, slow_node, &read_body(slow_handle, 0));
         gate.wait_started(1).await;
         let fast = mounted
-            .request(READ, fast_node, &read_body(fast_handle, 1))
+            .request(READ, fast_node, &read_body(fast_handle, 1), 0)
             .await;
         assert_eq!(&fast[16..], b"a");
-        mounted.request(GETATTR, slow_node, &[]).await;
-        mounted.lookup("slow").await;
-        assert_eq!(mounted.reply_header(slow), vec![0; 16]);
+        mounted.request(GETATTR, slow_node, &[], 0).await;
+        mounted.lookup(ROOT, "slow").await;
+        assert_eq!(reply_header(&mounted, slow), vec![0; 16]);
         gate.release.notify_one();
         assert_eq!(&mounted.receive(slow).await[16..], b"s");
         gate.dropped.acquire().await.unwrap().forget();
@@ -512,7 +445,7 @@ mod tests {
         let _slow = mounted.submit(0, READ, slow_node, &read_body(slow_handle, 0));
         gate.wait_started(1).await;
         let shutdown = Instant::now();
-        mounted.share.channel().close().unwrap();
+        mounted.close();
         assert!(shutdown.elapsed() < Duration::from_secs(3));
         gate.release.notify_one();
         tokio::time::timeout(GATE_ARRIVAL, gate.dropped.acquire())
@@ -520,7 +453,7 @@ mod tests {
             .expect("the abandoned host read eventually releases its resources")
             .unwrap()
             .forget();
-        mounted.share.abort_and_join().await;
+        mounted.abort_and_join().await;
     }
 
     /// The host moves bytes into guest buffers itself, so a reset that returned earlier would let
@@ -528,11 +461,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn reset_waits_for_running_reads_and_drops_their_replies() {
         let (_root, mut mounted, gate) = mount_gated(Operation::Read).await;
-        let (node, handle) = mounted.open("slow").await;
+        let (node, handle) = open_file(&mut mounted, "slow", O_RDONLY).await;
         gate.arm(1);
         let slow = mounted.submit(0, READ, node, &read_body(handle, 0));
         gate.wait_started(1).await;
-        let channel = mounted.share.channel().clone();
+        let channel = mounted.channel().clone();
         let reset = tokio::task::spawn_blocking(move || {
             channel.write(crate::test_support::virtio::STATUS, &[0; 4])
         });
@@ -540,9 +473,9 @@ mod tests {
         assert!(!reset.is_finished());
         gate.release.notify_one();
         reset.await.unwrap().unwrap();
-        assert_eq!(mounted.reply_header(slow), vec![0; 16]);
-        mounted.share.channel().close().unwrap();
-        mounted.share.abort_and_join().await;
+        assert_eq!(reply_header(&mounted, slow), vec![0; 16]);
+        mounted.close();
+        mounted.abort_and_join().await;
     }
 
     /// A blocked write or fsync must permit unrelated I/O, and close must
@@ -558,20 +491,20 @@ mod tests {
         ];
         for (operation, opcode, body) in cases {
             let (_root, mut mounted, gate) = mount_gated(operation).await;
-            let (node, handle) = mounted.open_with_flags("slow", O_RDWR).await;
-            let (fast_node, fast_handle) = mounted.open("fast").await;
+            let (node, handle) = open_file(&mut mounted, "slow", O_RDWR).await;
+            let (fast_node, fast_handle) = open_file(&mut mounted, "fast", O_RDONLY).await;
             // The close that follows flushes the open file, which stalls too.
             gate.arm(2);
             let pending = mounted.submit(0, opcode, node, &body(handle));
             gate.wait_started(1).await;
             assert_eq!(
                 &mounted
-                    .request(READ, fast_node, &read_body(fast_handle, 0))
+                    .request(READ, fast_node, &read_body(fast_handle, 0), 0)
                     .await[16..],
                 b"f"
             );
             let start = Instant::now();
-            let error = mounted.share.channel().close().unwrap_err();
+            let error = mounted.channel().close().unwrap_err();
             assert!(
                 format!("{error:#}").contains("MMIO filesystem device error"),
                 "{error:#}"
@@ -581,26 +514,26 @@ mod tests {
                 gate.started.available_permits() > 0,
                 "close did not attempt a flush"
             );
-            assert_eq!(mounted.reply_header(pending), vec![0; 16]);
-            mounted.share.channel().close().unwrap();
+            assert_eq!(reply_header(&mounted, pending), vec![0; 16]);
+            mounted.close();
             gate.release.notify_waiters();
-            mounted.share.abort_and_join().await;
+            mounted.abort_and_join().await;
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn close_waits_for_responsive_flush() {
         let (_root, mut mounted, gate) = mount_gated(Operation::Sync).await;
-        mounted.open_with_flags("slow", O_RDWR).await;
-        mounted.open_with_flags("fast", O_RDWR).await;
+        open_file(&mut mounted, "slow", O_RDWR).await;
+        open_file(&mut mounted, "fast", O_RDWR).await;
         gate.arm(2);
-        let channel = mounted.share.channel().clone();
+        let channel = mounted.channel().clone();
         let close = tokio::task::spawn_blocking(move || channel.close());
         gate.wait_started(2).await;
         assert!(!close.is_finished());
         gate.release.notify_waiters();
         close.await.unwrap().unwrap();
-        mounted.share.abort_and_join().await;
+        mounted.abort_and_join().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -618,24 +551,24 @@ mod tests {
         ];
         for (operation, stalled_request) in requests {
             let (_root, mut mounted, gate) = mount_gated(operation).await;
-            let (slow_node, _) = mounted.open("slow").await;
-            let (fast_node, fast_handle) = mounted.open("fast").await;
-            let directory = mounted.request(OPENDIR, ROOT, &[0; 8]).await;
+            let (slow_node, _) = open_file(&mut mounted, "slow", O_RDONLY).await;
+            let (fast_node, fast_handle) = open_file(&mut mounted, "fast", O_RDONLY).await;
+            let directory = mounted.request(OPENDIR, ROOT, &[0; 8], 0).await;
             let (opcode, node, body) = stalled_request(slow_node, fuse::reply_u64(&directory, 16));
             gate.arm(1);
             let pending = mounted.submit(0, opcode, node, &body);
             gate.wait_started(1).await;
             assert_eq!(
                 &mounted
-                    .request(READ, fast_node, &read_body(fast_handle, 0))
+                    .request(READ, fast_node, &read_body(fast_handle, 0), 0)
                     .await[16..],
                 b"f"
             );
-            mounted.initialize_prune().await;
-            mounted.share.channel().close().unwrap();
+            mounted.initialize().await;
+            mounted.close();
             gate.release.notify_waiters();
-            let ram = mounted.share.ram().clone();
-            mounted.share.abort_and_join().await;
+            let ram = mounted.ram().clone();
+            mounted.abort_and_join().await;
             assert_eq!(ram.memory().read(pending.output, 16).unwrap(), vec![0; 16]);
         }
     }
@@ -643,14 +576,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn stalled_open_cannot_change_the_new_mount_after_init() {
         let (_root, mut mounted, gate) = mount_gated(Operation::Open).await;
-        let slow_node = mounted.lookup("slow").await;
-        let open = fuse::open_body(fuse::O_RDONLY);
+        let slow_node = mounted.lookup(ROOT, "slow").await;
+        let open = fuse::open_body(O_RDONLY);
         gate.arm(1);
         let old_open = mounted.submit(0, OPEN, slow_node, &open);
         gate.wait_started(1).await;
 
-        mounted.initialize_prune().await;
-        let fast_node = mounted.lookup("fast").await;
+        mounted.initialize().await;
+        let fast_node = mounted.lookup(ROOT, "fast").await;
         assert_eq!(fast_node, slow_node);
         gate.arm(1);
         let new_open = mounted.submit(2, OPEN, fast_node, &open);
@@ -658,19 +591,21 @@ mod tests {
 
         gate.release.notify_one();
         assert_eq!(fuse::reply_error(&mounted.receive(old_open).await), ENODEV);
-        let forget = mounted.submit(3, FORGET, fast_node, &1_u64.to_le_bytes());
+        let forget = mounted
+            .submit_forget(FORGET, fast_node, &1_u64.to_le_bytes())
+            .unwrap();
         assert_eq!(mounted.receive(forget).await, b"");
-        mounted.request(GETATTR, fast_node, &[]).await;
+        mounted.request(GETATTR, fast_node, &[], 0).await;
         gate.release.notify_one();
         let reply = mounted.receive(new_open).await;
         assert_eq!(fuse::reply_error(&reply), 0);
         let handle = fuse::reply_u64(&reply, 16);
         let read = mounted
-            .request(READ, fast_node, &read_body(handle, 0))
+            .request(READ, fast_node, &read_body(handle, 0), 0)
             .await;
         assert_eq!(&read[16..], b"f");
-        mounted.share.channel().close().unwrap();
-        mounted.share.abort_and_join().await;
+        mounted.close();
+        mounted.abort_and_join().await;
     }
 
     /// The component counts a listing only once all of it arrived, so several at once would run it
@@ -681,7 +616,7 @@ mod tests {
         let mut listings = Vec::new();
         gate.arm(2);
         for slot in [2, 3] {
-            let directory = mounted.request(OPENDIR, ROOT, &[0; 8]).await;
+            let directory = mounted.request(OPENDIR, ROOT, &[0; 8], 0).await;
             let body = fuse::io_body(fuse::reply_u64(&directory, 16), 0, 256);
             listings.push(mounted.submit(slot, READDIR, ROOT, &body));
         }
@@ -694,50 +629,44 @@ mod tests {
         for listing in listings {
             assert_eq!(fuse::reply_error(&mounted.receive(listing).await), 0);
         }
-        mounted.share.channel().close().unwrap();
-        mounted.share.abort_and_join().await;
+        mounted.close();
+        mounted.abort_and_join().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn stalled_directory_removal_waits_without_stalling_requests() {
         let (root, mut mounted, gate) = mount_gated(Operation::DirectoryRemoval).await;
         std::fs::create_dir(root.path().join("directory")).unwrap();
-        mounted.cache_directory("directory").await;
+        mounted.lookup(ROOT, "directory").await;
         gate.arm(1);
         let removal = mounted.submit(0, RMDIR, ROOT, &fuse::name_body("directory"));
         gate.wait_started(1).await;
         let getattr = mounted.submit(2, GETATTR, ROOT, &[]);
         assert_eq!(fuse::reply_error(&mounted.receive(getattr).await), 0);
-        assert!(
-            removal
-                .try_read_reply(mounted.share.ram())
-                .unwrap()
-                .is_none()
-        );
+        assert!(removal.try_read_reply(mounted.ram()).unwrap().is_none());
         gate.release.notify_waiters();
         assert_eq!(fuse::reply_error(&mounted.receive(removal).await), 0);
         assert!(!root.path().join("directory").exists());
-        mounted.share.channel().close().unwrap();
-        mounted.share.abort_and_join().await;
+        mounted.close();
+        mounted.abort_and_join().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn stalled_descriptor_drops_remain_bounded_and_do_not_block_init_or_close() {
-        let (root, mut mounted, gate) =
-            mount_with_blockable_drops(1 + MIN_OPERATION_DESCRIPTORS).await;
-        for _ in 0..2 {
-            mounted.open("slow").await;
-        }
-        for index in 0..MIN_OPERATION_DESCRIPTORS - 2 {
-            mounted.open(&format!("slot-{index}")).await;
+        let (root, mut mounted, gate) = mount_with_blockable_drops(1 + MIN_OPEN_FILES).await;
+        let node = mounted.lookup(ROOT, "slow").await;
+        for _ in 0..MIN_OPEN_FILES {
+            mounted
+                .request(OPEN, node, &fuse::open_body(O_RDONLY), 0)
+                .await;
         }
         let release = gate.block_drops();
-        mounted.initialize_prune().await;
+        mounted.initialize().await;
         gate.wait_started(1).await;
         let create = fuse::create_body("fast");
         let denied = mounted.submit(1, CREATE, ROOT, &create);
         assert_eq!(fuse::reply_error(&mounted.receive(denied).await), ENFILE);
-        mounted.request(CANCEL_PRUNE, ROOT, &[]).await;
+        mounted.request(GETATTR, ROOT, &[], 0).await;
         drop(release);
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -745,42 +674,47 @@ mod tests {
                 if fuse::reply_error(&mounted.receive(attempt).await) == 0 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .unwrap();
         let release = gate.block_drops();
-        mounted.share.channel().close().unwrap();
+        mounted.close();
         drop(release);
-        mounted.share.abort_and_join().await;
+        mounted.abort_and_join().await;
         drop(root);
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn cancellation_uses_the_reserved_descriptors_on_a_full_request_ring() {
+    async fn forget_uses_the_hiprio_queue_when_the_request_ring_is_full() {
         let (_root, mut mounted, gate) = mount_gated(Operation::Read).await;
         let mut handles = Vec::new();
-        for index in 0..62 {
-            handles.push(mounted.open(&format!("slot-{index}")).await);
+        for index in 0..64 {
+            handles.push(open_file(&mut mounted, &format!("slot-{index}"), O_RDONLY).await);
         }
         gate.arm(handles.len());
+        let mut pending = Vec::new();
+        let first = handles[0].0;
         for (index, (node, handle)) in handles.into_iter().enumerate() {
-            mounted.submit(
+            pending.push(mounted.submit(
                 u16::try_from(index).unwrap(),
                 READ,
                 node,
                 &read_body(handle, 0),
-            );
+            ));
         }
-        gate.wait_started(62).await;
-        let receive = mounted.submit(62, RECEIVE_PRUNE, ROOT, &[]);
-        let cancel = mounted.submit(63, CANCEL_PRUNE, ROOT, &[]);
-        assert_eq!(fuse::reply_error(&mounted.receive(cancel).await), 0);
-        assert_eq!(fuse::reply_error(&mounted.receive(receive).await), ENODEV);
-        mounted.share.channel().close().unwrap();
+        gate.wait_started(64).await;
+        let forget = mounted
+            .submit_forget(FORGET, first, &1_u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(mounted.receive(forget).await, Vec::<u8>::new());
         gate.release.notify_waiters();
-        mounted.share.abort_and_join().await;
+        for read in pending {
+            assert_eq!(&mounted.receive(read).await[16..], b"s");
+        }
+        mounted.close();
+        mounted.abort_and_join().await;
     }
 
     #[test]
@@ -796,22 +730,20 @@ mod tests {
             let (_healthy_root, healthy_path) = fixture_root();
             let stalled_grant = ShareGrant::new(&stalled_path, AccessMode::ReadWrite).unwrap();
             let healthy_grant = ShareGrant::new(&healthy_path, AccessMode::ReadWrite).unwrap();
-            let pool = SharePool::with_capacity(root_handles(&[stalled_grant, healthy_grant]), 128)
-                .unwrap();
+            let mut shares = open_shares(&[stalled_grant, healthy_grant], Some(128));
             let gate = IoGate::new();
-            let mut stalled = Mounted::new(
-                Arc::clone(&pool),
-                0,
+            let mut healthy = mount(shares.remove(1), None).await;
+            let mut stalled = mount(
+                shares.remove(0),
                 Some((gate.clone(), GateMode::RetireDrops)),
             )
             .await;
-            let mut healthy = Mounted::new(Arc::clone(&pool), 1, None).await;
             for index in 0..40 {
-                stalled.open(&format!("slot-{index}")).await;
+                open_file(&mut stalled, &format!("slot-{index}"), O_RDONLY).await;
             }
 
             let release = gate.block_drops();
-            stalled.initialize_prune().await;
+            stalled.initialize().await;
             tokio::time::timeout(
                 Duration::from_secs(3),
                 gate.drop_started.acquire_many(
@@ -824,23 +756,23 @@ mod tests {
             .forget();
 
             tokio::time::timeout(Duration::from_secs(3), async {
-                let (node, handle) = healthy.open("fast").await;
+                let (node, handle) = open_file(&mut healthy, "fast", O_RDONLY).await;
                 let read = healthy.submit(0, READ, node, &fuse::io_body(handle, 0, 4));
                 assert_eq!(&healthy.receive(read).await[16..], b"fast");
                 read_disk_bytes().await;
             })
             .await
             .unwrap();
-            stalled.share.channel().close().unwrap();
-            stalled.share.abort_and_join().await;
-            healthy.share.channel().close().unwrap();
-            healthy.share.abort_and_join().await;
+            stalled.close();
+            stalled.abort_and_join().await;
+            healthy.close();
+            healthy.abort_and_join().await;
             drop(release);
         });
         runtime.shutdown_timeout(Duration::from_secs(1));
     }
 
-    /// Two mounts share a pool with two descriptors to spare; one holds drops blocked across its
+    /// Two mounts share a budget of [`MIN_OPEN_FILES`] open files; one holds drops blocked across its
     /// INIT while the other and a guest disk keep working, and its close does not wait for them.
     async fn stalled_cleanup_tiny_pool_case(
         same_root: bool,
@@ -856,40 +788,38 @@ mod tests {
             ShareGrant::new(&base_a, access_a).unwrap(),
             ShareGrant::new(&base_b, access_b).unwrap(),
         ];
-        let pool =
-            SharePool::with_capacity(root_handles(&grants), 2 + MIN_OPERATION_DESCRIPTORS).unwrap();
+        let mut shares = open_shares(&grants, Some(2 + MIN_OPEN_FILES));
         let gate = IoGate::new();
-        let mut mounted_a = Mounted::new(
-            Arc::clone(&pool),
-            0,
+        let mut mounted_b = mount(shares.remove(1), None).await;
+        let mut mounted_a = mount(
+            shares.remove(0),
             Some((gate.clone(), GateMode::RetireDrops)),
         )
         .await;
-        let mut mounted_b = Mounted::new(Arc::clone(&pool), 1, None).await;
-        for name in ["slot-0", "slot-1"] {
-            mounted_a.open(name).await;
-        }
+        open_file(&mut mounted_a, "slot-0", O_RDONLY).await;
         let release = gate.block_drops();
-        mounted_a.initialize_prune().await;
+        mounted_a.initialize().await;
         tokio::time::timeout(Duration::from_secs(3), gate.drop_started.acquire())
             .await
             .unwrap()
             .unwrap()
             .forget();
 
-        let (node, handle) = mounted_b.open("fast").await;
+        let (node, handle) = open_file(&mut mounted_b, "fast", O_RDONLY).await;
         assert_eq!(
-            &mounted_b.request(READ, node, &read_body(handle, 0)).await[16..],
+            &mounted_b
+                .request(READ, node, &read_body(handle, 0), 0)
+                .await[16..],
             b"f"
         );
         read_disk_bytes().await;
         let start = Instant::now();
-        mounted_a.share.channel().close().unwrap();
+        mounted_a.close();
         assert!(start.elapsed() < Duration::from_secs(3));
         drop(release);
-        mounted_a.share.abort_and_join().await;
-        mounted_b.share.channel().close().unwrap();
-        mounted_b.share.abort_and_join().await;
+        mounted_a.abort_and_join().await;
+        mounted_b.close();
+        mounted_b.abort_and_join().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -897,5 +827,57 @@ mod tests {
         stalled_cleanup_tiny_pool_case(false, AccessMode::ReadWrite, AccessMode::ReadWrite).await;
         stalled_cleanup_tiny_pool_case(true, AccessMode::ReadWrite, AccessMode::ReadOnly).await;
         stalled_cleanup_tiny_pool_case(true, AccessMode::ReadOnly, AccessMode::ReadWrite).await;
+    }
+
+    /// A request resolves its path before the host looks, so a rename of an ancestor in between
+    /// must not turn into ESTALE.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_during_a_stalled_request_does_not_make_its_node_stale() {
+        let cases: [(Operation, u32, Vec<u8>); 2] = [
+            (Operation::Stat, GETATTR, Vec::new()),
+            (Operation::Open, OPEN, fuse::open_body(O_RDONLY)),
+        ];
+        for (operation, opcode, body) in cases {
+            let (root, mut mounted, gate) =
+                mount_with_gate(operation, GateMode::StallBefore(operation)).await;
+            std::fs::create_dir(root.path().join("directory")).unwrap();
+            std::fs::write(root.path().join("directory/child"), "child").unwrap();
+            let directory = mounted.lookup(ROOT, "directory").await;
+            let entry = mounted
+                .request(LOOKUP, directory, &fuse::name_body("child"), 0)
+                .await;
+            let child = fuse::reply_u64(&entry, 16);
+            gate.arm(1);
+            let pending = mounted.submit(0, opcode, child, &body);
+            gate.wait_started(1).await;
+            mounted
+                .request(RENAME, ROOT, &fuse::rename_body("directory", "moved"), 0)
+                .await;
+            gate.release.notify_one();
+            let reply = mounted.receive(pending).await;
+            assert_eq!(fuse::reply_error(&reply), 0, "FUSE opcode {opcode}");
+            mounted.close();
+            mounted.abort_and_join().await;
+        }
+    }
+
+    /// The host answered the LOOKUP with the old name, which the rename has since replaced.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lookup_overtaken_by_a_rename_does_not_move_the_node_back() {
+        let (_root, mut mounted, gate) = mount_gated(Operation::Lookup).await;
+        let node = mounted.lookup(ROOT, "slow").await;
+        gate.arm(1);
+        let lookup = mounted.submit(0, LOOKUP, ROOT, &fuse::name_body("slow"));
+        gate.wait_started(1).await;
+        mounted
+            .request(RENAME, ROOT, &fuse::rename_body("slow", "moved"), 0)
+            .await;
+        gate.release.notify_one();
+        let reply = mounted.receive(lookup).await;
+        assert_eq!(fuse::reply_error(&reply), 0);
+        assert_eq!(fuse::reply_u64(&reply, 16), node);
+        mounted.request(GETATTR, node, &[], 0).await;
+        mounted.close();
+        mounted.abort_and_join().await;
     }
 }

@@ -9,36 +9,12 @@ interface transport {
 interface host {
     use terra:host/memory@0.1.0.{guest-range};
 
-    enum error {
-        access,
-        not-permitted,
-        read-only,
-        missing,
-        stale,
-        not-directory,
-        is-directory,
-        exists,
-        not-empty,
-        loop,
-        invalid,
-        name-too-long,
-        unsupported,
-        cross-device,
-        busy,
-        no-space,
-        too-many-links,
-        bad-descriptor,
-        overflow,
-        descriptor-budget,
-        logical-capacity,
-        out-of-memory,
-        file-too-large,
-        text-file-busy,
-        io,
-    }
+    /// A Linux error number, on every host.
+    type errno = s32;
 
     enum access { read, write, read-write }
     enum disposition { create, exclusive }
+    enum entry-type { non-directory, directory }
     enum file-kind { directory, regular-file, symbolic-link, block-device, character-device, fifo, socket, other }
 
     record instant {
@@ -52,9 +28,16 @@ interface host {
         low: u64,
     }
 
-    record file-stat {
+    /// One host object. The generation tells a file or directory from an earlier one that had the
+    /// same identity; it is 0 where the host cannot tell.
+    record object {
         identity: identity,
+        generation: u64,
         kind: file-kind,
+    }
+
+    record file-stat {
+        object: object,
         mode: option<u32>,
         link-count: u64,
         size: u64,
@@ -85,36 +68,44 @@ interface host {
         kind: file-kind,
     }
 
-    resource descriptor {}
     resource opened {}
 
-    record entry {
-        descriptor: descriptor,
-        stat: file-stat,
+    /// Where the device last saw an object: its path below the open directory `base`, or below the
+    /// share root. An empty path is where the path starts. The host answers `ESTALE` when another
+    /// object, or none, is at a path.
+    record location {
+        base: option<borrow<opened>>,
+        path: string,
+        object: object,
     }
 
-    root: async func() -> result<entry, error>;
-    lookup: async func(parent: borrow<descriptor>, name: string) -> result<entry, error>;
-    stat: async func(descriptor: borrow<descriptor>) -> result<file-stat, error>;
-    identities-at: async func(opened: borrow<opened>, names: list<string>) -> result<list<result<identity, error>>, error>;
-    open: async func(descriptor: borrow<descriptor>, access: access, truncate: bool) -> result<opened, error>;
-    open-directory: async func(descriptor: borrow<descriptor>) -> result<opened, error>;
-    create: async func(parent: borrow<descriptor>, name: string, access: access, disposition: disposition, truncate: bool, mode: u32) -> result<tuple<entry, opened>, error>;
-    mkdir: async func(parent: borrow<descriptor>, name: string, mode: u32) -> result<entry, error>;
-    set-attributes: async func(descriptor: borrow<descriptor>, changes: attribute-changes) -> result<file-stat, error>;
-    readlink: async func(descriptor: borrow<descriptor>) -> result<string, error>;
-    symlink: async func(parent: borrow<descriptor>, name: string, target: string) -> result<entry, error>;
-    link: async func(source: borrow<descriptor>, parent: borrow<descriptor>, name: string) -> result<file-stat, error>;
-    rename: async func(old-parent: borrow<descriptor>, old-name: string, new-parent: borrow<descriptor>, new-name: string) -> result<_, error>;
-    unlink: async func(parent: borrow<descriptor>, name: string) -> result<_, error>;
-    rmdir: async func(parent: borrow<descriptor>, name: string) -> result<_, error>;
+    record rename-outcome {
+        moved: object,
+        /// What the new name held before.
+        replaced: option<file-stat>,
+    }
+
+    root: async func() -> result<object, errno>;
+    lookup: async func(parent: location, name: string) -> result<file-stat, errno>;
+    stat: async func(location: location) -> result<file-stat, errno>;
+    stats-at: async func(opened: borrow<opened>, names: list<string>) -> result<list<result<file-stat, errno>>, errno>;
+    /// Opens a file, or a directory to list it.
+    open: async func(location: location, access: access, truncate: bool) -> result<opened, errno>;
+    create: async func(parent: location, name: string, access: access, disposition: disposition, truncate: bool, mode: u32) -> result<tuple<file-stat, opened>, errno>;
+    mkdir: async func(parent: location, name: string, mode: u32) -> result<file-stat, errno>;
+    set-attributes: async func(location: location, changes: attribute-changes) -> result<file-stat, errno>;
+    readlink: async func(location: location) -> result<string, errno>;
+    symlink: async func(parent: location, name: string, link-target: string) -> result<file-stat, errno>;
+    link: async func(source: location, parent: location, name: string) -> result<file-stat, errno>;
+    rename: async func(old-parent: location, old-name: string, new-parent: location, new-name: string) -> result<rename-outcome, errno>;
+    /// Returns what the name held.
+    remove: async func(parent: location, name: string, entry-type: entry-type) -> result<file-stat, errno>;
     /// Fills the guest ranges in order and returns the bytes read, short only at the end of the file.
-    read-into-guest: async func(opened: borrow<opened>, offset: u64, targets: list<guest-range>) -> result<u64, error>;
-    write-from-guest: async func(opened: borrow<opened>, offset: u64, sources: list<guest-range>) -> result<_, error>;
-    read-directory: async func(opened: borrow<opened>) -> result<list<directory-entry>, error>;
-    sync-data: async func(opened: borrow<opened>) -> result<_, error>;
-    sync-directory: async func(opened: borrow<opened>) -> result<_, error>;
-    statfs: async func(descriptor: borrow<descriptor>) -> result<filesystem-stat, error>;
+    read-into-guest: async func(opened: borrow<opened>, offset: u64, targets: list<guest-range>) -> result<u64, errno>;
+    write-from-guest: async func(opened: borrow<opened>, offset: u64, sources: list<guest-range>) -> result<_, errno>;
+    read-directory: async func(opened: borrow<opened>) -> result<list<directory-entry>, errno>;
+    sync: async func(opened: borrow<opened>) -> result<_, errno>;
+    statfs: async func(location: location) -> result<filesystem-stat, errno>;
 }
 
 world device {
