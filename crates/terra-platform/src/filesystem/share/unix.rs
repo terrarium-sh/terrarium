@@ -270,9 +270,15 @@ pub(super) fn create_open_at(
 
 pub(super) fn open_directory_beneath(directory: &File, path: &str) -> Result<File, FileError> {
     validate_path_for(path, LeafRules::Unix)?;
-    let flags = path_handle_flag().unwrap_or(OFlags::RDONLY) | OFlags::DIRECTORY;
+    let flags = SEARCH_ONLY | OFlags::DIRECTORY;
     open_beneath(directory, path, flags, Mode::empty())
 }
+
+/// Opens a directory to name entries in it, which needs no read permission.
+#[cfg(target_os = "linux")]
+const SEARCH_ONLY: OFlags = OFlags::PATH;
+#[cfg(target_os = "macos")]
+const SEARCH_ONLY: OFlags = OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned());
 
 /// `O_PATH`, where the system has it: a handle on metadata alone, which needs no read
 /// permission.

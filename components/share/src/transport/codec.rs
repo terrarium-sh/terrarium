@@ -95,12 +95,7 @@ fn attr(stat: &host::FileStat) -> [u8; ATTR_BYTES] {
         .into_iter()
         .enumerate()
     {
-        let (seconds, nanoseconds) = time.map_or((0, 0), |time| {
-            (
-                u64::try_from(time.seconds).unwrap_or_default(),
-                time.nanoseconds,
-            )
-        });
+        let (seconds, nanoseconds) = time.map_or((0, 0), |time| (time.seconds, time.nanoseconds));
         out[24 + 8 * index..32 + 8 * index].copy_from_slice(&seconds.to_le_bytes());
         out[48 + 4 * index..52 + 4 * index].copy_from_slice(&nanoseconds.to_le_bytes());
     }
@@ -141,7 +136,7 @@ pub(super) fn nodeless_entry_out(entry_ttl_secs: u64) -> Vec<u8> {
 
 pub(super) fn timestamp(seconds: u64, nanoseconds: u32) -> host::Instant {
     host::Instant {
-        seconds: i64::try_from(seconds).unwrap_or(i64::MAX),
+        seconds: seconds.cast_signed(),
         nanoseconds,
     }
 }

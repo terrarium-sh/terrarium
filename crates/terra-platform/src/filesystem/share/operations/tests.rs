@@ -945,6 +945,23 @@ mod unix {
         set_permissions(path, Permissions::from_mode(mode)).unwrap();
     }
 
+    /// The host's umask takes permissions from a new entry that the guest, which has already applied
+    /// its own, asked for.
+    #[test]
+    fn a_new_entry_has_the_mode_the_guest_asked_for() {
+        let mounted = Mounted::new(AccessMode::ReadWrite);
+        let root = mounted.root.at();
+        let (file, _) = root
+            .create("file", Access::Write, Disposition::Exclusive, false, 0o666)
+            .unwrap();
+        let directory = root.mkdir("directory", 0o777).unwrap();
+        for (name, stat, mode) in [("file", file, 0o666), ("directory", directory, 0o777)] {
+            let metadata = std::fs::metadata(mounted.base.join(name)).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, mode, "{name}");
+            assert_eq!(stat.mode.unwrap() & 0o777, mode, "{name}");
+        }
+    }
+
     #[test]
     fn metadata_and_names_need_no_read_permission() {
         let mounted = Mounted::new(AccessMode::ReadWrite);

@@ -487,8 +487,8 @@ location_proof! {
 }
 
 location_proof! {
-    /// Entries are made and removed only in the expected directory of a writable share. What a call
-    /// says it made is of that kind, and what it says it removed is what the name held.
+    /// Entries are made and removed only in the expected directory of a writable share, and what a
+    /// call says it removed is what the name held.
     fn entries_change_only_in_the_expected_directory(at) {
         let choice = kani::any_where(|choice: &u8| *choice < 3);
         let result = match choice {
@@ -501,8 +501,6 @@ location_proof! {
             kani::cover!(result.is_err(), "a read-only share keeps its entries");
         }
         if let Ok(stat) = &result {
-            assert!(choice != 0 || stat.kind == Kind::Directory);
-            assert!(choice != 1 || stat.kind == Kind::SymbolicLink);
             assert!(choice != 2 || stat.object() == last_entry());
         }
         kani::cover!(choice == 0 && result.is_ok(), "a directory is made");

@@ -83,6 +83,27 @@ fn set_times_body(seconds: u64) -> Vec<u8> {
     body
 }
 
+/// Linux sends and expects the seconds of a time before 1970 as a negative number.
+#[tokio::test(flavor = "multi_thread")]
+async fn times_before_1970_are_set_and_reported() {
+    const DAY_SECONDS: u64 = 24 * 60 * 60;
+    let root = tempfile::tempdir().expect("tempdir");
+    let path = root.path().join("file");
+    std::fs::write(&path, b"data").expect("fixture");
+    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
+    mounted.initialize().await;
+    let file = mounted.lookup(ROOT, "file").await;
+    let seconds = DAY_SECONDS.wrapping_neg();
+    let attributes = mounted
+        .request(SETATTR, file, &set_times_body(seconds), 0)
+        .await;
+    assert_eq!(fuse::reply_u64(&attributes, 64), seconds);
+    let modified = std::fs::metadata(&path).and_then(|metadata| metadata.modified());
+    let day_before = std::time::UNIX_EPOCH - std::time::Duration::from_secs(DAY_SECONDS);
+    assert_eq!(modified.expect("modified time"), day_before);
+    mounted.close();
+}
+
 /// A full-size write fits the host call. A larger one, which only a hostile guest kernel sends,
 /// is refused with EINVAL, and another request that takes several copies to read gets its answer.
 /// Both leave the device serving.
