@@ -2,7 +2,7 @@
 //! bytes between that port and the user's terminal.
 
 use crate::state::{BoxRef, Holder};
-use crate::sys::{POLL, RawTerminal, read_input, wait_for_input};
+use crate::sys::{POLL, RawTerminal, input_is_ready, read_input, wait_for_input};
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -58,8 +58,8 @@ pub async fn connect_to_agent(
         if hint_at.is_some_and(|at| Instant::now() > at) {
             hint_at = None;
             eprintln!(
-                "terra: still waiting for {bx}'s {what} - `{} --diagnostics --follow` shows the guest boot",
-                bx.build_logs_command()
+                "terra: still waiting for {bx}'s {what} - `{}` shows the guest boot",
+                bx.build_box_command("logs --diagnostics --follow")
             );
         }
         if let Err(error) = still_waiting() {
@@ -85,8 +85,8 @@ pub async fn connect_to_agent(
                     anyhow::ensure!(
                         hello == protocol::AGENT_HELLO,
                         "the agent in {bx} does not speak this terra's protocol - \
-                     `terra {name} stop` and start it again on this build",
-                        name = bx.get_name()
+                     `{}` and start it again on this build",
+                        bx.build_box_command("stop")
                     );
                     if protocol::write_frame_async(&mut stream, &service)
                         .await
@@ -106,45 +106,57 @@ pub async fn connect_to_running_agent(
     verb: &str,
     service: AgentService,
     what: &str,
-    timeout: Option<u64>,
+    timeout: Option<Duration>,
 ) -> Result<AsyncLocalStream> {
     ensure_running(bx, verb)?;
-    connect_to_agent(bx, service, what, wait_while_running(bx, timeout)).await
+    wait_for_agent(bx, service, what, timeout, || Ok(())).await
 }
 
 pub fn still_serving(bx: &BoxRef, stopped: &str) -> Result<()> {
-    match bx.get_holder()? {
-        Holder::Running => Ok(()),
-        Holder::SettingUp => Err(bx.setup_holds_it()),
-        Holder::Free => Err(anyhow::anyhow!("{bx} {stopped}")),
-    }
+    anyhow::ensure!(
+        bx.ensure_free_or_running()? == Holder::Running,
+        "{bx} {stopped}"
+    );
+    Ok(())
 }
 
 fn ensure_running(bx: &BoxRef, verb: &str) -> Result<()> {
     still_serving(
         bx,
         &format!(
-            "is not running - `terra {verb}` talks to the live agent \
-             (`terra {} -d` first)",
-            bx.get_name()
+            "is not running - `{verb}` needs a running box (`{}` first)",
+            bx.build_box_command("-d")
         ),
     )
 }
 
-pub(crate) fn wait_while_running(bx: &BoxRef, timeout: Option<u64>) -> impl FnMut() -> Result<()> {
-    let deadline =
-        timeout.map(|secs| (crate::sys::deadline_after(Duration::from_secs(secs)), secs));
-    move || {
-        still_serving(bx, "stopped before its agent answered")?;
-        if let Some((deadline, secs)) = deadline {
-            anyhow::ensure!(
-                Instant::now() < deadline,
-                "{bx}'s agent did not answer within the --agent-timeout of {secs}s \
-                 (still booting, or being set up?)"
-            );
-        }
-        Ok(())
+fn ensure_still_running(bx: &BoxRef) -> Result<()> {
+    still_serving(bx, "stopped before its agent answered")
+}
+
+pub(crate) async fn wait_for_agent(
+    bx: &BoxRef,
+    service: AgentService,
+    what: &str,
+    timeout: Option<Duration>,
+    mut check_vm: impl FnMut() -> Result<()>,
+) -> Result<AsyncLocalStream> {
+    let connect = connect_to_agent(bx, service, what, || {
+        ensure_still_running(bx)?;
+        check_vm()
+    });
+    let Some(limit) = timeout else {
+        return connect.await;
+    };
+    if !limit.is_zero()
+        && let Ok(result) = tokio::time::timeout(limit, connect).await
+    {
+        return result;
     }
+    anyhow::bail!(
+        "{bx}'s agent did not answer within --agent-timeout {} (still booting?)",
+        humantime::format_duration(limit)
+    )
 }
 
 /// Sends one session-control request and reads its one reply, named by `reply` in errors.
@@ -152,7 +164,7 @@ async fn request_control(
     bx: &BoxRef,
     verb: &str,
     request: &protocol::SessionControlRequest,
-    agent_timeout: Option<u64>,
+    agent_timeout: Option<Duration>,
     reply: &str,
 ) -> Result<SessionControlReply> {
     let mut stream = connect_to_running_agent(
@@ -180,7 +192,10 @@ fn answered_another_request(reply: &str) -> anyhow::Error {
     anyhow::anyhow!("the agent answered another request instead of sending {reply}")
 }
 
-pub async fn list_clients(bx: &BoxRef, agent_timeout: Option<u64>) -> Result<Vec<SessionClient>> {
+pub async fn list_clients(
+    bx: &BoxRef,
+    agent_timeout: Option<Duration>,
+) -> Result<Vec<SessionClient>> {
     const REPLY: &str = "the session listing";
     match request_control(
         bx,
@@ -198,7 +213,11 @@ pub async fn list_clients(bx: &BoxRef, agent_timeout: Option<u64>) -> Result<Vec
     }
 }
 
-pub async fn detach_client(bx: &BoxRef, client_id: u64, agent_timeout: Option<u64>) -> Result<()> {
+pub async fn detach_client(
+    bx: &BoxRef,
+    client_id: u64,
+    agent_timeout: Option<Duration>,
+) -> Result<()> {
     const REPLY: &str = "the detach reply";
     match request_control(
         bx,
@@ -219,7 +238,7 @@ pub async fn detach_client(bx: &BoxRef, client_id: u64, agent_timeout: Option<u6
     }
 }
 
-pub async fn detach_all(bx: &BoxRef, agent_timeout: Option<u64>) -> Result<u64> {
+pub async fn detach_all(bx: &BoxRef, agent_timeout: Option<Duration>) -> Result<u64> {
     const REPLY: &str = "the detach replies";
     match request_control(
         bx,
@@ -237,40 +256,186 @@ pub async fn detach_all(bx: &BoxRef, agent_timeout: Option<u64>) -> Result<u64> 
     }
 }
 
+const CSI: &[u8] = b"\x1b[";
+const MAX_EXTENDED_KEY_BYTES: usize = 64;
+/// How long a lone Escape waits for the rest of a key sequence that a read may have split.
+const ESCAPE_HOLD: Duration = Duration::from_millis(10);
+
+enum ControlKey {
+    Press(usize),
+    Partial(usize),
+}
+
+fn find_control_key(keys: &[u8], key: u8) -> Option<ControlKey> {
+    for (at, &byte) in keys.iter().enumerate() {
+        if byte == key {
+            return Some(ControlKey::Press(at));
+        }
+        if byte != CSI[0] {
+            continue;
+        }
+        let suffix = &keys[at..];
+        if suffix.len() == 1 {
+            return Some(ControlKey::Partial(at));
+        }
+        let Some(sequence) = suffix.strip_prefix(CSI) else {
+            continue;
+        };
+        let max_parameter_bytes = MAX_EXTENDED_KEY_BYTES - CSI.len();
+        let length = sequence
+            .iter()
+            .take(max_parameter_bytes)
+            .take_while(|byte| matches!(byte, b'0'..=b'9' | b':' | b';'))
+            .count();
+        if length == max_parameter_bytes {
+            continue;
+        }
+        let (parameters, rest) = sequence.split_at(length);
+        let Some(&end) = rest.first() else {
+            return Some(ControlKey::Partial(at));
+        };
+        if is_extended_control_key(parameters, end, key) {
+            return Some(ControlKey::Press(at));
+        }
+    }
+    None
+}
+
+/// Kitty sends `CHARACTER;MODIFIERS:EVENT u`, and `modifyOtherKeys` sends `27;MODIFIERS;CHARACTER ~`.
+fn is_extended_control_key(parameters: &[u8], end: u8, key: u8) -> bool {
+    const CTRL: u32 = 4;
+    const CAPS_AND_NUM_LOCK: u32 = 64 | 128;
+
+    let Ok(parameters) = std::str::from_utf8(parameters) else {
+        return false;
+    };
+    let mut fields = parameters.split(';');
+    let (character, modifiers, event) = match (end, fields.next(), fields.next(), fields.next()) {
+        (b'u', Some(character), Some(modifiers), _) if fields.next().is_none() => {
+            let character = character.split(':').next().unwrap_or_default();
+            let (modifiers, event) = modifiers.split_once(':').unwrap_or((modifiers, "1"));
+            (character, modifiers, event)
+        }
+        (b'~', Some("27"), Some(modifiers), Some(character)) if fields.next().is_none() => {
+            (character, modifiers, "1")
+        }
+        _ => return false,
+    };
+    let is_ctrl_alone = modifiers
+        .parse::<u32>()
+        .ok()
+        .and_then(|modifiers| modifiers.checked_sub(1))
+        .is_some_and(|modifiers| modifiers & !CAPS_AND_NUM_LOCK == CTRL);
+    is_ctrl_alone && character.parse() == Ok(key | 0x40) && matches!(event.parse::<u8>(), Ok(1 | 2))
+}
+
+struct StdinKeys {
+    detach_key: Option<u8>,
+    pending: Vec<u8>,
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct ReceivedKeys {
+    bytes: Vec<u8>,
+    detaches: bool,
+}
+
+impl StdinKeys {
+    fn new(detach_key: Option<u8>) -> Self {
+        Self {
+            detach_key,
+            pending: Vec::new(),
+        }
+    }
+
+    fn receive(&mut self, mut bytes: Vec<u8>) -> ReceivedKeys {
+        let Some(key) = self.detach_key else {
+            return ReceivedKeys {
+                bytes,
+                detaches: false,
+            };
+        };
+        if self.has_pending() {
+            self.pending.append(&mut bytes);
+            bytes = std::mem::take(&mut self.pending);
+        }
+        match find_control_key(&bytes, key) {
+            Some(ControlKey::Press(at)) => {
+                bytes.truncate(at);
+                return ReceivedKeys {
+                    bytes,
+                    detaches: true,
+                };
+            }
+            Some(ControlKey::Partial(at)) => self.pending = bytes.split_off(at),
+            None => {}
+        }
+        ReceivedKeys {
+            bytes,
+            detaches: false,
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn flush(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
 enum Input {
     Frame(ClientInput),
     Detach,
 }
 
+fn send_keys(sender: &tokio::sync::mpsc::Sender<Input>, keys: Vec<u8>) -> bool {
+    keys.is_empty()
+        || sender
+            .blocking_send(Input::Frame(ClientInput::Keys(keys)))
+            .is_ok()
+}
+
 fn spawn_stdin_reader(escape: Option<u8>, sender: tokio::sync::mpsc::Sender<Input>) {
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
+        let mut stdin_keys = StdinKeys::new(escape);
         while !sender.is_closed() {
             // Nobody waits for this thread, so input that arrives after the session stays unread.
-            if !wait_for_input(&stdin) || sender.is_closed() {
-                continue;
-            }
-            let mut keys = match read_input(&mut stdin) {
-                Ok(input) if input.is_empty() => break,
-                Ok(input) => input,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+            let is_ready = if stdin_keys.has_pending() {
+                std::thread::sleep(ESCAPE_HOLD);
+                input_is_ready(&stdin)
+            } else {
+                wait_for_input(&stdin)
             };
-            let escape_at = escape.and_then(|key| keys.iter().position(|byte| *byte == key));
-            keys.truncate(escape_at.unwrap_or(keys.len()));
-            if !keys.is_empty()
-                && sender
-                    .blocking_send(Input::Frame(ClientInput::Keys(keys)))
-                    .is_err()
-            {
+            if sender.is_closed() {
                 return;
             }
-            if escape_at.is_some() {
+            let ReceivedKeys { bytes, detaches } = if is_ready {
+                match read_input(&mut stdin) {
+                    Ok(input) if input.is_empty() => break,
+                    Ok(input) => stdin_keys.receive(input),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            } else {
+                ReceivedKeys {
+                    bytes: stdin_keys.flush(),
+                    detaches: false,
+                }
+            };
+            if !send_keys(&sender, bytes) {
+                return;
+            }
+            if detaches {
                 let _ = sender.blocking_send(Input::Detach);
                 return;
             }
         }
-        let _ = sender.blocking_send(Input::Frame(ClientInput::Eof));
+        if send_keys(&sender, stdin_keys.flush()) {
+            let _ = sender.blocking_send(Input::Frame(ClientInput::Eof));
+        }
     });
 }
 
@@ -281,6 +446,25 @@ enum PumpResult {
     Sigpipe,
 }
 
+impl PumpResult {
+    fn into_exec_status(self) -> Result<i32> {
+        match self {
+            Self::Exit(code) => Ok(code),
+            Self::Sigpipe => Ok(SHELL_SIGPIPE_STATUS),
+            Self::Detached => anyhow::bail!("the box answered an exec with a detach"),
+            Self::Closed => anyhow::bail!("the box stopped before the command finished"),
+        }
+    }
+
+    fn into_session_outcome(self) -> SessionOutcome {
+        match self {
+            Self::Exit(code) => SessionOutcome::Exited(code),
+            Self::Detached | Self::Sigpipe => SessionOutcome::Detached,
+            Self::Closed => SessionOutcome::Closed,
+        }
+    }
+}
+
 async fn output_loop(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     out: &mut dyn Write,
@@ -288,25 +472,24 @@ async fn output_loop(
     ctx: &'static str,
 ) -> Result<PumpResult> {
     loop {
-        match protocol::read_frame_async::<AgentOutput>(reader).await {
-            Ok(Some(AgentOutput::Out(bytes))) => {
-                if out.write_all(&bytes).and_then(|()| out.flush()).is_err() {
-                    return Ok(PumpResult::Sigpipe);
-                }
-            }
-            Ok(Some(AgentOutput::Err(bytes))) => {
-                let sink: &mut dyn Write = match &mut err {
-                    Some(err) => *err,
-                    None => out,
-                };
-                if sink.write_all(&bytes).and_then(|()| sink.flush()).is_err() {
-                    return Ok(PumpResult::Sigpipe);
-                }
-            }
+        let (bytes, is_stderr) = match protocol::read_frame_async::<AgentOutput>(reader).await {
+            Ok(Some(AgentOutput::Out(bytes))) => (bytes, false),
+            Ok(Some(AgentOutput::Err(bytes))) => (bytes, true),
             Ok(Some(AgentOutput::Exit { code })) => return Ok(PumpResult::Exit(code)),
             Ok(Some(AgentOutput::Detached)) => return Ok(PumpResult::Detached),
             Ok(None) => return Ok(PumpResult::Closed),
             Err(error) => return Err(error).context(ctx),
+        };
+        let sink: &mut dyn Write = match &mut err {
+            Some(err) if is_stderr => *err,
+            _ => out,
+        };
+        match sink.write_all(&bytes).and_then(|()| sink.flush()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                return Ok(PumpResult::Sigpipe);
+            }
+            Err(error) => return Err(error).context("writing the box's output"),
         }
     }
 }
@@ -369,18 +552,26 @@ async fn pump_stream(
     result
 }
 
-async fn pump_output(
-    reader: tokio::io::ReadHalf<AsyncLocalStream>,
-    writer: tokio::io::WriteHalf<AsyncLocalStream>,
+async fn pump_with_input(
+    stream: AsyncLocalStream,
     escape: Option<u8>,
     report_resizes: bool,
-    out: &mut dyn Write,
     err: Option<&mut dyn Write>,
     ctx: &'static str,
 ) -> Result<PumpResult> {
+    let (reader, writer) = tokio::io::split(stream);
     let (input_sender, input) = tokio::sync::mpsc::channel(16);
     spawn_stdin_reader(escape, input_sender);
-    pump_stream(reader, writer, input, report_resizes, out, err, ctx).await
+    pump_stream(
+        reader,
+        writer,
+        input,
+        report_resizes,
+        &mut std::io::stdout(),
+        err,
+        ctx,
+    )
+    .await
 }
 
 /// Run one exec to completion and hand back the command's exit status.
@@ -395,61 +586,59 @@ pub async fn pump_exec(stream: AsyncLocalStream, tty: bool) -> Result<i32> {
     } else {
         HostTerminal::stdio()
     };
-    let (reader, writer) = tokio::io::split(stream);
-    match pump_output(
-        reader,
-        writer,
+    pump_with_input(
+        stream,
         None,
         tty,
-        &mut std::io::stdout(),
         Some(&mut std::io::stderr()),
         "reading the command's output",
     )
     .await?
-    {
-        PumpResult::Exit(code) => Ok(code),
-        PumpResult::Sigpipe => Ok(SHELL_SIGPIPE_STATUS),
-        PumpResult::Detached => anyhow::bail!("the box answered an exec with a detach"),
-        PumpResult::Closed => anyhow::bail!("the box stopped before the command finished"),
-    }
+    .into_exec_status()
 }
 
-pub async fn pump_session(stream: AsyncLocalStream) -> Result<SessionOutcome> {
+pub async fn pump_session(bx: &BoxRef, stream: AsyncLocalStream) -> Result<SessionOutcome> {
     let _terminal = HostTerminal::raw();
-    let (reader, writer) = tokio::io::split(stream);
-    match pump_output(
-        reader,
-        writer,
+    let result = pump_with_input(
+        stream,
         Some(DETACH_KEY),
         true,
-        &mut std::io::stdout(),
         None,
         "reading the box's terminal",
     )
-    .await?
-    {
-        PumpResult::Exit(code) => Ok(SessionOutcome::Exited(code)),
-        PumpResult::Detached | PumpResult::Sigpipe => Ok(SessionOutcome::Detached),
-        PumpResult::Closed => Ok(SessionOutcome::Closed),
-    }
+    .await
+    .with_context(|| {
+        format!(
+            "lost the session with {bx}; if it still runs, `{}` rejoins it",
+            bx.build_box_command("")
+        )
+    })?;
+    Ok(result.into_session_outcome())
 }
 
-pub(crate) async fn pump_session_output(
-    mut reader: impl tokio::io::AsyncRead + Unpin,
-    out: &mut impl Write,
-) -> Result<SessionOutcome> {
-    match output_loop(
-        &mut reader,
-        out as &mut dyn Write,
-        None,
-        "reading the box's terminal",
-    )
-    .await?
-    {
-        PumpResult::Exit(c) => Ok(SessionOutcome::Exited(c)),
-        PumpResult::Detached | PumpResult::Sigpipe => Ok(SessionOutcome::Detached),
-        PumpResult::Closed => Ok(SessionOutcome::Closed),
-    }
+pub(crate) async fn pump_setup_output(mut stream: AsyncLocalStream) -> Result<()> {
+    let runtime = tokio::runtime::Handle::current();
+    let (mut sender, result) = tokio::sync::oneshot::channel();
+    // A blocked write or terminal reset must not delay the setup deadline or runtime shutdown.
+    std::thread::Builder::new()
+        .name("setup-output".into())
+        .spawn(move || {
+            let terminal = HostTerminal::stdio();
+            let output = runtime.block_on(async {
+                let mut stdout = std::io::stdout().lock();
+                tokio::select! {
+                    biased;
+                    () = sender.closed() => Ok(()),
+                    result = output_loop(&mut stream, &mut stdout, None, "reading the setup console") => result.map(drop),
+                }
+            });
+            drop(terminal);
+            let _ = sender.send(output);
+        })
+        .context("starting the setup console writer")?;
+    result
+        .await
+        .context("waiting for the setup console writer")?
 }
 
 /// Fixed because a mode query (DECRQM) needs a round trip that not every terminal answers. The
@@ -471,7 +660,7 @@ const TERMINAL_RESET: &[u8] = concat!(
 .as_bytes();
 
 /// The host terminal while it shows a box: reset when dropped.
-pub(crate) struct HostTerminal {
+struct HostTerminal {
     raw_mode: Option<RawTerminal>,
     can_reset_stdout: bool,
 }
@@ -487,7 +676,7 @@ impl HostTerminal {
     /// Resets only a terminal stdout: a captured exec (`$(terra … exec …)`) would otherwise
     /// reset a terminal stderr on every call.
     #[must_use]
-    pub(crate) fn stdio() -> Self {
+    fn stdio() -> Self {
         Self {
             raw_mode: None,
             can_reset_stdout: interprets_escape_sequences(&std::io::stdout()),
@@ -531,19 +720,17 @@ mod tests {
         out: &mut impl Write,
         err: &mut impl Write,
     ) -> Result<i32> {
-        match output_loop(
-            &mut reader,
-            out as &mut dyn Write,
-            Some(err as &mut dyn Write),
-            "reading the command's output",
-        )
-        .await?
-        {
-            PumpResult::Exit(c) => Ok(c),
-            PumpResult::Sigpipe => Ok(SHELL_SIGPIPE_STATUS),
-            PumpResult::Detached => anyhow::bail!("the box answered an exec with a detach"),
-            PumpResult::Closed => anyhow::bail!("the box stopped before the command finished"),
-        }
+        output_loop(&mut reader, out, Some(err), "reading the command's output")
+            .await?
+            .into_exec_status()
+    }
+
+    async fn pump_session_output(
+        mut reader: impl tokio::io::AsyncRead + Unpin,
+        out: &mut impl Write,
+    ) -> Result<SessionOutcome> {
+        let result = output_loop(&mut reader, out, None, "reading the box's terminal").await?;
+        Ok(result.into_session_outcome())
     }
 
     async fn frame_reader(bytes: Vec<u8>) -> tokio::io::DuplexStream {
@@ -586,6 +773,7 @@ mod tests {
         let bx = BoxRef::resolve(project_dir, "dev").unwrap();
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         let lock = bx.lock_run().unwrap();
+        BoxRef::mark_running(&lock).unwrap();
         let listener = LocalListener::bind(bx.get_dir().join(crate::state::AGENT_SOCKET)).unwrap();
         let reply = protocol::encode_frame(reply).unwrap();
         let agent = std::thread::spawn(move || {
@@ -635,6 +823,28 @@ mod tests {
                 "{error}"
             );
             agent.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_timeout_bounds_a_silent_handshake() {
+        let home = crate::sys::TestHome::new();
+        let bx = BoxRef::resolve(home.get_path(), "dev").unwrap();
+        let lock = bx.lock_run().unwrap();
+        BoxRef::mark_running(&lock).unwrap();
+        let _listener = LocalListener::bind(bx.get_dir().join(crate::state::AGENT_SOCKET)).unwrap();
+        for (limit, printed) in [(Duration::ZERO, "0s"), (Duration::from_millis(25), "25ms")] {
+            let error =
+                tokio::time::timeout(AGENT_HELLO_WAIT_TIMEOUT, list_clients(&bx, Some(limit)))
+                    .await
+                    .expect("client waited out the full handshake timeout")
+                    .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("--agent-timeout {printed}")),
+                "{error}"
+            );
         }
     }
 
@@ -764,16 +974,17 @@ mod tests {
 
         let err = list_clients(&bx, None).await.unwrap_err().to_string();
         assert!(err.contains("is not running"), "{err}");
-        assert!(err.contains("terra dev -d"), "{err}");
+        assert!(err.contains(&bx.build_box_command("-d")), "{err}");
         assert!(detach_client(&bx, 1, None).await.is_err());
         assert!(detach_all(&bx, None).await.is_err());
     }
 
-    /// A pipe whose reader has gone.
-    struct ClosedPipe;
-    impl Write for ClosedPipe {
+    /// A sink whose every write fails.
+    struct FailingSink(std::io::ErrorKind);
+    const CLOSED_PIPE: FailingSink = FailingSink(std::io::ErrorKind::BrokenPipe);
+    impl Write for FailingSink {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            Err(std::io::Error::from(self.0))
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
@@ -788,37 +999,35 @@ mod tests {
         let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         let lock = bx.lock_run().unwrap();
+        assert_eq!(
+            ensure_running(&bx, "exec").unwrap_err().to_string(),
+            bx.another_command_holds_it().to_string()
+        );
 
-        let setting_up = BoxRef::mark_setting_up(&lock).unwrap();
+        BoxRef::mark_running(&lock).unwrap();
+        assert!(ensure_running(&bx, "exec").is_ok());
+        assert!(
+            ensure_still_running(&bx).is_ok(),
+            "a served box is waited on"
+        );
+
+        BoxRef::mark_setting_up(&lock).unwrap();
         for verb in ["exec", "put", "get"] {
             let err = ensure_running(&bx, verb).unwrap_err().to_string();
             assert_eq!(err, bx.setup_holds_it().to_string(), "{verb}");
         }
-
-        drop(setting_up);
-        assert!(ensure_running(&bx, "exec").is_ok());
-
-        let mut still_waiting = wait_while_running(&bx, None);
-        assert!(still_waiting().is_ok(), "a served box is waited on");
-        let setting_up = BoxRef::mark_setting_up(&lock).unwrap();
-        let err = still_waiting()
+        let err = ensure_still_running(&bx)
             .expect_err("a setup that took the box mid-wait was waited out")
             .to_string();
         assert_eq!(err, bx.setup_holds_it().to_string());
-        drop(setting_up);
-        assert!(still_waiting().is_ok());
 
+        drop(lock);
         // The lock's release is deferred while a concurrently forked test
         // child holds the pid-file fd between its fork and its exec; wait the
         // microseconds out so the box reads as stopped.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while bx.get_holder().unwrap() != crate::state::Holder::Free
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        drop(lock);
-        let err = still_waiting().unwrap_err().to_string();
+        assert!(bx.wait_until_free(deadline).unwrap());
+        let err = ensure_still_running(&bx).unwrap_err().to_string();
         assert!(err.contains("stopped before its agent answered"), "{err}");
     }
 
@@ -843,7 +1052,7 @@ mod tests {
 
         let status = pump_exec_output(
             frame_reader(flood(AgentOutput::Out)).await,
-            &mut ClosedPipe,
+            &mut { CLOSED_PIPE },
             &mut Vec::new(),
         )
         .await
@@ -853,7 +1062,7 @@ mod tests {
         let status = pump_exec_output(
             frame_reader(flood(AgentOutput::Err)).await,
             &mut Vec::new(),
-            &mut ClosedPipe,
+            &mut { CLOSED_PIPE },
         )
         .await
         .unwrap();
@@ -894,10 +1103,180 @@ mod tests {
         .take(64)
         .flatten()
         .collect();
-        let outcome = pump_session_output(frame_reader(flood).await, &mut ClosedPipe)
+        let outcome = pump_session_output(frame_reader(flood).await, &mut { CLOSED_PIPE })
             .await
             .unwrap();
         assert_eq!(outcome, SessionOutcome::Detached);
+    }
+
+    /// Only a departed reader is a SIGPIPE; a full disk behind a redirect fails the command.
+    #[tokio::test]
+    async fn an_output_error_other_than_a_broken_pipe_is_returned() {
+        let full = std::io::ErrorKind::StorageFull;
+        for frame in [AgentOutput::Out, AgentOutput::Err] {
+            let wire = protocol::encode_frame(&frame(b"tick\n".to_vec())).unwrap();
+            let error = pump_exec_output(
+                frame_reader(wire).await,
+                &mut FailingSink(full),
+                &mut FailingSink(full),
+            )
+            .await
+            .unwrap_err();
+            let kind = error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind);
+            assert_eq!(kind, Some(full), "{error:#}");
+        }
+    }
+
+    /// A program that asked for extended keys must not take the detach key away. Only a press or
+    /// repeat of Ctrl and that key counts, with Caps Lock or Num Lock on or off.
+    #[test]
+    fn the_detach_key_is_found_even_when_split_between_reads() {
+        for press in [
+            "\x1c",
+            "\x1b[92;5u",
+            "\x1b[92;5:1u",
+            "\x1b[92;5:01u",
+            "\x1b[92;5:2u",
+            "\x1b[92;69u",
+            "\x1b[92;133u",
+            "\x1b[92:124:92;5;28u",
+            "\x1b[27;5;92~",
+        ] {
+            for split in 0..=press.len() {
+                let mut stdin_keys = StdinKeys::new(Some(DETACH_KEY));
+                let (first, rest) = press.split_at(split);
+                let input = if rest.is_empty() {
+                    format!("a\x1b[A{first}b")
+                } else {
+                    format!("a\x1b[A{first}")
+                };
+                let ReceivedKeys { bytes, detaches } = stdin_keys.receive(input.into_bytes());
+                assert_eq!(bytes, b"a\x1b[A", "{press:?} split at {split}");
+                assert_eq!(detaches, rest.is_empty(), "{press:?} split at {split}");
+                if !rest.is_empty() {
+                    let input = format!("{rest}b");
+                    assert_eq!(
+                        stdin_keys.receive(input.into_bytes()),
+                        ReceivedKeys {
+                            bytes: Vec::new(),
+                            detaches: true,
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    /// Escape, malformed sequences, and other keys pass through byte for byte, across any split.
+    #[test]
+    fn other_terminal_input_passes_through() {
+        for other in [
+            "",
+            "\\",
+            "\x1b",
+            "\x1b[",
+            "\x1b[92;5",
+            "\x1b[92u",
+            "\x1b[92;0u",
+            "\x1b[92;5:u",
+            "\x1b[92;5:0u",
+            "\x1b[92;5:3u",
+            "\x1b[92;5:03u",
+            "\x1b[92;5:4u",
+            "\x1b[92;5:1:3u",
+            "\x1b[92;1u",
+            "\x1b[92;6u",
+            "\x1b[92;7u",
+            "\x1b[93;5u",
+            "\x1b[348;5u",
+            "\x1b[13;2u",
+            "\x1b[92;5~",
+            "\x1b[27;5:1;92~",
+            "\x1b[27;5;93~",
+            "\x1b[92;99999999999u",
+            "\x1b[92;5;28;28u",
+            "[92;5u",
+        ] {
+            for split in 0..=other.len() {
+                let mut stdin_keys = StdinKeys::new(Some(DETACH_KEY));
+                let (first, rest) = other.as_bytes().split_at(split);
+                let ReceivedKeys {
+                    bytes: mut output,
+                    detaches: detached_first,
+                } = stdin_keys.receive(first.to_vec());
+                let rest = stdin_keys.receive(rest.to_vec());
+                output.extend(rest.bytes);
+                output.extend(stdin_keys.flush());
+                assert!(
+                    !detached_first && !rest.detaches,
+                    "{other:?} split at {split}"
+                );
+                assert_eq!(output, other.as_bytes(), "{other:?} split at {split}");
+            }
+        }
+    }
+
+    /// A poll timeout or EOF sends the pending prefix, and ordinary input never waits for it.
+    #[test]
+    fn a_partial_escape_is_flushed_once() {
+        for suffix in ["\x1b", "\x1b[", "\x1b[92;5"] {
+            let mut stdin_keys = StdinKeys::new(Some(DETACH_KEY));
+            assert_eq!(
+                stdin_keys.receive(format!("input{suffix}").into_bytes()),
+                ReceivedKeys {
+                    bytes: b"input".to_vec(),
+                    detaches: false,
+                }
+            );
+            assert_eq!(stdin_keys.flush(), suffix.as_bytes());
+            assert_eq!(
+                stdin_keys.receive(b"u".to_vec()),
+                ReceivedKeys {
+                    bytes: b"u".to_vec(),
+                    detaches: false,
+                }
+            );
+            assert_eq!(stdin_keys.flush(), b"");
+        }
+    }
+
+    #[test]
+    fn an_overlong_sequence_passes_through_without_remaining_pending() {
+        let mut stdin_keys = StdinKeys::new(Some(DETACH_KEY));
+        let mut sequence = b"\x1b[92;5;".to_vec();
+        sequence.resize(MAX_EXTENDED_KEY_BYTES - 1, b'1');
+        assert_eq!(
+            stdin_keys.receive(sequence.clone()),
+            ReceivedKeys {
+                bytes: Vec::new(),
+                detaches: false,
+            }
+        );
+        sequence.push(b'1');
+        assert_eq!(
+            stdin_keys.receive(b"1".to_vec()),
+            ReceivedKeys {
+                bytes: sequence,
+                detaches: false,
+            }
+        );
+        assert_eq!(stdin_keys.flush(), b"");
+    }
+
+    #[test]
+    fn input_without_a_detach_key_passes_through_immediately() {
+        let mut stdin_keys = StdinKeys::new(None);
+        let input = b"\x1c\x1b[92;5u\x1b".to_vec();
+        assert_eq!(
+            stdin_keys.receive(input.clone()),
+            ReceivedKeys {
+                bytes: input,
+                detaches: false,
+            }
+        );
+        assert_eq!(stdin_keys.flush(), b"");
     }
 
     #[test]

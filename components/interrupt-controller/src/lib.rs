@@ -1,7 +1,5 @@
 //! Emulates the x86 IOAPIC without host authority.
 
-#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-
 #[allow(unsafe_code, clippy::same_length_and_capacity)]
 mod bindings {
     wit_bindgen::generate!({ world: "interrupt-controller", path: "wit", generate_all, additional_derives: [PartialEq, Eq] });
@@ -93,68 +91,5 @@ impl Guest for Component {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_register(ioapic: &mut IoApic, register: u8, value: u32) {
-        ioapic.access(REGISTER_SELECT, 4, true, u32::from(register));
-        ioapic.access(WINDOW, 4, true, value);
-    }
-
-    fn read_register(ioapic: &mut IoApic, register: u8) -> u32 {
-        ioapic.access(REGISTER_SELECT, 4, true, u32::from(register));
-        ioapic.access(WINDOW, 4, false, 0)
-    }
-
-    #[test]
-    fn version_register_advertises_the_available_pins() {
-        let version = read_register(&mut IoApic::new(), VERSION_REGISTER);
-        assert_eq!(((version >> 16) & 0xff) + 1, u32::try_from(PINS).unwrap());
-        assert_eq!(version & 0xff, 0x11);
-    }
-
-    #[test]
-    fn redirection_entries_start_masked_and_keep_both_halves() {
-        let mut ioapic = IoApic::new();
-        assert_eq!(read_register(&mut ioapic, REDIRECTION_BASE), 1 << 16);
-        write_register(&mut ioapic, REDIRECTION_BASE, 0x31);
-        write_register(&mut ioapic, REDIRECTION_BASE + 1, 2);
-        assert_eq!(read_register(&mut ioapic, REDIRECTION_BASE), 0x31);
-        assert_eq!(read_register(&mut ioapic, REDIRECTION_BASE + 1), 2);
-    }
-
-    #[test]
-    fn a_pulse_follows_the_route_of_an_unmasked_pin() {
-        let mut ioapic = IoApic::new();
-        let last = u8::try_from(PINS - 1).unwrap();
-        for pin in [5, last] {
-            assert_eq!(ioapic.pulse(pin), None);
-            write_register(&mut ioapic, REDIRECTION_BASE + pin * 2 + 1, 2 << 24);
-            write_register(&mut ioapic, REDIRECTION_BASE + pin * 2, 0x31);
-            assert_eq!(
-                ioapic.pulse(pin),
-                Some(X86Interrupt {
-                    vector: 0x31,
-                    destination: 2,
-                })
-            );
-            write_register(&mut ioapic, REDIRECTION_BASE + pin * 2, 0x31 | MASKED);
-            assert_eq!(ioapic.pulse(pin), None);
-        }
-        assert_eq!(ioapic.pulse(last + 1), None);
-        assert_eq!(ioapic.pulse(u8::MAX), None);
-    }
-
-    #[test]
-    fn registers_outside_the_model_read_zero_and_drop_writes() {
-        let mut ioapic = IoApic::new();
-        for (offset, width) in [(4, 4), (REGISTER_SELECT, 1), (WINDOW, 1)] {
-            ioapic.access(offset, width, true, u32::MAX);
-            assert_eq!(ioapic.access(offset, width, false, 0), 0);
-        }
-        assert_eq!(ioapic.access(REGISTER_SELECT, 4, false, 0), 0);
-        write_register(&mut ioapic, u8::MAX, 7);
-        assert_eq!(read_register(&mut ioapic, u8::MAX), 0);
-    }
-}
+#[cfg(kani)]
+mod proofs;

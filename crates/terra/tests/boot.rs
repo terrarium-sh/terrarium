@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::assert_matches;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -15,9 +17,14 @@ fn assets_dir() -> PathBuf {
     )
 }
 
+/// Copy `recipe` into `project`, where its file name names the box, and return the setup arguments.
 fn setup_args<'a>(recipe: &'a Path, project: &'a str) -> [&'a str; 5] {
+    let in_project = Path::new(project).join(recipe.file_name().unwrap());
+    if in_project != recipe {
+        std::fs::copy(recipe, in_project).unwrap();
+    }
     [
-        recipe.to_str().unwrap(),
+        recipe.file_stem().unwrap().to_str().unwrap(),
         "setup",
         "--trust-recipe",
         "--project",
@@ -1277,22 +1284,14 @@ mod linux_share_descriptor_tests {
     use super::*;
 
     fn read_vm_pid(suite: &Suite, name: &str) -> u32 {
-        std::fs::read_to_string(suite.get_box_files_path(name).join("terra.pid"))
-            .unwrap()
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap()
+        read_linux_process_identity(&suite.get_box_files_path(name).join("host.pid"))
     }
 
-    /// Host descriptors on a share follow the directories the guest walks, not the file nodes it
-    /// caches, and idle directory descriptors close a few seconds later. A file the guest holds
-    /// open still costs one host descriptor each. The walk passes the share's node limit, so it
-    /// completes only if the guest kernel prunes nodes the device names (kernel patch 0002).
+    /// The guest can read more files than the node table holds, and the host keeps a handle only
+    /// on those the guest has open.
     #[test]
     #[ignore = "boots a real microVM - requires a native hypervisor: cargo test --test boot -- --ignored"]
-    fn share_host_descriptors_follow_directories_not_cached_files() {
+    fn share_host_descriptors_follow_open_files() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         fn count_share_descriptors(pid: u32, shared: &Path) -> usize {
@@ -1308,8 +1307,6 @@ mod linux_share_descriptor_tests {
         const FILES_PER_DIRECTORY: usize = 150;
         const FILES: usize = DIRECTORIES * FILES_PER_DIRECTORY;
         const HOLD_FILES: usize = 40;
-        // The share root is opened for the grant; the margin covers that and the walk's own
-        // handles while still failing a second handle per file.
         const MARGIN: usize = 32;
         const IDLE_DESCRIPTOR_CEILING: usize = 4;
         const { assert!(FILES > terra_limits::MAX_SHARE_NODES) };
@@ -1378,12 +1375,11 @@ mod linux_share_descriptor_tests {
         });
         assert_eq!(code, 0, "{output}");
         assert!(
-            peak <= DIRECTORIES + MARGIN,
+            peak <= MARGIN,
             "the VM held {peak} host descriptors on the share while the guest read {FILES} files"
         );
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut held = count_share_descriptors(pid, &shared);
-        // Wait for cached directories to idle out before the held files add their own descriptors.
         while held > IDLE_DESCRIPTOR_CEILING && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
             held = count_share_descriptors(pid, &shared);
@@ -1412,7 +1408,6 @@ mod linux_share_descriptor_tests {
                 std::thread::sleep(Duration::from_millis(100));
                 held = count_share_descriptors(pid, &shared);
             }
-            // Count again once tail has opened every file, so a second descriptor per file shows.
             std::thread::sleep(Duration::from_secs(1));
             let held = count_share_descriptors(pid, &shared);
             let killed = suite.exec_in(
@@ -1635,68 +1630,25 @@ fn run_boot_suite() {
         "wildcard reached the apex:\n{out}"
     );
 
-    // == setup: runs once per fresh root; only a changed recipe rebuilds it ==
-    let first = s.boot("bake", &[]);
-    let second = s.boot("bake", &[]);
-    let bake_id = |out: &str| {
+    // == every setup bakes a new root; a restart and reconfigure keep it ==
+    let find_bake_id = |out: &str| {
         out.lines()
             .find_map(|l| l.strip_prefix("BAKE_ID=").map(str::to_owned))
     };
+    let first = find_bake_id(&s.boot("bake", &[]));
+    assert!(first.is_some(), "the workload misses setup's files");
+    let bake_project = s.create_project_dir("bake");
+    let bake_project = bake_project.to_str().unwrap();
+    let restart =
+        || find_bake_id(&s.run_terra_command(&["bake", "--foreground", "--project", bake_project]));
+    assert_eq!(restart(), first, "a restart replaced the root");
+    let (out, code) = s.run_terra_status(&["bake", "reconfigure", "--project", bake_project]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(restart(), first, "reconfigure replaced the root");
+    let second = find_bake_id(&s.boot("bake", &[]));
     assert!(
-        bake_id(&first).is_some() && bake_id(&first) == bake_id(&second),
-        "setup re-ran: {:?} vs {:?}",
-        bake_id(&first),
-        bake_id(&second)
-    );
-    let edited_dir = s.create_project_dir("bake-edited");
-    let edited = edited_dir.join("bake.yaml");
-    let source = std::fs::read_to_string(assets_dir().join("bake.yaml")).unwrap();
-    let bake_project = s.get_work_dir().join("bake");
-    let setup_with = |recipe_text: &str| {
-        std::fs::write(&edited, recipe_text).unwrap();
-        let out = s.run_terra_output(&setup_args(&edited, bake_project.to_str().unwrap()));
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(out.status.success(), "{stderr}");
-        stderr
-    };
-    let read_bake_id = || {
-        bake_id(&s.run_terra_command(&[
-            "bake",
-            "--foreground",
-            "--project",
-            bake_project.to_str().unwrap(),
-        ]))
-    };
-    let rebuilt = "from scratch: the recipe changed";
-
-    let stderr = setup_with(&source);
-    assert!(
-        !stderr.contains(rebuilt),
-        "unedited recipe rebuilt:\n{stderr}"
-    );
-    assert!(
-        read_bake_id() == bake_id(&first),
-        "setup re-ran for an unedited recipe"
-    );
-
-    let stderr = setup_with(&format!("# a comment\n{source}"));
-    assert!(!stderr.contains(rebuilt), "a comment rebuilt:\n{stderr}");
-    assert!(
-        read_bake_id() == bake_id(&first),
-        "setup re-ran after a comment-only edit"
-    );
-
-    let stderr =
-        setup_with(&source.replace("mkdir -p /opt/baked", "mkdir -p /opt/baked /opt/baked2"));
-    assert!(
-        stderr.contains(rebuilt),
-        "a changed setup went unreported:\n{stderr}"
-    );
-    let rebuilt_id = read_bake_id();
-    assert!(
-        rebuilt_id.is_some() && rebuilt_id != bake_id(&first),
-        "a changed recipe did not rerun setup: {rebuilt_id:?} vs {:?}",
-        bake_id(&first)
+        second.is_some() && second != first,
+        "setup kept the root: {second:?} after {first:?}"
     );
 
     // == a setup whose run fails leaves an unstamped root; the next one replaces it ==
@@ -1707,25 +1659,17 @@ fn run_boot_suite() {
         "setup:\n  run:\n    - touch /leftover\n    - \"false\"\n",
     )
     .unwrap();
-    let flaky_args = setup_args(&flaky, flaky_project.to_str().unwrap());
-    assert_ne!(
-        s.run_terra_status(&flaky_args).1,
-        0,
-        "a failing setup.run passed setup"
-    );
+    let set_up_flaky = || s.run_terra_status(&setup_args(&flaky, flaky_project.to_str().unwrap()));
+    assert_ne!(set_up_flaky().1, 0, "a failing setup.run passed setup");
     let flaky_files = s.get_box_files_path("flaky");
     assert!(flaky_files.join("rootfs.img").exists());
-    assert!(!flaky_files.join("setup-finished").exists());
+    assert!(!flaky_files.join("setup-complete").exists());
     std::fs::write(
         &flaky,
         "setup:\n  run:\n    - test ! -e /leftover\n    - echo cleaned > /baked\nworkload:\n  run: exec /bin/cat /baked\n",
     )
     .unwrap();
-    assert_eq!(
-        s.run_terra_status(&flaky_args).1,
-        0,
-        "setup did not start from a clean root"
-    );
+    assert_eq!(set_up_flaky().1, 0, "setup did not start from a clean root");
     let flaky_boot = s.run_terra_command(&[
         "flaky",
         "--foreground",
@@ -1733,6 +1677,18 @@ fn run_boot_suite() {
         flaky_project.to_str().unwrap(),
     ]);
     assert!(flaky_boot.contains("cleaned"), "{flaky_boot}");
+
+    // == a failed setup of a finished box leaves it unable to start ==
+    std::fs::write(&flaky, "setup:\n  run:\n    - \"false\"\n").unwrap();
+    assert_ne!(set_up_flaky().1, 0, "a failing setup.run passed setup");
+    assert!(!flaky_files.join("setup-complete").exists());
+    let refused =
+        s.run_terra_output(&["flaky", "-d", "--project", flaky_project.to_str().unwrap()]);
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && reason.contains("is not set up"),
+        "{reason}"
+    );
 
     // == ports + isolation: one VM publishes, another reaches it via hosts ==
     let server = s.create_project_dir("server");
@@ -1769,7 +1725,6 @@ fn run_boot_suite() {
     // the sockets exist.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let files = s.get_box_files_path("server");
         let mode = std::fs::metadata(&files).unwrap().permissions().mode() & 0o777;
         assert_eq!(
@@ -1841,7 +1796,7 @@ fn run_boot_suite() {
     // == detach: -d hands the box to a background VM ==
     // Fire-and-forget once the box is confirmed up: exit 0 whatever the
     // workload later does; console and state stay reachable via logs/status.
-    // (A child that dies *before* owning the box replays its logs and exit
+    // (A child that dies *before* owning the box names its logs and passes on its exit
     // code - boot/lock failure, which no recipe can arrange.)
     let oneshot = s.get_work_dir().join("oneshot.yaml");
     std::fs::write(&oneshot, "workload:\n  run: 'echo ONESHOT_RAN; exit 7'\n").unwrap();
@@ -1983,8 +1938,16 @@ fn run_mount_boot_suite() {
     assert_eq!(Suite::read_file_uid(&prj.join("wf")), Some(s.host_uid));
 
     // == a guest repository keeps Git metadata, links, mmap writes, and atomic replaces ==
-    let repository = s.get_work_dir().join("mount-repository");
-    std::fs::create_dir(&repository).unwrap();
+    let repository = s.create_project_dir("shared-repository");
+    #[cfg(unix)]
+    let setgid = if cfg!(target_os = "linux") { 0o2000 } else { 0 };
+    #[cfg(unix)]
+    {
+        let shared = repository.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let mode = PermissionsExt::from_mode(0o775 | setgid);
+        std::fs::set_permissions(&shared, mode).unwrap();
+    }
     let out = s.boot_with_repository_mount(
         "mount-repository",
         &repository,
@@ -2097,7 +2060,7 @@ echo REPOSITORY_OK
             if cfg!(windows) {
                 "os.chmod(path, 0o400)\nassert os.stat(path).st_mode & 0o7777 == 0o555\nos.chmod(path, 0o600)\nassert os.stat(path).st_mode & 0o7777 == 0o755\nos.mkdir('/work/modes')\nunsupported('chmod directory', lambda: os.chmod('/work/modes', 0o700))\nos.rmdir('/work/modes')"
             } else {
-                "os.chmod(path, 0o600)\nassert os.stat(path).st_mode & 0o7777 == 0o600"
+                "os.chmod(path, 0o600)\nassert os.stat(path).st_mode & 0o7777 == 0o600\nos.umask(0)\nos.close(os.open('/work/shared/file', os.O_CREAT, 0o666))\nassert os.stat('/work/shared/file').st_mode & 0o7777 == 0o666\nos.unlink('/work/shared/file')\nos.mkdir('/work/shared/made', 0o777)"
             },
         ),
     );
@@ -2105,6 +2068,11 @@ echo REPOSITORY_OK
     assert!(out.contains("UNSUPPORTED_MOUNT_OPERATIONS_OK"), "{out}");
     assert!(repository.join(".git/objects/pack").is_dir());
     assert_eq!(std::fs::read(repository.join("mapped")).unwrap(), b"mm");
+    #[cfg(unix)]
+    {
+        let made = std::fs::metadata(repository.join("shared/made")).unwrap();
+        assert_eq!(made.permissions().mode() & 0o7777, 0o777 | setgid);
+    }
     let out = s.boot_with_repository_mount(
         "mount-repo-ro",
         &repository,
@@ -2224,22 +2192,26 @@ workload:
 #[cfg(unix)]
 #[test]
 #[ignore = "requires a native hypervisor"]
-fn retargeting_a_setup_mount_takes_effect_on_an_approved_rebuild() {
+fn retargeting_a_setup_mount_takes_effect_at_the_next_approved_setup() {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
     let suite = Suite::new();
     let project = suite.create_project_dir("retarget");
     let source = project.join("sdk");
-    let recipe = suite.get_work_dir().join("retarget.yaml");
-    std::fs::write(
-        &recipe,
-        "setup:
+    let recipe = "setup:
   network: {enabled: false}
   mounts: [./sdk:/sdk:ro]
   run: [cp /sdk/seed /baked-seed]
 workload: {network: {enabled: false}, run: cat /baked-seed}
-",
-    )
-    .unwrap();
+";
+    std::fs::write(project.join("retarget.yaml"), recipe).unwrap();
+    let mut pin = String::from("--trust-recipe=");
+    for byte in Sha256::digest(recipe) {
+        write!(pin, "{byte:02x}").unwrap();
+    }
     let project = project.to_str().unwrap();
+    let setup = ["retarget", "setup", &pin, "--project", project];
     let set_source = |seed: &str| {
         let directory = suite.get_work_dir().join(seed);
         std::fs::create_dir(&directory).unwrap();
@@ -2253,28 +2225,28 @@ workload: {network: {enabled: false}, run: cat /baked-seed}
         assert!(output.contains(seed), "{output}");
     };
     set_source("FIRST_SOURCE");
-    let (output, code) = suite.run_terra_status(&setup_args(&recipe, project));
+    let (output, code) = suite.run_terra_status(&setup);
     assert_eq!(code, 0, "{output}");
 
     std::fs::remove_file(&source).unwrap();
     set_source("SECOND_SOURCE");
-    let (output, code) = suite.run_terra_status(&["retarget", "setup", "--project", project]);
+    let (output, code) = suite.run_terra_status(&["retarget", "reconfigure", "--project", project]);
     assert_eq!(code, 0, "{output}");
     assert_baked_seed("FIRST_SOURCE");
 
-    let refused = suite.run_terra_output(&["retarget", "setup", "--rebuild", "--project", project]);
+    let refused = suite.run_terra_output(&["retarget", "setup", "--project", project]);
     assert!(!refused.status.success(), "{refused:?}");
     let reason = String::from_utf8_lossy(&refused.stderr);
-    assert!(reason.contains("--trust-recipe"), "{reason}");
-    let (output, code) = suite.run_terra_status(&[
-        "retarget",
-        "setup",
-        "--rebuild",
-        "--trust-recipe",
-        "--project",
-        project,
-    ]);
-    assert_eq!(code, 0, "{output}");
+    for expected in ["resolves to", "SECOND_SOURCE", "--trust-recipe"] {
+        assert!(reason.contains(expected), "{reason}");
+    }
+    let output = suite.run_terra_output(&setup);
+    assert!(output.status.success(), "{output:?}");
+    let reason = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        reason.contains("setup.mounts[0] resolves to") && reason.contains("SECOND_SOURCE"),
+        "{reason}"
+    );
     assert_baked_seed("SECOND_SOURCE");
 }
 
@@ -2402,15 +2374,22 @@ setup:
         String::from_utf8_lossy(&output.stdout).contains("VOLUME_BUSY"),
         "{setup}"
     );
+    let diagnostics = suite.run_terra_command(&[
+        "busy-volume",
+        "logs",
+        "--diagnostics",
+        "--project",
+        project.to_str().unwrap(),
+    ]);
     assert!(
-        setup
+        diagnostics
             .lines()
             .any(|line| line.contains("unmounting setup volume /busy:")
                 && line.contains("os error 16")),
-        "{setup}"
+        "{diagnostics}"
     );
     let files = suite.get_box_files_path("busy-volume");
-    assert!(!files.join("setup-finished").exists());
+    assert!(!files.join("setup-complete").exists());
     assert_clean_ext4_image(&files.join("vol-free.img"));
     assert_clean_ext4_image(&files.join("rootfs.img"));
 }
@@ -2552,13 +2531,26 @@ fn setup_reports_mount_and_workdir_failures_on_the_console_and_in_diagnostics() 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
         assert!(stdout.contains(cause), "stdout: {stdout}\nstderr: {stderr}");
-        assert!(stderr.contains(cause), "{stderr}");
+        let diagnostics = suite.run_terra_command(&[
+            name,
+            "logs",
+            "--diagnostics",
+            "--project",
+            project.to_str().unwrap(),
+        ]);
+        assert!(diagnostics.contains(cause), "{diagnostics}");
         assert!(stderr.contains("setup failed - fix the recipe"), "{stderr}");
-        assert!(stderr.contains(&format!("terra {name} setup")), "{stderr}");
+        let retry = stderr
+            .split('`')
+            .find(|word| word.starts_with("terra --project "));
+        assert!(
+            retry.is_some_and(|command| command.ends_with(&format!(" {name} setup"))),
+            "{stderr}"
+        );
         assert!(
             !suite
                 .get_box_files_path(name)
-                .join("setup-finished")
+                .join("setup-complete")
                 .exists()
         );
     }
@@ -2615,7 +2607,8 @@ enum ConsoleStdout {
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 enum ConsoleEnd {
-    DetachAtReady,
+    /// Presses the detach key, in the form this terminal sends it.
+    DetachAtReady(&'static [u8]),
     CommandExits,
 }
 
@@ -2685,10 +2678,9 @@ fn run_at_console(
         }
         if !is_ready && find_bytes(&output, ready).is_some() {
             is_ready = true;
-            if matches!(end, ConsoleEnd::DetachAtReady) {
-                // Ctrl-\, the detach key.
+            if let ConsoleEnd::DetachAtReady(detach_key) = end {
                 master
-                    .write_all(&[0x1c])
+                    .write_all(detach_key)
                     .expect("pressing the detach key on the console");
             }
         }
@@ -2806,7 +2798,7 @@ fn handing_back_the_terminal_resets_the_modes_the_box_switched_on() {
         &attach,
         ConsoleStdout::Console,
         b"MODES_ON",
-        ConsoleEnd::DetachAtReady,
+        ConsoleEnd::DetachAtReady(b"\x1c"),
     );
     assert!(status.success(), "first detach exited {status}");
     assert_terminal_reset(&detached, "first detach");
@@ -2816,7 +2808,7 @@ fn handing_back_the_terminal_resets_the_modes_the_box_switched_on() {
         &attach,
         ConsoleStdout::Pipe,
         b"MODES_ON",
-        ConsoleEnd::DetachAtReady,
+        ConsoleEnd::DetachAtReady(b"\x1b[27;5;92~"),
     );
     let reconnected = [repainted, detached].concat();
     assert!(status.success(), "piped detach exited {status}");
@@ -2885,7 +2877,7 @@ fn foreground_process_owns_the_vm_and_releases_its_lock_on_death() {
         let _ = sender.send(result.map(|_| line));
     });
     let ready = receiver.recv_timeout(Duration::from_secs(90));
-    let published = std::fs::read_to_string(box_dir.join("terra.pid"));
+    let published = std::fs::read_to_string(box_dir.join("host.pid"));
     let _ = child.kill();
     child.wait().unwrap();
     let ready = ready.unwrap().unwrap();
@@ -3082,27 +3074,34 @@ fn capacity_32_volumes_reaches_vdah() {
     assert!(output.contains("VOLUME_CAPACITY_OK"), "{output}");
 }
 
-/// A changed `rootfs_mib` rebuilds the root at the new size, and the kept
-/// volume grows in place, past 1024x the prebaked 8 MiB volume where a resize
-/// inode would run out; both filesystems span their devices, also on restart.
+/// `reconfigure` grows the root and volume in place and keeps their files; the
+/// volume grows past 1024x the prebaked 8 MiB, where a resize inode would run
+/// out. A smaller `rootfs_mib` needs `setup`, which keeps the volume. Both
+/// filesystems span their devices, also on restart.
 #[test]
 #[ignore = "boots a VM several times and requires a native hypervisor"]
-fn root_rebuilt_and_volume_grown_filesystems_span_their_devices_after_restart() {
+fn grown_filesystems_span_their_devices_after_restart() {
     const MIB: u64 = 1024 * 1024;
     let suite = Suite::new();
-    let recipe = suite.get_work_dir().join("grow.yaml");
-    let write_recipe = |rootfs_mib: u64, volume_mib: u64| {
+    let project = suite.create_project_dir("grow");
+    let project = project.to_str().unwrap();
+    let recipe = Path::new(project).join("grow.yaml");
+    let apply = |verb: &str, rootfs_mib: u64, volume_mib: u64| {
         std::fs::write(
             &recipe,
             format!(
-                "hw: {{cpus: 1, mem_mib: 256, rootfs_mib: {rootfs_mib}}}\nvolumes:\n  - name: data\n    guest: /data\n    size_mib: {volume_mib}\nworkload:\n  run: |\n      set -e\n      for target in / /data; do\n        device=$(awk -v t=$target '$2==t {{print $1}}' /proc/mounts | tail -n 1)\n        sectors=$(cat /sys/class/block/${{device##*/}}/size)\n        echo \"SPAN $target $((sectors * 512)) $(stat -f -c '%S %b' $target)\"\n      done\n"
+                "hw: {{cpus: 1, mem_mib: 256, rootfs_mib: {rootfs_mib}}}\nvolumes:\n  - name: data\n    guest: /data\n    size_mib: {volume_mib}\nworkload:\n  run: |\n      set -e\n      if [ -e /home/terri/kept ]; then echo ROOT_KEPT; fi\n      if [ -e /data/kept ]; then echo VOLUME_KEPT; fi\n      touch /home/terri/kept /data/kept\n      for target in / /data; do\n        device=$(awk -v t=$target '$2==t {{print $1}}' /proc/mounts | tail -n 1)\n        sectors=$(cat /sys/class/block/${{device##*/}}/size)\n        echo \"SPAN $target $((sectors * 512)) $(stat -f -c '%S %b' $target)\"\n      done\n"
             ),
         )
         .unwrap();
+        suite
+            .run_terra_status(&["grow", verb, "--trust-recipe", "--project", project])
+            .1
     };
-    let boot_and_measure = |rootfs_mib: u64, volume_mib: u64| {
-        write_recipe(rootfs_mib, volume_mib);
-        let output = suite.boot_recipe(&recipe, "grow", &[]);
+    let boot_and_measure = || {
+        let (output, code) =
+            suite.run_terra_status(&["grow", "--foreground", "--project", project]);
+        assert_eq!(code, 0, "{output}");
         let spans = output
             .lines()
             .filter_map(|line| line.trim().strip_prefix("SPAN "))
@@ -3116,7 +3115,8 @@ fn root_rebuilt_and_volume_grown_filesystems_span_their_devices_after_restart() 
             })
             .collect::<Vec<_>>();
         assert_eq!(spans.len(), 2, "{output}");
-        spans
+        let kept = ["ROOT_KEPT", "VOLUME_KEPT"].map(|marker| output.contains(marker));
+        (spans, kept)
     };
     let assert_spans = |spans: &[(u64, u64)], rootfs_mib: u64, volume_mib: u64| {
         for (&(device_bytes, filesystem_bytes), mib) in spans.iter().zip([rootfs_mib, volume_mib]) {
@@ -3146,15 +3146,25 @@ fn root_rebuilt_and_volume_grown_filesystems_span_their_devices_after_restart() 
         }
     };
 
-    let first = boot_and_measure(256, 64);
-    assert_spans(&first, 256, 64);
-    assert_journals_clean();
-    let grown = boot_and_measure(512, 9 * 1024);
-    assert_spans(&grown, 512, 9 * 1024);
-    assert_journals_clean();
-    let restarted = boot_and_measure(512, 9 * 1024);
-    assert_eq!(restarted, grown);
-    assert_journals_clean();
+    let assert_boot = |rootfs_mib: u64, volume_mib: u64, expected_kept: [bool; 2]| {
+        let (spans, kept) = boot_and_measure();
+        assert_spans(&spans, rootfs_mib, volume_mib);
+        assert_eq!(kept, expected_kept, "{rootfs_mib} {volume_mib}");
+        assert_journals_clean();
+    };
+    assert_eq!(apply("setup", 256, 64), 0);
+    assert_boot(256, 64, [false, false]);
+    assert_eq!(apply("reconfigure", 512, 9 * 1024), 0);
+    assert_boot(512, 9 * 1024, [true, true]);
+    assert_boot(512, 9 * 1024, [true, true]);
+
+    assert_ne!(
+        apply("reconfigure", 256, 9 * 1024),
+        0,
+        "reconfigure accepted a smaller root"
+    );
+    assert_eq!(apply("setup", 256, 9 * 1024), 0);
+    assert_boot(256, 9 * 1024, [false, true]);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -3534,7 +3544,7 @@ fn bwrap_enforces_vm_and_vcpu_threads() {
 
     assert_eq!(
         suite
-            .run_terra_status(&["server", "stop", "--timeout", "0", "--project", project])
+            .run_terra_status(&["server", "stop", "--timeout", "0s", "--project", project])
             .1,
         0
     );
@@ -3655,15 +3665,8 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
             self.project.to_str().unwrap()
         }
 
-        fn setup(&self, extra: &[&str]) {
-            let mut args = vec![
-                self.recipe.to_str().unwrap(),
-                "setup",
-                "--trust-recipe",
-                "--project",
-            ];
-            args.push(self.project());
-            args.extend_from_slice(extra);
+        fn setup(&self) {
+            let args = setup_args(&self.recipe, self.project());
             let (out, code) = self.suite.run_terra_status(&args);
             assert_eq!(code, 0, "{out}");
         }
@@ -3711,7 +3714,7 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
                 let _ = sender.send(seen);
             });
             let seen = receiver.recv_timeout(Duration::from_secs(90));
-            let pid = std::fs::read_to_string(box_dir.join("terra.pid"));
+            let pid = std::fs::read_to_string(box_dir.join("host.pid"));
             let vm_pid: u32 = pid
                 .unwrap()
                 .split_whitespace()
@@ -3769,7 +3772,7 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
     #[ignore = "boots a real VM and requires a native hypervisor"]
     fn read_only_rootfs_boots_the_workload_and_stays_byte_identical() {
         let readonly = ReadOnlyBox::new();
-        readonly.setup(&[]);
+        readonly.setup();
         let pristine = readonly.rootfs_bytes();
 
         let first = readonly.boot(&[]);
@@ -3807,7 +3810,7 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
         let readonly = ReadOnlyBox::with_setup(&[
             "setsid sh -c 'exec 3>>/var/lib/terra-writer; exec sleep 1000' </dev/null >/dev/null 2>&1 &",
         ]);
-        readonly.setup(&[]);
+        readonly.setup();
         assert_workload_facts(&readonly.boot(&[]));
     }
 
@@ -3815,7 +3818,7 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
     #[ignore = "boots a real VM and requires a native hypervisor"]
     fn read_only_rootfs_survives_sigkill_and_volumes_follow_their_lifetime() {
         let readonly = ReadOnlyBox::new();
-        readonly.setup(&[]);
+        readonly.setup();
         let pristine = readonly.rootfs_bytes();
 
         readonly.boot_and_kill_vm();
@@ -3839,7 +3842,7 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
     #[ignore = "boots a real VM and requires a native hypervisor"]
     fn read_only_rootfs_rejects_root_writes_and_describes_a_root_boot() {
         let readonly = ReadOnlyBox::new();
-        readonly.setup(&[]);
+        readonly.setup();
 
         std::fs::write(readonly.project.join("hang"), "").unwrap();
         let root = Command::new(&readonly.suite.terra)
@@ -3893,7 +3896,7 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
     #[ignore = "boots a real VM and requires a native hypervisor"]
     fn rootfs_overlay_changes_last_one_boot_and_leave_the_image_untouched() {
         let overlay = ReadOnlyBox::overlay();
-        overlay.setup(&[]);
+        overlay.setup();
         let pristine = overlay.rootfs_bytes();
 
         for boot_number in 1..=2 {
@@ -3910,7 +3913,7 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
     #[ignore = "boots a real VM and requires a native hypervisor"]
     fn rootfs_overlay_changes_do_not_survive_sigkill() {
         let overlay = ReadOnlyBox::overlay();
-        overlay.setup(&[]);
+        overlay.setup();
         let pristine = overlay.rootfs_bytes();
 
         assert_overlay_workload_facts(&overlay.boot_and_kill_vm());
@@ -3929,10 +3932,10 @@ if [ -e /work/hang ]; then echo HANGING; sleep 300; fi
 
     #[test]
     #[ignore = "boots a real VM and requires a native hypervisor"]
-    fn rebuild_still_writes_the_read_only_base() {
+    fn setup_replaces_a_finished_read_only_root() {
         let readonly = ReadOnlyBox::new();
-        readonly.setup(&[]);
-        readonly.setup(&["--rebuild"]);
+        readonly.setup();
+        readonly.setup();
         let out = readonly.boot(&[]);
         assert_workload_facts(&out);
     }
@@ -3966,12 +3969,11 @@ fn userspace_wireguard_tunnels_through_direct_udp_with_explicit_root() {
         .replace("{wireguard_port}", &allowed_port)
         .replace("{wireguard_denied_port}", &denied_port);
     std::fs::write(&recipe, recipe_source).unwrap();
+    let project_arg = project.to_str().unwrap();
     for args in [
-        vec![recipe.to_str().unwrap(), "setup", "--trust-recipe"],
-        vec!["wireguard", "-d"],
+        setup_args(&recipe, project_arg).to_vec(),
+        vec!["wireguard", "-d", "--project", project_arg],
     ] {
-        let mut args = args;
-        args.extend(["--project", project.to_str().unwrap()]);
         let (out, code) = suite.run_terra_status(&args);
         assert_eq!(code, 0, "{args:?}: {out}");
     }
@@ -4045,13 +4047,7 @@ mod containers {
             recipe["workload"]["run"] = "exec /bin/sleep infinity".into();
             std::fs::write(&path, yaml_serde::to_string(&recipe).unwrap()).unwrap();
             for args in [
-                vec![
-                    path.to_str().unwrap(),
-                    "setup",
-                    "--trust-recipe",
-                    "--project",
-                    project,
-                ],
+                setup_args(&path, project).to_vec(),
                 vec![name, "-d", "--project", project],
             ] {
                 let (out, code) = suite.run_terra_status(&args);

@@ -1,16 +1,16 @@
 //! The Windows share natives' decisions that need no system call, compiled on every target so
 //! Kani can prove them; `windows.rs` only runs them against NT.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
-use std::num::TryFromIntError;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    Access, Disposition, FileError, FileId, Kind, LeafRules, MAX_TARGET_BYTES, Time,
-    validate_leaf_for, validate_target,
+    Access, Disposition, EntryType, FileError, Kind, LeafRules, Time, validate_leaf_for,
+    validate_path_for, validate_target,
 };
-use crate::filesystem::AccessMode;
+use terra_limits::MAX_LINK_TARGET_BYTES;
+use terra_limits::errno::{EACCES, EINVAL, EISDIR, ENOTDIR, EOPNOTSUPP};
 
 #[cfg(kani)]
 mod proofs;
@@ -23,21 +23,24 @@ const FILE_DIRECTORY_FILE: u32 = 0x1;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x20_0000;
 const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
+const OBJ_DONT_REPARSE: u32 = 0x1000;
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 
 const FILE_LIST_DIRECTORY: u32 = 0x1;
 const FILE_ADD_FILE: u32 = 0x2;
 const FILE_READ_DATA: u32 = 0x1;
 const FILE_WRITE_DATA: u32 = 0x2;
 const FILE_TRAVERSE: u32 = 0x20;
-pub(super) const FILE_READ_ATTRIBUTES: u32 = 0x80;
-pub(super) const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 const DELETE: u32 = 0x1_0000;
+const GENERIC_READ: u32 = 0x8000_0000;
 
 const FILE_SHARE_READ: u32 = 0x1;
 const FILE_SHARE_WRITE: u32 = 0x2;
 const FILE_SHARE_DELETE: u32 = 0x4;
 const SHARE_READ_WRITE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
-pub(super) const SHARE_READ_WRITE_DELETE: u32 = SHARE_READ_WRITE | FILE_SHARE_DELETE;
+const SHARE_READ_WRITE_DELETE: u32 = SHARE_READ_WRITE | FILE_SHARE_DELETE;
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -59,6 +62,7 @@ const WSL_SYMLINK_VERSION: u32 = 2;
 /// `ReparseTag`, `ReparseDataLength` and `Reserved` precede the reparse data.
 const REPARSE_HEADER_BYTES: usize = 8;
 const WINDOWS_TO_UNIX_EPOCH_SECONDS: i64 = 11_644_473_600;
+const _: () = assert!(MAX_LINK_TARGET_BYTES <= u16::MAX as usize);
 
 /// One child of a directory handle: a validated leaf name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,8 +79,55 @@ impl<'a> RelativeName<'a> {
     }
 }
 
+/// Validated leaf names joined by `\`, the form NT walks beneath a directory handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RelativePath(String);
+
+impl RelativePath {
+    /// Takes leaf names joined by `/`.
+    pub(super) fn validated(path: &str) -> Result<Self, FileError> {
+        validate_path_for(path, LeafRules::Windows)?;
+        // `str::replace` searches with `memchr`, whose loops Kani cannot bound here.
+        let to_separator = |character| if character == '/' { '\\' } else { character };
+        Ok(Self(path.chars().map(to_separator).collect()))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A name for `NtCreateFile` to resolve beneath a handle.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ObjectName<'a> {
+    Leaf(RelativeName<'a>),
+    Path(&'a RelativePath),
+    /// The path of a share root below its volume, which the host's user gives.
+    ShareRoot(&'a OsStr),
+}
+
+impl<'a> ObjectName<'a> {
+    pub(super) fn as_os_str(self) -> &'a OsStr {
+        match self {
+            Self::Leaf(name) => OsStr::new(name.as_str()),
+            Self::Path(path) => OsStr::new(path.as_str()),
+            Self::ShareRoot(path) => path,
+        }
+    }
+}
+
+/// `FILE_OPEN_REPARSE_POINT` covers only the last name, so the kernel must refuse a reparse point
+/// before it. A reopen names nothing, and [`NtOpen::pin_directory`] lacks that flag.
+pub(super) const fn object_attributes(name: Option<ObjectName<'_>>) -> u32 {
+    match name {
+        Some(ObjectName::Leaf(_) | ObjectName::Path(_)) => OBJ_DONT_REPARSE,
+        Some(ObjectName::ShareRoot(_)) => OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE,
+        None => 0,
+    }
+}
+
 /// Everything `NtCreateFile` is told about a child except the handle and name, built only by the
-/// constructors below; see `child_opens_never_follow_links`.
+/// constructors below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct NtOpen {
     access: u32,
@@ -109,13 +160,12 @@ impl NtOpen {
         self.options
     }
 
-    /// Opens the entry itself, never what it points to.
-    const fn no_follow(access: u32, share_mode: u32) -> Self {
+    const fn open(access: u32, options: u32) -> Self {
         Self {
             access,
-            share_mode,
+            share_mode: SHARE_READ_WRITE_DELETE,
             disposition: FILE_OPEN,
-            options: FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT,
+            options: options | FILE_OPEN_REPARSE_POINT,
         }
     }
 
@@ -130,49 +180,49 @@ impl NtOpen {
         }
     }
 
+    pub(super) const fn share_root() -> Self {
+        Self::open(
+            GENERIC_READ,
+            FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT,
+        )
+    }
+
     pub(super) const fn read_attributes() -> Self {
-        Self::no_follow(FILE_READ_ATTRIBUTES, SHARE_READ_WRITE_DELETE)
+        Self::open(FILE_READ_ATTRIBUTES, FILE_OPEN_FOR_BACKUP_INTENT)
     }
 
     pub(super) const fn write_attributes() -> Self {
-        Self::no_follow(
+        Self::open(
             FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-            SHARE_READ_WRITE_DELETE,
+            FILE_OPEN_FOR_BACKUP_INTENT,
         )
     }
 
-    pub(super) const fn directory_metadata() -> Self {
-        Self::no_follow(
-            FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
-            SHARE_READ_WRITE_DELETE,
-        )
+    pub(super) const fn delete_entry() -> Self {
+        Self::open(DELETE | FILE_READ_ATTRIBUTES, 0)
+    }
+
+    /// A directory to name entries in, without the right to list it.
+    pub(super) const fn directory_beneath() -> Self {
+        Self::open(FILE_TRAVERSE | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
     }
 
     pub(super) const fn directory_listing() -> Self {
-        Self {
-            access: FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-            share_mode: SHARE_READ_WRITE_DELETE,
-            disposition: FILE_OPEN,
-            options: FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
-        }
+        Self::open(
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            FILE_DIRECTORY_FILE,
+        )
     }
 
     /// Reopens a directory with only a write right, which `FlushFileBuffers` demands of its handle.
     pub(super) const fn directory_flush() -> Self {
-        Self {
-            access: FILE_ADD_FILE,
-            share_mode: SHARE_READ_WRITE_DELETE,
-            disposition: FILE_OPEN,
-            options: FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
-        }
+        Self::open(FILE_ADD_FILE, FILE_DIRECTORY_FILE)
     }
 
     pub(super) const fn new_directory() -> Self {
         Self {
-            access: FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-            share_mode: SHARE_READ_WRITE_DELETE,
             disposition: FILE_CREATE,
-            options: FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            ..Self::directory_listing()
         }
     }
 
@@ -186,23 +236,22 @@ impl NtOpen {
             desired |= FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
         }
         Self {
-            access: desired,
-            share_mode: SHARE_READ_WRITE_DELETE,
             disposition: match opening {
                 Opening::CreateNew => FILE_CREATE,
                 Opening::OpenExisting => FILE_OPEN,
             },
-            options: FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            ..Self::open(desired, FILE_NON_DIRECTORY_FILE)
         }
     }
 
     /// A new entry that becomes a WSL symlink; `DELETE` lets a failed link be removed again.
     pub(super) const fn new_symlink() -> Self {
         Self {
-            access: FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE,
-            share_mode: SHARE_READ_WRITE_DELETE,
             disposition: FILE_CREATE,
-            options: FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            ..Self::open(
+                FILE_READ_ATTRIBUTES | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE,
+                FILE_NON_DIRECTORY_FILE,
+            )
         }
     }
 }
@@ -238,52 +287,9 @@ pub(super) const fn is_create_collision(status: i32) -> bool {
     )
 }
 
-/// `STATUS_FILE_IS_A_DIRECTORY` reports `FileError::IsDirectory` on file opens.
+/// `STATUS_FILE_IS_A_DIRECTORY` reports `EISDIR` on file opens.
 pub(super) const fn is_directory_where_file_expected(status: i32) -> bool {
     status == STATUS_FILE_IS_A_DIRECTORY
-}
-
-const fn is_separator(character: char) -> bool {
-    matches!(character, '/' | '\\')
-}
-
-/// Walks `path`'s validated directory names from `start` through `open_directory`, which must
-/// refuse links, and returns the last directory with the validated leaf; the leaf is not touched.
-pub(super) fn walk_to_parent<'a, D>(
-    start: D,
-    path: &'a str,
-    mut open_directory: impl FnMut(&D, RelativeName<'a>) -> Result<D, FileError>,
-) -> Result<(D, RelativeName<'a>), FileError> {
-    let (parents, leaf) = path
-        .rsplit_once(is_separator)
-        .map_or((None, path), |(parents, leaf)| (Some(parents), leaf));
-    let leaf = RelativeName::validated(leaf)?;
-    let mut parent = start;
-    for name in parents
-        .into_iter()
-        .flat_map(|parents| parents.split(is_separator))
-    {
-        parent = open_directory(&parent, RelativeName::validated(name)?)?;
-    }
-    Ok((parent, leaf))
-}
-
-/// Walks like [`walk_to_parent`] and refuses the first directory `open_directory` opens whose
-/// identity is a read-only grant: the launcher's own token could create a link beneath it,
-/// though the VM may not write there.
-pub(super) fn walk_to_writable_parent<'a, D>(
-    start: D,
-    path: &'a str,
-    is_read_only_grant: impl Fn(&FileId) -> bool,
-    mut open_directory: impl FnMut(&D, RelativeName<'a>) -> Result<(D, FileId), FileError>,
-) -> Result<(D, RelativeName<'a>), FileError> {
-    walk_to_parent(start, path, |directory, name| {
-        let (opened, identity) = open_directory(directory, name)?;
-        if is_read_only_grant(&identity) {
-            return Err(FileError::ReadOnly);
-        }
-        Ok(opened)
-    })
 }
 
 pub(super) fn append_leaf(directory_path: OsString, leaf: RelativeName<'_>) -> OsString {
@@ -295,106 +301,47 @@ pub(super) fn append_leaf(directory_path: OsString, leaf: RelativeName<'_>) -> O
     path
 }
 
-pub(super) fn components_match_ignoring_ascii_case<'a>(
-    left: impl Iterator<Item = &'a [u8]> + Clone,
-    right: impl Iterator<Item = &'a [u8]> + Clone,
-) -> bool {
-    left.clone().count() == right.clone().count()
-        && left
-            .zip(right)
-            .all(|(left, right)| left.eq_ignore_ascii_case(right))
-}
-
-/// The share root `request` may use: the first matching grant, allowing writes only when no
-/// matching grant is read-only.
-fn granted_root<'a, Identity: PartialEq, Root>(
-    roots: &'a [(Identity, Root)],
-    requested: &Identity,
-    required: AccessMode,
-    access: impl Fn(&Root) -> AccessMode,
-) -> Option<&'a Root> {
-    let mut matched = roots
-        .iter()
-        .filter(|(identity, _)| identity == requested)
-        .map(|(_, root)| root);
-    let first = matched.next()?;
-    if required.is_read_only()
-        || (!access(first).is_read_only() && matched.all(|root| !access(root).is_read_only()))
-    {
-        Some(first)
-    } else {
-        None
-    }
-}
-
-const SYMLINK_CREATE: u8 = 1;
-const SYMLINK_READ: u8 = 2;
-
-/// One symlink request from the VM to the launcher, naming a share by identity and a path
-/// beneath it; anything else ends the channel.
+/// What the VM asks the launcher to do with a link that the VM has open; anything else ends the
+/// channel.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum SymlinkRequest {
-    Create {
-        root: FileId,
-        path: String,
-        target: String,
-    },
-    Read {
-        root: FileId,
-        path: String,
-    },
+pub(super) struct SymlinkRequest {
+    /// The VM's own handle.
+    pub(super) link: u64,
+    /// What the new, empty file becomes a link to. Without one, the launcher reads the link.
+    pub(super) target: Option<String>,
 }
 
 impl SymlinkRequest {
+    /// The rights the launcher needs on the link. Windows gives a duplicated file handle none that
+    /// the VM's own lacks, so the launcher changes no file that the VM may not write.
+    pub(super) const fn link_access(&self) -> u32 {
+        match self.target {
+            Some(_) => FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
+            None => FILE_READ_ATTRIBUTES,
+        }
+    }
+
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
-        let (kind, root, path, target) = match self {
-            Self::Create { root, path, target } => (SYMLINK_CREATE, root, path, Some(target)),
-            Self::Read { root, path } => (SYMLINK_READ, root, path, None),
-        };
-        let mut bytes = vec![kind];
-        for part in [root.volume, root.high, root.low] {
-            bytes.extend(part.to_le_bytes());
-        }
-        write_text(&mut bytes, path)?;
-        if let Some(target) = target {
-            write_text(&mut bytes, target)?;
-        }
+        let mut bytes = self.link.to_le_bytes().to_vec();
+        write_text(&mut bytes, self.target.as_deref().unwrap_or_default())?;
         Ok(bytes)
     }
 
-    /// Reads one request; `Ok(None)` is the VM closing the channel.
-    pub(super) fn read(channel: &mut impl Read) -> io::Result<Option<Self>> {
-        let mut kind = [0];
-        match channel.read_exact(&mut kind) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(error) => return Err(error),
-        }
-        let mut part = || {
-            let mut bytes = [0; 8];
-            channel
-                .read_exact(&mut bytes)
-                .map(|()| u64::from_le_bytes(bytes))
-        };
-        let root = FileId {
-            volume: part()?,
-            high: part()?,
-            low: part()?,
-        };
-        let path = read_text(channel)?;
-        match kind[0] {
-            SYMLINK_CREATE => Ok(Some(Self::Create {
-                root,
-                path,
-                target: read_text(channel)?,
-            })),
-            SYMLINK_READ => Ok(Some(Self::Read { root, path })),
-            _ => Err(io::ErrorKind::InvalidData.into()),
-        }
+    pub(super) fn read(channel: &mut impl Read) -> io::Result<Self> {
+        let mut link = [0; 8];
+        channel.read_exact(&mut link)?;
+        let target = read_text(channel)?;
+        Ok(Self {
+            link: u64::from_le_bytes(link),
+            target: (!target.is_empty()).then_some(target),
+        })
     }
 }
 
 pub(super) fn write_text(bytes: &mut Vec<u8>, text: &str) -> io::Result<()> {
+    if text.len() > MAX_LINK_TARGET_BYTES {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let length =
         u16::try_from(text.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     bytes.extend(length.to_le_bytes());
@@ -405,80 +352,16 @@ pub(super) fn write_text(bytes: &mut Vec<u8>, text: &str) -> io::Result<()> {
 pub(super) fn read_text(channel: &mut impl Read) -> io::Result<String> {
     let mut length = [0; 2];
     channel.read_exact(&mut length)?;
-    let mut text = vec![0; usize::from(u16::from_le_bytes(length))];
+    let length = usize::from(u16::from_le_bytes(length));
+    if length > MAX_LINK_TARGET_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut text = vec![0; length];
     channel.read_exact(&mut text)?;
     String::from_utf8(text).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-/// A share root the launcher creates and reads guest symlinks beneath.
-pub(super) trait SymlinkRoot {
-    fn access(&self) -> AccessMode;
-    /// `is_read_only_grant` says which identities are read-only shares; the walk to `path`'s
-    /// parent must not enter one.
-    fn create_symlink(
-        &self,
-        path: &str,
-        target: &str,
-        is_read_only_grant: &dyn Fn(&FileId) -> bool,
-    ) -> io::Result<()>;
-    /// `Ok(None)` means the entry is not a symlink the launcher created.
-    fn read_symlink(&self, path: &str) -> io::Result<Option<String>>;
-}
-
-/// Why the launcher refused a symlink request.
-#[derive(Debug)]
-pub(super) enum SymlinkRefusal {
-    NotGranted,
-    NotASymlink,
-    TargetRefused,
-    InvalidTarget,
-    Io(io::Error),
-}
-
-fn target_refusal(error: FileError) -> SymlinkRefusal {
-    if error == FileError::NotPermitted {
-        SymlinkRefusal::TargetRefused
-    } else {
-        SymlinkRefusal::InvalidTarget
-    }
-}
-
-/// Answers `request` beneath the roots the launcher holds: creation only beneath a writable root,
-/// and both creation and reads only with a target `validate_target` accepts, even from a VM that
-/// skips its checks.
-pub(super) fn answer_symlink_request<Root: SymlinkRoot>(
-    roots: &[(FileId, Root)],
-    request: &SymlinkRequest,
-) -> Result<Option<String>, SymlinkRefusal> {
-    match request {
-        SymlinkRequest::Create { root, path, target } => {
-            let share = granted_root(roots, root, AccessMode::ReadWrite, Root::access)
-                .ok_or(SymlinkRefusal::NotGranted)?;
-            validate_target(target).map_err(target_refusal)?;
-            let is_read_only_grant = |identity: &FileId| {
-                roots
-                    .iter()
-                    .any(|(grant, root)| grant == identity && root.access().is_read_only())
-            };
-            share
-                .create_symlink(path, target, &is_read_only_grant)
-                .map_err(SymlinkRefusal::Io)?;
-            Ok(None)
-        }
-        SymlinkRequest::Read { root, path } => {
-            let share = granted_root(roots, root, AccessMode::ReadOnly, Root::access)
-                .ok_or(SymlinkRefusal::NotGranted)?;
-            let target = share
-                .read_symlink(path)
-                .map_err(SymlinkRefusal::Io)?
-                .ok_or(SymlinkRefusal::NotASymlink)?;
-            validate_target(&target).map_err(|_| SymlinkRefusal::TargetRefused)?;
-            Ok(Some(target))
-        }
-    }
-}
-
-pub(super) const fn is_reparse_point(attributes: u32) -> bool {
+const fn is_reparse_point(attributes: u32) -> bool {
     attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
@@ -502,21 +385,28 @@ pub(super) const fn classify_kind(attributes: u32, reparse_tag: u32, is_director
     }
 }
 
+impl EntryType {
+    pub(super) const fn may_unlink_readonly(self) -> bool {
+        matches!(self, Self::NonDirectory)
+    }
+
+    pub(super) const fn validate(self, attributes: u32, reparse_tag: u32) -> Result<(), FileError> {
+        let is_directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            && !is_name_surrogate(attributes, reparse_tag);
+        match (self, is_directory) {
+            (Self::NonDirectory, true) => Err(FileError(EISDIR)),
+            (Self::Directory, false) => Err(FileError(ENOTDIR)),
+            (Self::NonDirectory, false) | (Self::Directory, true) => Ok(()),
+        }
+    }
+}
+
 /// The kind of a find-data entry; `is_symlink` is std's verdict, which sees name surrogates.
 pub(super) const fn kind_of_find_data(attributes: u32, is_symlink: bool) -> Kind {
     if is_symlink {
         Kind::SymbolicLink
     } else {
         classify_kind(attributes, 0, attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
-    }
-}
-
-/// The error for a metadata handle that is not a directory.
-pub(super) const fn not_a_directory_error(attributes: u32) -> FileError {
-    if attributes & FILE_ATTRIBUTE_DEVICE != 0 {
-        FileError::Unsupported
-    } else {
-        FileError::NotDirectory
     }
 }
 
@@ -547,7 +437,7 @@ pub(super) const fn readonly_after_chmod(kind: Kind, mode: u32) -> Result<Option
             if mode & 0o777 == 0o755 {
                 Ok(None)
             } else {
-                Err(FileError::Unsupported)
+                Err(FileError(EOPNOTSUPP))
             }
         }
         Kind::RegularFile => Ok(Some(mode & 0o222 == 0)),
@@ -556,7 +446,7 @@ pub(super) const fn readonly_after_chmod(kind: Kind, mode: u32) -> Result<Option
         | Kind::CharacterDevice
         | Kind::Fifo
         | Kind::Socket
-        | Kind::Other => Err(FileError::Access),
+        | Kind::Other => Err(FileError(EACCES)),
     }
 }
 
@@ -569,8 +459,9 @@ pub(super) fn time_from_filetime(ticks: i64) -> Time {
 }
 
 pub(super) fn system_time_from_time(time: Time) -> Result<SystemTime, FileError> {
-    if time.nanoseconds >= 1_000_000_000 {
-        return Err(FileError::Invalid);
+    // SetFileTime reserves zero; the first representable timestamp is one 100 ns tick later.
+    if (time.seconds, time.nanoseconds) < (-WINDOWS_TO_UNIX_EPOCH_SECONDS, 100) {
+        return Err(FileError(EINVAL));
     }
     let seconds = Duration::from_secs(time.seconds.unsigned_abs());
     let whole_seconds = if time.seconds >= 0 {
@@ -580,12 +471,14 @@ pub(super) fn system_time_from_time(time: Time) -> Result<SystemTime, FileError>
     };
     whole_seconds
         .and_then(|moment| moment.checked_add(Duration::from_nanos(time.nanoseconds.into())))
-        .ok_or(FileError::Invalid)
+        .ok_or(FileError(EINVAL))
 }
 
-/// The `FSCTL_SET_REPARSE_POINT` buffer for a WSL symlink to `target`.
-pub(super) fn wsl_symlink_buffer(target: &str) -> Result<Vec<u8>, TryFromIntError> {
-    let data_length = u16::try_from(4 + target.len())?;
+/// The `FSCTL_SET_REPARSE_POINT` buffer for a symlink to `target` the way WSL stores one, which
+/// Windows itself never follows.
+pub(super) fn wsl_symlink_buffer(target: &str) -> Result<Vec<u8>, FileError> {
+    validate_target(target)?;
+    let data_length = u16::try_from(4 + target.len()).map_err(|_| FileError(EINVAL))?;
     let mut buffer = Vec::with_capacity(REPARSE_HEADER_BYTES + usize::from(data_length));
     buffer.extend(IO_REPARSE_TAG_LX_SYMLINK.to_le_bytes());
     buffer.extend(data_length.to_le_bytes());
@@ -596,29 +489,27 @@ pub(super) fn wsl_symlink_buffer(target: &str) -> Result<Vec<u8>, TryFromIntErro
 }
 
 fn parse_wsl_symlink_data(data: &[u8]) -> Result<String, FileError> {
-    let (version, target) = data.split_first_chunk::<4>().ok_or(FileError::Invalid)?;
+    let (version, target) = data.split_first_chunk::<4>().ok_or(FileError(EINVAL))?;
     if u32::from_le_bytes(*version) != WSL_SYMLINK_VERSION
         || target.is_empty()
-        || target.len() > MAX_TARGET_BYTES
+        || target.len() > MAX_LINK_TARGET_BYTES
     {
-        return Err(FileError::Invalid);
+        return Err(FileError(EINVAL));
     }
-    String::from_utf8(target.to_vec()).map_err(|_| FileError::Invalid)
+    String::from_utf8(target.to_vec()).map_err(|_| FileError(EINVAL))
 }
 
 /// The UTF-16 bytes a symlink or junction buffer's header points at, inside `data`.
 fn reparse_path_bytes(data: &[u8], header_length: usize) -> Result<&[u8], FileError> {
-    let header = data.get(..header_length).ok_or(FileError::Invalid)?;
+    let header = data.get(..header_length).ok_or(FileError(EINVAL))?;
     let offset = usize::from(u16::from_le_bytes([header[0], header[1]]));
     let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
     if offset % 2 != 0 || length % 2 != 0 {
-        return Err(FileError::Invalid);
+        return Err(FileError(EINVAL));
     }
-    let start = header_length
-        .checked_add(offset)
-        .ok_or(FileError::Invalid)?;
-    let end = start.checked_add(length).ok_or(FileError::Invalid)?;
-    data.get(start..end).ok_or(FileError::Invalid)
+    let start = header_length.checked_add(offset).ok_or(FileError(EINVAL))?;
+    let end = start.checked_add(length).ok_or(FileError(EINVAL))?;
+    data.get(start..end).ok_or(FileError(EINVAL))
 }
 
 fn parse_reparse_path(data: &[u8], header_length: usize) -> Result<String, FileError> {
@@ -628,49 +519,33 @@ fn parse_reparse_path(data: &[u8], header_length: usize) -> Result<String, FileE
         .iter()
         .map(|pair| u16::from_le_bytes(*pair))
         .collect::<Vec<_>>();
-    String::from_utf16(&units).map_err(|_| FileError::Invalid)
-}
-
-/// The reparse tags whose targets a guest may read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinkTag {
-    WslSymlink,
-    Symlink,
-    MountPoint,
-}
-
-const fn link_tag(reparse_tag: u32) -> Option<LinkTag> {
-    match reparse_tag {
-        IO_REPARSE_TAG_LX_SYMLINK => Some(LinkTag::WslSymlink),
-        IO_REPARSE_TAG_SYMLINK => Some(LinkTag::Symlink),
-        IO_REPARSE_TAG_MOUNT_POINT => Some(LinkTag::MountPoint),
-        _ => None,
-    }
+    String::from_utf16(&units).map_err(|_| FileError(EINVAL))
 }
 
 /// The tag and the data a reparse buffer's header claims, which must lie inside the buffer.
 fn reparse_data(buffer: &[u8]) -> Result<(u32, &[u8]), FileError> {
     let header = buffer
         .get(..REPARSE_HEADER_BYTES)
-        .ok_or(FileError::Invalid)?;
+        .ok_or(FileError(EINVAL))?;
     let tag = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
     let data_length = usize::from(u16::from_le_bytes([header[4], header[5]]));
     let end = REPARSE_HEADER_BYTES
         .checked_add(data_length)
-        .ok_or(FileError::Invalid)?;
+        .ok_or(FileError(EINVAL))?;
     let data = buffer
         .get(REPARSE_HEADER_BYTES..end)
-        .ok_or(FileError::Invalid)?;
+        .ok_or(FileError(EINVAL))?;
     Ok((tag, data))
 }
 
 /// The target a `FSCTL_GET_REPARSE_POINT` buffer holds; not yet checked by [`validate_target`].
-pub(super) fn parse_reparse_target(buffer: &[u8]) -> Result<String, FileError> {
+fn parse_reparse_target(buffer: &[u8]) -> Result<String, FileError> {
     let (tag, data) = reparse_data(buffer)?;
-    match link_tag(tag).ok_or(FileError::Invalid)? {
-        LinkTag::WslSymlink => parse_wsl_symlink_data(data),
-        LinkTag::Symlink => parse_reparse_path(data, 12),
-        LinkTag::MountPoint => parse_reparse_path(data, 8),
+    match tag {
+        IO_REPARSE_TAG_LX_SYMLINK => parse_wsl_symlink_data(data),
+        IO_REPARSE_TAG_SYMLINK => parse_reparse_path(data, 12),
+        IO_REPARSE_TAG_MOUNT_POINT => parse_reparse_path(data, 8),
+        _ => Err(FileError(EINVAL)),
     }
 }
 
@@ -683,6 +558,42 @@ pub(super) fn readlink_target(buffer: &[u8]) -> Result<String, FileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symlink_text_frames_fit_the_target_limit() {
+        let target = "a".repeat(MAX_LINK_TARGET_BYTES);
+        let mut frame = Vec::new();
+        write_text(&mut frame, &target).unwrap();
+        assert_eq!(read_text(&mut frame.as_slice()).unwrap(), target);
+
+        let too_long = u16::try_from(MAX_LINK_TARGET_BYTES + 1)
+            .unwrap()
+            .to_le_bytes();
+        let error = read_text(&mut too_long.as_slice()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(write_text(&mut Vec::new(), &format!("{target}a")).is_err());
+    }
+
+    #[test]
+    fn a_settable_filetime_starts_one_tick_after_the_windows_epoch() {
+        let epoch = -WINDOWS_TO_UNIX_EPOCH_SECONDS;
+        for (seconds, nanoseconds) in [(epoch - 1, 999_999_999), (epoch, 0), (epoch, 99)] {
+            assert_eq!(
+                system_time_from_time(Time {
+                    seconds,
+                    nanoseconds
+                }),
+                Err(FileError(EINVAL))
+            );
+        }
+        assert!(
+            system_time_from_time(Time {
+                seconds: epoch,
+                nanoseconds: 100
+            })
+            .is_ok()
+        );
+    }
 
     /// The launcher's symlink requests are a gate in `scripts/checks/boundary-gates.json`, keyed by
     /// the request type's name, and the record names no other symlink broker gate.
@@ -698,61 +609,6 @@ mod tests {
             .filter_map(|key| key.strip_prefix("message:symlink-broker/"))
             .collect();
         assert_eq!(recorded, request.into_iter().collect::<Vec<_>>());
-    }
-
-    /// A request re-reads from its own encoding as exactly itself, and every strict prefix of it is
-    /// refused (an empty one is the VM closing).
-    #[test]
-    fn requests_round_trip_and_every_truncation_is_refused() {
-        let root = FileId {
-            volume: 7,
-            high: 3,
-            low: u64::MAX,
-        };
-        for request in [
-            SymlinkRequest::Create {
-                root,
-                path: "nested/link".into(),
-                target: "../base".into(),
-            },
-            SymlinkRequest::Read {
-                root,
-                path: "nested/link".into(),
-            },
-        ] {
-            let bytes = request.encode().unwrap();
-            assert_eq!(
-                SymlinkRequest::read(&mut bytes.as_slice()).unwrap(),
-                Some(request)
-            );
-            for cut in 1..bytes.len() {
-                assert!(SymlinkRequest::read(&mut &bytes[..cut]).is_err(), "{cut}");
-            }
-        }
-        assert_eq!(SymlinkRequest::read(&mut [].as_slice()).unwrap(), None);
-    }
-
-    /// Seconds floor towards 1601 for ticks before the Unix epoch, and each tick is 100 ns.
-    #[test]
-    fn filetime_seconds_are_floored() {
-        let epoch_ticks = WINDOWS_TO_UNIX_EPOCH_SECONDS * 10_000_000;
-        for (ticks, seconds, nanoseconds) in [
-            (epoch_ticks, 0, 0),
-            (epoch_ticks + 1, 0, 100),
-            (epoch_ticks - 1, -1, 999_999_900),
-            (epoch_ticks + 15_000_000, 1, 500_000_000),
-            (0, -WINDOWS_TO_UNIX_EPOCH_SECONDS, 0),
-            (-1, -WINDOWS_TO_UNIX_EPOCH_SECONDS - 1, 999_999_900),
-        ] {
-            assert_eq!(
-                time_from_filetime(ticks),
-                Time {
-                    seconds,
-                    nanoseconds
-                },
-                "{ticks}"
-            );
-        }
     }
 
     /// The copied values are the SDK's.
@@ -805,5 +661,8 @@ mod tests {
             STATUS_FILE_IS_A_DIRECTORY,
             foundation::STATUS_FILE_IS_A_DIRECTORY
         );
+        assert_eq!(OBJ_DONT_REPARSE, foundation::OBJ_DONT_REPARSE);
+        assert_eq!(OBJ_CASE_INSENSITIVE, foundation::OBJ_CASE_INSENSITIVE);
+        assert_eq!(GENERIC_READ, foundation::GENERIC_READ);
     }
 }

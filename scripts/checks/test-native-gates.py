@@ -41,6 +41,16 @@ class NativeGateTests(unittest.TestCase):
         self.assertIn('      - name: Check fixed vsock ABI\n', WORKFLOW)
         self.assertIn('        run: python3 -B scripts/kernel/check-vsock-abi.py\n', WORKFLOW)
 
+    def test_man_pages_render_after_the_build(self):
+        database = subprocess.run(
+            ['make', '-pn', 'FORCE'], cwd=ROOT, capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertIn('\n.DEFAULT_GOAL := build\n', database)
+        for target, prerequisite in (('dist', 'build'), ('host-dist', 'host-build')):
+            rule = database.split(f'\n{target}: ', 1)[1]
+            self.assertEqual(rule.split('\n', 1)[0], prerequisite)
+            self.assertIn('\t$(MAKE) man\n', rule.split('\n\n', 1)[0])
+
     def test_guest_configs_require_built_in_stock_vsock(self):
         module = self.vsock_checks
         source = 'CONFIG_VSOCKETS=y\nCONFIG_VIRTIO_VSOCKETS=y\n'

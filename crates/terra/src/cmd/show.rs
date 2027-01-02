@@ -1,11 +1,15 @@
-//! `terra show` - print a recipe for review.
+//! `terra show` - print the applied recipe or compare pending edits.
+
+mod changes;
 
 use crate::approval::ShownRecipe;
 use crate::policy::mount;
-use crate::recipe::resolve;
-use crate::recipe::{merge_env_file, resolve_env_file};
-use crate::render::{self, quote_shell_word};
+use crate::recipe::resolve::{self, Existence, FileHashes, ResolvedRecipe};
+use crate::render;
+use crate::state::{BoxRef, RecipeUpdate};
 use anyhow::{Context, Result};
+use changes::{FieldChange, list_field_changes};
+use serde::Serialize;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
@@ -15,173 +19,209 @@ pub fn run(
     args: &crate::cli::ShowArgs,
     name: Option<&str>,
     project_dir: &Path,
-    cwd: &Path,
 ) -> Result<ExitCode> {
-    let target = resolve::resolve_recipe(name, project_dir, resolve::Purpose::Read { cwd })?;
-    let bx = &target.bx;
-    let divergence = target.find_manifest_divergence();
-    let mut can_suggest_setup = divergence.is_none();
-    if let Some(resolve::ManifestDivergence::Changed(from)) = divergence {
-        eprintln!(
-            "terra: note: this is {box_name}'s applied recipe, which is what a boot runs - \
-             {} now gives a different recipe, and `terra {box_name} setup` would apply that one",
-            resolve::describe_manifest_entry(bx.get_name(), &from),
-            box_name = bx.get_name(),
-        );
+    if args.diff {
+        let target = resolve::resolve_project_recipe(name, project_dir)?;
+        ensure_recipe_is_applied(&target.bx)?;
+        let diff = RecipeDiff::compare(target)?;
+        return print_review(&diff, args.json, || diff.render());
     }
-
-    let is_applied = matches!(target.source, resolve::Source::Applied);
-    let written = target.read_written_recipe()?;
-    let mut recipe = target.resolve_settings(written.clone())?;
+    let bx = resolve::resolve_box(name, project_dir, Existence::MayBeMissing)?;
+    ensure_recipe_is_applied(&bx)?;
+    let written = bx.read_applied_recipe()?;
+    let mut recipe = bx.resolve_applied_paths(written.clone())?;
     mount::resolve_mount_prefixes(&mut recipe.setup.mounts);
-    match mount::resolve_workload_mounts(&mut recipe, bx) {
-        Ok(()) => {
-            for mount in mount::find_sensitive_mounts(&recipe, mount::GrantPhases::Workload) {
-                eprintln!("terra: warning: {}", mount.warning());
-            }
-        }
-        Err(e) if is_applied => return Err(e),
-        Err(e) => {
-            mount::resolve_mount_prefixes(&mut recipe.workload.mounts);
-            can_suggest_setup = false;
-            warn_setup_refusal(&e);
-        }
+    let detours = mount::find_detours(&written, &recipe, project_dir)?;
+    let mut shown = ShownRecipe::new(&written, &detours)?;
+    for mount in mount::find_sensitive_mounts(&recipe, mount::GrantPhases::Workload) {
+        eprintln!("terra: warning: {}", mount.warning());
     }
-    let boot_check = resolve_env_file(&mut recipe).and_then(|()| {
-        if is_applied {
-            bx.verify_workload_pins(&recipe)?;
-        }
-        merge_env_file(&mut recipe)
-    });
-    if let Err(e) = boot_check {
-        if is_applied {
-            return Err(e);
-        }
-        if let Some(file) = &mut recipe.env_file {
-            *file = crate::sys::canonicalize_existing_prefix(file);
-        }
-        can_suggest_setup = false;
-        eprintln!(
-            "terra: warning: {}\nterra: a boot would refuse this recipe",
-            render::render_error(&e)
-        );
-    }
-    if let Err(e) = mount::refuse_writable_env_file(&written, &recipe, project_dir) {
-        can_suggest_setup = false;
-        warn_setup_refusal(&e);
-    }
-    let mut shown = ShownRecipe::new(&written, &recipe, project_dir)?;
     if !written.env.is_empty() {
         let warning = "Output includes inline env: values. Check for secrets before sharing.";
         shown.note_inline_env(warning);
         eprintln!("terra: warning: {warning}");
     }
-    if args.json {
-        let json =
-            serde_json::to_string_pretty(&shown).context("serializing the recipe to json")?;
-        render::finish_stdout_write(writeln!(std::io::stdout().lock(), "{json}"))?;
-        return Ok(ExitCode::SUCCESS);
-    }
+    print_review(&shown, args.json, || Ok(shown.render_yaml()))
+}
 
-    let mut output = shown.render_yaml();
-    if can_suggest_setup {
-        output.push_str("# terra");
-        let needs_project = project_dir != cwd;
-        if needs_project {
-            write!(output, " --project {}", quote_shell_word(project_dir))?;
-        }
-        if needs_project && let resolve::Source::File(file) = &target.source {
-            write!(output, " {}", quote_shell_word(&file.from))?;
-        } else if let Some(name) = name {
-            write!(output, " {}", quote_shell_word(name))?;
-        }
-        writeln!(output, " setup --trust-recipe={}", shown.review_hash)?;
+fn ensure_recipe_is_applied(bx: &BoxRef) -> Result<()> {
+    anyhow::ensure!(
+        bx.has_applied_recipe(),
+        "{bx} has no applied recipe - review the project recipe with `{}`",
+        bx.build_box_command("setup --dry-run")
+    );
+    Ok(())
+}
+
+fn print_review(
+    review: &impl Serialize,
+    json: bool,
+    render_text: impl FnOnce() -> Result<String>,
+) -> Result<ExitCode> {
+    let output = if json {
+        let json =
+            serde_json::to_string_pretty(review).context("serializing the review to JSON")?;
+        format!("{json}\n")
     } else {
-        writeln!(output, "# review hash: {}", shown.review_hash)?;
-    }
+        render_text()?
+    };
     render::finish_stdout_write(std::io::stdout().lock().write_all(output.as_bytes()))?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn warn_setup_refusal(error: &anyhow::Error) {
-    eprintln!(
-        "terra: warning: `terra setup` would refuse this recipe:\n{}",
-        render::render_error(error)
-    );
+#[derive(Serialize)]
+struct RecipeDiff {
+    action: PendingAction,
+    changes: Vec<FieldChange>,
+    advice: String,
+    #[serde(flatten)]
+    hashes: FileHashes,
+}
+
+/// The command that applies the project's recipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PendingAction {
+    None,
+    Reconfigure,
+    Setup,
+}
+
+impl RecipeDiff {
+    fn compare(target: ResolvedRecipe) -> Result<Self> {
+        let loaded = target.load()?;
+        let bx = &loaded.bx;
+        let written = &loaded.written;
+        let applied = loaded.read_applied_recipe_if_external()?;
+        let applied = applied.as_ref().unwrap_or(written);
+        let (action, advice) = match bx.plan_recipe_update(applied, written)? {
+            RecipeUpdate::Setup(reason) => (PendingAction::Setup, reason),
+            RecipeUpdate::Reconfigure(growth) if growth.is_empty() && applied == written => (
+                PendingAction::None,
+                format!("no recipe changes to apply to {bx}"),
+            ),
+            RecipeUpdate::Reconfigure(_) => (
+                PendingAction::Reconfigure,
+                format!(
+                    "run `{}` to apply the changes in place",
+                    bx.build_box_command("reconfigure")
+                ),
+            ),
+        };
+        Ok(Self {
+            action,
+            changes: list_field_changes(applied, written)?,
+            advice,
+            hashes: loaded.hashes,
+        })
+    }
+
+    fn render(&self) -> Result<String> {
+        let mut output = String::new();
+        for change in &self.changes {
+            writeln!(output, "{change}")?;
+        }
+        writeln!(output, "{}.", self.advice)?;
+        writeln!(output, "Approval flags: {}", self.hashes)?;
+        Ok(output)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recipe::parse_recipe;
-    use crate::state::{self, BoxRef};
+    use crate::cmd::setup::tests::{set_up_box, snapshot};
+    use crate::recipe::resolve_env_file;
+    use crate::recipe::tests::parse_in_project;
+    use crate::state;
 
-    /// Reviewing a workload share should reveal the directory a boot would
-    /// grant and flag a share that overlaps Terra's state.
+    fn preview(bx: &BoxRef, text: &str) -> Result<RecipeDiff> {
+        RecipeDiff::compare(ResolvedRecipe::from_text(bx, text))
+    }
+
+    /// The diff reads the box without its lock, so it also answers for a running one.
     #[test]
-    fn show_resolves_and_judges_the_mounts_a_boot_would_get() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("project");
-        std::fs::create_dir_all(project.join("src")).unwrap();
-        std::fs::create_dir_all(project.join("sub")).unwrap();
+    fn a_diff_names_the_command_that_applies_the_edit() {
         let _home = crate::sys::TestHome::new();
-        let bx = BoxRef::resolve(&project, "dev").unwrap();
-
-        // A mount of the box's own state is what `terra setup` refuses.
-        let mut refused = parse_recipe(
-            &format!(
-                "workload:\n  mounts:\n    - {}:/work:rw\n",
-                bx.get_dir().display()
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = "hw: {rootfs_mib: 256}\n\
+                      volumes: [{name: media, guest: /media, size_mib: 16}]\n";
+        let bx = set_up_box(dir.path(), recipe);
+        let lock = bx.lock_run().unwrap();
+        BoxRef::mark_running(&lock).unwrap();
+        let before = snapshot(&bx);
+        for (edited, action, advice) in [
+            (
+                recipe.to_string(),
+                PendingAction::None,
+                "no recipe changes".to_string(),
             ),
-            &project,
-            Path::new("r.yaml"),
-        )
-        .unwrap();
-        std::fs::create_dir_all(bx.get_dir()).unwrap();
-        let err = mount::resolve_workload_mounts(&mut refused, &bx)
-            .expect_err("a mount of the box's own state must be reported")
-            .to_string();
-        assert!(err.contains("this box's own state"), "{err}");
+            (
+                recipe.replace("256", "257"),
+                PendingAction::Reconfigure,
+                bx.build_box_command("reconfigure"),
+            ),
+            (
+                recipe.replace("256", "255"),
+                PendingAction::Setup,
+                bx.describe_setup_fix(),
+            ),
+            (
+                format!("{recipe}setup: {{run: ['true']}}\n"),
+                PendingAction::Setup,
+                bx.describe_setup_fix(),
+            ),
+        ] {
+            let diff = preview(&bx, &edited).unwrap();
+            assert_eq!(diff.action, action);
+            assert!(diff.render().unwrap().contains(&advice), "{}", diff.advice);
+        }
+        let Err(error) = preview(&bx, &recipe.replace("16", "15")) else {
+            panic!("a smaller box volume cannot be applied")
+        };
+        assert!(error.to_string().contains("choose a new volume name"));
+        assert_eq!(snapshot(&bx), before);
+    }
 
-        let mut ok = parse_recipe(
-            "workload:\n  mounts:\n    - ./sub/../src:/work:rw\n",
-            &project,
-            Path::new("r.yaml"),
-        )
-        .unwrap();
-        mount::resolve_workload_mounts(&mut ok, &bx).unwrap();
-        assert_eq!(
-            ok.workload.mounts[0].host,
-            std::fs::canonicalize(project.join("src")).unwrap()
-        );
+    #[test]
+    fn a_box_with_an_unfinished_setup_needs_setup_whatever_the_recipe() {
+        let _home = crate::sys::TestHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let bx = set_up_box(dir.path(), "{}");
+        bx.remove_setup_stamp().unwrap();
+        assert_eq!(preview(&bx, "{}").unwrap().action, PendingAction::Setup);
     }
 
     #[tokio::test]
-    async fn a_missing_env_file_blocks_setup_but_allows_review() {
+    async fn a_missing_env_file_blocks_setup_but_allows_a_diff() {
+        let _home = crate::sys::TestHome::new();
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
+        set_up_box(&project, "{}");
         std::fs::write(
             project.join("dev.yaml"),
             "env:\n  MODEL: gpt-4o\nenv_file: ./secrets.env\n",
         )
         .unwrap();
 
-        let show = crate::cli::ShowArgs { json: false };
+        let show = crate::cli::ShowArgs {
+            diff: true,
+            ..Default::default()
+        };
         assert_eq!(
-            run(&show, Some("./dev.yaml"), &project, &project)
-                .expect("a recipe naming a dotenv nobody has created yet must still print"),
+            run(&show, Some("dev"), &project)
+                .expect("an edit naming a missing dotenv must still appear in the diff"),
             ExitCode::SUCCESS
         );
 
         let err = crate::cmd::setup::run(
             &crate::cli::SetupArgs {
-                trust: crate::cli::TrustRecipeArg::default(),
-                rebuild: false,
+                trust: crate::cli::TrustArgs::default(),
                 dry_run: true,
+                timeout: None,
             },
-            Some("./dev.yaml"),
-            &project,
+            Some("dev"),
             &project,
             false,
         )
@@ -215,24 +255,24 @@ mod tests {
             let bx = BoxRef::resolve(&project, "dev").unwrap();
             std::fs::create_dir_all(bx.get_dir()).unwrap();
             std::fs::write(bx.get_dir().join(state::RECIPE_FILE), recipe).unwrap();
-            let mut recipe = parse_recipe(recipe, &project, Path::new("dev.yaml")).unwrap();
+            let mut recipe = parse_in_project(recipe, &project, Path::new("dev.yaml")).unwrap();
             mount::resolve_workload_mounts(&mut recipe, &bx).unwrap();
             resolve_env_file(&mut recipe).unwrap();
             std::fs::write(
                 bx.get_dir().join(state::PINNED_PATHS_FILE),
-                yaml_serde::to_string(&state::PinnedPaths::new(&recipe, Some(Vec::new()))).unwrap(),
+                yaml_serde::to_string(&state::PinnedPaths::new(&recipe)).unwrap(),
             )
             .unwrap();
 
-            let show = crate::cli::ShowArgs { json: false };
-            assert!(run(&show, Some("dev"), &project, &project).is_ok());
+            let show = crate::cli::ShowArgs::default();
+            assert!(run(&show, Some("dev"), &project).is_ok());
 
             crate::sys::remove_directory_symlink(project.join("share")).unwrap();
             crate::sys::symlink_dir(&private, project.join("share")).unwrap();
-            let err = run(&show, Some("dev"), &project, &project)
+            let err = run(&show, Some("dev"), &project)
                 .expect_err("a repointed path must not print clean")
                 .to_string();
-            assert!(err.contains("moved since the last setup"), "{err}");
+            assert!(err.contains("moved since the last approval"), "{err}");
         }
     }
 
@@ -245,16 +285,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(
-            project.join("dev.yaml"),
-            format!(
+        set_up_box(
+            &project,
+            &format!(
                 "workload:\n  mounts:\n    - {}:/ssh:ro\n",
                 ssh_dir.display()
             ),
-        )
-        .unwrap();
+        );
 
-        let show = crate::cli::ShowArgs { json: false };
-        assert!(run(&show, Some("./dev.yaml"), &project, &project).is_ok());
+        let show = crate::cli::ShowArgs::default();
+        assert!(run(&show, Some("dev"), &project).is_ok());
     }
 }

@@ -1,17 +1,17 @@
 # Device transport library
 
-`terra-device-transport` is a Rust library for virtio-MMIO register state,
-split-ring descriptors, queue entries, completions, doorbells, and the calls to
-the guest-memory and interrupt imports. Block, filesystem, memory and vsock
-device components reuse these mechanics; the agent shares the doorbell.
-The block, filesystem and memory devices also share one [request queue](src/requests.rs),
-which answers each guest request with its own future. Such a device stays off
-once its running driver resets it, which Linux does only to shut down.
+`terra-device-transport` handles virtio-MMIO registers, split-ring descriptors,
+queue entries, completions, doorbells, and calls to the guest RAM and
+interrupt imports. The block, filesystem, memory, and vsock devices use it.
+The agent uses its doorbell.
 
-Keeping this code in a library lets the transport rules be tested independently
-and shared without merging device implementations. The library holds the one set
-of bindings for the imports every device shares, but grants nothing: each
-consuming component's WIT world and native linker define its authority, and a
-component that calls neither import, such as the agent, does not get them. See [lib.rs](src/lib.rs), the
+The block, filesystem, and memory devices use a common queue that gives each
+guest request its own future. A device using this queue stops accepting
+requests once its running driver resets it. Linux uses this reset at shutdown. See
+[requests.rs](src/requests.rs).
+
+The library keeps the transport independently testable and defines the import
+bindings shared by devices. Each component's WIT world and native linker
+determine its capabilities. See [lib.rs](src/lib.rs), the
 [component interfaces](../wit/README.md), and the
 [authority inventory](../../docs/component-authority.md).

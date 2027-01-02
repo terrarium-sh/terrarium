@@ -107,21 +107,28 @@ where
 /// and becomes the error.
 pub(crate) async fn run_or_kill(
     command: &mut Command,
-    timeout: Duration,
+    timeout: Option<Duration>,
     cancellation: &CancellationToken,
 ) -> std::io::Result<ExitStatus> {
     use std::os::unix::process::CommandExt as _;
 
     let (_child, pidfd) = spawn_owned(|| command.process_group(0).spawn())?;
+    let time_limit = async {
+        let Some(timeout) = timeout else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep(timeout).await;
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out after {timeout:?}"),
+        )
+    };
     let interruption = tokio::select! {
         status = wait_owned(&pidfd) => return status,
         () = cancellation.cancelled() => {
             std::io::Error::new(std::io::ErrorKind::Interrupted, "command cancelled")
         }
-        () = tokio::time::sleep(timeout) => std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("timed out after {timeout:?}"),
-        ),
+        error = time_limit => error,
     };
     pidfd.signal_group(rustix::process::Signal::KILL);
     let _ = wait_owned(&pidfd).await;
@@ -305,7 +312,7 @@ mod tests {
         let start = std::time::Instant::now();
         let error = run_or_kill(
             &mut shell("sleep 600"),
-            Duration::from_millis(300),
+            Some(Duration::from_millis(300)),
             &CancellationToken::new(),
         )
         .await
@@ -329,7 +336,11 @@ mod tests {
             pid_file.display()
         ));
         let cancellation = CancellationToken::new();
-        let running = run_or_kill(&mut command, Duration::from_millis(500), &cancellation);
+        let running = run_or_kill(
+            &mut command,
+            Some(Duration::from_millis(500)),
+            &cancellation,
+        );
         let _ = tokio::time::timeout(Duration::from_secs(5), running)
             .await
             .expect("the kill missed the command's process group");

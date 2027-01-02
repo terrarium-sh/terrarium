@@ -19,9 +19,10 @@ pub(crate) fn is_executable(metadata: &std::fs::Metadata) -> bool {
     terra_protocol::is_executable(metadata.permissions().mode())
 }
 
+/// POSIX record locks would let an unrelated close of the pid file unlock a running box.
 pub fn try_lock_run(path: &Path) -> std::result::Result<File, std::fs::TryLockError> {
-    let file =
-        super::open_regular_file_for_write(path, true).map_err(std::fs::TryLockError::Error)?;
+    let file = super::open_regular_file_for_write(path, super::WriteOpen::CreateIfMissing)
+        .map_err(std::fs::TryLockError::Error)?;
     file.try_lock()?;
     Ok(file)
 }
@@ -347,10 +348,7 @@ pub fn read_process_start_time(pid: u32) -> Option<u64> {
 }
 
 /// `IdentityUnknown` means the process cannot be pinned and verified against its published identity.
-pub fn terminate_process(
-    pid: u32,
-    published_start_time: Option<u64>,
-) -> Result<super::SignalResult> {
+pub fn terminate_process(pid: u32, published_start_time: u64) -> Result<super::SignalResult> {
     let Ok(target) = i32::try_from(pid) else {
         return Err(std::io::Error::other(format!(
             "{pid} is not a process id, so nothing was signalled"
@@ -380,7 +378,7 @@ pub fn terminate_process(
 #[cfg(target_os = "linux")]
 fn signal_pidfd(
     target: rustix::process::Pid,
-    published_start_time: Option<u64>,
+    published_start_time: u64,
     signal: rustix::process::Signal,
     open_pidfd: impl FnOnce(rustix::process::Pid) -> rustix::io::Result<std::os::fd::OwnedFd>,
     read_start_time: impl FnOnce(u32) -> Option<u64>,
@@ -388,9 +386,7 @@ fn signal_pidfd(
     let Ok(fd) = open_pidfd(target) else {
         return Ok(super::SignalResult::IdentityUnknown);
     };
-    if published_start_time.is_none_or(|published| {
-        read_start_time(target.as_raw_pid().cast_unsigned()) != Some(published)
-    }) {
+    if read_start_time(target.as_raw_pid().cast_unsigned()) != Some(published_start_time) {
         return Ok(super::SignalResult::IdentityUnknown);
     }
     match rustix::process::pidfd_send_signal(&fd, signal) {
@@ -484,12 +480,21 @@ pub fn read_input(stdin: &mut std::io::StdinLock<'_>) -> Result<Vec<u8>> {
 
 /// Waits up to [`POLL`](super::POLL) for a read on `fd` to return without blocking.
 pub fn wait_for_input(fd: impl std::os::fd::AsFd) -> bool {
+    poll_input(fd, super::POLL)
+}
+
+/// Whether a read on `fd` would return without blocking.
+pub fn input_is_ready(fd: impl std::os::fd::AsFd) -> bool {
+    poll_input(fd, std::time::Duration::ZERO)
+}
+
+fn poll_input(fd: impl std::os::fd::AsFd, timeout: std::time::Duration) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
     let mut read_fds = [PollFd::new(&fd, PollFlags::IN)];
     let timeout = Timespec {
         tv_sec: 0,
-        tv_nsec: super::POLL.subsec_nanos().into(),
+        tv_nsec: timeout.subsec_nanos().into(),
     };
     poll(&mut read_fds, Some(&timeout)).is_ok_and(|ready| ready > 0)
 }
@@ -538,7 +543,7 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap(); // reaped: the pid names nothing at all now
         assert_eq!(
-            terminate_process(pid, None).unwrap(),
+            terminate_process(pid, 0).unwrap(),
             SignalResult::IdentityUnknown
         );
     }
@@ -548,7 +553,7 @@ mod tests {
     fn failed_pidfd_open_never_falls_back_to_numeric_signalling() {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let target = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
-        let identity = read_process_start_time(child.id());
+        let identity = read_process_start_time(child.id()).unwrap();
         for signal in [rustix::process::Signal::TERM, rustix::process::Signal::KILL] {
             let result = signal_pidfd(
                 target,
@@ -581,7 +586,7 @@ mod tests {
             let identity = read_process_start_time(original.id()).unwrap();
             let result = signal_pidfd(
                 reused_pid,
-                Some(identity),
+                identity,
                 signal,
                 |_| rustix::process::pidfd_open(original_pid, rustix::process::PidfdFlags::empty()),
                 |_| {
@@ -606,12 +611,12 @@ mod tests {
     #[test]
     fn a_number_that_is_not_a_pid_signals_nothing() {
         for not_a_pid in [u32::MAX, u32::MAX / 2 + 1] {
-            let err = terminate_process(not_a_pid, None)
+            let err = terminate_process(not_a_pid, 0)
                 .expect_err("a number past pid_t must not be signalled")
                 .to_string();
             assert!(err.contains("not a process id"), "{err}");
         }
-        assert!(terminate_process(u32::MAX / 2, None).is_ok());
+        assert!(terminate_process(u32::MAX / 2, 0).is_ok());
     }
 
     /// The starttime field is counted from the end of the comm field, which

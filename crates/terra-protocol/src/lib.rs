@@ -37,7 +37,9 @@ pub use frames::{
 };
 #[cfg(feature = "tokio")]
 pub use frames::{read_frame_async, write_frame_async};
-pub use guest_root::{WORKLOAD_HOME, WORKLOAD_ID, WORKLOAD_USER_NAME};
+pub use guest_root::{
+    MAX_SUDO_COMMAND_BYTES, WORKLOAD_HOME, WORKLOAD_ID, WORKLOAD_USER_NAME, render_sudo_rule,
+};
 pub use plan::{
     KERNEL_CMDLINE, MAX_PLAN_BYTES, MAX_PUBLISHED_PORTS, Net, Plan, PlanMode, RESIZE2FS_GUEST_PATH,
     ROOT_DEVICE, RootfsMount, Share, VolumeMount, to_volume_device,

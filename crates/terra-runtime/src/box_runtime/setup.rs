@@ -4,12 +4,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use wasmtime::Engine;
 use wasmtime::component::StreamReader;
 
-#[cfg(test)]
-use super::MAX_BOX_COMPONENTS;
 use super::store::{BoxHost, StoreHost, StoreState, create_store};
 use super::{
     BoxIdentity, BoxRuntime, ComponentLoop, DeviceWorker, MAX_BOX_COMPONENT_LOOPS,
@@ -44,14 +42,13 @@ pub(crate) struct PreparedWorker {
 impl BoxRuntime {
     /// Panics if `engine` does not consume fuel; [`crate::engine::device_engine`] always does.
     pub fn new(engine: &Engine, host: BoxHost) -> wasmtime::Result<Self> {
-        let (shutdown, _) = watch::channel(false);
         Ok(Self {
             store: create_store(engine, host),
             vmm: None,
             mmio: None,
             interrupt_controller_configured: false,
             identity: Arc::new(BoxIdentity),
-            shutdown,
+            shutdown: CancellationToken::new(),
             children: Vec::new(),
             component_loops: Vec::new(),
             agent_setup: None,
@@ -73,19 +70,6 @@ impl BoxRuntime {
             identity,
             component_loops: Vec::new(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn attach_child<H: StoreHost>(
-        &mut self,
-        child: DeviceWorker<H>,
-    ) -> wasmtime::Result<()> {
-        wasmtime::ensure!(
-            self.component_count() < MAX_BOX_COMPONENTS,
-            "box has too many components"
-        );
-        let child = child.prepare(self.shutdown.subscribe());
-        self.attach_worker(child)
     }
 
     pub(crate) fn attach_worker(&mut self, child: WorkerTask) -> wasmtime::Result<()> {
@@ -120,8 +104,8 @@ impl BoxRuntime {
             .is_some_and(|instance| instance.has_component(kind))
     }
 
-    pub(crate) fn shutdown_receiver(&self) -> watch::Receiver<bool> {
-        self.shutdown.subscribe()
+    pub(crate) fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
     }
 
     pub fn register_loop(&mut self, component_loop: ComponentLoop) -> wasmtime::Result<()> {
@@ -178,7 +162,7 @@ impl BoxRuntime {
             self.register_loop(Box::new(move |accessor| {
                 Box::pin(async move {
                     bridge(accessor).await?;
-                    shutdown.send_replace(true);
+                    shutdown.cancel();
                     Ok(())
                 })
             }))?;
@@ -213,7 +197,7 @@ impl BoxRuntime {
         kind: DeviceKind,
         initialize: impl Future<Output = wasmtime::Result<(DeviceWorker<H>, Serve)>> + Send + 'static,
     ) -> wasmtime::Result<mmio::MmioDevice> {
-        self.grant_device_setup(kind, setup(initialize, self.shutdown_receiver()))
+        self.grant_device_setup(kind, setup(initialize, self.shutdown_token()))
     }
 
     pub(crate) fn grant_device_setup(
@@ -242,7 +226,7 @@ impl BoxRuntime {
         initialize: impl Future<Output = wasmtime::Result<(DeviceWorker<H>, ())>> + Send + 'static,
     ) -> wasmtime::Result<()> {
         wasmtime::ensure!(self.agent_setup.is_none(), "box already has an agent");
-        let shutdown = self.shutdown_receiver();
+        let shutdown = self.shutdown_token();
         self.agent_setup = Some(Box::pin(async move {
             let (worker, ()) = initialize.await?;
             Ok(worker.prepare(shutdown))
@@ -324,7 +308,7 @@ impl BoxRuntime {
 
 pub(crate) fn setup<H: StoreHost + DeviceHost>(
     initialize: impl Future<Output = wasmtime::Result<(DeviceWorker<H>, Serve)>> + Send + 'static,
-    shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: CancellationToken,
 ) -> Setup {
     Box::new(move |requests, interrupt| {
         Box::pin(async move {
@@ -358,7 +342,22 @@ pub(crate) async fn within_setup_timeout<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::box_runtime::MAX_BOX_COMPONENTS;
     use crate::component::interrupts::InterruptLines;
+
+    impl BoxRuntime {
+        pub(crate) fn attach_child<H: StoreHost>(
+            &mut self,
+            child: DeviceWorker<H>,
+        ) -> wasmtime::Result<()> {
+            wasmtime::ensure!(
+                self.component_count() < MAX_BOX_COMPONENTS,
+                "box has too many components"
+            );
+            let child = child.prepare(self.shutdown_token());
+            self.attach_worker(child)
+        }
+    }
 
     struct NotifyDrop(Option<tokio::sync::oneshot::Sender<()>>);
 
@@ -386,7 +385,7 @@ mod tests {
                 >()
                 .await
             },
-            tokio::sync::watch::channel(false).1,
+            CancellationToken::new(),
         );
         assert_eq!(
             started_receiver.try_recv(),

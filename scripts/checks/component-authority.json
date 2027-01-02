@@ -42,14 +42,14 @@
       "get-terminal-stdout"
     ],
     "wasi:cli@0.3.0/types": [],
-    "wasi:clocks@0.3.1/monotonic-clock": [
+    "wasi:clocks@0.3.3/monotonic-clock": [
       "now",
       "wait-for"
     ],
-    "wasi:clocks@0.3.1/system-clock": [
+    "wasi:clocks@0.3.3/system-clock": [
       "now"
     ],
-    "wasi:clocks@0.3.1/types": []
+    "wasi:clocks@0.3.3/types": []
   },
   "terra-block-component": {
     "terra:host@0.1.0/disk": [
@@ -102,35 +102,30 @@
     ],
     "terra:mmio@0.1.0/types": [],
     "terra:share@0.1.0/host": [
-      "[resource-drop]descriptor",
       "[resource-drop]opened",
       "create",
-      "identities-at",
       "link",
       "lookup",
       "mkdir",
       "open",
-      "open-directory",
       "read-directory",
       "read-into-guest",
       "readlink",
+      "remove",
       "rename",
-      "rmdir",
       "root",
       "set-attributes",
       "stat",
       "statfs",
+      "stats-at",
       "symlink",
-      "sync-data",
-      "sync-directory",
-      "unlink",
+      "sync",
       "write-from-guest"
     ],
-    "wasi:clocks@0.3.1/monotonic-clock": [
-      "now",
+    "wasi:clocks@0.3.3/monotonic-clock": [
       "wait-for"
     ],
-    "wasi:clocks@0.3.1/types": []
+    "wasi:clocks@0.3.3/types": []
   },
   "terra-vmm-component": {
     "terra:vmm@0.1.0/lifecycle-platform": [
@@ -180,9 +175,9 @@
     "terra:vsock-frontend@0.1.0/agent": [
       "connect"
     ],
-    "wasi:clocks@0.3.1/monotonic-clock": [
+    "wasi:clocks@0.3.3/monotonic-clock": [
       "wait-for"
     ],
-    "wasi:clocks@0.3.1/types": []
+    "wasi:clocks@0.3.3/types": []
   }
 }

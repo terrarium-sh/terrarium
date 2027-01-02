@@ -2,34 +2,37 @@ mod codec;
 mod nodes;
 mod requests;
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
-use std::task::Waker;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::{Either, select};
 
 use terra_device_transport::{
-    DeviceError, GuestBytes, MmioTransport, QUEUE_SIZE, RequestDevice, SPLIT_RING_DESC_F_WRITE,
-    SplitRingDescriptor, VIRTIO_F_VERSION_1, memory, read_guest_bytes,
+    DeviceError, GuestBytes, MmioTransport, QUEUE_SIZE, REG_STATUS, RequestDevice,
+    SPLIT_RING_DESC_F_WRITE, SplitRingDescriptor, VIRTIO_F_VERSION_1, memory, read_guest_bytes,
 };
 use terra_limits::{MAX_GUEST_COPY_BYTES, MAX_SHARE_NODES};
+use zerocopy::{Immutable, IntoBytes};
 
-use self::codec::{dirent_size, guest_inode, host_error, push_dirent};
-use self::nodes::{
-    DirectoryListing, NodeKey, NodeRecord, OpenDirectory, OpenHandle, forget, node_key,
-};
+use self::nodes::{NodeKey, NodeRecord, OpenHandle, ROOT, forget, node_key};
 use crate::terra::share::host;
-use crate::wire;
-use crate::wire::u64_at;
+use crate::wire::{self, Opcode};
 
 const DEVICE_ID: u32 = 26;
+const MAX_TAG_BYTES: usize = 36;
 const WRITE_PAYLOAD_START: u64 = (wire::HEADER + wire::WRITE_IN) as u64;
-const MAX_HANDLES: usize = 2048;
-const MAX_DIRECTORIES: usize = 2048;
-const CLOSE_FLUSH_TIMEOUT: u64 = 1_000_000_000;
-const PRESSURE_RETRY_INTERVAL: u64 = 10_000_000;
-const PRESSURE_RETRIES: u32 = 200;
-const MAX_READDIR_ENTRIES: usize = 64;
+const CLOSE_FLUSH_TIMEOUT_NANOS: u64 = 1_000_000_000;
+const PRESSURE_RETRY_INTERVAL_NANOS: u64 = 5_000_000;
+const MAX_PRESSURE_RETRIES: usize = 2;
+const CACHED_ENTRY_TTL_SECS: u64 = 1;
+
+/// The kernel's `virtio_fs_config`, with its field names.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct Config {
+    tag: [u8; MAX_TAG_BYTES],
+    num_request_queues: u32,
+}
 
 /// What follows the reply header.
 enum ReplyBody {
@@ -38,66 +41,17 @@ enum ReplyBody {
     InGuest(u32),
 }
 
-/// Returns the encoded directory entries after `cookie`, an ordinal into the snapshot.
-async fn readdir(
-    snapshot: &mut Option<DirectoryListing>,
-    opened: &host::Opened,
-    parent: &host::Descriptor,
-    cookie: u64,
-    max_bytes: usize,
-) -> Result<Vec<u8>, i32> {
-    let listing = match snapshot.take().filter(|_| cookie != 0) {
-        Some(listing) => snapshot.insert(listing),
-        None => snapshot.insert(DirectoryListing::read(opened).await?),
-    };
-    let skipped = usize::try_from(cookie).map_err(|_| wire::EINVAL)?;
-    let mut entries = listing.entries.iter().enumerate().skip(skipped).peekable();
-    let mut out = Vec::new();
-    // A page of hidden names must not look like the end of the directory.
-    while out.is_empty() && entries.peek().is_some() {
-        let mut room = max_bytes;
-        let mut page = Vec::new();
-        while page.len() < MAX_READDIR_ENTRIES
-            && let Some((index, entry)) = entries.next_if(|(_, entry)| dirent_size(entry) <= room)
-        {
-            room -= dirent_size(entry);
-            page.push((index, entry));
-        }
-        if page.is_empty() {
-            return Err(wire::EINVAL);
-        }
-        let names = page.iter().map(|(_, entry)| entry.name.clone()).collect();
-        let identities = host::identities_at(parent, names)
-            .await
-            .map_err(host_error)?;
-        for ((index, entry), identity) in page.into_iter().zip(identities) {
-            let inode = match identity {
-                Ok(identity) => guest_inode(&identity),
-                // see names_holding_a_colon_or_backslash_are_listed_but_refused
-                Err(host::Error::Invalid) => u64::MAX,
-                // A name longer than the 255-byte `name_max` the share reports stays hidden.
-                Err(host::Error::Missing | host::Error::NameTooLong) => continue,
-                Err(error) => return Err(host_error(error)),
-            };
-            push_dirent(&mut out, entry, inode, index as u64 + 1);
-        }
-    }
-    Ok(out)
-}
-
 #[derive(Default)]
 struct State {
-    /// The guest's one request that waits for nodes to forget.
-    prune_receiver: Option<Waker>,
-    is_prune_enabled: bool,
+    mount: Option<MountIdentity>,
     max_nodes: usize,
     nodes: BTreeMap<u64, NodeRecord>,
-    node_id_by_identity: BTreeMap<NodeKey, u64>,
-    queued_prunes: VecDeque<u64>,
-    handles: BTreeMap<u64, OpenHandle>,
-    directories: BTreeMap<u64, OpenDirectory>,
+    node_id_by_object: BTreeMap<NodeKey, u64>,
+    /// Counts the renames and removals that have finished.
+    namespace_changes: u64,
+    handles: BTreeMap<(u64, u64), OpenHandle>,
+    /// Places that requests hold for the nodes they are about to add.
     reserved_nodes: usize,
-    reserved_handles: usize,
     next_handle: u64,
     next_node: u64,
 }
@@ -110,26 +64,69 @@ impl State {
         }
     }
 
-    /// Returns whether `count` more nodes fit beside the live and reserved ones.
-    fn has_room_for(&self, count: usize) -> bool {
-        self.nodes.len() + self.reserved_nodes + count <= self.max_nodes
+    fn has_room_for_a_node(&self) -> bool {
+        self.nodes.len() + self.reserved_nodes < self.max_nodes
     }
 
-    fn set_root(&mut self, root: NodeRecord) {
-        self.node_id_by_identity.insert(root.key, 1);
-        self.nodes.insert(1, root);
+    fn set_root(&mut self, root: host::Object) {
+        self.node_id_by_object.insert(node_key(&root), ROOT);
+        self.nodes.insert(ROOT, NodeRecord::new(root));
+    }
+
+    /// The guest kernel keeps an unused name that is still valid, but drops one that is not. The
+    /// last quarter of the table therefore stays free for the nodes the guest is using.
+    fn entry_ttl_secs(&self) -> u64 {
+        if self.nodes.len() <= self.max_nodes / 4 * 3 {
+            CACHED_ENTRY_TTL_SECS
+        } else {
+            0
+        }
     }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 pub static DEVICE: RequestDevice = RequestDevice::new();
 
-/// Runs `operation` on the live state; fails once the device closed.
-fn with_state<T>(operation: impl FnOnce(&mut State) -> Result<T, i32>) -> Result<T, i32> {
-    let mut state = STATE
+fn lock_state() -> MutexGuard<'static, Option<State>> {
+    STATE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    operation(state.as_mut().ok_or(wire::EIO)?)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs `operation` on an initialized FUSE mount.
+fn with_state<T>(operation: impl FnOnce(&mut State) -> Result<T, i32>) -> Result<T, i32> {
+    with_device_state(|state| {
+        if state.mount.is_none() {
+            return Err(wire::ENODEV);
+        }
+        operation(state)
+    })
+}
+
+fn with_device_state<T>(operation: impl FnOnce(&mut State) -> Result<T, i32>) -> Result<T, i32> {
+    operation(lock_state().as_mut().ok_or(wire::EIO)?)
+}
+
+/// Tells one mount from the next. Its lock is held while a rename changes paths.
+#[derive(Clone, Default)]
+struct MountIdentity(Arc<futures::lock::Mutex<()>>);
+
+impl MountIdentity {
+    fn with_state<T>(
+        &self,
+        operation: impl FnOnce(&mut State) -> Result<T, i32>,
+    ) -> Result<T, i32> {
+        with_state(|state| {
+            if !state
+                .mount
+                .as_ref()
+                .is_some_and(|mount| Arc::ptr_eq(&self.0, &mount.0))
+            {
+                return Err(wire::ENODEV);
+            }
+            operation(state)
+        })
+    }
 }
 
 struct RequestBuffers<'a> {
@@ -156,8 +153,7 @@ fn read_request_buffers(chain: &[SplitRingDescriptor]) -> Result<RequestBuffers<
     let input = GuestBytes::new(input);
     let (head, rest) = input.split_at(WRITE_PAYLOAD_START);
     let mut bytes = read_guest_bytes(head)?;
-    if wire::opcode(&bytes) != Ok(wire::WRITE) {
-        // Every other request the device serves is far shorter than one copy.
+    if wire::opcode(&bytes) != Some(Opcode::Write) {
         let (body, _) = rest.split_at(MAX_GUEST_COPY_BYTES);
         bytes.append(&mut read_guest_bytes(body)?);
     }
@@ -177,24 +173,22 @@ async fn answer(_queue: usize, chain: Vec<SplitRingDescriptor>) -> u32 {
     else {
         return 0;
     };
-    let parsed = wire::request(&bytes, usize::try_from(input.len()).unwrap_or(usize::MAX));
-    // The guest sends no buffer for a reply to a FORGET.
-    if let Ok(request) = &parsed
-        && request.opcode == wire::FORGET
+    let request = wire::request(&bytes, usize::try_from(input.len()).unwrap_or(usize::MAX));
+    if let Ok(request) = &request
+        && matches!(request.opcode, Some(Opcode::Forget | Opcode::BatchForget))
     {
         let _ = with_state(|state| {
-            forget(state, request.node, u64_at(request.body, 0).unwrap_or(0));
-            Ok(())
+            wire::for_each_forget(request, |node, count| forget(state, node, count))
         });
         return 0;
     }
     if output.is_empty() {
         return 0;
     }
-    let unique = parsed.as_ref().map_or(0, |request| request.unique);
-    let result = match parsed {
+    let unique = request.as_ref().map_or(0, |request| request.unique);
+    let result = match request {
         Ok(request) => {
-            let guest_data = if request.opcode == wire::WRITE {
+            let guest_data = if request.opcode == Some(Opcode::Write) {
                 input.split_at(WRITE_PAYLOAD_START).1
             } else {
                 output.split_at(wire::OUT_HEADER as u64).1
@@ -219,51 +213,64 @@ async fn answer(_queue: usize, chain: Vec<SplitRingDescriptor>) -> u32 {
 
 pub async fn configure(tag: &str, max_nodes: u32) -> Result<(), DeviceError> {
     let max_nodes = usize::try_from(max_nodes).map_err(|_| DeviceError::BadLen)?;
-    if tag.is_empty() || tag.len() > 36 || !(1..=MAX_SHARE_NODES).contains(&max_nodes) {
+    if tag.is_empty() || tag.len() > MAX_TAG_BYTES || !(1..=MAX_SHARE_NODES).contains(&max_nodes) {
         return Err(DeviceError::BadLen);
     }
-    let mut config = vec![0; 40];
-    config[..tag.len()].copy_from_slice(tag.as_bytes());
-    config[36..40].copy_from_slice(&1_u32.to_le_bytes());
-    let entry = host::root().await.map_err(|_| DeviceError::Io)?;
-    let root = NodeRecord::new(
-        node_key(&entry.stat.identity, host::FileKind::Directory),
-        Arc::new(entry.descriptor),
-        crate::wasi::clocks::monotonic_clock::now(),
-    );
+    let mut config = Config {
+        tag: [0; MAX_TAG_BYTES],
+        num_request_queues: 1,
+    };
+    config.tag[..tag.len()].copy_from_slice(tag.as_bytes());
+    let root = host::root().await.map_err(|_| DeviceError::Io)?;
     let mut state = State::new(max_nodes);
     state.set_root(root);
-    *STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+    *lock_state() = Some(state);
     let limit = memory::address_limit();
     DEVICE.configure(
-        MmioTransport::new(limit, DEVICE_ID, VIRTIO_F_VERSION_1, config).with_queue_count(2),
+        MmioTransport::new(
+            limit,
+            DEVICE_ID,
+            VIRTIO_F_VERSION_1,
+            config.as_bytes().into(),
+        )
+        .with_queue_count(2),
     );
     Ok(())
 }
 
 pub async fn run() {
-    // Both rings, since the guest cancels its prune request even while all others stall.
+    // Both rings so the high-priority queue can deliver FORGET while requests await room.
     DEVICE.serve(2 * usize::from(QUEUE_SIZE), answer).await;
+}
+
+pub fn mmio_write(offset: u64, width: u8, value: u64) -> Result<(), DeviceError> {
+    DEVICE.mmio_write(offset, width, value)?;
+    if offset == REG_STATUS
+        && DEVICE.is_retired()
+        && let Some(state) = lock_state().as_mut()
+    {
+        // Reset can skip DESTROY. Only the writers still need a shutdown flush.
+        state.handles.retain(|_, open| open.kind.is_writable());
+        *state = State {
+            handles: std::mem::take(&mut state.handles),
+            ..State::default()
+        };
+    }
+    Ok(())
 }
 
 pub async fn close() -> Result<(), DeviceError> {
     DEVICE.close();
     let flush = async {
-        let Some(state) = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
+        let Some(state) = lock_state().take() else {
             return Ok(());
         };
         let results = futures::future::join_all(
             state
                 .handles
                 .values()
-                .filter(|handle| handle.is_writable)
-                .map(|handle| host::sync_data(&handle.opened)),
+                .filter(|handle| handle.kind.is_writable())
+                .map(|handle| host::sync(&handle.opened)),
         )
         .await;
         if results.iter().any(Result::is_err) {
@@ -272,7 +279,7 @@ pub async fn close() -> Result<(), DeviceError> {
             Ok(())
         }
     };
-    let deadline = crate::wasi::clocks::monotonic_clock::wait_for(CLOSE_FLUSH_TIMEOUT);
+    let deadline = crate::wasi::clocks::monotonic_clock::wait_for(CLOSE_FLUSH_TIMEOUT_NANOS);
     futures::pin_mut!(flush, deadline);
     match select(flush, deadline).await {
         Either::Left((result, _)) => result,
@@ -282,32 +289,3 @@ pub async fn close() -> Result<(), DeviceError> {
 
 #[cfg(kani)]
 mod proofs;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A buffer too small for one entry is an error; an empty reply would read as the end of the
-    /// directory.
-    #[allow(unsafe_code)]
-    #[test]
-    fn readdir_refuses_a_buffer_too_small_for_one_entry() {
-        let name = "a".to_owned();
-        let mut snapshot = Some(nodes::tests::listing(
-            ["skipped".to_owned(), name]
-                .map(|name| host::DirectoryEntry {
-                    name,
-                    kind: host::FileKind::RegularFile,
-                })
-                .into(),
-        ));
-        let parent = nodes::tests::placeholder_descriptor();
-        // SAFETY: the handle is never used, and the value is forgotten so its drop never runs.
-        let opened = std::mem::ManuallyDrop::new(unsafe { host::Opened::from_handle(1) });
-        let result = futures::executor::block_on(readdir(&mut snapshot, &opened, &parent, 1, 8));
-        assert_eq!(result, Err(wire::EINVAL));
-        snapshot = Some(DirectoryListing::default());
-        let result = futures::executor::block_on(readdir(&mut snapshot, &opened, &parent, 1, 8));
-        assert_eq!(result, Ok(Vec::new()));
-    }
-}

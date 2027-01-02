@@ -1,71 +1,79 @@
 # Host sandbox policy
 
-Terra always starts the VM and its network broker in its built-in native
-sandbox: Bubblewrap on Linux, Seatbelt on macOS and AppContainer on Windows.
-There is no unconfined or custom launcher, and nothing changes a policy at run
-time: no setting, file or environment variable. A failed sandbox launch stops
-the box without fallback. [Host process sandboxing](sandboxing.md) describes
-each role and platform.
+Terra builds a confinement policy into the executable for each sandboxed
+role. The launch mechanism depends on the host OS. Terra aborts startup if
+it cannot establish confinement. [Host process sandboxing](sandboxing.md)
 
 ## Linux seccomp filters
 
-Each Linux role runs under two stacked seccomp filters; a syscall must pass both:
+Linux builds use a role filter for the supervisor, VM worker and network
+broker. The shipped musl targets also include a generated syscall
+allowlist. Once both filters are installed, every syscall must pass both.
 
-1. A **role filter** denies dangerous kernel interfaces and alternate syscall
-   ABIs and enforces argument rules: socket families, outgoing `sendto`, the
-   parent-death signal, terminal-injection ioctls
-   ([Linux sandboxing](sandboxing-linux.md)).
-2. An **allowlist** of the syscalls, and `ioctl` requests, the role's code can
-   make. Any other call kills the process.
+1. The **role filter** blocks kernel interfaces such as `ptrace` and
+   unsupported syscall ABIs. It also checks arguments for socket families,
+   `sendto`, the parent-death signal and terminal-injection ioctls.
+   See [Linux sandboxing](sandboxing-linux.md#seccomp-filters).
+2. The **allowlist** admits the syscalls and `ioctl` requests each role uses.
+   An unlisted syscall or `ioctl` request kills the process.
 
-Both are compiled into the executable. Bubblewrap installs a worker's role
-filter before executing it; the worker installs its allowlist as it starts, and
-the supervisor installs both once it has launched its workers. Every allowlist
-also admits `restart_syscall`, which the kernel issues to resume an interrupted
-sleep. The allowlists come from
-`crates/terra-sandbox/src/linux/policy/<target>.json`, one file per static musl
-target, generated from the code and checked in. A glibc development build has
-no scannable libc and runs with the role filters alone; released binaries are
-always static musl.
+Bubblewrap installs the role filter before executing a worker. The worker
+adds its allowlist at startup. The supervisor installs both filters after
+launching the workers. Every compiled allowlist includes `restart_syscall`,
+which the kernel uses to resume an interrupted sleep.
+
+The checked-in policies live at
+`crates/terra-sandbox/src/linux/policy/<target>.json`. Builds with glibc
+use the role filters alone because the policy scan requires a statically
+linked musl executable.
 
 ## How allowlists are generated
 
-`make policy` builds one binary per sandboxed role (supervisor, VM worker,
-network broker), each linking only the code that role can run, and scans its
-machine code. Production runs every role through the same entry functions those
-binaries call. For each `syscall` (x86-64) or `svc` (AArch64) instruction, the
-generator works out the syscall number, and for `ioctl` the request, by tracing
-the registers backward through the function, through jump tables, and into
-every caller of wrappers such as musl's `syscall()` and `ioctl()`.
+`make policy` builds one statically linked binary per role using the same
+entry function as the release executable. Each binary links the code
+reachable from that entry point. The generator disassembles the binaries.
+For each `syscall` instruction on x86-64 or `svc` instruction on AArch64, it
+traces register values backward through branches, jump tables and callers
+to determine the syscall number and, for `ioctl`, the request. This includes
+calls through musl wrappers such as `syscall()` and `ioctl()`.
 
-Nothing runs during generation, so it needs no KVM, `ptrace` or user namespaces,
-and AArch64 policies can be generated from cross-compiled binaries. The result
-covers every path the code can reach, not only the paths a test exercised.
+The generator reads machine code without running the binaries. It needs no
+KVM, `ptrace` or user namespaces and can scan cross-compiled AArch64 binaries.
 
-The generator fails rather than guess. It refuses a site when:
+Generation fails when the scan cannot account for a syscall site. Common
+causes include the following.
 
-- a syscall number or request comes from memory or arithmetic it does not follow;
-- a function's control flow is not fully known: undecodable bytes, an
-  unrecovered jump table, or another function jumping into its middle;
-- a wrapper's address escapes to code it cannot follow, such as being stored,
-  returned or passed to an unknown callee;
-- syscall instruction bytes appear outside the analyzed code, or a legacy
-  syscall entry (`int 0x80`, `sysenter`) is used;
-- a binary registers constructors that would run outside the scanned code.
+- A syscall number or `ioctl` request depends on memory or arithmetic the scan
+  cannot resolve.
+- A function containing a syscall or affecting its arguments has undecodable
+  bytes, an unrecoverable jump table or a jump into its middle.
+- A syscall wrapper's address escapes, for example when code stores it in
+  memory, returns it or passes it to an unknown callee.
+- Syscall instruction bytes occur in executable memory outside the scanned
+  code, or a function uses a legacy syscall entry such as `int 0x80` or
+  `sysenter`.
+- A role binary omits a constructor or destructor registered by the release
+  executable.
 
-When it refuses, make the code analyzable; do not widen the policy by hand.
+If generation fails, make the code analyzable and regenerate the policy.
 
 ## Keeping policies current
 
-Any change that can alter which syscalls a sandboxed role reaches, including
-dependency and toolchain upgrades, needs regenerated policies:
+Regenerate and review both Linux policies after changes that can alter the
+syscalls a role makes, including dependency and toolchain updates. These
+commands use the staged guest assets and compiled components for the selected
+target. Stage the guest assets and run `make host-build` for each target
+before generating its policy.
 
 ```sh
-make policy                                         # this host's target
-make TERRA_TARGET=aarch64-unknown-linux-musl policy  # each Linux architecture
-git diff crates/terra-sandbox/src/linux/policy/      # review, then commit
+make TERRA_TARGET=x86_64-unknown-linux-musl policy
+make TERRA_TARGET=aarch64-unknown-linux-musl policy
+git diff crates/terra-sandbox/src/linux/policy/
 ```
 
-CI runs `make policy-check` in every Linux build job, without KVM, and fails on
-any difference. KVM runners also run the boot suite under the compiled-in
-allowlists, so a missed syscall kills a real VM before release.
+Both Linux build jobs in CI run `make policy-check` and fail if the generated
+policy for their target differs from the checked-in copy. The x86-64 job also
+boots VMs under the compiled-in allowlist to exercise startup and runtime
+calls. The ARM64 job boots VMs only when native VM testing is requested or an
+ARM64 KVM runner is configured. Include boot-test coverage for new host
+operations that run under the allowlist.

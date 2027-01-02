@@ -328,13 +328,16 @@ fn run_one(
                 let ArmRegisterWrite { register, value } = access.complete();
                 cpu.set_arm_general_register(register, value)
                     .map_err(|error| error.to_string())?;
-            } else if let Some(access) = ArmMmioAccess::decode(syndrome)? {
+            } else if let Some(access) =
+                ArmMmioAccess::decode(syndrome).map_err(|error| error.to_string())?
+            {
                 let exit = access.exit(physical_address, |register| {
                     cpu.arm_register_value(register)
                         .map_err(|error| error.to_string())
                 })?;
-                let ArmRegisterWrite { register, value } =
-                    access.complete(handler.exchange(exit)?)?;
+                let ArmRegisterWrite { register, value } = access
+                    .complete(handler.exchange(exit)?)
+                    .map_err(|error| error.to_string())?;
                 cpu.set_arm_general_register(register, value)
                     .map_err(|error| error.to_string())?;
             } else {

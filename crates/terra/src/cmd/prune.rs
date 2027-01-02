@@ -208,7 +208,9 @@ mod tests {
         let corrupt_project = tempfile::tempdir().unwrap();
         let gone_project = tempfile::tempdir().unwrap();
         let corrupt = make_box(corrupt_project.path(), "dev");
-        std::fs::create_dir(corrupt.get_dir().join(state::SETUP_STAMP)).unwrap();
+        // A link to itself is neither present nor missing.
+        let stamp = corrupt.get_dir().join(state::SETUP_STAMP);
+        crate::sys::symlink_file(&stamp, &stamp).unwrap();
         assert!(corrupt.get_state().is_err());
         let gone = make_box(gone_project.path(), "dev");
         std::fs::remove_dir(gone_project.path()).unwrap();

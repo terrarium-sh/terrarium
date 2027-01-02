@@ -55,12 +55,21 @@ impl Fixture {
         ))
     }
 
-    fn drain_interrupt(&self) -> bool {
-        let interrupt = self.read_register(virtio::INTERRUPT_STATUS);
+    async fn wait_for_interrupt(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while self.read_register(virtio::INTERRUPT_STATUS) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("block request raises an interrupt");
+    }
+
+    async fn drain_interrupt(&self) {
+        self.wait_for_interrupt().await;
         self.device
             .write(virtio::INTERRUPT_ACK, &1_u32.to_le_bytes())
             .unwrap();
-        interrupt != 0
     }
 
     fn configure_queue_without_driver_ok(&mut self) {
@@ -395,7 +404,7 @@ async fn component_read_write_round_trip() {
         .await;
     assert_eq!(result, 0);
     assert_eq!(status(&fixture), 0);
-    assert!(fixture.drain_interrupt());
+    fixture.drain_interrupt().await;
     fixture.write(DATA, &[0u8; 512]).expect("buffer cleared");
     let result = fixture
         .submit_request(T_IN, 1, &one(DATA, 512), STATUS)
@@ -571,7 +580,7 @@ async fn component_flush_identify_and_unsupported() {
     let mut fixture = fixture(8, AccessMode::ReadWrite).await;
     let result = fixture.submit_request(T_FLUSH, 0, &[], STATUS).await;
     assert_eq!(result, 0);
-    assert!(fixture.drain_interrupt());
+    fixture.drain_interrupt().await;
     for (request_type, sector, ranges) in [(T_FLUSH, 7, vec![]), (T_FLUSH, 0, one(DATA, 512))] {
         let result = fixture
             .submit_request(request_type, sector, &ranges, STATUS)
@@ -584,16 +593,14 @@ async fn component_flush_identify_and_unsupported() {
         .await;
     assert_eq!(result, 2);
     assert_eq!(status(&fixture), 2);
-    assert!(fixture.drain_interrupt());
+    fixture.drain_interrupt().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reset_disk_drops_its_queue_and_stays_off() {
     let mut fixture = fixture(8, AccessMode::ReadWrite).await;
     assert_eq!(fixture.submit_request(T_FLUSH, 0, &[], STATUS).await, 0);
-    while fixture.read_register(virtio::INTERRUPT_STATUS) == 0 {
-        tokio::task::yield_now().await;
-    }
+    fixture.wait_for_interrupt().await;
     fixture.write(DATA, &[0xCD; 512]).unwrap();
     fixture.stage_request(T_OUT, 1, &one(DATA, 512), STATUS);
     fixture.device.write(virtio::STATUS, &[0; 4]).unwrap();

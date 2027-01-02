@@ -1,5 +1,5 @@
-# terra box as a service: `systemctl start terra@example` sets up and boots the
-# recipe /var/lib/terra/.terra/example.yaml as box `example`.
+# terra box as a service: `systemctl start terra@example` boots box `example`,
+# set up once by hand from /var/lib/terra/.terra/example.yaml.
 # Install and host setup: packaging/README.md.
 
 [Unit]
@@ -10,21 +10,18 @@ Wants=network-online.target
 
 [Service]
 Type=exec
-# Setup on every start re-applies an edited recipe; an unchanged one is a no-op.
-# --trust-recipe is safe because no box can share ~/.terra, where the recipe lives.
-ExecStartPre=/usr/local/bin/terra %S/terra/.terra/%i.yaml setup --trust-recipe
 ExecStart=/usr/local/bin/terra %i --foreground
 
 User=terra
 Group=terra
 SupplementaryGroups=kvm
 
-StateDirectory=terra terra/%i
+StateDirectory=terra terra/.terra
 StateDirectoryMode=0700
 Environment=HOME=%S/terra
-# A box is keyed by its project directory, so a shared one would make every
-# instance the same box.
-WorkingDirectory=%S/terra/%i
+# Every instance shares this project directory, where box %i reads %i.yaml: a box is
+# keyed by its project directory and its name.
+WorkingDirectory=%S/terra/.terra
 
 # Stop signals only the CLI, which asks the guest to shut down; the escalation
 # SIGKILL still reaches every process in the unit.

@@ -95,7 +95,7 @@ impl BoxFixture {
 
     fn force_remove(&self) -> String {
         let output = self
-            .command(self.name, &["rm", "--force", "-t", "0"])
+            .command(self.name, &["rm", "--force", "-t", "0s"])
             .output();
         match output {
             Ok(output) => format!(
@@ -108,9 +108,9 @@ impl BoxFixture {
     }
 
     fn setup(&self, recipe: &serde_json::Value) -> String {
-        let path = self.directory.path().join(format!("{}.yaml", self.name));
-        std::fs::write(&path, yaml_serde::to_string(recipe).unwrap()).unwrap();
-        self.require_success(path.to_str().unwrap(), &["setup", "--trust-recipe"])
+        let path = self.project.join(format!("{}.yaml", self.name));
+        std::fs::write(path, yaml_serde::to_string(recipe).unwrap()).unwrap();
+        self.require_success(self.name, &["setup", "--trust-recipe"])
     }
 
     fn successful(&self, arguments: &[&str]) -> String {
@@ -130,7 +130,7 @@ impl BoxFixture {
 
 impl Drop for BoxFixture {
     fn drop(&mut self) {
-        let _ = self.run(self.name, &["stop", "-t", "5"]);
+        let _ = self.run(self.name, &["stop", "-t", "5s"]);
     }
 }
 

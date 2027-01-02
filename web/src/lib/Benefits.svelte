@@ -13,39 +13,39 @@
 
   const benefits: Benefit[] = [
     {
-      title: 'Your harness, confined',
-      text: 'Run Claude Code, Codex or your own tools inside a VM. Setup installs the tool once, through the registries you allow. Each normal run gets only the folders and hosts you name; each mount ends in :ro or :rw.',
-      icon: 'M3 4h18v16H3ZM7 9l3 3-3 3M12 15h5',
-      screen: '~/app',
-      lines: [
-        { kind: 'command', text: 'terra ./dev.yaml setup', note: '# installs Claude Code' },
-        { kind: 'output', text: 'terra: create dev (~/app) with this recipe? [y/N] y' },
-        { kind: 'output', text: 'terra: dev (~/app) is ready - `terra dev` boots it' },
-        { kind: 'command', text: 'terra dev', note: '# Claude Code, in your project' },
-        { text: '', note: '# sees ./ at /work and nothing else of the host' },
-        { text: '', note: '# reaches only the hosts dev.yaml allows' }
-      ],
-      link: { label: 'Find a recipe for your harness', href: 'https://github.com/terrarium-sh/terrarium_examples', arrow: '↗' }
-    },
-    {
       title: 'A home for agents',
-      text: 'Give a long-lived agent a box of its own. Its tools and files survive restarts, and systemd can keep it running. Optionally, reset changes to the root filesystem on every boot.',
+      text: 'Give each agent the access it needs. A research agent can read papers, query selected APIs and write reports to a shared folder. Its tools and files survive restarts.',
       icon: 'M3 11 12 4l9 7M5 9.5V20h14V9.5M10 20v-6h4v6',
       screen: 'agent',
       lines: [
-        { kind: 'command', text: 'terra ./agent.yaml setup' },
-        { kind: 'output', text: 'terra: create agent (~/agents) with this recipe? [y/N] y' },
+        { kind: 'command', text: 'terra agent setup' },
+        { kind: 'output', text: 'terra: build agent (~/agents) from scratch with this recipe? [y/N] y' },
         { kind: 'output', text: 'terra: agent (~/agents) is ready - `terra agent` boots it' },
         { kind: 'command', text: 'terra agent', note: '# the agent is the workload' },
-        { text: '', note: '# Ctrl-\\ detaches; the box keeps running' },
+        { text: '', note: '# Ctrl-\\ leaves the box running' },
         { kind: 'command', text: 'terra agent stop', note: '# its files stay' },
-        { kind: 'command', text: 'terra agent', note: '# back where it left off' }
+        { kind: 'command', text: 'terra agent', note: '# starts the agent again' }
       ],
       link: { label: 'Set one up', href: resolve('docs/usage/#a-terrarium-for-agents'), arrow: '→' }
     },
     {
-      title: 'Nothing until you allow it',
-      text: 'A new box sees no host files and reaches no network. You name the folders, hosts and ports it gets, separately for setup and for normal runs. Network denials appear in the log.',
+      title: 'Coding in a box',
+      text: 'Run Claude Code, Codex or your own tools inside a VM. Choose which package registries setup can reach and which project files the tool can read or edit.',
+      icon: 'M3 4h18v16H3ZM7 9l3 3-3 3M12 15h5',
+      screen: '~/projects',
+      lines: [
+        { kind: 'command', text: 'terra dev setup', note: '# installs Claude Code' },
+        { kind: 'output', text: 'terra: build dev (~/projects) from scratch with this recipe? [y/N] y' },
+        { kind: 'output', text: 'terra: dev (~/projects) is ready - `terra dev` boots it' },
+        { kind: 'command', text: 'terra dev', note: '# Claude Code, in your project' },
+        { text: '', note: '# only ./app is shared at /work' },
+        { text: '', note: '# reaches only the hosts dev.yaml allows' }
+      ],
+      link: { label: 'Browse example recipes', href: 'https://github.com/terrarium-sh/terrarium_examples', arrow: '↗' }
+    },
+    {
+      title: 'Choose what the box can reach',
+      text: 'By default, a box has no shared host directories or external network access. Choose directories, destinations and ports separately for setup and the workload. Blocked requests appear in the host log.',
       icon: 'M5 11h14v10H5ZM8 11V7a4 4 0 0 1 8 0v4M12 15v2',
       screen: 'network',
       lines: [
@@ -59,8 +59,8 @@
         { text: '  network:' },
         { text: '    allow:' },
         { text: '      - github.com:443' },
-        { kind: 'command', text: 'terra ./dev.yaml setup && terra -d' },
-        { kind: 'output', text: 'terra: create dev (~/app) with this recipe? [y/N] y' },
+        { kind: 'command', text: 'terra dev setup && terra -d' },
+        { kind: 'output', text: 'terra: build dev (~/app) from scratch with this recipe? [y/N] y' },
         { kind: 'command', text: 'terra exec -- wget -q --spider https://example.com' },
         { kind: 'output', text: "wget: bad address 'example.com'" },
         { kind: 'command', text: 'terra logs | grep egress' },
@@ -70,7 +70,7 @@
     },
     {
       title: 'A real VM, devices in Wasm',
-      text: 'Each box runs its own Linux kernel under hardware virtualization. Every device runs in its own WebAssembly sandbox, inside an OS-sandboxed process.',
+      text: 'Each box runs its own Linux kernel under hardware virtualization. Its virtual devices run in separate WebAssembly sandboxes inside the VM worker. The host OS restricts what that process can do.',
       icon: 'M12 3 2 8l10 5 10-5ZM2 12.5l10 5 10-5M2 17l10 5 10-5',
       screen: 'isolation',
       lines: [
@@ -84,24 +84,24 @@
       link: { label: 'See every layer', href: '#isolation-heading', arrow: '↓' }
     },
     {
-      title: 'One binary, every platform',
-      text: 'The kernel, Alpine base and VM parts ship inside terra. No daemon or OCI images to manage. Use the same recipe on Linux, macOS on Apple Silicon and Windows.',
+      title: 'One binary per platform',
+      text: 'The Terra executable includes the Linux kernel, Alpine base system and VM components. You can use the same recipe on Linux, macOS on Apple silicon and Windows.',
       icon: 'M12 2 3 7v10l9 5 9-5V7ZM3 7l9 5 9-5M12 12v10',
       screen: 'install',
       lines: [
-        { kind: 'command', text: 'curl -fsSL …/install.sh | sh' },
-        { kind: 'command', text: 'terra ./dev.yaml setup' },
-        { kind: 'output', text: 'terra: create dev (~/app) with this recipe? [y/N] y' },
+        { kind: 'command', text: 'curl -fsSL …/install.sh | sudo sh' },
+        { kind: 'command', text: 'terra dev setup' },
+        { kind: 'output', text: 'terra: build dev (~/app) from scratch with this recipe? [y/N] y' },
         { text: '' },
         { kind: 'key', text: 'Linux  ', note: ' KVM                    x86_64 · ARM64' },
-        { kind: 'key', text: 'macOS  ', note: ' Hypervisor.framework   Apple Silicon' },
+        { kind: 'key', text: 'macOS  ', note: ' Hypervisor.framework   Apple silicon' },
         { kind: 'key', text: 'Windows', note: ' WHP                    x86_64 · ARM64' }
       ],
       link: { label: 'Install Terra', href: '#start', arrow: '→' }
     },
     {
       title: 'Built online, run offline',
-      text: 'Set up a box where there is network and export it to one file. Import it on an air-gapped machine: it boots with its tools installed and downloads nothing.',
+      text: 'Install tools on a connected host and export the stopped box to one file. Import it on an air-gapped host with the same CPU architecture. The installed tools are ready to use offline.',
       icon: 'M12 3v11M7 9.5l5 5 5-5M4 15v5h16v-5',
       screen: 'air gap',
       lines: [
@@ -109,6 +109,7 @@
         { kind: 'output', text: 'terra: wrote dev.terra' },
         { text: '', note: '# carry dev.terra and terra across' },
         { kind: 'command', prompt: 'offline $', text: 'terra dev storage import dev.terra' },
+        { kind: 'output', text: 'terra: import this recipe into dev (~/app)? [y/N] y' },
         { kind: 'output', text: 'terra: imported into dev (~/app) - `terra dev` boots it' },
         { kind: 'command', prompt: 'offline $', text: 'terra dev' }
       ],

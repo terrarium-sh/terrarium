@@ -306,7 +306,7 @@ fn read_process_handle_start_time(process: *mut std::ffi::c_void) -> Option<u64>
     (ok != 0).then(|| u64::from(created.dwLowDateTime) | (u64::from(created.dwHighDateTime) << 32))
 }
 
-pub fn terminate_process(pid: u32, published_start_time: Option<u64>) -> Result<SignalResult> {
+pub fn terminate_process(pid: u32, published_start_time: u64) -> Result<SignalResult> {
     let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
     let Some(result) = with_process(pid, rights, |process| {
         let mut exit = 0;
@@ -315,9 +315,7 @@ pub fn terminate_process(pid: u32, published_start_time: Option<u64>) -> Result<
         if exit != STILL_ACTIVE as u32 {
             return Ok(SignalResult::IdentityUnknown);
         }
-        if published_start_time
-            .is_none_or(|published| read_process_handle_start_time(process) != Some(published))
-        {
+        if read_process_handle_start_time(process) != Some(published_start_time) {
             return Ok(SignalResult::IdentityUnknown);
         }
         // SAFETY: `process` has PROCESS_TERMINATE access and its identity was verified through this handle.
@@ -539,7 +537,8 @@ fn wait_for_input_change(input: &(impl AsHandle + AsRawHandle)) {
     }
 }
 
-fn input_is_ready(input: &impl AsRawHandle) -> bool {
+/// Whether a read on `input` would return without blocking.
+pub fn input_is_ready(input: &impl AsRawHandle) -> bool {
     use windows_sys::Win32::Foundation::{
         ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, GetLastError,
     };

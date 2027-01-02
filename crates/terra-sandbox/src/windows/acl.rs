@@ -745,20 +745,12 @@ mod tests {
     /// skipped, and so is the file it names outside the share.
     #[test]
     fn guest_symlinks_are_granted_and_revoked_but_windows_symlinks_are_skipped() -> Result<()> {
-        use terra_platform::filesystem::AccessMode;
-        use terra_platform::filesystem::share::{ShareHandle, open_share_root};
-
         for writable in [true, false] {
             let outside = tempfile::NamedTempFile::new()?;
             let outside_entries = read_file_acl_entries(outside.path())?;
             let directory = tempfile::tempdir()?;
             let root = directory.path().canonicalize()?;
-            let share = ShareHandle::share_root(open_share_root(&root)?, AccessMode::ReadWrite);
-            let create_link = |name| {
-                share
-                    .symlink_at(&share, name, "target")
-                    .map_err(|error| anyhow::anyhow!("creating {name}: {error:?}"))
-            };
+            let create_link = |name| super::super::tests::create_guest_symlink(&root, name);
             create_link("existing")?;
             let windows_link = root.join("windows-link");
             std::os::windows::fs::symlink_file(outside.path(), &windows_link)?;

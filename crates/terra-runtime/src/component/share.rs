@@ -14,9 +14,9 @@ use crate::component::MmioDevice;
 use crate::component::device_loop;
 use crate::machine::DeviceKind;
 
-pub use grant::{ShareGrant, root_handles, share_tag};
+pub use grant::{ShareGrant, share_tag};
 pub use host::ShareHost;
-pub use terra_platform::filesystem::share_pool::SharePool;
+pub use terra_platform::filesystem::share::OpenFiles;
 
 /// The host file calls one mount runs at once; the guest can queue far more, and those wait.
 const MAX_BLOCKING_THREADS: usize = 32;
@@ -61,7 +61,7 @@ pub(crate) fn register_device_with_linker(
             let child = child(host);
             create_worker(child, &component, tag, max_nodes, extend_linker).await
         },
-        runtime.shutdown_receiver(),
+        runtime.shutdown_token(),
     );
     let setup: crate::box_runtime::setup::Setup = Box::new(move |requests, interrupt| {
         Box::pin(async move {

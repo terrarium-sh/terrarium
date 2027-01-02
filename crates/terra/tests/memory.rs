@@ -40,7 +40,7 @@ impl RunningBox {
             "exec",
             "-T",
             "--agent-timeout",
-            "15",
+            "15s",
             "--project",
             self.project.to_str().unwrap(),
             "--",
@@ -71,7 +71,7 @@ impl Drop for RunningBox {
         let _ = run_command(
             &self.terra,
             &self.home,
-            &["stop", "-t", "5", "--project", project],
+            &["stop", "-t", "5s", "--project", project],
             Duration::from_secs(10),
         );
     }
@@ -117,13 +117,13 @@ fn vm_pid(running: &RunningBox) -> u32 {
         .lines()
         .find_map(|line| line.split('\t').nth(3))
         .unwrap_or_else(|| panic!("`terra ls --tsv` did not report box files:\n{listing}"));
-    std::fs::read_to_string(Path::new(files).join("terra.pid"))
-        .unwrap_or_else(|error| panic!("reading {files}/terra.pid: {error}"))
+    std::fs::read_to_string(Path::new(files).join("host.pid"))
+        .unwrap_or_else(|error| panic!("reading {files}/host.pid: {error}"))
         .split_whitespace()
         .next()
         .expect("pid field")
         .parse()
-        .unwrap_or_else(|error| panic!("parsing {files}/terra.pid: {error}"))
+        .unwrap_or_else(|error| panic!("parsing {files}/host.pid: {error}"))
 }
 
 /// The VM process's host memory. On macOS, guest-touched pages show in
@@ -253,18 +253,11 @@ fn start_memory_box() -> RunningBox {
     )
     .unwrap();
 
-    let recipe_path = recipe.to_str().unwrap();
     let project_path = project.to_str().unwrap();
     let setup = run_command(
         &terra,
         &home,
-        &[
-            recipe_path,
-            "setup",
-            "--trust-recipe",
-            "--project",
-            project_path,
-        ],
+        &["mem", "setup", "--trust-recipe", "--project", project_path],
         Duration::from_mins(1),
     );
     assert!(

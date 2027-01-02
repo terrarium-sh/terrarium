@@ -259,9 +259,6 @@ html:has(.home-page) { scroll-padding-block: var(--home-header-height) var(--hom
 .start-section .status-notice { grid-area: notice; }
 .step-heading { display: flex; align-items: center; gap: 0.8rem; font-size: 1rem; }
 .step-heading > span { display: inline-grid; place-items: center; width: 1.8rem; height: 1.8rem; border: 1px solid #cbd5c8; border-radius: 50%; color: var(--accent); font: 0.65rem/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.platform-choice { width: min(100%, 280px); margin-block: 1.25rem; font-size: 0.85rem; --input-line-height: 1.5rem; --input-vertical-spacing: 0.85rem; --input-horizontal-spacing: 1rem; --input-border-radius: 10px; --input-label-font-size: 0.65rem; }
-.platform-choice .select-trigger { font: inherit; }
-.menu-popover .menu-item { font: 0.85rem/1.5 system-ui, sans-serif; }
 #install-commands pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .setup-recipe > p { color: var(--hint-color); font-size: 0.9rem; }
 .code-label { color: var(--hint-color); font-size: 0.75rem; margin-bottom: 0.5rem; }
@@ -293,13 +290,12 @@ html:has(.home-page) { scroll-padding-block: var(--home-header-height) var(--hom
 .prose h3 { margin-top: 2rem; }
 .prose img { max-width: 100%; height: auto; }
 .prose table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-size: 0.85rem; }
-.prose th, .prose td { border-bottom: 1px solid var(--frost-border-color); padding: 0.65rem; text-align: left; }
+.prose th, .prose td { border-bottom: 1px solid var(--frost-border-color); padding: 0.65rem; text-align: left; vertical-align: top; }
 .prose blockquote { border-left: 3px solid var(--accent); padding-left: 1rem; margin-left: 0; color: var(--hint-color); }
 .prose :not(pre) > code { overflow-wrap: anywhere; }
+.prose table code { overflow-wrap: break-word; }
 /* Text diagrams draw connected tree lines, which the default code line height breaks apart. */
 .prose pre:has(> code.language-text) { line-height: 1.25; }
-.platform-sections { max-width: 82ch; margin-inline: auto; }
-.platform-sections .platform-choice { margin-bottom: 0; }
 
 @media (max-width: 1024px) {
   :root.terrarium { --page-gutter: 2rem; }
@@ -372,6 +368,7 @@ html:has(.home-page) { scroll-padding-block: var(--home-header-height) var(--hom
   .page-intro nav a { display: inline-flex; align-items: center; min-height: 44px; }
   pre { padding: 1rem; line-height: 1.6; }
   .prose { margin-block: 1.5rem; padding: 0; background: none; border: 0; }
+  .prose th, .prose td { padding-inline: 0.35rem; }
   .recipe-preview pre { padding: 1.1rem 1.25rem; }
   .recipe-preview p, .code-heading { padding-inline: 1.25rem; }
 }

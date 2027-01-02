@@ -1,18 +1,18 @@
 use std::{io, path::Path, sync::Arc};
 
-use terra_platform::filesystem::share::ShareHandle;
+use terra_platform::filesystem::share::{Opened, ShareHandle};
 
 use crate::component::AccessMode;
 
 #[derive(Clone)]
 pub struct ShareGrant {
-    pub(crate) root_file: Arc<ShareHandle>,
+    pub(super) root: Arc<Opened>,
 }
 
 impl ShareGrant {
     #[must_use]
     pub fn access(&self) -> AccessMode {
-        self.root_file.access()
+        self.root.access()
     }
 
     pub fn new(root: &Path, access: AccessMode) -> io::Result<Self> {
@@ -32,18 +32,9 @@ impl ShareGrant {
 
     fn from_file(file: std::fs::File, access: AccessMode) -> Self {
         Self {
-            root_file: Arc::new(ShareHandle::share_root(file, access)),
+            root: Arc::new(Opened::root(ShareHandle::share_root(file, access))),
         }
     }
-}
-
-/// The root handles the pool serves, in grant order.
-#[must_use]
-pub fn root_handles(grants: &[ShareGrant]) -> Vec<Arc<ShareHandle>> {
-    grants
-        .iter()
-        .map(|grant| Arc::clone(&grant.root_file))
-        .collect()
 }
 
 #[must_use]

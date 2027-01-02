@@ -9,7 +9,7 @@ use std::time::Duration;
 use terra_protocol::{AgentOutput, ClientInput, ExecRequest, TermSize};
 use terra_protocol::{read_frame_async, write_frame_async};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 const EXEC_NOT_RUN: i32 = 127;
@@ -225,26 +225,20 @@ async fn drive_output<W: AsyncWrite + Unpin>(
     process: &OwnedPidfd,
     cancellation: &CancellationToken,
 ) -> i32 {
-    let (exited_tx, exited) = watch::channel(false);
+    let exited = CancellationToken::new();
     let wait = async {
         let status = crate::reap::wait_owned(process).await;
-        let _ = exited_tx.send(true);
+        exited.cancel();
         status
     };
     let pump = async {
         let pumped = match output {
             ExecOutput::Pty(output) => {
-                pump_output(output, writer, AgentOutput::Out, exited, cancellation).await
+                pump_output(output, writer, AgentOutput::Out, &exited, cancellation).await
             }
             ExecOutput::Pipes { stdout, stderr } => tokio::try_join!(
-                pump_output(
-                    stdout,
-                    writer,
-                    AgentOutput::Out,
-                    exited.clone(),
-                    cancellation
-                ),
-                pump_output(stderr, writer, AgentOutput::Err, exited, cancellation),
+                pump_output(stdout, writer, AgentOutput::Out, &exited, cancellation),
+                pump_output(stderr, writer, AgentOutput::Err, &exited, cancellation),
             )
             .map(|_| ()),
         };
@@ -263,11 +257,11 @@ async fn pump_output<R: AsyncRead + Unpin>(
     mut source: R,
     writer: &Mutex<impl AsyncWrite + Unpin>,
     wrap: fn(Vec<u8>) -> AgentOutput,
-    mut exited: watch::Receiver<bool>,
+    exited: &CancellationToken,
     cancellation: &CancellationToken,
 ) -> Result<(), ()> {
     let drained = async {
-        let _ = exited.wait_for(|&has_exited| has_exited).await;
+        exited.cancelled().await;
         tokio::time::sleep(crate::OUTPUT_DRAIN_GRACE).await;
     };
     tokio::pin!(drained);
@@ -477,7 +471,8 @@ mod tests {
             }
             frames
         });
-        let (_, exited) = watch::channel(true);
+        let exited = CancellationToken::new();
+        exited.cancel();
         let started = std::time::Instant::now();
         let writer = Mutex::new(sender);
         tokio::time::timeout(
@@ -486,7 +481,7 @@ mod tests {
                 tokio::io::repeat(b'x'),
                 &writer,
                 AgentOutput::Out,
-                exited,
+                &exited,
                 &CancellationToken::new(),
             ),
         )

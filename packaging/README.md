@@ -1,115 +1,144 @@
-# Running terra under systemd
+# Running Terra under systemd
 
-The package embeds one combined vsock device/network frontend and a separate
-agent component under [the network transport](../README.dev.md#network-transport).
-Native hosts need their existing hypervisor and confinement facilities; the
-emulated vsock carrier requires no host AF_VSOCK, vhost or TAP service.
-Package matching kernel, guest agent, components and runtime together.
-Kernel gzip carries the standard 12-byte `TK` ABI subfield; boot gzip uses `TB`.
-Trusted loaders check both before VM creation. The image packager takes
-`boot|kernel INPUT OUTPUT` positional arguments; see the
-[manual packaging commands](../README.dev.md#guest-kernel-and-images) and
-[marker contract](../README.dev.md#network-transport).
+The [systemd template unit](terra@.service) runs one box per service
+instance on Linux. For supported hosts and cross-platform packaging, see
+[platform requirements](#platform-requirements) and [native host builds](#native-host-builds).
 
-`terra <box> --foreground` runs the microVM in its own process and exits when the
-VM stops — so it maps cleanly onto a `Type=exec` service, the same shape podman
-uses. The templated unit [`terra@.service`](terra@.service) is two steps, because
-only `setup` reads a recipe *path* and a boot takes a box *name*:
+Set up the box [once by hand](#one-time-host-setup). The instance name
+selects the box. For example, `terra@example` runs `terra example --foreground`
+as the `terra` user. The CLI stays in the foreground until the VM exits so
+systemd can track the service.
 
-```
-systemctl start terra@example
-  # -> terra /var/lib/terra/.terra/example.yaml setup --trust-recipe
-  #    terra example --foreground
-```
+All instances use `/var/lib/terra/.terra` as their project directory.
+The `example` box uses `example.yaml` in that directory. Restarting the
+service boots the box with its applied recipe. Edits take effect only
+after you [apply them](#applying-recipe-edits).
 
-The instance name is the recipe file's stem, so the box is named `%i` too. Setup
-applies recipe edits on each service start. A successfully baked root is reused
-until a change to a recipe field that shapes the root causes a rebuild and
-reruns `setup.run`.
-`lifetime: box` volumes keep their data across rebuilds when their names stay
-the same. See [applying recipe changes](../docs/recipe.md#applying-changes).
+## Service requirements
 
-A box lives at `~/.terra/box/<slug of its project directory>/<name>`. The unit's
-`WorkingDirectory` includes `%i` so each instance has its own project directory.
+Run the service as the unprivileged `terra` user. Terra confines the VM
+worker and network broker with Bubblewrap and seccomp. A host firewall can
+further restrict the broker's [network access](../docs/security.md#network).
 
-## What terra needs from the environment
-
-The unit keeps terra's needs and leaves confinement to terra itself, which runs
-its VM worker and network broker under Bubblewrap and seccomp.
-
-| Requirement | Why | Unit knob |
+| Requirement | Purpose | Unit setting |
 |---|---|---|
-| `/dev/kvm` read-write | the VM runs on KVM | `SupplementaryGroups=kvm` |
-| Unprivileged user namespaces and `mount` | Bubblewrap builds each worker's sandbox | no `RestrictNamespaces`, no `SystemCallFilter` |
-| `AF_NETLINK` | the supervisor reads the host's interface addresses | no `RestrictAddressFamilies` |
-| Host network | the broker opens host sockets | no `PrivateNetwork` |
-| Writable `$HOME/.terra` | box state | `StateDirectory=terra` + `Environment=HOME=%S/terra` |
-| A recipe to boot | `~/.terra/%i.yaml`, read by `ExecStartPre` | yours to install; see below |
-
-Run the service as the unprivileged `terra` user; terra refuses host root unless
-`TERRA_ALLOW_ROOT=1` is set. A host firewall can restrict the broker
-independently of recipe policy; see [network](../docs/security.md#network).
+| Read and write access to `/dev/kvm` | Run the VM | `SupplementaryGroups=kvm` |
+| Unprivileged user namespaces and `mount` | Build Bubblewrap sandboxes | Leave `RestrictNamespaces` and `SystemCallFilter` unset |
+| `AF_NETLINK` | Read host interface addresses | Leave `RestrictAddressFamilies` unset |
+| Host network | Open sockets through the broker | Leave `PrivateNetwork` unset |
+| Writable `$HOME/.terra` | Store box state | `StateDirectory=terra terra/.terra` and `Environment=HOME=%S/terra` |
 
 ## One-time host setup
 
-Write a [recipe](../docs/recipe.md) named `example.yaml` for your service first.
-Set `workload.run`: unset, the workload is an interactive shell, and under
-systemd nobody is attached to it.
+Write a [recipe](../docs/recipe.md) named `example.yaml` and set `workload.run`
+to the service command. If you omit it, the service starts an interactive
+shell with no terminal input from systemd. Keep the recipe in the service
+account's private `~/.terra` directory, which boxes cannot mount. Give mounts in
+the recipe absolute or `~/` host paths. A relative path would resolve inside
+`~/.terra`, which Terra refuses to share.
+
+After [building Terra](../README.dev.md#build) with `make dist`, run these
+commands as root from the repository root. Start by installing the binary,
+unit and man pages.
 
 ```sh
-# Install the binary and the unit.
-install -m0755 dist/terra /usr/local/bin/terra
-install -m0644 packaging/terra@.service /etc/systemd/system/
-
-# Man pages (generated from the CLI at build time).
+install -Dm0755 dist/terra /usr/local/bin/terra
+install -Dm0644 packaging/terra@.service /etc/systemd/system/terra@.service
+install -d /usr/local/share/man/man1
 install -m0644 dist/man/*.1 /usr/local/share/man/man1/
+```
 
-# Dedicated account in the kvm group (state lives in /var/lib/terra via StateDirectory).
-useradd --system --home-dir /var/lib/terra --shell /usr/sbin/nologin --groups kvm terra
+Create the service account and install the recipe. Check that the account
+has access to any host directories the recipe shares.
 
-# The recipe the instance boots. ~/.terra is terra's own directory, which no box
-# can share — which is what lets the unit pass --trust-recipe honestly.
-install -d -o terra -g terra -m0700 /var/lib/terra/.terra
+```sh
+useradd --system --user-group --home-dir /var/lib/terra --shell /usr/sbin/nologin --groups kvm terra
+install -d -o terra -g terra -m0700 /var/lib/terra /var/lib/terra/.terra
 install -o terra -g terra -m0600 example.yaml /var/lib/terra/.terra/
+```
 
+Run setup as the service user. Review the recipe and host paths at the
+prompt. Once setup succeeds, enable the service at boot and start it now.
+
+```sh
+sudo -Hu terra /usr/local/bin/terra --project /var/lib/terra/.terra example setup
 systemctl daemon-reload
 systemctl enable --now terra@example
 journalctl -u terra@example -f
 ```
 
-Use recipe mounts for shared directories, and `terra <box> put`
-or volumes for guest files.
-Linux binaries carry their seccomp allowlists compiled in; see the
-[host sandbox policy](../docs/sandbox-policy.md).
+Use mounts to share host directories, volumes for private guest storage and
+`terra <box> put` to copy individual files. Linux binaries include the
+[seccomp allowlists](../docs/sandbox-policy.md).
+
+## Applying recipe edits
+
+Edit `/var/lib/terra/.terra/example.yaml`. Review the changes as the service
+user while the box runs.
+
+```sh
+sudo -Hu terra /usr/local/bin/terra --project /var/lib/terra/.terra example show --diff
+```
+
+If Terra recommends `reconfigure`, stop the service and apply the changes
+in place. This preserves the root filesystem and volumes.
+
+```sh
+systemctl stop terra@example
+sudo -Hu terra /usr/local/bin/terra --project /var/lib/terra/.terra example reconfigure
+systemctl start terra@example
+```
+
+For an edit that [requires setup](../docs/recipe.md#applying-changes),
+replace `reconfigure` in the sequence above with `setup`. **This replaces the
+root filesystem and empties `lifetime: setup` volumes.** Check that the
+command succeeded before restarting the service.
 
 ## Graceful stop
 
-`systemctl stop` (SIGTERM) shuts the guest down orderly: terra writes one byte on
-the guest's control connection, the agent stops the workload (SIGTERM, then
-SIGKILL if it is still there 30 seconds later — an interactive shell ignores
-SIGTERM) and runs the recipe's `workload.pre_stop` commands, then the VM exits.
-The unit's `TimeoutStopSec` is 65 seconds; after that systemd escalates to
-SIGKILL. With `KillMode=mixed` the SIGTERM goes to the foreground CLI alone, while the
-SIGKILL reaches the box's supervisor and VM worker too, since they stay in the
-service cgroup.
+`systemctl stop terra@example` sends `SIGTERM` to the foreground CLI.
+The CLI requests a guest shutdown. The guest agent sends the workload
+`SIGTERM`, then `SIGKILL` if it is still running after 30 seconds. The agent
+runs `workload.pre_stop` and stops the daemons before the VM exits.
 
-## Where the output goes
+The unit sets `KillMode=mixed` and `TimeoutStopSec=65`. If shutdown takes
+longer than 65 seconds, systemd sends `SIGKILL` to every remaining process
+in the service, including the supervisor and VM worker.
 
-The journal receives the attached workload's terminal output.
-`terra logs example --diagnostics` shows Terra and guest lifecycle diagnostics,
-including lifecycle command output and network denials. Kernel console
-collection is not implemented by the component backend.
+## Logs and console
 
-The foreground CLI owns and waits for the VM worker. systemd keeps both in the
-service cgroup; orderly stop is forwarded to the worker. To send input, attach
-from another terminal with `terra example`; `Ctrl-\` detaches that client.
+Use `journalctl -u terra@example -f` to follow the workload's terminal
+output. From the service account, you can also read the host log (including
+network denials), read guest diagnostics or attach to the shared session.
+Press `Ctrl-\` to detach.
+
+```sh
+sudo -Hu terra /usr/local/bin/terra --project /var/lib/terra/.terra example logs
+sudo -Hu terra /usr/local/bin/terra --project /var/lib/terra/.terra example logs --diagnostics
+sudo -Hu terra /usr/local/bin/terra --project /var/lib/terra/.terra example
+```
+
+## Platform requirements
+
+| Host | CPU | Requirements for running a box |
+| --- | --- | --- |
+| Linux | x86-64 or ARM64 | Linux 5.8 or later, read and write access to `/dev/kvm` and unprivileged user namespaces for [Bubblewrap](../docs/sandboxing-linux.md) |
+| macOS | Apple silicon | macOS 15 or later and a signed Terra executable with the hypervisor entitlement |
+| Windows | x86-64 | Windows 10 version 1809 or later with Windows Hypervisor Platform enabled |
+| Windows | ARM64 | Windows 11 24H2 build 26100.3915 or later with Windows Hypervisor Platform enabled |
 
 ## Native host builds
 
-Each executable embeds Linux guest assets for its guest architecture and AOT
-components compiled for its host target. A serialized Wasmtime component is not
-portable between hosts. Build the guest assets on Linux, then build the host
-executable with the matching `build/` directory:
+For macOS and Windows, build the guest assets on Linux for the target
+host's CPU architecture. Build the native executable from the same
+revision. Terra checks the kernel and boot image
+[ABI markers](../README.dev.md#network-transport) before creating a VM. See
+[Guest kernel and images](../README.dev.md#guest-kernel-and-images) for manual
+packaging instructions.
+
+Compile the Wasmtime components ahead of time (AOT) for each host target.
+The [vsock transport](../README.dev.md#network-transport) runs inside Terra
+and requires no host `AF_VSOCK`, vhost or TAP service.
 
 | Host target | Guest assets | Host build |
 | --- | --- | --- |
@@ -117,37 +146,42 @@ executable with the matching `build/` directory:
 | `x86_64-pc-windows-msvc` | `make ARCH=x86_64 guest-assets` | `pwsh ./scripts/toolchain/build-host.ps1 -Target x86_64-pc-windows-msvc` |
 | `aarch64-pc-windows-msvc` | `make ARCH=aarch64 guest-assets` | `pwsh ./scripts/toolchain/build-host.ps1 -Target aarch64-pc-windows-msvc` |
 
-Windows host builds use PowerShell 7, Rustup and the MSVC build tools on a
-machine matching the target architecture. Enable Developer Mode and clone with
+Copy `vmlinux.tlz4`, `rootfs.img.gz`, `volume.img.gz`, `boot.img.tlz4` and
+`socket-probe` from the Linux build into `build/` on the target host before
+running the host build command.
+
+### Windows
+
+Use PowerShell 7, Rustup, and the MSVC build tools on a machine matching the
+target architecture. Enable Developer Mode and clone with
 `git -c core.symlinks=true clone https://github.com/terrarium-sh/terrarium.git`
 so the shared WIT links are checked out correctly.
 
-Copy `vmlinux.tlz4`, `rootfs.img.gz`, `volume.img.gz`, `boot.img.tlz4`, and
-`socket-probe` from the matching Linux guest-assets build into `build/`.
-Use the same source revision and guest architecture. Then run the Windows host
-build command above; it installs the pinned component toolchain and `wasm-tools`,
-builds the WASM components, compiles their Windows AOT versions, and builds Terra.
+The PowerShell script installs the pinned component toolchain and `wasm-tools`,
+builds the Wasm components, compiles them for Windows and builds Terra. Pass
+`-ComponentsDirectory <directory>` to reuse matching prebuilt Wasm components.
 
-Optionally, pass `-ComponentsDirectory <directory>` to reuse matching prebuilt
-WASM components instead of building them locally.
+Terra checks Windows Hypervisor Platform capabilities, including ARM64
+support on ARM hosts, before creating a partition.
 
-macOS requires Apple Silicon and macOS 15 or newer. The release executable must
-be signed with Hardened Runtime (`--options runtime`) and
-`packaging/macos.entitlements`, which grants `com.apple.security.hypervisor` and
-`com.apple.security.cs.allow-unsigned-executable-memory` (Wasmtime's AOT
-code). CI uses an ad-hoc signature to check the entitlements; a distributed
-macOS executable needs the project's release signing identity.
+### macOS
 
-Windows x64 requires Windows 10 version 1809 or newer with Windows Hypervisor
-Platform enabled. Windows ARM64 requires Windows 11 24H2 build 26100.3915 or
-newer with the same feature. Terra checks the hypervisor capability before it
-creates a partition, and checks ARM64 support on ARM hosts. Ordinary hosted CI
-checks compilation and unit tests; configured native runners run VM acceptance.
-Windows and macOS native VM acceptance is opt-in in CI until native runners are
-available. Releases require VM acceptance only on Linux amd64; on other hosts,
-run the [acceptance suite](../README.dev.md#acceptance-gates) each release
-ships. See [native test setup](../README.dev.md#verification).
+Sign the release executable with the hardened runtime (`--options runtime`)
+and [macOS entitlements](macos.entitlements). Terra uses
+`com.apple.security.hypervisor` to run the VM and
+`com.apple.security.cs.allow-unsigned-executable-memory` to execute
+Wasmtime's ahead-of-time compiled code. CI uses an ad hoc signature to check
+the entitlements. Use the project's release signing identity for distribution.
 
-`make dist` includes `LICENSE`, `NOTICE`, GPL-2.0, and the selected MIT license texts
-beside the executable. Windows builds select windows-sys under Apache-2.0; its
-license and Microsoft attribution are in the root `LICENSE` and `NOTICE`.
+### Release checks
+
+Hosted CI checks compilation and unit tests. Linux x86-64 releases require VM
+acceptance. On Windows and macOS, CI runs VM acceptance only on configured
+native runners. Run the [acceptance suite](../README.dev.md#acceptance-gates)
+on each platform you ship. See [native test setup](../README.dev.md#verification).
+
+`make dist` places `LICENSE` and `NOTICE` beside the executable and puts the
+GPL-2.0, MIT, and other third-party license texts in `dist/LICENSES/`.
+Windows builds use `windows-sys` under Apache-2.0. See the root
+[LICENSE](../LICENSE) and [NOTICE](../NOTICE) for the license and Microsoft
+attribution.

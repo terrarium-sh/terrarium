@@ -3,19 +3,22 @@
 mod load;
 pub(crate) mod resolve;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod validate;
 pub(crate) mod vars;
 mod yaml_aliases;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+pub(crate) use load::{ExternalRecipeFile, LoadedRecipe};
 use terra_runtime::component::AccessMode;
-use validate::{validate, validate_env};
+pub(crate) use validate::validate;
+use validate::validate_env;
 use vars::Vars;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -75,8 +78,26 @@ pub struct Hw {
 pub enum VolumeLifetime {
     #[default]
     Box,
+    /// Every setup starts from an empty filesystem.
+    Setup,
     /// Every boot starts from an empty filesystem.
     Boot,
+}
+
+impl VolumeLifetime {
+    pub(crate) fn survives_a_boot(self) -> bool {
+        match self {
+            Self::Box | Self::Setup => true,
+            Self::Boot => false,
+        }
+    }
+
+    pub(crate) fn survives_a_setup(self) -> bool {
+        match self {
+            Self::Box => true,
+            Self::Setup | Self::Boot => false,
+        }
+    }
 }
 
 impl Default for Hw {
@@ -219,10 +240,6 @@ impl<'de> Deserialize<'de> for Mount {
     }
 }
 
-pub(crate) fn mount_host_paths(mounts: &[Mount]) -> impl Iterator<Item = &PathBuf> {
-    mounts.iter().map(|mount| &mount.host)
-}
-
 pub use terra_policy::config::{NetworkMode, StaticDnsRecord};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -305,15 +322,10 @@ pub struct Workload {
 }
 
 /// The project manifest: the project's boxes by name, committed with the code.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Manifest {
     pub boxes: BTreeMap<String, ManifestBox>,
-}
-
-impl Manifest {
-    pub(crate) fn join_box_names(&self) -> String {
-        self.boxes.keys().cloned().collect::<Vec<_>>().join(", ")
-    }
+    pub(crate) raw_hash: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -326,6 +338,17 @@ pub struct ManifestBox {
 }
 
 pub const MANIFEST_FILE: &str = "terra.yaml";
+
+pub(crate) const SHA256_HEX_LEN: usize = 64;
+
+pub(crate) fn hash_file(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut hash = String::with_capacity(SHA256_HEX_LEN);
+    for byte in Sha256::digest(text.as_bytes()) {
+        let _ = write!(hash, "{byte:02x}");
+    }
+    hash
+}
 
 pub(crate) fn read_recipe_text(path: &Path) -> std::io::Result<String> {
     use std::io::Read as _;
@@ -432,6 +455,7 @@ pub(crate) fn read_recipe_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Re
         .map_err(|error| escape_parse_error(&error))
 }
 
+/// `Ok(None)` when the project has no `terra.yaml`; a dangling link counts as unreadable.
 pub fn load_manifest(project_dir: &Path) -> Result<Option<Manifest>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -445,7 +469,7 @@ pub fn load_manifest(project_dir: &Path) -> Result<Option<Manifest>> {
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
+            ) && !path.is_symlink() =>
         {
             return Ok(None);
         }
@@ -486,14 +510,6 @@ pub fn load_manifest(project_dir: &Path) -> Result<Option<Manifest>> {
                     )
                 })?,
         };
-        if !crate::recipe::resolve::is_path(&entry.recipe_path) {
-            let reference = crate::render::escape_printable(&entry.recipe_path);
-            bail!(
-                "box '{name}' in {} points at '{reference}', which is not a recipe path \
-                 (a reference is a path, e.g. ./{reference}.yaml)",
-                crate::render::escape_printable_path(&path)
-            );
-        }
         let normalized = crate::name::normalize_box_name(&name);
         if boxes.insert(normalized.clone(), entry).is_some() {
             bail!(
@@ -503,10 +519,13 @@ pub fn load_manifest(project_dir: &Path) -> Result<Option<Manifest>> {
             );
         }
     }
-    Ok(Some(Manifest { boxes }))
+    Ok(Some(Manifest {
+        boxes,
+        raw_hash: hash_file(&text),
+    }))
 }
 
-/// [`load_manifest`], degrading a broken manifest to "none" with a warning.
+/// [`load_manifest`], degrading a broken or dangling manifest to an empty one with a warning.
 ///
 /// `terra.yaml` sits in the project root, which is exactly what a box shares,
 /// so a guest can leave it unparseable - and every verb that only needs a *box*
@@ -523,35 +542,29 @@ pub fn load_manifest_or_warn(project_dir: &Path) -> Option<Manifest> {
                  disk; fix {MANIFEST_FILE} so `terra setup` can use its entries",
                 crate::render::render_error(&e)
             );
-            None
+            // Inferring `<name>.yaml` here would drop the unreadable entry's vars.
+            Some(Manifest::default())
         }
     }
 }
 
-pub fn load_path(path: &Path, project_dir: &Path) -> Result<Recipe> {
-    resolve_recipe_settings(read_recipe_file(path)?, project_dir)
-}
-
-fn read_recipe_file(path: &Path) -> Result<Recipe> {
-    let text = read_recipe_text(path)
-        .with_context(|| format!("reading {}", crate::render::escape_printable_path(path)))?;
-    read_recipe_at(&text, path)
-}
-
-pub fn parse_recipe(text: &str, project_dir: &Path, source: &Path) -> Result<Recipe> {
-    resolve_recipe_settings(read_recipe_at(text, source)?, project_dir)
-}
-
-fn read_recipe_at(text: &str, source: &Path) -> Result<Recipe> {
-    read_recipe_yaml(text).with_context(|| {
+/// The recipe in `text`: checked, its guest paths normalized and its host paths as written.
+pub(crate) fn parse_recipe(text: &str, source: &Path) -> Result<Recipe> {
+    check_recipe(read_recipe_yaml(text).with_context(|| {
         format!(
             "failed to parse YAML from {}",
             crate::render::escape_printable_path(source)
         )
-    })
+    })?)
 }
 
-fn resolve_recipe_settings(mut recipe: Recipe, project_dir: &Path) -> Result<Recipe> {
+fn check_recipe(mut recipe: Recipe) -> Result<Recipe> {
+    normalize_guest_settings(&mut recipe)?;
+    validate(&recipe)?;
+    Ok(recipe)
+}
+
+fn resolve_host_paths(mut recipe: Recipe, project_dir: &Path) -> Result<Recipe> {
     for mount in recipe
         .setup
         .mounts
@@ -563,8 +576,6 @@ fn resolve_recipe_settings(mut recipe: Recipe, project_dir: &Path) -> Result<Rec
     if let Some(file) = &recipe.env_file {
         recipe.env_file = Some(resolve_recipe_path(file, project_dir)?);
     }
-    normalize_guest_settings(&mut recipe)?;
-    validate(&recipe)?;
     Ok(recipe)
 }
 
@@ -588,14 +599,15 @@ fn normalize_guest_settings(recipe: &mut Recipe) -> Result<()> {
             *path = normalize_guest_path(path)?;
         }
     }
-    trim_sudo_commands(recipe);
-    Ok(())
-}
-
-pub(crate) fn trim_sudo_commands(recipe: &mut Recipe) {
     for command in &mut recipe.workload.sudo {
         *command = command.trim().to_string();
     }
+    recipe.setup.workdir.take_if(|workdir| workdir == "/");
+    recipe
+        .workload
+        .workdir
+        .take_if(|workdir| workdir == terra_protocol::WORKLOAD_HOME);
+    Ok(())
 }
 
 pub(crate) fn normalize_guest_path(path: &Path) -> Result<PathBuf> {
@@ -633,26 +645,6 @@ pub(crate) fn normalize_guest_path(path: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(format!("/{}", components.join("/"))))
 }
 
-/// `recipe` without the fields left at their default, at any depth, in the
-/// recipe's field order.
-pub(crate) fn to_value_without_defaults(
-    recipe: &Recipe,
-) -> Result<yaml_serde::Value, yaml_serde::Error> {
-    let mut value = yaml_serde::to_value(recipe)?;
-    drop_default_fields(&mut value, &yaml_serde::to_value(Recipe::default())?);
-    Ok(value)
-}
-
-/// Unset a workdir written as the one it defaults to, so writing it out is no change.
-pub(crate) fn clear_default_workdirs(recipe: &mut Recipe) {
-    if recipe.setup.workdir.as_deref() == Some(Path::new("/")) {
-        recipe.setup.workdir = None;
-    }
-    if recipe.workload.workdir.as_deref() == Some(Path::new(terra_protocol::WORKLOAD_HOME)) {
-        recipe.workload.workdir = None;
-    }
-}
-
 pub(crate) fn build_review_value(recipe: &Recipe) -> Result<yaml_serde::Value> {
     let mut defaults = yaml_serde::to_value(Recipe::default())?;
     if let yaml_serde::Value::Mapping(fields) = &mut defaults {
@@ -664,16 +656,12 @@ pub(crate) fn build_review_value(recipe: &Recipe) -> Result<yaml_serde::Value> {
             }
         }
     }
-    let mut recipe = recipe.clone();
-    normalize_guest_settings(&mut recipe)?;
-    clear_default_workdirs(&mut recipe);
-    let mut value = yaml_serde::to_value(&recipe)?;
+    let mut value = yaml_serde::to_value(recipe)?;
     drop_default_fields(&mut value, &defaults);
     Ok(value)
 }
 
-// ponytail: entries of lists (mounts, volumes) are not pruned; a field added to
-// one changes the setup digest of every recipe that lists it - prune per element type then.
+// ponytail: prune per element type if list defaults start crowding the review.
 fn drop_default_fields(value: &mut yaml_serde::Value, default: &yaml_serde::Value) {
     let (yaml_serde::Value::Mapping(fields), yaml_serde::Value::Mapping(defaults)) =
         (value, default)
@@ -690,8 +678,7 @@ fn drop_default_fields(value: &mut yaml_serde::Value, default: &yaml_serde::Valu
     });
 }
 
-/// Merge `env_file:` over `env:` - the file wins - warning on a name set in
-/// both.
+/// Merge `env_file:` over `env:` - the file wins.
 pub(crate) fn merge_env_file(recipe: &mut Recipe) -> Result<()> {
     let Some(path) = recipe.env_file.as_ref() else {
         return Ok(());
@@ -725,21 +712,6 @@ pub(crate) fn merge_env_file(recipe: &mut Recipe) -> Result<()> {
         let (k, v) = line
             .split_once('=')
             .with_context(|| format!("invalid env file line {} (want KEY=VAL)", index + 1))?;
-        // Only a value the merge actually changes is worth a word: the same
-        // name set to the same thing in both is a recipe stating what the
-        // dotenv already says, not an override anyone loses.
-        if recipe
-            .env
-            .get(k)
-            .is_some_and(|from_recipe| from_recipe != v)
-        {
-            eprintln!(
-                "terra: warning: env variable '{}' is set in both env: and \
-                 env_file: {} - the env_file wins",
-                crate::render::escape_printable(k),
-                crate::render::escape_printable_path(path)
-            );
-        }
         recipe.env.insert(k.to_string(), v.to_string());
     }
     validate_env(&recipe.env)

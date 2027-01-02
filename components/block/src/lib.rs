@@ -14,13 +14,17 @@ mod bindings {
     });
 }
 
+mod messages;
+
 use bindings::exports::terra::host::device_api::Guest;
 use bindings::{terra::host::disk, wit_stream};
+use messages::{Config, DiscardRange, RequestHeader};
 use terra_device_transport::{
     DeviceError, GUEST_COPIES, GuestBytes, MmioTransport, REG_STATUS, RequestDevice,
     SPLIT_RING_DESC_F_WRITE, SplitRingDescriptor, VIRTIO_F_VERSION_1, memory, read,
     read_guest_bytes,
 };
+use zerocopy::{FromBytes, IntoBytes};
 
 terra_device_transport::mmio_device!(
     Block,
@@ -43,13 +47,6 @@ const VIRTIO_BLK_F_RO: u32 = 5;
 const VIRTIO_BLK_F_FLUSH: u32 = 9;
 const VIRTIO_BLK_F_TOPOLOGY: u32 = 10;
 const VIRTIO_BLK_F_DISCARD: u32 = 13;
-const CONFIG_SIZE_MAX: usize = 8;
-const CONFIG_SEG_MAX: usize = 12;
-const CONFIG_OPT_IO_SIZE: usize = 28;
-const CONFIG_MAX_DISCARD_SECTORS: usize = 36;
-const CONFIG_MAX_DISCARD_SEG: usize = 40;
-const CONFIG_DISCARD_SECTOR_ALIGNMENT: usize = 44;
-const CONFIG_BYTES: usize = 48;
 /// One page, so a request holds the full transfer limit however its pages are scattered.
 const MAX_SEGMENT_BYTES: u64 = terra_limits::RAM_PAGE_SIZE;
 const MAX_DISCARD: u64 = terra_limits::MAX_GUEST_DISCARD_BYTES;
@@ -57,20 +54,16 @@ const MAX_RANGES: usize = terra_limits::MAX_GUEST_TRANSFER_RANGES;
 /// Linux reads ahead twice this. Without it, Linux reads 8 MiB ahead, as it takes a virtio disk for a
 /// spinning one, and fills the guest's memory with pages nobody asked for.
 const OPTIMAL_BYTES: u64 = terra_limits::MAX_GUEST_TRANSFER_BYTES;
-const DISCARD_BYTES: usize = 16;
-const DISCARD_SECTOR_ALIGNMENT: u32 = 1;
 
 fn build_block_configuration(capacity: u64, readonly: bool) -> Result<(u64, Vec<u8>), DeviceError> {
-    let mut config = vec![0u8; CONFIG_BYTES];
-    config[..8].copy_from_slice(&(capacity / SECTOR_BYTES).to_le_bytes());
-    let mut set = |offset: usize, value: u64| {
-        let value = u32::try_from(value).map_err(|_| DeviceError::TooLarge)?;
-        config[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        Ok::<_, DeviceError>(())
+    let to_u32 = |value: u64| u32::try_from(value).map_err(|_| DeviceError::TooLarge);
+    let mut config = Config {
+        capacity: capacity / SECTOR_BYTES,
+        size_max: to_u32(MAX_SEGMENT_BYTES)?,
+        seg_max: to_u32(MAX_RANGES as u64)?,
+        opt_io_size: to_u32(OPTIMAL_BYTES / SECTOR_BYTES)?,
+        ..Config::default()
     };
-    set(CONFIG_SIZE_MAX, MAX_SEGMENT_BYTES)?;
-    set(CONFIG_SEG_MAX, MAX_RANGES as u64)?;
-    set(CONFIG_OPT_IO_SIZE, OPTIMAL_BYTES / SECTOR_BYTES)?;
     let mut features = (1u64 << VIRTIO_BLK_F_SIZE_MAX)
         | (1u64 << VIRTIO_BLK_F_SEG_MAX)
         | (1u64 << VIRTIO_BLK_F_FLUSH)
@@ -80,31 +73,24 @@ fn build_block_configuration(capacity: u64, readonly: bool) -> Result<(u64, Vec<
         features |= 1u64 << VIRTIO_BLK_F_RO;
     } else {
         features |= 1u64 << VIRTIO_BLK_F_DISCARD;
-        set(CONFIG_MAX_DISCARD_SECTORS, MAX_DISCARD / SECTOR_BYTES)?;
-        set(CONFIG_MAX_DISCARD_SEG, 1)?;
-        set(
-            CONFIG_DISCARD_SECTOR_ALIGNMENT,
-            DISCARD_SECTOR_ALIGNMENT.into(),
-        )?;
+        config.max_discard_sectors = to_u32(MAX_DISCARD / SECTOR_BYTES)?;
+        config.max_discard_seg = 1;
+        config.discard_sector_alignment = 1;
     }
-    Ok((features, config))
+    Ok((features, config.as_bytes().to_vec()))
 }
 
 fn parse_discard_range(bytes: &[u8], capacity: u64) -> Result<(u64, u64), u8> {
-    let bytes: &[u8; DISCARD_BYTES] = bytes.try_into().map_err(|_| STATUS_IOERR)?;
-    let sector = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| STATUS_IOERR)?);
-    let sectors = u64::from(u32::from_le_bytes(
-        bytes[8..12].try_into().map_err(|_| STATUS_IOERR)?,
-    ));
-    let flags = u32::from_le_bytes(bytes[12..].try_into().map_err(|_| STATUS_IOERR)?);
-    if flags != 0 {
+    let range = DiscardRange::read_from_bytes(bytes).map_err(|_| STATUS_IOERR)?;
+    if range.flags != 0 {
         return Err(STATUS_UNSUPP);
     }
+    let sectors = u64::from(range.num_sectors);
     if sectors > MAX_DISCARD / SECTOR_BYTES {
         return Err(STATUS_IOERR);
     }
     sector_start(
-        sector,
+        range.sector,
         sectors.checked_mul(SECTOR_BYTES).ok_or(STATUS_IOERR)?,
         capacity,
     )
@@ -123,15 +109,13 @@ fn sector_start(sector: u64, total: u64, capacity: u64) -> Option<u64> {
     Some(start)
 }
 
-fn request_type(header: &SplitRingDescriptor) -> Result<(u32, u64), u8> {
-    if header.len < 16 || header.flags & SPLIT_RING_DESC_F_WRITE != 0 {
+fn read_request_header(descriptor: &SplitRingDescriptor) -> Result<RequestHeader, u8> {
+    const HEADER_BYTES: usize = size_of::<RequestHeader>();
+    if (descriptor.len as usize) < HEADER_BYTES || descriptor.flags & SPLIT_RING_DESC_F_WRITE != 0 {
         return Err(STATUS_IOERR);
     }
-    let bytes = read(header.addr, 16).map_err(|_| STATUS_IOERR)?;
-    Ok((
-        u32::from_le_bytes(bytes[0..4].try_into().map_err(|_| STATUS_IOERR)?),
-        u64::from_le_bytes(bytes[8..16].try_into().map_err(|_| STATUS_IOERR)?),
-    ))
+    let bytes = read(descriptor.addr, HEADER_BYTES as u64).map_err(|_| STATUS_IOERR)?;
+    RequestHeader::read_from_bytes(&bytes).map_err(|_| STATUS_IOERR)
 }
 
 async fn answer(_queue: usize, buffers: Vec<SplitRingDescriptor>) -> u32 {
@@ -153,8 +137,8 @@ async fn answer(_queue: usize, buffers: Vec<SplitRingDescriptor>) -> u32 {
 
 /// Runs one request and returns how many data bytes the guest got, or the status that refuses it.
 async fn execute(header: &SplitRingDescriptor, data: &[SplitRingDescriptor]) -> Result<u32, u8> {
-    let (request_type, sector) = request_type(header)?;
-    let is_guest_filled = !matches!(request_type, T_OUT | T_DISCARD);
+    let RequestHeader { type_, sector, .. } = read_request_header(header)?;
+    let is_guest_filled = !matches!(type_, T_OUT | T_DISCARD);
     if data
         .iter()
         .any(|part| (part.flags & SPLIT_RING_DESC_F_WRITE != 0) != is_guest_filled)
@@ -163,7 +147,7 @@ async fn execute(header: &SplitRingDescriptor, data: &[SplitRingDescriptor]) -> 
     }
     let guest = GuestBytes::new(data);
     let disk_offset = || sector_start(sector, guest.len(), disk::capacity()).ok_or(STATUS_IOERR);
-    let (outcome, filled) = match request_type {
+    let (outcome, filled) = match type_ {
         T_IN => {
             let copy = disk::read_into_guest(disk_offset()?, guest.ranges());
             (DEVICE.copy(copy).await, guest.len())
@@ -214,79 +198,28 @@ impl Guest for Block {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn discard_segment(sector: u64, sectors: u32, flags: u32) -> [u8; DISCARD_BYTES] {
-        let mut bytes = [0; DISCARD_BYTES];
-        bytes[..8].copy_from_slice(&sector.to_le_bytes());
-        bytes[8..12].copy_from_slice(&sectors.to_le_bytes());
-        bytes[12..].copy_from_slice(&flags.to_le_bytes());
-        bytes
-    }
 
     #[test]
     fn writable_configuration_advertises_one_bounded_discard_segment() {
         let (features, config) = build_block_configuration(16 * 1024, false).unwrap();
         assert_ne!(features & (1 << VIRTIO_BLK_F_DISCARD), 0);
-        assert_eq!(
-            u32::from_le_bytes(
-                config[CONFIG_MAX_DISCARD_SECTORS..CONFIG_MAX_DISCARD_SECTORS + 4]
-                    .try_into()
-                    .unwrap()
-            ),
-            u32::try_from(MAX_DISCARD / SECTOR_BYTES).unwrap()
-        );
-        assert_eq!(
-            u32::from_le_bytes(
-                config[CONFIG_MAX_DISCARD_SEG..CONFIG_MAX_DISCARD_SEG + 4]
-                    .try_into()
-                    .unwrap()
-            ),
-            1
-        );
-        assert_eq!(
-            u32::from_le_bytes(
-                config[CONFIG_DISCARD_SECTOR_ALIGNMENT..CONFIG_DISCARD_SECTOR_ALIGNMENT + 4]
-                    .try_into()
-                    .unwrap()
-            ),
-            DISCARD_SECTOR_ALIGNMENT
-        );
+        let read_u32 =
+            |offset: usize| u32::from_le_bytes(config[offset..offset + 4].try_into().unwrap());
+        let limits = [
+            MAX_SEGMENT_BYTES,
+            MAX_RANGES as u64,
+            OPTIMAL_BYTES / SECTOR_BYTES,
+        ];
+        assert_eq!([8, 12, 28].map(read_u32).map(u64::from), limits);
+        let discard = [MAX_DISCARD / SECTOR_BYTES, 1, 1];
+        assert_eq!([36, 40, 44].map(read_u32).map(u64::from), discard);
         let (readonly_features, _) = build_block_configuration(16 * 1024, true).unwrap();
         assert_eq!(readonly_features & (1 << VIRTIO_BLK_F_DISCARD), 0);
-    }
-
-    #[test]
-    fn parse_discard_range_rejects_invalid_segment() {
-        assert_eq!(
-            parse_discard_range(&discard_segment(2, 4, 0), 16 * 512),
-            Ok((1024, 2048))
-        );
-        assert_eq!(
-            parse_discard_range(&discard_segment(0, 0, 0), 16 * 512),
-            Err(STATUS_IOERR)
-        );
-        assert_eq!(
-            parse_discard_range(&discard_segment(0, 1, 1), 16 * 512),
-            Err(STATUS_UNSUPP)
-        );
-        assert_eq!(
-            parse_discard_range(&discard_segment(u64::MAX, 1, 0), u64::MAX),
-            Err(STATUS_IOERR)
-        );
-        assert_eq!(
-            parse_discard_range(
-                &discard_segment(0, u32::try_from(MAX_DISCARD / SECTOR_BYTES).unwrap() + 1, 0),
-                u64::MAX,
-            ),
-            Err(STATUS_IOERR)
-        );
-        assert_eq!(
-            parse_discard_range(&discard_segment(15, 2, 0), 16 * 512),
-            Err(STATUS_IOERR)
-        );
-        assert_eq!(parse_discard_range(&[0; 15], 16 * 512), Err(STATUS_IOERR));
     }
 }

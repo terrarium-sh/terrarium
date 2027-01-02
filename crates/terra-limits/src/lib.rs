@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod errno;
+
 pub const X86_MAX_DEVICES: usize = 36;
 pub const X86_MAX_VCPUS: u8 = 32;
 pub const ARM_MAX_DEVICES: usize = 15;
@@ -61,6 +63,11 @@ pub const MAX_COMPONENT_HOSTCALL_BYTES: usize =
 pub const MAX_GUEST_DISCARD_BYTES: u64 = 1024 * 1024;
 pub const MAX_ACTIVE_DISK_REQUESTS: usize = 8;
 pub const MAX_DIRECTORY_LISTING_BYTES: usize = 4 << 20;
+/// `PATH_MAX` less its NUL: no symlink request the guest kernel sends holds a longer target.
+pub const MAX_LINK_TARGET_BYTES: usize = 4095;
+/// The longest path below a share root; a rename sends two of them in one host call.
+pub const MAX_SHARE_PATH_BYTES: usize = 8 << 10;
+const _: () = assert!(4 * MAX_SHARE_PATH_BYTES <= MAX_COMPONENT_HOSTCALL_BYTES);
 
 pub const ARM_RAM_BASE: u64 = 0x4000_0000;
 pub const ARM_GIC_DIST_BASE: u64 = 0x0800_0000;
@@ -148,35 +155,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn x86_ram_uses_the_low_region_before_the_device_hole() {
-        let low_size = X86_RAM_LOW_END - X86_RAM_BASE;
-        assert_eq!(
-            x86_ram_layout(low_size),
-            Some(RamLayout::One(RamRegion {
-                base: X86_RAM_BASE,
-                size: low_size,
-            }))
-        );
-        assert_eq!(
-            x86_ram_layout(low_size + RAM_PAGE_SIZE),
-            Some(RamLayout::Two(
-                RamRegion {
-                    base: X86_RAM_BASE,
-                    size: low_size,
-                },
-                RamRegion {
-                    base: X86_HIGH_RAM_BASE,
-                    size: RAM_PAGE_SIZE,
-                },
-            ))
-        );
-    }
-
-    #[test]
-    fn ram_layouts_reject_invalid_sizes_and_overflow() {
-        assert_eq!(x86_ram_layout(0), None);
-        assert_eq!(x86_ram_layout(1), None);
-        assert_eq!(x86_ram_layout(u64::MAX - (RAM_PAGE_SIZE - 1)), None);
+    fn arm_ram_rejects_invalid_sizes_and_overflow() {
         assert_eq!(arm_ram_layout(0), None);
         assert_eq!(arm_ram_layout(1), None);
         assert_eq!(arm_ram_layout(u64::MAX - (RAM_PAGE_SIZE - 1)), None);

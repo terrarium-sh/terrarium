@@ -105,7 +105,7 @@ pub(crate) async fn configure_publication_addresses(
         "local",
     ]);
     let timeout = std::time::Duration::from_secs(terra_protocol::application::OPEN_TIMEOUT_SECS);
-    let status = crate::reap::run_or_kill(&mut command, timeout, cancellation)
+    let status = crate::reap::run_or_kill(&mut command, Some(timeout), cancellation)
         .await
         .context("configuring the guest publication reply source")?;
     ensure!(

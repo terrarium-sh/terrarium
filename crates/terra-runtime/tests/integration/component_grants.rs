@@ -106,7 +106,7 @@ fn assert_unlinked<T: 'static>(linker: &Linker<T>, probe: &Component, import: &s
 }
 
 fn assert_unused_clock_functions<T: 'static>(linker: &Linker<T>, engine: &wasmtime::Engine) {
-    let clock = "wasi:clocks/monotonic-clock@0.3.1";
+    let clock = "wasi:clocks/monotonic-clock@0.3.3";
     for (function, signature) in [
         ("get-resolution", "(result u64)"),
         ("wait-until", "(param \"when\" u64)"),
@@ -125,7 +125,7 @@ fn assert_system_clock_now_denied<T: 'static>(linker: &Linker<T>, engine: &wasmt
                 (export "instant" (type (eq 0)))
                 (type (func (result 1)))
                 (export "now" (func (type 2)))))
-            (import "wasi:clocks/system-clock@0.3.1" (instance $api (type $api))))"#,
+            (import "wasi:clocks/system-clock@0.3.3" (instance $api (type $api))))"#,
     )
     .expect("system clock probe compiles");
     assert_unlinked(linker, &component, "wasi:clocks/system-clock.now");
@@ -142,7 +142,7 @@ fn clock_linkers_exclude_unused_methods() {
     assert_unused_clock_functions(&agent, &engine);
     let now = build_function_probe(
         &engine,
-        "wasi:clocks/monotonic-clock@0.3.1",
+        "wasi:clocks/monotonic-clock@0.3.3",
         "now",
         "(result u64)",
     );
@@ -171,9 +171,9 @@ fn assert_ram_import_denied<T: 'static>(linker: &Linker<T>, engine: &wasmtime::E
 fn wasi_filesystem_and_socket_resources_are_device_specific() {
     let engine = device_engine().expect("device engine");
     for (interface, resource) in [
-        ("wasi:filesystem/types@0.3.1", "descriptor"),
-        ("wasi:sockets/types@0.3.1", "tcp-socket"),
-        ("wasi:sockets/types@0.3.1", "udp-socket"),
+        ("wasi:filesystem/types@0.3.3", "descriptor"),
+        ("wasi:sockets/types@0.3.3", "tcp-socket"),
+        ("wasi:sockets/types@0.3.3", "udp-socket"),
     ] {
         let probe = build_resource_probe(&engine, interface, resource);
         assert_eq!(
@@ -207,18 +207,12 @@ fn the_broker_is_exclusive_to_vsock_frontend() {
 fn terra_share_resources_are_exclusive_to_share() {
     let engine = device_engine().expect("device engine");
     let interface = "terra:share/host@0.1.0";
-    for resource in ["descriptor", "opened"] {
-        let probe = build_resource_probe(&engine, interface, resource);
-        assert_eq!(
-            find_linkers_accepting(&engine, &probe),
-            ["share"],
-            "{interface}.{resource}"
-        );
-    }
+    let probe = build_resource_probe(&engine, interface, "opened");
+    assert_eq!(find_linkers_accepting(&engine, &probe), ["share"]);
     // Old WASI filesystem imports are denied everywhere, including share.
     for interface in [
-        "wasi:filesystem/types@0.3.1",
-        "wasi:filesystem/preopens@0.3.1",
+        "wasi:filesystem/types@0.3.3",
+        "wasi:filesystem/preopens@0.3.3",
     ] {
         for probe in [
             build_resource_probe(&engine, interface, "descriptor"),
@@ -319,7 +313,7 @@ fn no_component_receives_random_authority() {
         ("insecure", "get-insecure-random-u64", "u64"),
         ("insecure-seed", "get-insecure-seed", "(tuple u64 u64)"),
     ] {
-        let interface = format!("wasi:random/{interface}@0.3.1");
+        let interface = format!("wasi:random/{interface}@0.3.3");
         let probe =
             build_function_probe(&engine, &interface, function, &format!("(result {result})"));
         assert_eq!(
@@ -338,9 +332,9 @@ fn no_component_receives_random_authority() {
         );
     }
     for (interface, resource) in [
-        ("wasi:filesystem/types@0.3.1", "descriptor"),
-        ("wasi:sockets/types@0.3.1", "tcp-socket"),
-        ("wasi:sockets/types@0.3.1", "udp-socket"),
+        ("wasi:filesystem/types@0.3.3", "descriptor"),
+        ("wasi:sockets/types@0.3.3", "tcp-socket"),
+        ("wasi:sockets/types@0.3.3", "udp-socket"),
     ] {
         let probe = build_resource_probe(&engine, interface, resource);
         assert_unlinked(&shared_agent, &probe, interface);

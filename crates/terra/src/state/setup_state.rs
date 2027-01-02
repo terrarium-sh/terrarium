@@ -1,107 +1,89 @@
 //! How far a box's setup got, and the state `terra ls` reports for it.
-use super::{BoxRef, Holder, RECIPE_FILE, ROOTFS_FILE};
-use crate::recipe::MountMode;
-use crate::recipe::{Components, Hw, Mount, Network, Recipe, Workload};
+use super::{BoxRef, Holder, ROOTFS_FILE};
+use crate::recipe::{Mount, Recipe, Setup, Volume, VolumeLifetime, Workload};
+use crate::vm::image::{ImageGrowth, ImageResize};
 use anyhow::{Context, Result};
-use sha2::{Digest as _, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-pub(crate) const SETUP_STAMP: &str = "setup-finished";
+pub(crate) const SETUP_STAMP: &str = "setup-complete";
 
-/// A field written with the value it has when left out (`cpus: 2`) digests
-/// like one left out, and comments or layout do not count; text that is not a
-/// recipe digests as its own bytes.
-pub(crate) fn digest_parsed_recipe(text: &str) -> Vec<u8> {
-    digest_recipe(text, crate::recipe::trim_sudo_commands)
-}
-
-/// Hash the recipe fields that determine whether setup can reuse the baked root.
-#[must_use]
-pub fn digest_setup_boot_inputs(text: &str) -> Vec<u8> {
-    digest_recipe(text, clear_run_only_fields)
-}
-
-/// Reset what does not shape the root filesystem, so changing it keeps the baked root.
-/// `hw.cpus` and `hw.mem_mib` stay because setup can read them, `setup.network`
-/// stays because setup runs under it, and volumes stay whole because setup
-/// writes into them. A runtime mount's guest path and `workload.workdir` stay
-/// because setup creates those directories in the image.
-fn clear_run_only_fields(recipe: &mut Recipe) {
+fn list_changed_setup_inputs(applied: &Recipe, wanted: &Recipe) -> Vec<&'static str> {
     let Recipe {
-        hw,
-        components,
-        volumes: _,
-        env: _,
-        env_file: _,
-        setup: _,
-        workload,
-    } = recipe;
-    let Hw {
-        cpus: _,
-        mem_mib: _,
-        rootfs_mib: _,
-        rootfs_readonly,
-    } = hw;
-    *rootfs_readonly = false;
-    *components = Components::default();
-    let Workload {
-        workdir: _,
-        mounts,
-        network,
-        on_start,
-        pre_stop,
-        daemons,
-        sudo,
-        run,
-    } = workload;
-    for mount in mounts {
-        let Mount {
-            host,
-            guest: _,
-            mode,
-        } = mount;
-        *host = PathBuf::new();
-        *mode = MountMode::ReadWrite;
-    }
-    *network = Network::default();
-    sudo.clear();
-    *run = None;
-    on_start.clear();
-    pre_stop.clear();
-    daemons.clear();
+        hw: _,
+        components: _,
+        volumes,
+        env,
+        env_file,
+        setup:
+            Setup {
+                run,
+                workdir: setup_workdir,
+                mounts: setup_mounts,
+                network,
+            },
+        workload:
+            Workload {
+                workdir,
+                mounts,
+                network: _,
+                on_start: _,
+                pre_stop: _,
+                daemons: _,
+                sudo: _,
+                run: _,
+            },
+    } = applied;
+    [
+        ("`setup.run`", *run != wanted.setup.run),
+        ("`setup.workdir`", *setup_workdir != wanted.setup.workdir),
+        ("`setup.mounts`", *setup_mounts != wanted.setup.mounts),
+        ("`setup.network`", *network != wanted.setup.network),
+        ("`env`", *env != wanted.env),
+        ("`env_file`", *env_file != wanted.env_file),
+        ("`workload.workdir`", *workdir != wanted.workload.workdir),
+        (
+            "`workload.mounts` guest paths",
+            !list_guest_paths(mounts).eq(list_guest_paths(&wanted.workload.mounts)),
+        ),
+        (
+            "`volumes`",
+            !list_volumes_without_sizes(volumes).eq(list_volumes_without_sizes(&wanted.volumes)),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(input, is_changed)| is_changed.then_some(input))
+    .collect()
 }
 
-fn digest_recipe(text: &str, prepare: fn(&mut Recipe)) -> Vec<u8> {
-    let canonical = crate::recipe::read_recipe_yaml::<Recipe>(text)
-        .ok()
-        .and_then(|mut recipe| {
-            crate::recipe::clear_default_workdirs(&mut recipe);
-            prepare(&mut recipe);
-            // JSON sorts the keys; see the_recipe_digests_stay_what_earlier_terras_wrote.
-            let value = crate::recipe::to_value_without_defaults(&recipe).ok()?;
-            serde_json::to_vec(&serde_json::to_value(value).ok()?).ok()
-        });
-    let digest = match canonical {
-        Some(canonical) => Sha256::digest(canonical),
-        None => Sha256::digest([UNPARSED_TEXT_DOMAIN, text.as_bytes()].concat()),
-    };
-    digest.to_vec()
+fn list_guest_paths(mounts: &[Mount]) -> impl Iterator<Item = &Path> {
+    mounts.iter().map(|mount| mount.guest.as_path())
 }
 
-/// Keeps the digest of text that is not a recipe from equaling a stamp an
-/// older terra wrote as the SHA-256 of the raw text, so a box whose applied
-/// recipe this terra cannot read reports `needs_setup`, not `stopped`.
-const UNPARSED_TEXT_DOMAIN: &[u8] = b"terra:unparsed-recipe\0";
+fn list_volumes_without_sizes(volumes: &[Volume]) -> impl Iterator<Item = impl PartialEq> {
+    volumes.iter().map(
+        |Volume {
+             name,
+             guest,
+             rootfs_overlay,
+             size_mib: _,
+             lifetime,
+         }| (name, guest, rootfs_overlay, lifetime),
+    )
+}
 
-/// How far a box's setup got. A non-empty setup stamp means the root image
-/// finished a bake; its contents are the digest of the applied recipe it is set up for.
+/// How a set-up box takes an edited recipe.
+pub(crate) enum RecipeUpdate {
+    Reconfigure(Vec<ImageGrowth>),
+    /// Why only a setup applies the recipe, ending with [`BoxRef::describe_setup_fix`].
+    Setup(String),
+}
+
+/// How far a box's setup got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxSetupState {
     Missing,
-    /// The bake never finished; setup replaces the root.
-    Unbaked,
-    /// Baked, but set up for another applied recipe; setup rebuilds the root.
-    Stale,
+    /// The last setup or import did not finish; the next setup builds a new root.
+    NeedsSetup,
     SetUp,
 }
 
@@ -112,8 +94,9 @@ pub enum BoxSetupState {
 pub enum BoxState {
     Running,
     SettingUp,
+    Busy,
     Stopped,
-    /// A root image exists, but is not set up for the applied recipe.
+    /// A root image exists, but its setup or import did not finish.
     NeedsSetup,
     NotCreated,
     /// State remains, but the project directory is gone.
@@ -127,6 +110,7 @@ impl std::fmt::Display for BoxState {
         f.pad(match self {
             BoxState::Running => "running",
             BoxState::SettingUp => "setting_up",
+            BoxState::Busy => "busy",
             BoxState::Stopped => "stopped",
             BoxState::NeedsSetup => "needs_setup",
             BoxState::NotCreated => "not_created",
@@ -135,87 +119,111 @@ impl std::fmt::Display for BoxState {
     }
 }
 
-fn is_stamp_for(stamp: &[u8], recipe_text: &str) -> bool {
-    stamp == digest_setup_boot_inputs(recipe_text)
-}
-
 impl BoxRef {
     pub fn get_setup_state(&self) -> Result<BoxSetupState> {
-        if !self.dir.join(ROOTFS_FILE).exists() {
-            return Ok(BoxSetupState::Missing);
-        }
-        let stamp = match std::fs::read(self.dir.join(SETUP_STAMP)) {
-            Ok(stamp) if !stamp.is_empty() => stamp,
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error).with_context(|| format!("reading {SETUP_STAMP}"));
-            }
-            _ => return Ok(BoxSetupState::Unbaked),
+        let exists = |file_name: &str| {
+            let path = self.dir.join(file_name);
+            path.try_exists()
+                .with_context(|| format!("checking {}", path.display()))
         };
-        Ok(match self.read_applied_recipe_text() {
-            Some(applied) if is_stamp_for(&stamp, &applied) => BoxSetupState::SetUp,
-            _ => BoxSetupState::Stale,
+        Ok(if !exists(ROOTFS_FILE)? {
+            BoxSetupState::Missing
+        } else if exists(SETUP_STAMP)? {
+            BoxSetupState::SetUp
+        } else {
+            BoxSetupState::NeedsSetup
         })
     }
 
-    /// Whether the root image was baked for what `text` gives a setup boot;
-    /// `Ok(false)` also for a root that never finished baking.
-    pub(crate) fn is_root_baked_for(&self, text: &str) -> Result<bool> {
-        match std::fs::read(self.dir.join(SETUP_STAMP)) {
-            Ok(stamp) => Ok(!stamp.is_empty() && is_stamp_for(&stamp, text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error).with_context(|| format!("reading {SETUP_STAMP}")),
+    pub(crate) fn plan_box_volume_growth(
+        &self,
+        volumes: &[Volume],
+        applied_volumes: &[Volume],
+    ) -> Result<Vec<ImageGrowth>> {
+        let mut growth = Vec::new();
+        for volume in volumes {
+            if volume.lifetime.survives_a_setup() {
+                match ImageResize::plan_volume(self, volume, applied_volumes)? {
+                    ImageResize::Keep => {}
+                    ImageResize::GrowAndSync(image) => growth.push(image),
+                    ImageResize::TooSmall(reason) => {
+                        anyhow::bail!("{reason}, or choose a new volume name")
+                    }
+                }
+            }
         }
+        Ok(growth)
     }
 
-    /// Whether `text` says what the box's applied recipe says.
-    pub(crate) fn is_recipe_applied(&self, text: &str) -> bool {
-        self.read_applied_recipe_text()
-            .is_some_and(|applied| digest_parsed_recipe(text) == digest_parsed_recipe(&applied))
+    /// An error is an edit no command can apply.
+    pub(crate) fn plan_recipe_update(
+        &self,
+        applied: &Recipe,
+        wanted: &Recipe,
+    ) -> Result<RecipeUpdate> {
+        if self.get_setup_state()? != BoxSetupState::SetUp {
+            return Ok(RecipeUpdate::Setup(self.describe_missing_setup()));
+        }
+        let mut growth = self.plan_box_volume_growth(&wanted.volumes, &applied.volumes)?;
+        let changed_inputs = list_changed_setup_inputs(applied, wanted);
+        if !changed_inputs.is_empty() {
+            return Ok(RecipeUpdate::Setup(format!(
+                "{} changed - {}",
+                changed_inputs.join(", "),
+                self.describe_setup_fix()
+            )));
+        }
+        if let Some(reason) = self.describe_missing_volume_image(&wanted.volumes) {
+            return Ok(RecipeUpdate::Setup(reason));
+        }
+        let root = ImageResize::plan(
+            self.dir.join(ROOTFS_FILE),
+            "`hw.rootfs_mib`",
+            wanted.hw.rootfs_mib,
+            Some(applied.hw.rootfs_mib),
+        );
+        let setup_volumes = wanted
+            .volumes
+            .iter()
+            .filter(|volume| volume.lifetime == VolumeLifetime::Setup)
+            .map(|volume| ImageResize::plan_volume(self, volume, &applied.volumes));
+        for resize in std::iter::once(root).chain(setup_volumes) {
+            match resize? {
+                ImageResize::Keep => {}
+                ImageResize::GrowAndSync(image) => growth.push(image),
+                ImageResize::TooSmall(reason) => {
+                    return Ok(RecipeUpdate::Setup(format!(
+                        "{reason}, or {}",
+                        self.describe_setup_fix()
+                    )));
+                }
+            }
+        }
+        Ok(RecipeUpdate::Reconfigure(growth))
     }
 
-    /// `None` when the applied recipe is missing or unreadable, which matches no stamp.
-    fn read_applied_recipe_text(&self) -> Option<String> {
-        crate::recipe::read_recipe_text(&self.dir.join(RECIPE_FILE)).ok()
-    }
-
-    /// An unreadable stamp reads as not set up, so a boot is refused.
-    pub fn is_set_up(&self) -> bool {
-        matches!(self.get_setup_state(), Ok(BoxSetupState::SetUp))
+    pub(crate) fn describe_missing_setup(&self) -> String {
+        format!("{self} is not set up - {}", self.describe_setup_fix())
     }
 
     pub fn write_setup_stamp(&self) -> Result<()> {
-        use std::io::Write as _;
-
-        let recipe_path = self.dir.join(RECIPE_FILE);
-        let recipe = std::fs::read_to_string(&recipe_path)
-            .with_context(|| format!("reading {}", recipe_path.display()))?;
-        let digest = digest_setup_boot_inputs(&recipe);
-        let stamp = self.dir.join(SETUP_STAMP);
-        crate::vm::image::staged_write(&stamp, |out| {
-            out.write_all(&digest)
-                .with_context(|| format!("recording {}", stamp.display()))
-        })
+        crate::staging::staged_write(&self.dir.join(SETUP_STAMP), |_| Ok(()))
     }
 
     pub fn remove_setup_stamp(&self) -> Result<()> {
-        let stamp = self.dir.join(SETUP_STAMP);
-        match std::fs::remove_file(&stamp) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(error).with_context(|| format!("removing {}", stamp.display()))
-            }
-            _ => Ok(()),
-        }
+        crate::staging::remove_durably(&self.dir.join(SETUP_STAMP))
     }
 
     pub fn get_state(&self) -> Result<BoxState> {
         Ok(match self.get_holder()? {
             Holder::Running => BoxState::Running,
             Holder::SettingUp => BoxState::SettingUp,
+            Holder::Busy => BoxState::Busy,
             // "Stopped" would invite booting a box whose project directory is gone.
             Holder::Free if is_project_dir_gone(&self.project_dir) => BoxState::Gone,
             Holder::Free => match self.get_setup_state()? {
                 BoxSetupState::SetUp => BoxState::Stopped,
-                BoxSetupState::Unbaked | BoxSetupState::Stale => BoxState::NeedsSetup,
+                BoxSetupState::NeedsSetup => BoxState::NeedsSetup,
                 BoxSetupState::Missing => BoxState::NotCreated,
             },
         })
@@ -235,63 +243,36 @@ pub(crate) fn is_project_dir_gone(project_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use crate::state::{RECIPE_FILE, resolve_box_ref, wait_until_free};
+    use crate::state::{RECIPE_FILE, tests::resolve_box_ref};
     use crate::sys::TestHome;
     use std::assert_matches;
+    use std::time::{Duration, Instant};
 
-    /// A serialization change must not invalidate existing setup stamps.
-    #[test]
-    fn the_recipe_digests_stay_what_earlier_terras_wrote() {
-        let recipe = "
-hw: {cpus: 2, mem_mib: 2048, rootfs_mib: 4096, rootfs_readonly: true}
-components: {memory_mib: 32}
-volumes:
-  - {name: data, guest: /data, size_mib: 64}
-  - {name: up, rootfs_overlay: true, size_mib: 8, lifetime: boot}
-env: {A: one, B: two}
-env_file: ./secrets.env
-setup:
-  run: [apk add git]
-  workdir: /src
-  mounts: [./deps:/src:ro]
-  network:
-    enabled: true
-    mode: allowlist
-    allow: [a.test:443]
-    hosts: [{name: db, addr: 10.0.0.5}]
-    ports: ['9000:80']
-workload:
-  workdir: /work
-  mounts: [./src:/work:rw]
-  network: {mode: unrestricted-public, allow: [b.test], ports: ['3000']}
-  on_start: [chown terri /work]
-  pre_stop: [sync]
-  daemons: [serve]
-  sudo: [apk]
-  run: npm run dev
-";
-        let hex = |digest: Vec<u8>| {
-            use std::fmt::Write as _;
-            let mut out = String::new();
-            for byte in digest {
-                write!(out, "{byte:02x}").unwrap();
-            }
-            out
-        };
-        assert_eq!(
-            hex(digest_parsed_recipe(recipe)),
-            "9071d8278b16b25229d8719a9b96668f534dd037103384ea3b70b3a8bf5a69f8"
-        );
-        assert_eq!(
-            hex(digest_setup_boot_inputs(recipe)),
-            "f0b4f1f692832f582b8f20fdf60afcb6a3b27f287623ae9b1c4bffb34b796a11"
-        );
-        let without_default_cpus = recipe.replace("cpus: 2, ", "");
-        assert_eq!(
-            digest_parsed_recipe(&without_default_cpus),
-            digest_parsed_recipe(recipe)
-        );
+    impl BoxRef {
+        pub(crate) fn is_set_up(&self) -> bool {
+            self.get_setup_state().unwrap() == BoxSetupState::SetUp
+        }
+
+        pub(crate) fn is_recipe_applied(&self, text: &str) -> bool {
+            self.read_applied_recipe()
+                .is_ok_and(|applied| applied == parse(text))
+        }
+
+        /// Leave the files a finished setup of `recipe` would, with an empty root image.
+        pub(crate) fn write_finished_setup(&self, recipe: &str) {
+            std::fs::create_dir_all(self.get_dir()).unwrap();
+            std::fs::write(self.get_dir().join(RECIPE_FILE), recipe).unwrap();
+            std::fs::write(self.get_dir().join(ROOTFS_FILE), b"").unwrap();
+            self.write_setup_stamp().unwrap();
+        }
+    }
+
+    fn parse(text: &str) -> Recipe {
+        crate::recipe::parse_recipe(text, "dev.yaml".as_ref()).unwrap()
+    }
+
+    fn needs_new_root(baked: &str, wanted: &str) -> bool {
+        !list_changed_setup_inputs(&parse(baked), &parse(wanted)).is_empty()
     }
 
     /// Every state is one word. `terra ls --tsv` is read by scripts that split
@@ -321,6 +302,7 @@ workload:
             serde_json::to_string(&BoxState::SettingUp).unwrap(),
             "\"setting_up\""
         );
+        assert_eq!(serde_json::to_string(&BoxState::Busy).unwrap(), "\"busy\"");
         assert_eq!(
             serde_json::to_string(&BoxState::Stopped).unwrap(),
             "\"stopped\""
@@ -336,43 +318,39 @@ workload:
         assert_eq!(serde_json::to_string(&BoxState::Gone).unwrap(), "\"gone\"");
     }
 
-    /// The applied copy of a recipe filled from vars digests like the same
+    /// The applied copy of a recipe filled from vars equals the same
     /// recipe written by hand, so filling neither rebuilds a box nor shows it as changed.
     #[test]
-    fn a_filled_recipe_digests_like_one_written_by_hand() {
-        let filled = crate::recipe::vars::render_vars(
+    fn a_filled_recipe_equals_one_written_by_hand() {
+        let (filled, _) = crate::recipe::vars::render_vars(
             "vars: {n: 3, word: hi}\nhw: {cpus: '${{ n }}'}\nworkload: {run: 'echo ${{ word }}'}\n",
             &crate::recipe::vars::Vars::new(),
         )
+        .unwrap()
         .unwrap();
-        for digest in [digest_parsed_recipe, digest_setup_boot_inputs] {
-            assert_eq!(
-                digest(&filled),
-                digest("hw: {cpus: 3}\nworkload: {run: echo hi}\n")
-            );
-        }
+        assert_eq!(
+            parse(&filled),
+            parse("hw: {cpus: 3}\nworkload: {run: echo hi}\n")
+        );
     }
 
     #[test]
     fn explicit_default_workdirs_keep_the_recipe_and_root() {
-        for digest in [digest_parsed_recipe, digest_setup_boot_inputs] {
-            for recipe in [
-                "setup: {workdir: /}",
-                "workload: {workdir: /home/terri}",
-                "setup: {workdir: /}\nworkload: {workdir: /home/terri}",
-            ] {
-                assert_eq!(digest("{}"), digest(recipe), "{recipe}");
-            }
+        for recipe in [
+            "setup: {workdir: /}",
+            "workload: {workdir: /home/terri}",
+            "setup: {workdir: /}\nworkload: {workdir: /home/terri}",
+        ] {
+            assert_eq!(parse("{}"), parse(recipe), "{recipe}");
         }
     }
 
     /// Setup commands, their working directory and mounts are setup inputs; a
     /// runtime mount's host and access are not, but its destination is because
     /// setup creates it in the image. A volume's lifetime matters because setup
-    /// writes into the volume.
+    /// writes into the volume; its size does not, because an image grows in place.
     #[test]
     fn setup_inputs_and_baked_destinations_shape_the_root() {
-        let base = "{}";
         for changed in [
             "setup: {run: [echo hi]}",
             "setup: {workdir: /srv}",
@@ -380,115 +358,65 @@ workload:
             "workload: {mounts: [./a:/work:rw]}",
             "volumes: [{name: v, guest: /v, size_mib: 8, lifetime: boot}]",
         ] {
-            assert_ne!(
-                digest_setup_boot_inputs(base),
-                digest_setup_boot_inputs(changed)
-            );
+            assert!(needs_new_root("{}", changed), "{changed}");
         }
 
-        let setup = digest_setup_boot_inputs("setup: {mounts: [./a:/setup:rw]}");
-        assert_ne!(
-            setup,
-            digest_setup_boot_inputs("setup: {mounts: [./b:/setup:rw]}"),
-            "setup mount source shapes the root"
-        );
-        assert_ne!(
-            setup,
-            digest_setup_boot_inputs("setup: {mounts: [./a:/setup:ro]}"),
-            "setup mount access shapes the root"
-        );
-        let work = digest_setup_boot_inputs("workload: {mounts: [./a:/work:rw]}");
-        assert_eq!(
-            work,
-            digest_setup_boot_inputs("workload: {mounts: [./b:/work:ro]}"),
-            "a runtime mount's source and access do not shape the root"
-        );
-        assert_ne!(
-            work,
-            digest_setup_boot_inputs("workload: {mounts: [./a:/data:rw]}")
-        );
+        let setup = "setup: {mounts: [./a:/setup:rw]}";
+        assert!(needs_new_root(setup, "setup: {mounts: [./b:/setup:rw]}"));
+        assert!(needs_new_root(setup, "setup: {mounts: [./a:/setup:ro]}"));
+        let work = "workload: {mounts: [./a:/work:rw]}";
+        assert!(!needs_new_root(work, "workload: {mounts: [./b:/work:ro]}"));
+        assert!(needs_new_root(work, "workload: {mounts: [./a:/data:rw]}"));
 
-        assert_eq!(
-            digest_setup_boot_inputs("{}"),
-            digest_setup_boot_inputs("setup: {}\nworkload: {}\n"),
-            "default-equivalent spellings are one recipe"
-        );
-        assert_eq!(
-            digest_setup_boot_inputs("setup: {run: [true]}"),
-            digest_setup_boot_inputs("# layout\nsetup:\n  run:\n    - 'true'\n"),
-            "formatting is not a change"
-        );
+        let volume = "volumes: [{name: v, guest: /v, size_mib: 8}]";
+        assert!(!needs_new_root(volume, &volume.replace('8', "16")));
+        assert!(needs_new_root(volume, &volume.replace("/v", "/w")));
+        let recreated = volume.replace("8}", "8, lifetime: setup}");
+        assert!(needs_new_root(volume, &recreated));
+
+        for (baked, same) in [
+            ("{}", "setup: {}\nworkload: {}\n"),
+            (
+                "setup: {run: [true]}",
+                "# layout\nsetup:\n  run:\n    - 'true'\n",
+            ),
+            (work, "workload: {mounts: ['./a:/srv/../work/:rw']}"),
+        ] {
+            assert!(!needs_new_root(baked, same), "{same}");
+        }
     }
 
-    /// An applied recipe this terra cannot parse never matches a stamp an older
-    /// terra wrote as the SHA-256 of the raw text, so the box reports
-    /// `needs_setup` instead of `stopped` while recipe-dependent operations remain refused.
-    #[test]
-    fn an_unparseable_recipe_does_not_match_a_legacy_raw_text_stamp() {
-        let text = "entrypoint: [sh]\n";
-        assert!(yaml_serde::from_str::<Recipe>(text).is_err());
-        assert_ne!(
-            digest_setup_boot_inputs(text),
-            Sha256::digest(text.as_bytes()).to_vec()
-        );
-        assert_eq!(
-            digest_setup_boot_inputs(text),
-            digest_setup_boot_inputs(text)
-        );
-    }
-
-    /// A missing or empty stamp is an unfinished bake, and a stamp for another
-    /// applied recipe is a root baked for that recipe; setup replaces both. A
-    /// stamp follows the parsed recipe, not its comments, layout or spelled-out
-    /// defaults.
     #[test]
     fn the_setup_state_reads_the_image_and_its_stamp() {
         let _home = TestHome::new();
         let dir = tempfile::tempdir().unwrap();
         let b = resolve_box_ref(dir.path());
         std::fs::create_dir_all(b.get_dir()).unwrap();
-        let stamp = b.get_dir().join(SETUP_STAMP);
+        let recipe = b.get_dir().join(RECIPE_FILE);
 
         assert_matches!(b.get_setup_state().unwrap(), BoxSetupState::Missing);
-        std::fs::write(b.get_dir().join(ROOTFS_FILE), b"image").unwrap();
-        assert_matches!(b.get_setup_state().unwrap(), BoxSetupState::Unbaked);
-        std::fs::write(&stamp, b"").unwrap();
-        assert_matches!(b.get_setup_state().unwrap(), BoxSetupState::Unbaked);
-        std::fs::write(b.get_dir().join(RECIPE_FILE), "{}").unwrap();
         b.write_setup_stamp().unwrap();
+        assert_matches!(b.get_setup_state().unwrap(), BoxSetupState::Missing);
+        std::fs::write(b.get_dir().join(ROOTFS_FILE), b"image").unwrap();
         assert_matches!(b.get_setup_state().unwrap(), BoxSetupState::SetUp);
-        std::fs::write(b.get_dir().join(RECIPE_FILE), "# a comment\n{ }\n").unwrap();
-        assert_matches!(b.get_setup_state().unwrap(), BoxSetupState::SetUp);
-        std::fs::write(b.get_dir().join(RECIPE_FILE), "hw: {cpus: 5}\n").unwrap();
-        assert_matches!(b.get_setup_state().unwrap(), BoxSetupState::Stale);
-        assert!(b.is_recipe_applied("# edited\nhw:\n  cpus: 5\n"));
-        assert!(!b.is_recipe_applied("hw: {cpus: 3}\n"));
-        std::fs::write(b.get_dir().join(RECIPE_FILE), "{}").unwrap();
+        b.remove_setup_stamp().unwrap();
+        assert_matches!(b.get_setup_state().unwrap(), BoxSetupState::NeedsSetup);
+        assert!(!b.is_set_up());
+
+        b.write_setup_stamp().unwrap();
+        assert!(!b.is_recipe_applied("{}"), "a missing recipe is no recipe");
+        std::fs::write(&recipe, "env: {A: one}\n").unwrap();
+        assert!(b.is_recipe_applied("# edited\nenv:\n  A: one\n"));
+        assert!(!b.is_recipe_applied("env: {A: two}\n"));
+        std::fs::write(&recipe, "{}").unwrap();
         let default_cpus = Recipe::default().hw.cpus;
         assert!(b.is_recipe_applied(&format!("hw: {{cpus: {default_cpus}}}\n")));
-        b.write_setup_stamp().unwrap();
-        std::fs::remove_file(b.get_dir().join(RECIPE_FILE)).unwrap();
-        assert_matches!(
-            b.get_setup_state().unwrap(),
-            BoxSetupState::Stale,
-            "a missing applied recipe read as the empty recipe the stamp was baked for"
-        );
-        assert!(!b.is_recipe_applied("{}"));
-        std::fs::remove_file(&stamp).unwrap();
-        std::fs::create_dir(&stamp).unwrap();
-        assert!(
-            b.get_setup_state().is_err(),
-            "an unreadable stamp read as unbaked"
-        );
-        assert!(!b.is_set_up());
+        assert!(b.is_set_up());
     }
 
-    /// Every state a caller can meet is one of [`Holder`]'s, and only a box
-    /// nobody holds falls through to what is on disk. `terra ls` reported a box
-    /// mid-`terra setup` as plain `running`, which reads as a box there is
-    /// something to talk to in.
+    /// The holder's activity takes precedence over a box's state on disk.
     #[test]
-    fn a_box_being_set_up_is_its_own_state_not_running() {
+    fn a_held_box_reports_the_holders_activity() {
         let _home = TestHome::new();
         let dir = tempfile::tempdir().unwrap();
         let b = resolve_box_ref(dir.path());
@@ -503,16 +431,21 @@ workload:
         assert_matches!(b.get_state().unwrap(), BoxState::Stopped);
 
         let lock = b.lock_run().unwrap();
+        assert_matches!(b.get_state().unwrap(), BoxState::Busy);
+        assert_eq!(b.get_state().unwrap().to_string(), "busy");
+        BoxRef::mark_running(&lock).unwrap();
         assert_matches!(b.get_state().unwrap(), BoxState::Running);
-        let marked = BoxRef::mark_setting_up(&lock).unwrap();
+        BoxRef::mark_setting_up(&lock).unwrap();
         assert_matches!(b.get_state().unwrap(), BoxState::SettingUp);
         assert_eq!(b.get_state().unwrap().to_string(), "setting_up");
-        drop(marked);
         drop(lock);
 
         // A working tree that is gone outranks the filesystem still being there.
         drop(dir);
-        wait_until_free(&b);
+        assert!(
+            b.wait_until_free(Instant::now() + Duration::from_secs(5))
+                .unwrap()
+        );
         assert_matches!(
             b.get_state().unwrap(),
             BoxState::Gone,

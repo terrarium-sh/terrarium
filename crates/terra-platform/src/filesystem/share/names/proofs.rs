@@ -1,8 +1,10 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::{
-    FileError, LeafRules, MAX_LEAF_BYTES, is_dos_device_name, validate_leaf_for, validate_target,
+    FileError, LeafRules, MAX_LEAF_BYTES, is_dos_device_name, validate_leaf_for, validate_path_for,
+    validate_target,
 };
+use terra_limits::errno::{EINVAL, ENAMETOOLONG, EPERM};
 
 static IS_DOS_DEVICE_NAME: AtomicBool = AtomicBool::new(false);
 
@@ -37,12 +39,12 @@ fn leaf_names_are_exactly_single_components() {
     let has_windows_separator = name.iter().any(|byte| matches!(byte, b'\\' | b':'));
     let is_invalid_unix = length == 0 || is_special || has_separator || has_windows_separator;
     let unix_expected = if is_invalid_unix {
-        Err(FileError::Invalid)
+        Err(FileError(EINVAL))
     } else {
         Ok(())
     };
     let windows_expected = if is_invalid_unix || is_dos_device_name {
-        Err(FileError::Invalid)
+        Err(FileError(EINVAL))
     } else {
         Ok(())
     };
@@ -81,9 +83,9 @@ fn absolute_link_targets_are_refused() {
     let has_nul = target.iter().any(|byte| *byte == 0);
     let is_absolute = matches!(target.first(), Some(b'/' | b'\\')) || target.get(1) == Some(&b':');
     let expected = if length == 0 || has_nul {
-        Err(FileError::Invalid)
+        Err(FileError(EINVAL))
     } else if is_absolute {
-        Err(FileError::NotPermitted)
+        Err(FileError(EPERM))
     } else {
         Ok(())
     };
@@ -93,7 +95,7 @@ fn absolute_link_targets_are_refused() {
         "a relative target is accepted"
     );
     kani::cover!(
-        expected == Err(FileError::NotPermitted),
+        expected == Err(FileError(EPERM)),
         "an absolute target is refused"
     );
 }
@@ -117,7 +119,7 @@ fn leaf_names_past_the_byte_limit_are_too_long() {
     #[allow(unsafe_code)]
     let name = unsafe { std::str::from_utf8_unchecked(&LETTERS[..length]) };
     let expected = if length > MAX_LEAF_BYTES {
-        Err(FileError::NameTooLong)
+        Err(FileError(ENAMETOOLONG))
     } else {
         Ok(())
     };
@@ -125,6 +127,69 @@ fn leaf_names_past_the_byte_limit_are_too_long() {
     assert_eq!(validate_leaf_for(name, LeafRules::Windows), expected);
     kani::cover!(length == MAX_LEAF_BYTES, "the longest name is accepted");
     kani::cover!(length > MAX_LEAF_BYTES, "a longer name is refused");
+}
+
+static PATH_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_LEAF_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static IS_LEAF_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Refuses or accepts each leaf at will, and asserts the leaves offered tile the path;
+/// `leaf_names_are_exactly_single_components` pins what the real check accepts.
+fn path_leaf_model(name: &str, rules: LeafRules) -> Result<(), FileError> {
+    assert!(rules == LeafRules::Windows);
+    assert!(
+        !IS_LEAF_REFUSED.load(Ordering::Relaxed),
+        "a refusal ends the check"
+    );
+    let offset = name.as_ptr() as usize - PATH_ADDRESS.load(Ordering::Relaxed);
+    assert!(
+        offset == NEXT_LEAF_OFFSET.load(Ordering::Relaxed),
+        "each leaf starts one separator past the last"
+    );
+    assert!(!name.bytes().any(|byte| byte == b'/'));
+    NEXT_LEAF_OFFSET.store(offset + name.len() + 1, Ordering::Relaxed);
+    if kani::any() {
+        Ok(())
+    } else {
+        IS_LEAF_REFUSED.store(true, Ordering::Relaxed);
+        Err(FileError(ENAMETOOLONG))
+    }
+}
+
+/// A path is accepted exactly when every leaf `validate_leaf_for` is asked about passes, and
+/// those leaves joined by `/` are the whole path, so an accepted path consists of valid leaves
+/// only.
+#[kani::proof]
+#[kani::stub(crate::filesystem::share::names::validate_leaf_for, path_leaf_model)]
+#[kani::unwind(10)]
+fn paths_are_checked_leaf_by_leaf() {
+    // Sliced from longer strings: CBMC runs out of memory on an empty leaf at the end of an
+    // allocation. Each path is a case of its own, which keeps the search in it concrete.
+    match kani::any_where(|choice: &u8| *choice < 5) {
+        0 => check_path(&"x"[..0]),
+        1 => check_path(&"ax"[..1]),
+        2 => check_path(&"a/ax"[..3]),
+        3 => check_path(&"/ax"[..2]),
+        _ => check_path(&"a/x"[..2]),
+    }
+}
+
+fn check_path(path: &str) {
+    PATH_ADDRESS.store(path.as_ptr() as usize, Ordering::Relaxed);
+    let result = validate_path_for(path, LeafRules::Windows);
+    if IS_LEAF_REFUSED.load(Ordering::Relaxed) {
+        assert!(result == Err(FileError(ENAMETOOLONG)));
+        kani::cover!(true, "a refused leaf refuses the path");
+    } else {
+        assert!(result == Ok(()));
+        assert!(NEXT_LEAF_OFFSET.load(Ordering::Relaxed) == path.len() + 1);
+        kani::cover!(path.is_empty(), "an empty path is checked as one leaf");
+        kani::cover!(path.len() == 3, "a multi-leaf path is checked leaf by leaf");
+        kani::cover!(
+            path.ends_with('/'),
+            "a trailing separator leaves an empty leaf"
+        );
+    }
 }
 
 /// Every ASCII name of up to five bytes is a DOS device name exactly when its part before

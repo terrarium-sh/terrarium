@@ -11,6 +11,7 @@ fuzzing = []
 
 [dependencies]
 terra-protocol = { path = "../../crates/terra-protocol" }
+zerocopy = { version = "0.8", features = ["derive"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 virtio-vsock = "0.12"

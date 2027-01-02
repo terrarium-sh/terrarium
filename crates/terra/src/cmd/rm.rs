@@ -1,15 +1,12 @@
-//! `terra rm` - throw a box away. The recipe is kept unless `--purge`, and
-//! `--force` takes the box from a running VM.
+//! Remove box state, preserving the recipe unless the caller requests a purge.
 
-use crate::cmd::stop::{SetupAction, StopOutcome, stop_and_wait};
+use crate::cmd::stop::{SetupAction, stop_and_wait};
 use crate::recipe::resolve;
 use crate::state;
-use crate::state::BoxRef;
+use crate::state::{BoxRef, Holder};
 use anyhow::{Context, Result};
-use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 pub fn run(args: &crate::cli::RmArgs, name: Option<&str>, project_dir: &Path) -> Result<ExitCode> {
     let bx = &resolve::resolve_box(name, project_dir, resolve::Existence::MayBeMissing)?;
@@ -19,19 +16,13 @@ pub fn run(args: &crate::cli::RmArgs, name: Option<&str>, project_dir: &Path) ->
         bx.get_name(),
         bx.get_project_dir().display()
     );
-    // A wedged VM's holder never releases the lock, so `--force` alone removes
-    // without it - accepting the race against whatever boots once the wedge ends.
-    let _lock = if args.force {
-        let stopped = if bx.get_holder()?.holds() {
-            eprintln!("terra: {bx} is running - asking it to stop before removing it");
-            stop_and_wait(bx, Duration::from_secs(args.timeout), SetupAction::Stop)
-        } else {
-            Ok(StopOutcome::AlreadyStopped)
-        };
-        lock_after_stop(bx, stopped)?
-    } else {
-        Some(bx.lock_run()?)
-    };
+    if args.force
+        && let Holder::Running | Holder::SettingUp = bx.get_holder()?
+    {
+        eprintln!("terra: stopping {bx} before removing it");
+        stop_and_wait(bx, args.timeout, SetupAction::Stop).context("nothing removed")?;
+    }
+    let _lock = bx.lock_run()?;
     let recipe_fate = if args.purge {
         RecipeFate::Purge
     } else {
@@ -51,19 +42,8 @@ pub(crate) fn remove_locked_box(bx: &BoxRef, recipe_fate: RecipeFate) -> Result<
     let state_dir = bx.get_dir();
     let kept_recipe =
         recipe_fate == RecipeFate::Keep && state_dir.join(state::RECIPE_FILE).exists();
-    let entries = std::fs::read_dir(state_dir)?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let (removed_dir, _) = crate::sys::reserve_staging_directory(state_dir, "removing")?;
-    let paths = entries
-        .into_iter()
-        .filter(|path| {
-            path != &state_dir.join(state::PID_FILE)
-                && !(kept_recipe
-                    && (path == &state_dir.join(state::RECIPE_FILE)
-                        || path == &state_dir.join(state::PINNED_PATHS_FILE)))
-        })
-        .collect::<Vec<_>>();
+    let paths = list_removable_paths(state_dir, kept_recipe)?;
+    let removed_dir = reserve_staging_directory(state_dir)?;
     stage_removal(&paths, &removed_dir)?;
     std::fs::remove_dir_all(&removed_dir).with_context(|| {
         format!(
@@ -84,8 +64,39 @@ pub(crate) fn remove_locked_box(bx: &BoxRef, recipe_fate: RecipeFate) -> Result<
     Ok(())
 }
 
-fn stage_removal(paths: &[std::path::PathBuf], removed_dir: &Path) -> Result<()> {
-    let mut staged: Vec<(&Path, std::path::PathBuf)> = Vec::new();
+fn reserve_staging_directory(parent: &Path) -> Result<PathBuf> {
+    let mut attempt = 0_u64;
+    loop {
+        let path = parent.join(format!(".removing.{}.{attempt}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt = attempt
+                    .checked_add(1)
+                    .context("too many staging directories")?;
+            }
+            Err(error) => return Err(error).context("creating staging directory"),
+        }
+    }
+}
+
+/// The setup stamp comes first, so a box whose removal is killed midway needs setup.
+fn list_removable_paths(state_dir: &Path, has_kept_recipe: bool) -> Result<Vec<PathBuf>> {
+    let mut paths = std::fs::read_dir(state_dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.retain(|path| {
+        path != &state_dir.join(state::PID_FILE)
+            && !(has_kept_recipe
+                && (path == &state_dir.join(state::RECIPE_FILE)
+                    || path == &state_dir.join(state::PINNED_PATHS_FILE)))
+    });
+    paths.sort_by_key(|path| path != &state_dir.join(state::SETUP_STAMP));
+    Ok(paths)
+}
+
+fn stage_removal(paths: &[PathBuf], removed_dir: &Path) -> Result<()> {
+    let mut staged: Vec<(&Path, PathBuf)> = Vec::new();
     for path in paths {
         let removed = removed_dir.join(path.file_name().context("entry has no file name")?);
         if let Err(error) = std::fs::rename(path, &removed) {
@@ -106,22 +117,6 @@ fn stage_removal(paths: &[std::path::PathBuf], removed_dir: &Path) -> Result<()>
     Ok(())
 }
 
-fn lock_after_stop(bx: &BoxRef, stopped: Result<StopOutcome>) -> Result<Option<File>> {
-    match stopped? {
-        StopOutcome::Wedged => {
-            eprintln!("terra: {bx} survived SIGKILL - removing its files anyway");
-            Ok(None)
-        }
-        StopOutcome::AlreadyStopped | StopOutcome::StoppedGracefully | StopOutcome::Killed => bx
-            .lock_run()
-            .map(Some)
-            .with_context(|| format!("another terra took {bx} as it stopped - nothing removed")),
-        StopOutcome::IdentityUnknown => anyhow::bail!(
-            "{bx} is still held but its VM process identity is unknown - nothing removed"
-        ),
-    }
-}
-
 fn sweep_project_state_dir(project_state_dir: &Path) {
     let Ok(mut entries) = std::fs::read_dir(project_state_dir) else {
         return;
@@ -138,10 +133,10 @@ fn sweep_project_state_dir(project_state_dir: &Path) {
 mod tests {
     use super::*;
     use crate::state::BoxRef;
+    use crate::state::tests::publish_host_pid;
+    use std::time::Duration;
 
-    /// A slug directory keeps its origin label while anything else is left in
-    /// it, even an entry that is no box (an older terra's `Dev/`): without the
-    /// label, `ls --all` and a bare `prune` would no longer see it.
+    /// Without the origin label, `ls --all` and a bare `prune` would lose track of this directory.
     #[test]
     fn sweep_keeps_the_label_of_a_slug_with_leftovers() {
         let slug = tempfile::tempdir().unwrap();
@@ -172,7 +167,7 @@ mod tests {
                 &crate::cli::RmArgs {
                     purge: false,
                     force: false,
-                    timeout: 0,
+                    timeout: Duration::ZERO,
                 },
                 Some("dev"),
                 project.path(),
@@ -182,6 +177,30 @@ mod tests {
         );
         assert!(!stale.exists());
         assert!(bx.get_dir().join(state::RECIPE_FILE).exists());
+    }
+
+    #[test]
+    fn removal_takes_the_setup_stamp_first_and_leaves_what_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = [
+            state::PID_FILE,
+            state::RECIPE_FILE,
+            state::PINNED_PATHS_FILE,
+        ];
+        let volumes = (0..32).map(|index| format!("vol-{index}.img"));
+        for name in volumes.chain(kept.map(String::from)) {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let stamp = dir.path().join(state::SETUP_STAMP);
+        std::fs::write(&stamp, "").unwrap();
+
+        let paths = list_removable_paths(dir.path(), true).unwrap();
+        assert_eq!(paths.first(), Some(&stamp));
+        assert_eq!(paths.len(), 33);
+        assert!(
+            kept.iter()
+                .all(|name| !paths.contains(&dir.path().join(name)))
+        );
     }
 
     #[test]
@@ -196,46 +215,31 @@ mod tests {
         assert!(!removed.exists());
     }
 
-    /// The race the lock exists for, from force's side: a stop that landed
-    /// cleanly hands the box back, and a rival terra booting it in between is
-    /// refused with its images intact - not deleted under it. `--force` then
-    /// only ever deletes over a VM that survived SIGKILL.
+    /// The lock here is this test's own, so killing the published process leaves the box held, as a
+    /// VM that survives `SIGKILL` does. Removing it would delete images a VM still writes.
     #[test]
-    fn a_box_another_took_as_it_stopped_is_not_removed() {
+    fn force_keeps_a_box_that_is_still_held_after_the_kill() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::sys::TestHome::new();
         let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         std::fs::write(bx.get_dir().join(state::ROOTFS_FILE), b"image").unwrap();
+        let lock = bx.lock_run().unwrap();
+        BoxRef::mark_running(&lock).unwrap();
+        let mut child = crate::sys::tests::build_test_child_command()
+            .spawn()
+            .unwrap();
+        publish_host_pid(&bx, child.id());
 
-        // The winner of the race: holding the box when rm comes to collect.
-        let _rival = bx.lock_run().unwrap();
-        let err = format!(
-            "{:#}",
-            lock_after_stop(&bx, Ok(StopOutcome::StoppedGracefully))
-                .expect_err("a box another terra holds must not be taken for removal")
-        );
-        assert!(err.contains("another terra took"), "{err}");
-        assert!(err.contains("as it stopped"), "{err}");
-        assert!(
-            bx.get_dir().join(state::ROOTFS_FILE).exists(),
-            "the image was deleted anyway"
-        );
-
-        // A wedge is the one outcome that removes without the lock.
-        assert!(
-            lock_after_stop(&bx, Ok(StopOutcome::Wedged))
-                .unwrap()
-                .is_none(),
-            "a wedged VM never hands the lock back"
-        );
-
-        // A stop that found nothing to signal refuses too, naming itself.
-        let err = lock_after_stop(&bx, Err(anyhow::anyhow!("published no pid to signal")))
-            .expect_err("an unanswered stop must not read as permission to remove")
-            .to_string();
-        assert!(err.contains("published no pid"), "{err}");
+        let args = crate::cli::RmArgs {
+            purge: true,
+            force: true,
+            timeout: Duration::ZERO,
+        };
+        let error = format!("{:#}", run(&args, Some("dev"), dir.path()).unwrap_err());
+        assert!(error.contains("after SIGKILL"), "{error}");
         assert!(bx.get_dir().join(state::ROOTFS_FILE).exists());
+        child.wait().unwrap();
     }
 
     /// `rm --force` against a held box whose holder never published a pid
@@ -248,18 +252,24 @@ mod tests {
         let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         std::fs::write(bx.get_dir().join(state::ROOTFS_FILE), b"image").unwrap();
-        let _held = bx.lock_run().unwrap();
-        assert_eq!(bx.read_vm_process(), None);
+        let held = bx.lock_run().unwrap();
 
         let args = crate::cli::RmArgs {
             purge: true,
             force: true,
-            timeout: 0,
+            timeout: Duration::ZERO,
         };
-        let err = run(&args, Some("dev"), dir.path())
-            .expect_err("nothing was signalled, so nothing may be removed")
-            .to_string();
-        assert!(err.contains("published no pid"), "{err}");
+        let error = run(&args, Some("dev"), dir.path()).unwrap_err().to_string();
+        assert_eq!(error, bx.another_command_holds_it().to_string());
+
+        BoxRef::mark_running(&held).unwrap();
+        assert_eq!(bx.read_vm_process(), None);
+        let error = run(&args, Some("dev"), dir.path())
+            .expect_err("nothing was signalled, so nothing may be removed");
+        assert!(
+            format!("{error:#}").contains("published no pid"),
+            "{error:#}"
+        );
         assert!(
             bx.get_dir().join(state::ROOTFS_FILE).exists(),
             "the image was deleted anyway"
@@ -274,7 +284,8 @@ mod tests {
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         std::fs::write(bx.get_dir().join(state::ROOTFS_FILE), b"image").unwrap();
         let lock = bx.lock_run().unwrap();
-        let mut command = crate::sys::build_test_child_command();
+        BoxRef::mark_running(&lock).unwrap();
+        let mut command = crate::sys::tests::build_test_child_command();
         let inheritance = crate::sys::pass_lock(&mut command, &lock).unwrap();
         let mut child = command.spawn().unwrap();
         drop(inheritance);
@@ -289,46 +300,44 @@ mod tests {
             &crate::cli::RmArgs {
                 purge: true,
                 force: true,
-                timeout: 0,
+                timeout: Duration::ZERO,
             },
             Some("dev"),
             dir.path(),
         )
-        .expect_err("an unverified pid must not allow removal")
-        .to_string();
-        assert!(error.contains("identity is unknown"), "{error}");
+        .expect_err("an unverified pid must not allow removal");
+        assert!(
+            format!("{error:#}").contains("identity is unknown"),
+            "{error:#}"
+        );
         assert!(bx.get_dir().join(state::ROOTFS_FILE).exists());
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         child.wait().unwrap();
     }
 
-    /// A setup-marked box aborts `--force` as well - mid-setup deletion is what
-    /// `--rebuild` is for, and the mark says the box's own setup still owns it.
     #[test]
-    fn force_never_deletes_mid_setup() {
+    fn force_preserves_setup_without_a_published_pid() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::sys::TestHome::new();
         let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         std::fs::write(bx.get_dir().join(state::ROOTFS_FILE), b"image").unwrap();
         let lock = bx.lock_run().unwrap();
-        let marked = BoxRef::mark_setting_up(&lock).unwrap();
+        BoxRef::mark_setting_up(&lock).unwrap();
 
         let args = crate::cli::RmArgs {
             purge: true,
             force: true,
-            timeout: 0,
+            timeout: Duration::ZERO,
         };
-        let err = run(&args, Some("dev"), dir.path())
-            .expect_err("a box mid-setup must not be removed")
-            .to_string();
-        assert!(err.contains("being set up"), "{err}");
+        let error =
+            run(&args, Some("dev"), dir.path()).expect_err("a box mid-setup must not be removed");
+        assert!(format!("{error:#}").contains("being set up"), "{error:#}");
         assert!(
             bx.get_dir().join(state::ROOTFS_FILE).exists(),
             "the image was deleted mid-setup"
         );
-        drop(marked);
     }
 
     /// `rm` runs under the box lock, and that lock lives on `terra.pid`'s
@@ -355,7 +364,7 @@ mod tests {
         let rm = |purge| crate::cli::RmArgs {
             purge,
             force: false,
-            timeout: 30,
+            timeout: Duration::from_secs(30),
         };
         build();
         assert_eq!(
@@ -390,10 +399,8 @@ mod tests {
         );
     }
 
-    /// A box name with nothing on disk behind it is a typo far more often than
-    /// it is an idempotent second `rm`, and `terra rm dve` used to print a line
-    /// about a box nobody has and exit 0 - so a cleanup step in CI passed while
-    /// the box it was aimed at stayed exactly where it was.
+    /// The name is more likely a typo than a second `rm`, and success would let a CI cleanup step
+    /// pass while the intended box stays.
     #[test]
     fn removing_a_box_that_was_never_there_fails_rather_than_reporting_success() {
         let dir = tempfile::tempdir().unwrap();
@@ -402,7 +409,7 @@ mod tests {
         let rm = crate::cli::RmArgs {
             purge: true,
             force: false,
-            timeout: 30,
+            timeout: Duration::from_secs(30),
         };
 
         let err = run(&rm, Some("dve"), dir.path())
@@ -411,8 +418,7 @@ mod tests {
         assert!(err.contains("no box 'dve'"), "{err}");
         assert!(err.contains("terra ls"), "the way to look: {err}");
 
-        // A box with state - even one whose setup died before applying a recipe,
-        // which is what lenient resolution is for - is still removed.
+        // A failed setup can leave images without an applied recipe.
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         std::fs::write(bx.get_dir().join(state::ROOTFS_FILE), b"image").unwrap();
         assert_eq!(

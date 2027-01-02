@@ -1,4 +1,4 @@
-package wasi:sockets@0.3.1;
+package wasi:sockets@0.3.3;
 
 @since(version = 0.3.0)
 interface ip-name-lookup {
@@ -65,7 +65,7 @@ interface ip-name-lookup {
 @since(version = 0.3.0)
 interface types {
     @since(version = 0.3.0)
-    use wasi:clocks/types@0.3.1.{duration};
+    use wasi:clocks/types@0.3.3.{duration};
 
     /// Error codes.
     ///

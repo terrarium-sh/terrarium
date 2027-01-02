@@ -1,14 +1,17 @@
-//! Every OS call here is a model that asserts what the real call may receive: the caller's
-//! descriptor (or one opened through a modelled open on it), a name `validate_leaf` accepted,
-//! link-refusing flags and permission-bit-only modes. The validators are stubbed to record
-//! the one value they accept; names are compared by address and length.
+//! The kernel and rustix are trusted to implement their operations. Models record the directory
+//! handles, validated leaf names, open flags and permission modes supplied by Terra.
+use super::super::MetadataChanges;
+use super::super::proofs::{close_model, kind_from};
 use super::*;
-use rustix::fd::{AsFd, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use rustix::fs::{FileType, StatVfs, StatVfsMountFlags};
+use rustix::fd::{AsFd, AsRawFd, FromRawFd as _, OwnedFd, RawFd};
+use rustix::fs::{FileType, Mode, ResolveFlags, StatVfs, StatVfsMountFlags};
 use std::ffi::CString;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
+use terra_limits::errno::ENOMEM;
 
 const DIRECTORY: RawFd = 3;
 const SECOND_DIRECTORY: RawFd = 4;
@@ -17,30 +20,21 @@ const OPENED_DESCRIPTOR: RawFd = 10;
 static LEAF_ADDRESS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static LEAF_LENGTH: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX)];
 static LEAVES_ACCEPTED: AtomicUsize = AtomicUsize::new(0);
+static PATH_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+static PATH_LENGTH: AtomicUsize = AtomicUsize::new(usize::MAX);
 static TARGET_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 static TARGET_LENGTH: AtomicUsize = AtomicUsize::new(usize::MAX);
 static OPENED: AtomicBool = AtomicBool::new(false);
-static OPEN_FLAGS: AtomicU32 = AtomicU32::new(0);
-static OPENS_DOT: AtomicBool = AtomicBool::new(false);
-static MAY_CREATE: AtomicBool = AtomicBool::new(false);
-static OPEN_CREATED: AtomicBool = AtomicBool::new(false);
-static EXPECTED_ACCESS_BITS: AtomicU32 = AtomicU32::new(0);
-static CHMOD_ONLY_OPENED: AtomicBool = AtomicBool::new(false);
+static OPEN_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+static EXPECTED_OPEN_FLAGS: AtomicU32 = AtomicU32::new(0);
+static REQUESTED_MODE: AtomicU32 = AtomicU32::new(0);
 static STATTED_DESCRIPTOR: AtomicI32 = AtomicI32::new(-1);
 static STATTED_MODE: AtomicU32 = AtomicU32::new(0);
-static CHMOD_DESCRIPTOR: AtomicI32 = AtomicI32::new(-1);
-static CHMOD_VIA_PROC: AtomicBool = AtomicBool::new(false);
-static TIMES_BY_EMPTY_PATH: AtomicBool = AtomicBool::new(false);
-static UNLINK_FLAGS: AtomicU32 = AtomicU32::new(0);
-static STATTED_BY_NAME: AtomicBool = AtomicBool::new(false);
 static STATTED_LEAF_MODE: AtomicU32 = AtomicU32::new(0);
-static CHMODDED_BY_NAME: AtomicBool = AtomicBool::new(false);
+static UNLINK_FLAGS: AtomicU32 = AtomicU32::new(0);
 
 fn validate_leaf_model(name: &str, rules: LeafRules) -> Result<(), FileError> {
-    assert!(
-        rules == LeafRules::Unix,
-        "a Unix leaf is checked by the Unix rules"
-    );
+    assert!(rules == LeafRules::Unix);
     if kani::any() {
         let index = LEAVES_ACCEPTED.load(Ordering::Relaxed);
         assert!(index < 2, "no harness accepts more than two names");
@@ -49,7 +43,18 @@ fn validate_leaf_model(name: &str, rules: LeafRules) -> Result<(), FileError> {
         LEAVES_ACCEPTED.store(index + 1, Ordering::Relaxed);
         Ok(())
     } else {
-        Err(FileError::Invalid)
+        Err(FileError(EINVAL))
+    }
+}
+
+fn validate_path_model(path: &str, rules: LeafRules) -> Result<(), FileError> {
+    assert!(rules == LeafRules::Unix);
+    if kani::any() {
+        PATH_ADDRESS.store(path.as_ptr() as usize, Ordering::Relaxed);
+        PATH_LENGTH.store(path.len(), Ordering::Relaxed);
+        Ok(())
+    } else {
+        Err(FileError(EINVAL))
     }
 }
 
@@ -59,17 +64,16 @@ fn validate_target_model(target: &str) -> Result<(), FileError> {
         TARGET_LENGTH.store(target.len(), Ordering::Relaxed);
         Ok(())
     } else {
-        Err(FileError::Invalid)
+        Err(FileError(EINVAL))
     }
 }
-
-fn close_model(_descriptor: &mut OwnedFd) {}
 
 fn path_text<P: rustix::path::Arg>(path: &P) -> &str {
     path.as_str().expect("names are UTF-8")
 }
 
-fn assert_leaf(path: &str, index: usize) {
+fn assert_leaf(path: impl AsRef<[u8]>, index: usize) {
+    let path = path.as_ref();
     assert!(
         LEAVES_ACCEPTED.load(Ordering::Relaxed) > index
             && LEAF_ADDRESS[index].load(Ordering::Relaxed) == path.as_ptr() as usize
@@ -78,7 +82,8 @@ fn assert_leaf(path: &str, index: usize) {
     );
 }
 
-fn assert_target(path: &str) {
+fn assert_target(path: impl AsRef<[u8]>) {
+    let path = path.as_ref();
     assert!(
         TARGET_ADDRESS.load(Ordering::Relaxed) == path.as_ptr() as usize
             && TARGET_LENGTH.load(Ordering::Relaxed) == path.len(),
@@ -94,17 +99,21 @@ fn assert_descriptor(descriptor: RawFd, caller: RawFd) {
 }
 
 fn assert_masked(mode: Mode) {
-    assert!(
-        mode.as_raw_mode() & !0o777 == 0,
-        "modes keep only permission bits"
-    );
+    assert!(mode.as_raw_mode() & !0o777 == 0);
 }
 
 fn assert_not_following(flags: AtFlags) {
-    assert!(
-        flags.contains(AtFlags::SYMLINK_NOFOLLOW),
-        "a named stat or utimens never follows a link"
-    );
+    assert!(flags.contains(AtFlags::SYMLINK_NOFOLLOW));
+}
+
+fn assert_plain_times(times: &Timestamps) {
+    for time in [&times.last_access, &times.last_modification] {
+        assert!(
+            (0..1_000_000_000).contains(&time.tv_nsec)
+                || (time.tv_sec == 0 && time.tv_nsec == rustix::fs::UTIME_OMIT),
+            "a time reaches the kernel as a plain time or an omission"
+        );
+    }
 }
 
 fn errno() -> rustix::io::Errno {
@@ -116,49 +125,7 @@ fn errno() -> rustix::io::Errno {
 }
 
 #[allow(unsafe_code)]
-fn any_stat() -> rustix::fs::Stat {
-    // SAFETY: Stat is plain integers; all-zero is a valid value.
-    let mut stat: rustix::fs::Stat = unsafe { std::mem::zeroed() };
-    stat.st_mode = kani::any();
-    stat
-}
-
-#[allow(unsafe_code)]
-fn openat_model<P: rustix::path::Arg, Fd: AsFd>(
-    directory: Fd,
-    path: P,
-    flags: OFlags,
-    mode: Mode,
-) -> rustix::io::Result<OwnedFd> {
-    assert_descriptor(directory.as_fd().as_raw_fd(), DIRECTORY);
-    let path = path_text(&path);
-    if OPENS_DOT.load(Ordering::Relaxed) {
-        assert!(path == ".", "a directory is reread through `.`");
-    } else {
-        assert_leaf(path, 0);
-    }
-    assert!(
-        flags.contains(OFlags::NOFOLLOW),
-        "openat never follows a link"
-    );
-    assert_masked(mode);
-    assert!(
-        !flags.intersects(OFlags::TRUNC | OFlags::APPEND),
-        "an open never truncates or appends"
-    );
-    if flags.contains(OFlags::CREATE) {
-        assert!(
-            MAY_CREATE.load(Ordering::Relaxed),
-            "only a creating call creates"
-        );
-        assert!(flags.contains(OFlags::EXCL), "a creating open is exclusive");
-        OPEN_CREATED.store(true, Ordering::Relaxed);
-    }
-    assert!(
-        (flags & OFlags::RWMODE).bits() == EXPECTED_ACCESS_BITS.load(Ordering::Relaxed),
-        "an open asks for exactly the access it was given"
-    );
-    OPEN_FLAGS.store(flags.bits(), Ordering::Relaxed);
+fn any_opened() -> rustix::io::Result<OwnedFd> {
     if kani::any() {
         OPENED.store(true, Ordering::Relaxed);
         // SAFETY: the models never use or close the descriptor; see close_model.
@@ -168,35 +135,147 @@ fn openat_model<P: rustix::path::Arg, Fd: AsFd>(
     }
 }
 
-fn fstat_model<Fd: AsFd>(file: Fd) -> rustix::io::Result<rustix::fs::Stat> {
-    let descriptor = file.as_fd().as_raw_fd();
-    assert_descriptor(descriptor, DIRECTORY);
+#[allow(unsafe_code)]
+fn any_opened_file() -> Result<File, FileError> {
     if kani::any() {
-        let stat = any_stat();
-        STATTED_DESCRIPTOR.store(descriptor, Ordering::Relaxed);
-        STATTED_MODE.store(u32::from(stat.st_mode), Ordering::Relaxed);
-        Ok(stat)
+        OPENED.store(true, Ordering::Relaxed);
+        // SAFETY: the models never use or close the descriptor; see close_model.
+        Ok(unsafe { File::from_raw_fd(OPENED_DESCRIPTOR) })
     } else {
-        Err(errno())
+        Err(map_errno(errno()))
     }
 }
 
-fn statat_model<P: rustix::path::Arg, Fd: AsFd>(
+fn assert_confined<Fd: AsFd>(directory: Fd, flags: OFlags, resolve: ResolveFlags) {
+    assert!(directory.as_fd().as_raw_fd() == DIRECTORY);
+    assert!(resolve == ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS);
+    assert!(flags.contains(OFlags::NOFOLLOW | OFlags::CLOEXEC));
+}
+
+/// Model of `open_beneath`, which `open_beneath_confines_every_open` proves calls `openat2`.
+fn open_beneath_leaf_model(
+    directory: &File,
+    path: &str,
+    flags: OFlags,
+    mode: Mode,
+) -> Result<File, FileError> {
+    assert!(directory.as_raw_fd() == DIRECTORY);
+    assert_leaf(path, 0);
+    assert!(OPEN_ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0);
+    assert!(flags.bits() == EXPECTED_OPEN_FLAGS.load(Ordering::Relaxed));
+    let permissions = if flags.contains(OFlags::CREATE) {
+        REQUESTED_MODE.load(Ordering::Relaxed) & 0o777
+    } else {
+        0
+    };
+    assert!(mode.as_raw_mode() == permissions);
+    any_opened_file()
+}
+
+fn open_beneath_dir_model(
+    directory: &File,
+    path: &str,
+    flags: OFlags,
+    mode: Mode,
+) -> Result<File, FileError> {
+    assert!(directory.as_raw_fd() == DIRECTORY);
+    assert!(mode.is_empty());
+    if PATH_LENGTH.load(Ordering::Relaxed) != usize::MAX {
+        assert!(
+            PATH_ADDRESS.load(Ordering::Relaxed) == path.as_ptr() as usize
+                && PATH_LENGTH.load(Ordering::Relaxed) == path.len()
+        );
+        assert!(flags == OFlags::PATH | OFlags::DIRECTORY);
+    } else {
+        assert!(path.len() == 1 && path.as_bytes()[0] == b'.');
+        assert!(flags == OFlags::RDONLY | OFlags::DIRECTORY);
+    }
+    OPEN_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    any_opened_file()
+}
+
+static STATX_DEVICE_MAJOR: AtomicU32 = AtomicU32::new(0);
+static STATX_DEVICE_MINOR: AtomicU32 = AtomicU32::new(0);
+static STATX_INODE: AtomicU64 = AtomicU64::new(0);
+static STATX_MASK: AtomicU32 = AtomicU32::new(0);
+static STATX_BIRTH_SECONDS: AtomicU64 = AtomicU64::new(0);
+static STATX_BIRTH_NANOSECONDS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn statx_model<P: rustix::path::Arg, Fd: AsFd>(
     directory: Fd,
     path: P,
     flags: AtFlags,
-) -> rustix::io::Result<rustix::fs::Stat> {
-    assert_descriptor(directory.as_fd().as_raw_fd(), DIRECTORY);
-    assert_leaf(path_text(&path), 0);
-    assert_not_following(flags);
-    STATTED_BY_NAME.store(true, Ordering::Relaxed);
-    if kani::any() {
-        let stat = any_stat();
-        STATTED_LEAF_MODE.store(u32::from(stat.st_mode), Ordering::Relaxed);
-        Ok(stat)
+    mask: rustix::fs::StatxFlags,
+) -> rustix::io::Result<rustix::fs::Statx> {
+    let descriptor = directory.as_fd().as_raw_fd();
+    assert_descriptor(descriptor, DIRECTORY);
+    assert!(mask.contains(rustix::fs::StatxFlags::BTIME));
+    let path = path_text(&path);
+    let by_name = !flags.contains(AtFlags::EMPTY_PATH);
+    if by_name {
+        assert_leaf(path, 0);
+        assert_not_following(flags);
     } else {
-        Err(errno())
+        assert!(path.is_empty());
+        assert!(flags.difference(AtFlags::NO_AUTOMOUNT) == AtFlags::EMPTY_PATH);
     }
+    if !kani::any::<bool>() {
+        return Err(errno());
+    }
+    // SAFETY: Statx is plain integers; all-zero is a valid value.
+    let mut stat: rustix::fs::Statx = unsafe { std::mem::zeroed() };
+    stat.stx_mode = kani::any();
+    stat.stx_mask = kani::any();
+    stat.stx_ino = kani::any();
+    stat.stx_dev_major = kani::any();
+    stat.stx_dev_minor = kani::any();
+    // The solver cannot compare two products of a full 64-bit time.
+    stat.stx_btime.tv_sec = kani::any::<i8>().into();
+    stat.stx_btime.tv_nsec = kani::any();
+    if by_name {
+        STATTED_LEAF_MODE.store(u32::from(stat.stx_mode), Ordering::Relaxed);
+    } else {
+        STATTED_DESCRIPTOR.store(descriptor, Ordering::Relaxed);
+        STATTED_MODE.store(u32::from(stat.stx_mode), Ordering::Relaxed);
+    }
+    STATX_DEVICE_MAJOR.store(stat.stx_dev_major, Ordering::Relaxed);
+    STATX_DEVICE_MINOR.store(stat.stx_dev_minor, Ordering::Relaxed);
+    STATX_INODE.store(stat.stx_ino, Ordering::Relaxed);
+    STATX_MASK.store(stat.stx_mask, Ordering::Relaxed);
+    STATX_BIRTH_SECONDS.store(stat.stx_btime.tv_sec.cast_unsigned(), Ordering::Relaxed);
+    STATX_BIRTH_NANOSECONDS.store(stat.stx_btime.tv_nsec, Ordering::Relaxed);
+    Ok(stat)
+}
+
+#[cfg(target_os = "linux")]
+fn assert_stat_of_statx(stat: &Stat, mode: u32) {
+    let file_type = FileType::from_raw_mode(mode);
+    assert!(
+        stat.identity.volume
+            == rustix::fs::makedev(
+                STATX_DEVICE_MAJOR.load(Ordering::Relaxed),
+                STATX_DEVICE_MINOR.load(Ordering::Relaxed),
+            )
+    );
+    assert!(stat.identity.low == STATX_INODE.load(Ordering::Relaxed));
+    assert!((stat.kind == Kind::RegularFile) == (file_type == FileType::RegularFile));
+    assert!((stat.kind == Kind::Directory) == (file_type == FileType::Directory));
+    assert!((stat.kind == Kind::SymbolicLink) == (file_type == FileType::Symlink));
+    let has_birth_time =
+        STATX_MASK.load(Ordering::Relaxed) & rustix::fs::StatxFlags::BTIME.bits() != 0;
+    let has_steady_birth_time = matches!(file_type, FileType::RegularFile | FileType::Directory)
+        && STATX_DEVICE_MAJOR.load(Ordering::Relaxed) != 0;
+    let expected = if has_steady_birth_time && has_birth_time {
+        STATX_BIRTH_SECONDS
+            .load(Ordering::Relaxed)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(STATX_BIRTH_NANOSECONDS.load(Ordering::Relaxed).into())
+    } else {
+        0
+    };
+    assert!(stat.identity.high == expected);
 }
 
 fn mkdirat_model<P: rustix::path::Arg, Fd: AsFd>(
@@ -204,139 +283,23 @@ fn mkdirat_model<P: rustix::path::Arg, Fd: AsFd>(
     path: P,
     mode: Mode,
 ) -> rustix::io::Result<()> {
-    assert_descriptor(directory.as_fd().as_raw_fd(), DIRECTORY);
+    assert!(directory.as_fd().as_raw_fd() == DIRECTORY);
     assert_leaf(path_text(&path), 0);
-    assert_masked(mode);
+    assert!(mode.as_raw_mode() == REQUESTED_MODE.load(Ordering::Relaxed) & 0o777);
     if kani::any() { Ok(()) } else { Err(errno()) }
 }
 
-fn assert_directory_or_regular(descriptor: RawFd) {
-    let kind = FileType::from_raw_mode(STATTED_MODE.load(Ordering::Relaxed));
-    assert!(
-        STATTED_DESCRIPTOR.load(Ordering::Relaxed) == descriptor
-            && matches!(kind, FileType::Directory | FileType::RegularFile),
-        "a mode change reaches only a stat-checked directory or regular file"
-    );
-}
-
-fn fchmod_model<Fd: AsFd>(file: Fd, mode: Mode) -> rustix::io::Result<()> {
-    let descriptor = file.as_fd().as_raw_fd();
-    assert_descriptor(descriptor, DIRECTORY);
-    assert!(
-        descriptor != DIRECTORY || !CHMOD_ONLY_OPENED.load(Ordering::Relaxed),
-        "a mode change never reaches the caller's directory"
-    );
+fn direct_fchmod_model<Fd: AsFd>(file: Fd, mode: Mode) -> rustix::io::Result<()> {
+    assert!(file.as_fd().as_raw_fd() == DIRECTORY);
+    assert!(mode.as_raw_mode() == REQUESTED_MODE.load(Ordering::Relaxed) & 0o777);
     assert_masked(mode);
-    assert_directory_or_regular(descriptor);
-    CHMOD_DESCRIPTOR.store(descriptor, Ordering::Relaxed);
-    match kani::any_where(|choice: &u8| *choice < 3) {
-        0 => Ok(()),
-        1 => Err(rustix::io::Errno::BADF),
-        _ => Err(rustix::io::Errno::PERM),
-    }
-}
-
-fn chmodat_model<P: rustix::path::Arg, Fd: AsFd>(
-    directory: Fd,
-    path: P,
-    mode: Mode,
-    flags: AtFlags,
-) -> rustix::io::Result<()> {
-    assert_descriptor(directory.as_fd().as_raw_fd(), DIRECTORY);
-    assert_leaf(path_text(&path), 0);
-    assert_masked(mode);
-    assert!(
-        flags.contains(AtFlags::SYMLINK_NOFOLLOW),
-        "a named mode change never follows a link"
-    );
-    assert!(
-        STATTED_BY_NAME.load(Ordering::Relaxed)
-            && matches!(
-                FileType::from_raw_mode(STATTED_LEAF_MODE.load(Ordering::Relaxed)),
-                FileType::Directory | FileType::RegularFile
-            ),
-        "a named mode change reaches only a stat-checked directory or regular file"
-    );
-    CHMODDED_BY_NAME.store(true, Ordering::Relaxed);
     if kani::any() { Ok(()) } else { Err(errno()) }
-}
-
-/// Each time is a whole second plus less than one, or the omission an absent time asks for, so a
-/// guest value never arrives as `UTIME_NOW`.
-fn assert_plain_times(times: &Timestamps) {
-    for time in [&times.last_access, &times.last_modification] {
-        assert!(
-            (0..1_000_000_000).contains(&time.tv_nsec)
-                || (time.tv_sec == 0 && time.tv_nsec == rustix::fs::UTIME_OMIT),
-            "a time reaches the kernel as a plain time or an omission"
-        );
-    }
 }
 
 fn futimens_model<Fd: AsFd>(file: Fd, times: &Timestamps) -> rustix::io::Result<()> {
     assert_descriptor(file.as_fd().as_raw_fd(), DIRECTORY);
     assert_plain_times(times);
     if kani::any() { Ok(()) } else { Err(errno()) }
-}
-
-/// `futimens` on an `O_PATH` handle, which the kernel refuses with `EBADF`.
-fn path_handle_futimens_model<Fd: AsFd>(file: Fd, times: &Timestamps) -> rustix::io::Result<()> {
-    assert_descriptor(file.as_fd().as_raw_fd(), DIRECTORY);
-    assert_plain_times(times);
-    Err(rustix::io::Errno::BADF)
-}
-
-/// The seam as macOS has it: no `O_PATH`.
-fn without_path_handles() -> Option<OFlags> {
-    None
-}
-
-/// Packs up to 16 bytes little-endian, at compile time, so a path compares without a loop.
-const fn packed(bytes: &[u8]) -> u128 {
-    let mut value = 0;
-    let mut at = 0;
-    while at < bytes.len() {
-        value |= (bytes[at] as u128) << (8 * at);
-        at += 1;
-    }
-    value
-}
-
-fn set_permissions_model<P: AsRef<Path>>(
-    path: P,
-    permissions: std::fs::Permissions,
-) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let descriptor = CHMOD_DESCRIPTOR.load(Ordering::Relaxed);
-    const DIRECTORY_LINK: u128 = packed(b"/proc/self/fd/3");
-    const OPENED_LINK: u128 = packed(b"/proc/self/fd/10");
-    let (length, expected) = match descriptor {
-        DIRECTORY => (15, DIRECTORY_LINK),
-        OPENED_DESCRIPTOR => (16, OPENED_LINK),
-        _ => panic!("the fallback follows an fchmod on the handle"),
-    };
-    let bytes = path.as_ref().as_os_str().as_bytes();
-    assert!(
-        bytes.len() == length,
-        "the fallback path has the link's length"
-    );
-    let mut chunk = [0_u8; 16];
-    chunk[..length].copy_from_slice(bytes);
-    assert!(
-        u128::from_le_bytes(chunk) == expected,
-        "the fallback names the /proc link of the handle being changed"
-    );
-    assert!(
-        permissions.mode() & !0o777 == 0,
-        "modes keep only permission bits"
-    );
-    assert_directory_or_regular(descriptor);
-    CHMOD_VIA_PROC.store(true, Ordering::Relaxed);
-    if kani::any() {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(1))
-    }
 }
 
 fn fstatvfs_model<Fd: AsFd>(file: Fd) -> rustix::io::Result<StatVfs> {
@@ -360,27 +323,6 @@ fn fstatvfs_model<Fd: AsFd>(file: Fd) -> rustix::io::Result<StatVfs> {
     }
 }
 
-fn utimensat_model<P: rustix::path::Arg, Fd: AsFd>(
-    directory: Fd,
-    path: P,
-    times: &Timestamps,
-    flags: AtFlags,
-) -> rustix::io::Result<()> {
-    assert_descriptor(directory.as_fd().as_raw_fd(), DIRECTORY);
-    assert_plain_times(times);
-    let path = path_text(&path);
-    if TIMES_BY_EMPTY_PATH.load(Ordering::Relaxed) {
-        assert!(
-            path.is_empty() && flags.contains(AtFlags::EMPTY_PATH),
-            "a handle's times are set through an empty path"
-        );
-    } else {
-        assert_leaf(path, 0);
-        assert_not_following(flags);
-    }
-    if kani::any() { Ok(()) } else { Err(errno()) }
-}
-
 #[allow(unsafe_code)]
 fn readlinkat_model<P: rustix::path::Arg, Fd: AsFd, B: Into<Vec<u8>>>(
     directory: Fd,
@@ -389,7 +331,8 @@ fn readlinkat_model<P: rustix::path::Arg, Fd: AsFd, B: Into<Vec<u8>>>(
 ) -> rustix::io::Result<CString> {
     std::mem::forget(reuse);
     assert_descriptor(directory.as_fd().as_raw_fd(), DIRECTORY);
-    assert_leaf(path_text(&path), 0);
+    assert!(path_text(&path).as_ptr() as usize == CHECKED_NAME_ADDRESS.load(Ordering::Relaxed));
+    assert!(IS_EXPECTED_OBJECT.load(Ordering::Relaxed));
     if !kani::any::<bool>() {
         return Err(errno());
     }
@@ -397,20 +340,6 @@ fn readlinkat_model<P: rustix::path::Arg, Fd: AsFd, B: Into<Vec<u8>>>(
     kani::assume(byte != 0);
     // SAFETY: the vec ends in its only nul.
     Ok(unsafe { CString::from_vec_with_nul_unchecked(vec![byte, 0]) })
-}
-
-/// Skips UTF-8 validation of the heap string, which CBMC cannot afford; a refused target
-/// returns `Err` before `validate_target`, so only the accepted path matters here.
-#[allow(unsafe_code)]
-fn cstr_to_str_model(target: &std::ffi::CStr) -> Result<&str, std::str::Utf8Error> {
-    let bytes = target.to_bytes();
-    if kani::any() {
-        kani::assume(bytes.is_ascii());
-        // SAFETY: ASCII is valid UTF-8.
-        Ok(unsafe { std::str::from_utf8_unchecked(bytes) })
-    } else {
-        Err(std::str::from_utf8(&[0xff]).unwrap_err())
-    }
 }
 
 fn symlinkat_model<P: rustix::path::Arg, Q: rustix::path::Arg, Fd: AsFd>(
@@ -424,6 +353,18 @@ fn symlinkat_model<P: rustix::path::Arg, Q: rustix::path::Arg, Fd: AsFd>(
     if kani::any() { Ok(()) } else { Err(errno()) }
 }
 
+fn assert_two_leaves<PFd: AsFd, QFd: AsFd>(
+    old_directory: PFd,
+    old_name: &str,
+    new_directory: QFd,
+    new_name: &str,
+) {
+    assert!(old_directory.as_fd().as_raw_fd() == DIRECTORY);
+    assert!(new_directory.as_fd().as_raw_fd() == SECOND_DIRECTORY);
+    assert_leaf(old_name, 0);
+    assert_leaf(new_name, 1);
+}
+
 fn linkat_model<P: rustix::path::Arg, Q: rustix::path::Arg, PFd: AsFd, QFd: AsFd>(
     old_directory: PFd,
     old_name: P,
@@ -431,14 +372,13 @@ fn linkat_model<P: rustix::path::Arg, Q: rustix::path::Arg, PFd: AsFd, QFd: AsFd
     new_name: Q,
     flags: AtFlags,
 ) -> rustix::io::Result<()> {
-    assert_descriptor(old_directory.as_fd().as_raw_fd(), DIRECTORY);
-    assert_descriptor(new_directory.as_fd().as_raw_fd(), SECOND_DIRECTORY);
-    assert_leaf(path_text(&old_name), 0);
-    assert_leaf(path_text(&new_name), 1);
-    assert!(
-        !flags.contains(AtFlags::SYMLINK_FOLLOW),
-        "a hard link never follows a link"
+    assert_two_leaves(
+        old_directory,
+        path_text(&old_name),
+        new_directory,
+        path_text(&new_name),
     );
+    assert!(flags.is_empty());
     if kani::any() { Ok(()) } else { Err(errno()) }
 }
 
@@ -448,10 +388,12 @@ fn renameat_model<P: rustix::path::Arg, Q: rustix::path::Arg, PFd: AsFd, QFd: As
     new_directory: QFd,
     new_name: Q,
 ) -> rustix::io::Result<()> {
-    assert_descriptor(old_directory.as_fd().as_raw_fd(), DIRECTORY);
-    assert_descriptor(new_directory.as_fd().as_raw_fd(), SECOND_DIRECTORY);
-    assert_leaf(path_text(&old_name), 0);
-    assert_leaf(path_text(&new_name), 1);
+    assert_two_leaves(
+        old_directory,
+        path_text(&old_name),
+        new_directory,
+        path_text(&new_name),
+    );
     if kani::any() { Ok(()) } else { Err(errno()) }
 }
 
@@ -460,25 +402,14 @@ fn unlinkat_model<P: rustix::path::Arg, Fd: AsFd>(
     path: P,
     flags: AtFlags,
 ) -> rustix::io::Result<()> {
-    assert_descriptor(directory.as_fd().as_raw_fd(), DIRECTORY);
+    assert!(directory.as_fd().as_raw_fd() == DIRECTORY);
     assert_leaf(path_text(&path), 0);
-    assert!(
-        flags.bits() == UNLINK_FLAGS.load(Ordering::Relaxed),
-        "unlinkat removes a file with no flags and a directory with REMOVEDIR"
-    );
+    assert!(flags.bits() == UNLINK_FLAGS.load(Ordering::Relaxed));
     if kani::any() { Ok(()) } else { Err(errno()) }
 }
 
-fn assert_handle(file: &File) {
-    assert_eq!(
-        file.as_raw_fd(),
-        DIRECTORY,
-        "a handle call stays on its handle"
-    );
-}
-
-fn sync_model(file: &File) -> io::Result<()> {
-    assert_handle(file);
+fn sync_model(file: &std::fs::File) -> io::Result<()> {
+    assert_eq!(file.as_raw_fd(), DIRECTORY);
     if kani::any() {
         Ok(())
     } else {
@@ -486,7 +417,16 @@ fn sync_model(file: &File) -> io::Result<()> {
     }
 }
 
-/// A proof with every syscall replaced by its asserting model.
+const fn packed(bytes: &[u8]) -> u128 {
+    let mut value = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        value |= (bytes[at] as u128) << (8 * at);
+        at += 1;
+    }
+    value
+}
+
 macro_rules! syscall_proof {
     ($(#[$meta:meta])* fn $name:ident() $body:block) => {
         $(#[$meta])*
@@ -500,7 +440,7 @@ macro_rules! syscall_proof {
 }
 
 #[allow(unsafe_code)]
-fn directory(descriptor: RawFd) -> File {
+fn file(descriptor: RawFd) -> File {
     // SAFETY: the modelled syscalls never use or close the descriptor.
     unsafe { File::from_raw_fd(descriptor) }
 }
@@ -512,15 +452,12 @@ fn name_of(bytes: &[u8; 2]) -> &str {
     name.unwrap_or_default()
 }
 
-/// Any access, recorded as the access bits `openat_model` expects.
-fn any_expected_access() -> Access {
-    let (access, bits) = match kani::any_where(|choice: &u8| *choice < 3) {
+fn any_access() -> (Access, OFlags) {
+    match kani::any_where(|choice: &u8| *choice < 3) {
         0 => (Access::Read, OFlags::RDONLY),
         1 => (Access::Write, OFlags::WRONLY),
         _ => (Access::ReadWrite, OFlags::RDWR),
-    };
-    EXPECTED_ACCESS_BITS.store(bits.bits(), Ordering::Relaxed);
-    access
+    }
 }
 
 fn any_time() -> Option<Time> {
@@ -531,59 +468,65 @@ fn any_time() -> Option<Time> {
 }
 
 syscall_proof! {
-    /// `stat_file` stats only the handle it was given.
-    #[kani::stub(rustix::fs::fstat, fstat_model)]
+    /// `stat_file` stats only its handle, and `stat_at` stats one validated leaf without
+    /// following a link; both report the identity and kind from `statx`.
+    #[kani::stub(rustix::fs::statx::statx, statx_model)]
+    #[cfg(target_os = "linux")]
     #[kani::unwind(5)]
-    fn stat_file_touches_only_its_handle() {
-        let result = stat_file(&directory(DIRECTORY));
-        kani::cover!(result.is_ok(), "a handle stats");
-    }
-}
-
-syscall_proof! {
-    /// `stat_at` stats one validated leaf below the caller's directory without following a link.
-    #[kani::stub(rustix::fs::statat, statat_model)]
-    #[kani::unwind(5)]
-    fn stat_at_stats_a_validated_leaf_without_following_links() {
+    fn stat_touches_only_its_handle_or_validated_leaf() {
+        let by_name: bool = kani::any();
         let bytes = kani::any();
-        let result = stat_at(&directory(DIRECTORY), name_of(&bytes));
-        kani::cover!(result.is_ok(), "a validated leaf stats");
+        let result = if by_name {
+            stat_at(&file(DIRECTORY), name_of(&bytes))
+        } else {
+            stat_file(&file(DIRECTORY))
+        };
+        if let Ok(stat) = &result {
+            assert_stat_of_statx(
+                stat,
+                if by_name {
+                    STATTED_LEAF_MODE.load(Ordering::Relaxed)
+                } else {
+                    STATTED_MODE.load(Ordering::Relaxed)
+                },
+            );
+            kani::cover!(
+                !by_name && stat.kind == Kind::Directory && stat.identity.high != 0,
+                "a directory is identified by its birth time on a block device"
+            );
+            kani::cover!(
+                by_name && stat.kind == Kind::RegularFile && stat.identity.high == 0,
+                "a file is not elsewhere"
+            );
+        }
+        kani::cover!(by_name && result.is_ok(), "a validated leaf stats");
+        kani::cover!(!by_name && result.is_ok(), "a handle stats");
     }
 }
 
 syscall_proof! {
-    /// `create_open_at`, for every access and disposition, opens one validated leaf below the
-    /// caller's directory without following a link, creates with permission bits only,
-    /// changes the mode only of its own descriptor, and returns `Ok` only for a regular file
-    /// whose stat it took on the descriptor it opened.
-    #[kani::stub(rustix::fs::openat, openat_model)]
-    #[kani::stub(rustix::fs::fstat, fstat_model)]
-    #[kani::stub(rustix::fs::fchmod, fchmod_model)]
-    #[kani::stub(std::fs::set_permissions, set_permissions_model)]
+    /// `create_open_at` makes one open of one validated leaf via `open_beneath`, with the flags of
+    /// its access and disposition and, to create, permission bits only, and returns `Ok` only for
+    /// a regular file.
+    #[kani::stub(crate::filesystem::share::unix::open_beneath, open_beneath_leaf_model)]
+    #[kani::stub(rustix::fs::statx::statx, statx_model)]
     #[kani::unwind(5)]
+    #[cfg(target_os = "linux")]
     fn create_open_at_opens_a_validated_regular_file_with_masked_mode() {
         let bytes = kani::any();
-        let access = any_expected_access();
-        let disposition = match kani::any_where(|choice: &u8| *choice < 3) {
-            0 => Disposition::Open,
-            1 => Disposition::Create,
-            _ => Disposition::Exclusive,
+        let (access, access_flags) = any_access();
+        let (disposition, creation) = match kani::any_where(|choice: &u8| *choice < 3) {
+            0 => (Disposition::Open, OFlags::empty()),
+            1 => (Disposition::Create, OFlags::CREATE),
+            _ => (Disposition::Exclusive, OFlags::CREATE | OFlags::EXCL),
         };
-        MAY_CREATE.store(disposition != Disposition::Open, Ordering::Relaxed);
-        CHMOD_ONLY_OPENED.store(true, Ordering::Relaxed);
-        let result = create_open_at(
-            &directory(DIRECTORY),
-            name_of(&bytes),
-            access,
-            disposition,
-            kani::any(),
-        );
-        let chmodded = CHMOD_DESCRIPTOR.load(Ordering::Relaxed);
-        assert!(chmodded == -1 || chmodded == OPENED_DESCRIPTOR);
-        if disposition == Disposition::Open {
-            assert!(!OPEN_CREATED.load(Ordering::Relaxed) && chmodded == -1);
-        }
-        if let Ok((_, stat)) = &result {
+        let flags = access_flags | creation | OFlags::NONBLOCK;
+        EXPECTED_OPEN_FLAGS.store(flags.bits(), Ordering::Relaxed);
+        let mode = kani::any();
+        REQUESTED_MODE.store(mode, Ordering::Relaxed);
+        let result = create_open_at(&file(DIRECTORY), name_of(&bytes), access, disposition, mode);
+        if let Ok((opened, stat)) = &result {
+            assert!(opened.as_raw_fd() == OPENED_DESCRIPTOR);
             assert!(stat.kind == Kind::RegularFile);
             assert!(STATTED_DESCRIPTOR.load(Ordering::Relaxed) == OPENED_DESCRIPTOR);
             assert!(
@@ -592,696 +535,515 @@ syscall_proof! {
             );
         }
         kani::cover!(result.is_ok() && disposition == Disposition::Open, "open");
-        kani::cover!(result.is_ok() && disposition == Disposition::Create, "create or open");
+        kani::cover!(result.is_ok() && disposition == Disposition::Create, "create");
         kani::cover!(
             result.is_ok() && disposition == Disposition::Exclusive,
             "exclusive create"
         );
-        kani::cover!(CHMOD_VIA_PROC.load(Ordering::Relaxed), "a created file falls back to /proc");
     }
 }
 
 syscall_proof! {
-    /// `open_directory_at` opens one validated leaf below the caller's directory as a
-    /// directory without following a link.
-    #[kani::stub(rustix::fs::openat, openat_model)]
+    /// `open_directory_beneath` opens only a validated path as a directory, and
+    /// `reopen_directory` reopens only its own directory through `.`.
+    #[kani::stub(crate::filesystem::share::names::validate_path_for, validate_path_model)]
+    #[kani::stub(crate::filesystem::share::unix::open_beneath, open_beneath_dir_model)]
     #[kani::unwind(5)]
-    fn open_directory_at_opens_a_validated_leaf_as_a_directory() {
+    #[cfg(target_os = "linux")]
+    fn directory_opens_use_only_confined_paths() {
+        let is_reopen: bool = kani::any();
         let bytes = kani::any();
-        let result = open_directory_at(&directory(DIRECTORY), name_of(&bytes));
-        if result.is_ok() {
-            assert!(OPEN_FLAGS.load(Ordering::Relaxed) & OFlags::DIRECTORY.bits() != 0);
+        let result = if is_reopen {
+            reopen_directory(&file(DIRECTORY))
+        } else {
+            open_directory_beneath(&file(DIRECTORY), name_of(&bytes))
+        };
+        let is_accepted = is_reopen || PATH_LENGTH.load(Ordering::Relaxed) != usize::MAX;
+        assert!(OPEN_ATTEMPTS.load(Ordering::Relaxed) == usize::from(is_accepted));
+        if let Ok(opened) = &result {
+            assert!(is_accepted && opened.as_raw_fd() == OPENED_DESCRIPTOR);
         }
-        kani::cover!(result.is_ok(), "a validated leaf opens");
+        kani::cover!(is_reopen && result.is_ok(), "a directory is reopened");
+        kani::cover!(!is_reopen && result.is_ok(), "a validated path opens");
+        kani::cover!(!is_reopen && !is_accepted, "a refused path opens nothing");
+    }
+}
+
+static GIVEN_FLAGS: AtomicU32 = AtomicU32::new(0);
+static GIVEN_MODE: AtomicU32 = AtomicU32::new(0);
+static ANSWERED_ERRNO: AtomicI32 = AtomicI32::new(0);
+
+fn open_as_given_model<Fd: AsFd, P: rustix::path::Arg>(
+    directory: Fd,
+    path: P,
+    flags: OFlags,
+    mode: Mode,
+    resolve: ResolveFlags,
+) -> rustix::io::Result<OwnedFd> {
+    assert_confined(directory, flags, resolve);
+    let path = path_text(&path);
+    assert!(
+        PATH_ADDRESS.load(Ordering::Relaxed) == path.as_ptr() as usize
+            && PATH_LENGTH.load(Ordering::Relaxed) == path.len()
+    );
+    let given = OFlags::from_bits_retain(GIVEN_FLAGS.load(Ordering::Relaxed));
+    assert!(flags == given | OFlags::NOFOLLOW | OFlags::CLOEXEC);
+    assert!(mode.bits() == GIVEN_MODE.load(Ordering::Relaxed));
+    OPEN_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    let code = kani::any_where(|code: &i32| (0..4096).contains(code));
+    ANSWERED_ERRNO.store(code, Ordering::Relaxed);
+    if code == 0 {
+        // SAFETY: the models never use or close the descriptor; see close_model.
+        #[allow(unsafe_code)]
+        Ok(unsafe { OwnedFd::from_raw_fd(OPENED_DESCRIPTOR) })
+    } else {
+        Err(rustix::io::Errno::from_raw_os_error(code))
     }
 }
 
 syscall_proof! {
-    /// `open_metadata_at` opens one validated leaf below the caller's directory as a
-    /// metadata-only handle without following a link.
-    #[kani::stub(rustix::fs::openat, openat_model)]
+    /// Whatever the path, flags and mode, `open_beneath` makes one `openat2` below the given
+    /// directory that neither leaves it nor follows a link, adds only `O_NOFOLLOW` and
+    /// `O_CLOEXEC`, and returns what that call opened, or `Stale` for `EXDEV`.
+    #[kani::stub(rustix::fs::openat2::openat2, open_as_given_model)]
     #[kani::unwind(5)]
     #[cfg(target_os = "linux")]
-    fn open_metadata_at_opens_a_validated_leaf_as_a_path_handle() {
+    fn open_beneath_confines_every_open() {
         let bytes = kani::any();
-        let result = open_metadata_at(&directory(DIRECTORY), name_of(&bytes));
-        if result.is_ok() {
-            assert!(OPEN_FLAGS.load(Ordering::Relaxed) & OFlags::PATH.bits() != 0);
+        let path = name_of(&bytes);
+        let flags = OFlags::from_bits_retain(kani::any());
+        let mode = Mode::from_bits_retain(kani::any());
+        PATH_ADDRESS.store(path.as_ptr() as usize, Ordering::Relaxed);
+        PATH_LENGTH.store(path.len(), Ordering::Relaxed);
+        GIVEN_FLAGS.store(flags.bits(), Ordering::Relaxed);
+        GIVEN_MODE.store(mode.bits(), Ordering::Relaxed);
+        let result = open_beneath(&file(DIRECTORY), path, flags, mode);
+        assert!(OPEN_ATTEMPTS.load(Ordering::Relaxed) == 1);
+        let code = ANSWERED_ERRNO.load(Ordering::Relaxed);
+        match &result {
+            Ok(opened) => assert!(code == 0 && opened.as_raw_fd() == OPENED_DESCRIPTOR),
+            Err(error) if code == libc::EXDEV => assert!(*error == FileError(ESTALE)),
+            Err(error) => assert!(*error == map_errno(rustix::io::Errno::from_raw_os_error(code))),
         }
-        kani::cover!(result.is_ok(), "a validated leaf opens");
+        kani::cover!(result.is_ok(), "an open succeeds");
+        kani::cover!(code == libc::EXDEV, "a moved object is stale");
+        kani::cover!(code != 0 && code != libc::EXDEV, "another open fails");
     }
 }
 
-syscall_proof! {
-    /// `create_directory_at` makes one validated leaf below the caller's directory with
-    /// permission bits only.
-    #[kani::stub(rustix::fs::mkdirat, mkdirat_model)]
-    #[kani::unwind(5)]
-    fn create_directory_at_makes_a_validated_leaf_with_masked_mode() {
-        let bytes = kani::any();
-        let result = create_directory_at(&directory(DIRECTORY), name_of(&bytes), kani::any());
-        kani::cover!(result.is_ok(), "a directory is made");
+static EXPECTED_VOLUME: AtomicU64 = AtomicU64::new(0);
+static EXPECTED_HIGH: AtomicU64 = AtomicU64::new(0);
+static EXPECTED_LOW: AtomicU64 = AtomicU64::new(0);
+static EXPECTED_KIND: AtomicU8 = AtomicU8::new(0);
+static IS_STATTED: AtomicBool = AtomicBool::new(false);
+static IS_EXPECTED_OBJECT: AtomicBool = AtomicBool::new(false);
+static IS_CHANGED: AtomicBool = AtomicBool::new(false);
+static CHECKED_NAME_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+
+fn any_expected_object() -> ObjectId {
+    let kind = kani::any_where(|kind: &u8| *kind < 8);
+    let object = ObjectId {
+        file: FileId {
+            volume: kani::any(),
+            high: kani::any(),
+            low: kani::any(),
+        },
+        kind: kind_from(kind),
+    };
+    EXPECTED_VOLUME.store(object.file.volume, Ordering::Relaxed);
+    EXPECTED_HIGH.store(object.file.high, Ordering::Relaxed);
+    EXPECTED_LOW.store(object.file.low, Ordering::Relaxed);
+    EXPECTED_KIND.store(kind, Ordering::Relaxed);
+    object
+}
+
+fn checked_stat() -> Result<Stat, FileError> {
+    if !kani::any::<bool>() {
+        return Err(FileError(EIO));
     }
+    let stat = Stat {
+        identity: FileId {
+            volume: kani::any(),
+            high: kani::any(),
+            low: kani::any(),
+        },
+        kind: kind_from(kani::any_where(|kind: &u8| *kind < 8)),
+        mode: None,
+        link_count: 1,
+        size: 0,
+        accessed: None,
+        modified: None,
+        changed: None,
+    };
+    if !IS_STATTED.swap(true, Ordering::Relaxed) {
+        let is_expected = stat.identity.volume == EXPECTED_VOLUME.load(Ordering::Relaxed)
+            && stat.identity.high == EXPECTED_HIGH.load(Ordering::Relaxed)
+            && stat.identity.low == EXPECTED_LOW.load(Ordering::Relaxed)
+            && stat.kind == kind_from(EXPECTED_KIND.load(Ordering::Relaxed));
+        IS_EXPECTED_OBJECT.store(is_expected, Ordering::Relaxed);
+    }
+    Ok(stat)
+}
+
+fn handle_stat_model(target: &File) -> Result<Stat, FileError> {
+    assert!(target.as_raw_fd() == OPENED_DESCRIPTOR && OPENED.load(Ordering::Relaxed));
+    checked_stat()
+}
+
+fn name_stat_model(directory: &File, name: &str) -> Result<Stat, FileError> {
+    assert_eq!(directory.as_raw_fd(), DIRECTORY);
+    CHECKED_NAME_ADDRESS.store(name.as_ptr() as usize, Ordering::Relaxed);
+    checked_stat()
+}
+
+fn record_handle_change(descriptor: RawFd) {
+    assert!(descriptor == OPENED_DESCRIPTOR && OPENED.load(Ordering::Relaxed));
+    assert!(IS_EXPECTED_OBJECT.load(Ordering::Relaxed));
+    IS_CHANGED.store(true, Ordering::Relaxed);
+}
+
+fn object_set_permissions_model<P: AsRef<Path>>(
+    path: P,
+    permissions: std::fs::Permissions,
+) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bytes = path.as_ref().as_os_str().as_bytes();
+    let mut chunk = [0_u8; 16];
+    assert!(bytes.len() == 16);
+    chunk.copy_from_slice(bytes);
+    assert!(u128::from_le_bytes(chunk) == const { packed(b"/proc/self/fd/10") });
+    assert!(permissions.mode() & !0o777 == 0);
+    assert!(matches!(
+        kind_from(EXPECTED_KIND.load(Ordering::Relaxed)),
+        Kind::Directory | Kind::RegularFile
+    ));
+    record_handle_change(OPENED_DESCRIPTOR);
+    Ok(())
+}
+
+fn object_utimensat_model<P: rustix::path::Arg, Fd: AsFd>(
+    directory: Fd,
+    path: P,
+    times: &Timestamps,
+    flags: AtFlags,
+) -> rustix::io::Result<()> {
+    record_handle_change(directory.as_fd().as_raw_fd());
+    assert_plain_times(times);
+    assert!(path_text(&path).is_empty() && flags == AtFlags::EMPTY_PATH);
+    Ok(())
+}
+
+fn record_name_change(descriptor: RawFd, name: &[u8]) {
+    assert!(descriptor == DIRECTORY);
+    assert!(name.as_ptr() as usize == CHECKED_NAME_ADDRESS.load(Ordering::Relaxed));
+    assert!(IS_EXPECTED_OBJECT.load(Ordering::Relaxed));
+    IS_CHANGED.store(true, Ordering::Relaxed);
+}
+
+fn named_chmodat_model<P: rustix::path::Arg, Fd: AsFd>(
+    directory: Fd,
+    path: P,
+    mode: Mode,
+    flags: AtFlags,
+) -> rustix::io::Result<()> {
+    record_name_change(directory.as_fd().as_raw_fd(), path_text(&path).as_bytes());
+    assert!(flags == AtFlags::SYMLINK_NOFOLLOW);
+    assert_masked(mode);
+    assert!(matches!(
+        kind_from(EXPECTED_KIND.load(Ordering::Relaxed)),
+        Kind::Directory | Kind::RegularFile
+    ));
+    if kani::any() { Ok(()) } else { Err(errno()) }
+}
+
+fn named_utimensat_model<P: rustix::path::Arg, Fd: AsFd>(
+    directory: Fd,
+    path: P,
+    times: &Timestamps,
+    flags: AtFlags,
+) -> rustix::io::Result<()> {
+    record_name_change(directory.as_fd().as_raw_fd(), path_text(&path).as_bytes());
+    assert_not_following(flags);
+    assert_plain_times(times);
+    if kani::any() { Ok(()) } else { Err(errno()) }
+}
+
+fn check_change_metadata_at(
+    change: impl FnOnce(&File, &str, ObjectId, &PreparedMetadataChanges) -> Result<Stat, FileError>,
+) {
+    let bytes = kani::any();
+    let requested = MetadataChanges {
+        mode: kani::any(),
+        accessed: any_time(),
+        modified: any_time(),
+    };
+    let Ok(changes) = requested.prepare() else {
+        return;
+    };
+    let result = change(
+        &file(DIRECTORY),
+        name_of(&bytes),
+        any_expected_object(),
+        &changes,
+    );
+    let is_stale =
+        IS_STATTED.load(Ordering::Relaxed) && !IS_EXPECTED_OBJECT.load(Ordering::Relaxed);
+    if is_stale {
+        assert!(result == Err(FileError(ESTALE)));
+        assert!(!IS_CHANGED.load(Ordering::Relaxed));
+    }
+    if result.is_ok() {
+        assert!(IS_EXPECTED_OBJECT.load(Ordering::Relaxed));
+    }
+    kani::cover!(
+        result.is_ok() && changes.mode.is_some() && changes.times.is_some(),
+        "the expected object changes"
+    );
+    kani::cover!(is_stale, "another object is stale");
 }
 
 syscall_proof! {
-    /// `set_mode_file` changes a handle's mode, through `fchmod` or its own `/proc/self/fd`
-    /// link, only for a stat-checked directory or regular file and with permission bits only.
-    #[kani::stub(rustix::fs::fchmod, fchmod_model)]
-    #[kani::stub(rustix::fs::fstat, fstat_model)]
-    #[kani::stub(std::fs::set_permissions, set_permissions_model)]
+    /// With `O_PATH`, `change_metadata_at` opens one metadata handle via `open_beneath` and
+    /// changes only that handle after its stat showed the expected object.
+    #[kani::stub(crate::filesystem::share::unix::open_beneath, open_beneath_leaf_model)]
+    #[kani::stub(crate::filesystem::share::unix::stat_file, handle_stat_model)]
+    #[kani::stub(std::fs::set_permissions, object_set_permissions_model)]
+    #[kani::stub(rustix::fs::utimensat, object_utimensat_model)]
     #[kani::unwind(5)]
     #[cfg(target_os = "linux")]
-    fn set_mode_file_changes_only_a_checked_handle_with_masked_mode() {
-        let result = set_mode_file(&directory(DIRECTORY), kani::any());
-        kani::cover!(result.is_ok(), "a handle changes mode");
-        kani::cover!(CHMOD_VIA_PROC.load(Ordering::Relaxed), "the /proc fallback runs");
+    fn change_metadata_at_changes_only_the_handle_that_showed_the_expected_object() {
+        EXPECTED_OPEN_FLAGS.store(OFlags::PATH.bits(), Ordering::Relaxed);
+        check_change_metadata_at(change_metadata_at);
     }
 }
 
 syscall_proof! {
-    /// `set_mode_at` changes one validated leaf's mode through a metadata handle it opened on
-    /// the caller's directory, never through the path.
-    #[kani::stub(rustix::fs::openat, openat_model)]
-    #[kani::stub(rustix::fs::fchmod, fchmod_model)]
-    #[kani::stub(rustix::fs::fstat, fstat_model)]
-    #[kani::stub(std::fs::set_permissions, set_permissions_model)]
+    /// Without `O_PATH` (macOS), `change_metadata_at` changes by name, without following a link,
+    /// only the name whose stat showed the expected object.
+    #[kani::stub(crate::filesystem::share::unix::stat_at, name_stat_model)]
+    #[kani::stub(rustix::fs::chmodat, named_chmodat_model)]
+    #[kani::stub(rustix::fs::utimensat, named_utimensat_model)]
     #[kani::unwind(5)]
-    #[cfg(target_os = "linux")]
-    fn set_mode_at_changes_a_validated_leaf_through_its_own_handle() {
-        let bytes = kani::any();
-        CHMOD_ONLY_OPENED.store(true, Ordering::Relaxed);
-        let result = set_mode_at(&directory(DIRECTORY), name_of(&bytes), kani::any());
-        let chmodded = CHMOD_DESCRIPTOR.load(Ordering::Relaxed);
-        assert!(chmodded == -1 || chmodded == OPENED_DESCRIPTOR);
-        kani::cover!(result.is_ok(), "a leaf changes mode");
-        kani::cover!(CHMOD_VIA_PROC.load(Ordering::Relaxed), "the /proc fallback runs");
+    fn change_metadata_at_by_name_changes_only_the_name_that_showed_the_expected_object() {
+        check_change_metadata_at(change_named_metadata_at);
     }
 }
 
 syscall_proof! {
-    /// Without `O_PATH` (macOS), `open_metadata_at` makes no syscall and answers `Unsupported`
-    /// for every name `validate_leaf` accepts.
-    #[kani::stub(crate::filesystem::share::unix::path_handle_flag, without_path_handles)]
-    #[kani::stub(rustix::fs::openat, openat_model)]
-    #[kani::stub(rustix::fs::statat, statat_model)]
-    #[kani::unwind(5)]
-    fn open_metadata_at_without_path_handles_makes_no_syscall() {
-        let result = open_metadata_at(&directory(DIRECTORY), name_of(&kani::any()));
-        assert!(matches!(result, Err(FileError::Unsupported | FileError::Invalid)));
-        assert!(!OPENED.load(Ordering::Relaxed) && !STATTED_BY_NAME.load(Ordering::Relaxed));
-        kani::cover!(
-            matches!(result, Err(FileError::Unsupported)),
-            "metadata handle refused without syscalls"
-        );
-    }
-}
-
-syscall_proof! {
-    /// Without `O_PATH` (macOS), `set_mode_file` calls only `fchmod`, on the caller's handle,
-    /// only after a stat of that handle showed a directory or regular file, with permission bits
-    /// only.
-    #[kani::stub(crate::filesystem::share::unix::path_handle_flag, without_path_handles)]
-    #[kani::stub(rustix::fs::fchmod, fchmod_model)]
-    #[kani::stub(rustix::fs::fstat, fstat_model)]
-    #[kani::stub(std::fs::set_permissions, set_permissions_model)]
-    #[kani::unwind(5)]
-    fn set_mode_file_by_fchmod_changes_only_a_checked_handle_with_masked_mode() {
-        let result = set_mode_file(&directory(DIRECTORY), kani::any());
-        assert!(!CHMOD_VIA_PROC.load(Ordering::Relaxed));
-        assert!(CHMOD_DESCRIPTOR.load(Ordering::Relaxed) != -1 || !result.is_ok());
-        kani::cover!(result.is_ok(), "a handle changes mode");
-    }
-}
-
-syscall_proof! {
-    /// Without `O_PATH` (macOS), `set_mode_at` calls `chmodat` on the caller's directory, for
-    /// one validated leaf, without following a link, only after a link-refusing stat of that
-    /// leaf showed a directory or regular file, with permission bits only.
-    #[kani::stub(crate::filesystem::share::unix::path_handle_flag, without_path_handles)]
-    #[kani::stub(rustix::fs::statat, statat_model)]
-    #[kani::stub(rustix::fs::chmodat, chmodat_model)]
-    #[kani::unwind(5)]
-    fn set_mode_at_by_chmodat_changes_only_a_checked_validated_leaf_with_masked_mode() {
-        let bytes = kani::any();
-        let result = set_mode_at(&directory(DIRECTORY), name_of(&bytes), kani::any());
-        assert!(CHMODDED_BY_NAME.load(Ordering::Relaxed) || !result.is_ok());
-        kani::cover!(result.is_ok(), "a leaf changes mode");
-    }
-}
-
-syscall_proof! {
-    /// `set_times_file` on a handle `futimens` accepts (every macOS handle) sets the times of
-    /// that handle alone.
+    /// Handle-only operations (`set_mode_file`, `set_times_file`, `statfs`, `sync_data`,
+    /// `sync_directory`) touch only the caller's handle, mask modes, and omit/bound timestamps.
+    #[kani::stub(rustix::fs::fchmod, direct_fchmod_model)]
     #[kani::stub(rustix::fs::futimens, futimens_model)]
-    #[kani::unwind(5)]
-    fn set_times_file_by_futimens_sets_only_its_handle() {
-        let result = set_times_file(&directory(DIRECTORY), any_time(), any_time());
-        kani::cover!(result.is_ok(), "a handle's times change");
-    }
-}
-
-syscall_proof! {
-    /// `statfs` queries only the handle it was given.
     #[kani::stub(rustix::fs::fstatvfs, fstatvfs_model)]
-    #[kani::unwind(5)]
-    fn statfs_touches_only_its_handle() {
-        let result = statfs(&directory(DIRECTORY));
-        kani::cover!(result.is_ok(), "a handle reports");
-    }
-}
-
-syscall_proof! {
-    /// `set_times_file` sets the times of an `O_PATH` handle it was given through an empty path.
-    #[kani::stub(rustix::fs::futimens, path_handle_futimens_model)]
-    #[kani::stub(rustix::fs::utimensat, utimensat_model)]
-    #[kani::unwind(5)]
-    #[cfg(target_os = "linux")]
-    fn set_times_file_sets_only_its_handle_through_an_empty_path() {
-        TIMES_BY_EMPTY_PATH.store(true, Ordering::Relaxed);
-        let result = set_times_file(&directory(DIRECTORY), any_time(), any_time());
-        kani::cover!(result.is_ok(), "a handle's times change");
-    }
-}
-
-syscall_proof! {
-    /// `set_times_at` sets the times of one validated leaf below the caller's directory
-    /// without following a link.
-    #[kani::stub(rustix::fs::utimensat, utimensat_model)]
-    #[kani::unwind(5)]
-    fn set_times_at_sets_a_validated_leaf_without_following_links() {
-        let bytes = kani::any();
-        let result =
-            set_times_at(&directory(DIRECTORY), name_of(&bytes), any_time(), any_time());
-        kani::cover!(result.is_ok(), "a leaf's times change");
-    }
-}
-
-syscall_proof! {
-    /// `readlink_at` reads one validated leaf below the caller's directory and returns `Ok`
-    /// only with the target `validate_target` accepted.
-    #[kani::stub(rustix::fs::readlinkat, readlinkat_model)]
-    #[kani::stub(std::ffi::CStr::to_str, cstr_to_str_model)]
-    #[kani::unwind(5)]
-    fn readlink_at_returns_only_a_validated_target() {
-        let bytes = kani::any();
-        let root = directory(DIRECTORY);
-        let result = readlink_at(&root, &root, name_of(&bytes));
-        if let Ok(target) = &result {
-            assert_target(target);
-        }
-        kani::cover!(result.is_ok(), "a target is read");
-    }
-}
-
-syscall_proof! {
-    /// `symlink_at` makes one validated leaf below the caller's directory pointing at exactly
-    /// the target `validate_target` accepted.
-    #[kani::stub(rustix::fs::symlinkat, symlinkat_model)]
-    #[kani::unwind(5)]
-    fn symlink_at_links_only_a_validated_target_at_a_validated_leaf() {
-        let name_bytes = kani::any();
-        let target_bytes = kani::any();
-        let root = directory(DIRECTORY);
-        let result = symlink_at(&root, &root, name_of(&name_bytes), name_of(&target_bytes));
-        kani::cover!(result.is_ok(), "a link is made");
-    }
-}
-
-syscall_proof! {
-    /// `link_at` links one validated leaf of the first directory to one validated leaf of the
-    /// second, without following links.
-    #[kani::stub(rustix::fs::linkat, linkat_model)]
-    #[kani::unwind(5)]
-    fn link_at_joins_two_validated_leaves_without_following_links() {
-        let old_bytes = kani::any();
-        let new_bytes = kani::any();
-        let result = link_at(
-            &directory(DIRECTORY),
-            name_of(&old_bytes),
-            &directory(SECOND_DIRECTORY),
-            name_of(&new_bytes),
-        );
-        kani::cover!(result.is_ok(), "a link is made");
-    }
-}
-
-syscall_proof! {
-    /// `rename_at` moves one validated leaf of the first directory to one validated leaf of
-    /// the second, in that order.
-    #[kani::stub(rustix::fs::renameat, renameat_model)]
-    #[kani::unwind(5)]
-    fn rename_at_moves_between_two_validated_leaves() {
-        let old_bytes = kani::any();
-        let new_bytes = kani::any();
-        let result = rename_at(
-            &directory(DIRECTORY),
-            name_of(&old_bytes),
-            &directory(SECOND_DIRECTORY),
-            name_of(&new_bytes),
-        );
-        kani::cover!(result.is_ok(), "a leaf moves");
-    }
-}
-
-syscall_proof! {
-    /// `unlink_file_at` unlinks one validated leaf below the caller's directory with no flags,
-    /// so a directory is never removed.
-    #[kani::stub(rustix::fs::unlinkat, unlinkat_model)]
-    #[kani::unwind(5)]
-    fn unlink_file_at_unlinks_a_validated_leaf_without_removedir() {
-        UNLINK_FLAGS.store(AtFlags::empty().bits(), Ordering::Relaxed);
-        let bytes = kani::any();
-        let result = unlink_file_at(&directory(DIRECTORY), name_of(&bytes));
-        kani::cover!(result.is_ok(), "a file unlinks");
-    }
-}
-
-syscall_proof! {
-    /// `remove_directory_at` removes one validated leaf below the caller's directory with
-    /// exactly `REMOVEDIR`.
-    #[kani::stub(rustix::fs::unlinkat, unlinkat_model)]
-    #[kani::unwind(5)]
-    fn remove_directory_at_removes_a_validated_leaf_with_removedir() {
-        UNLINK_FLAGS.store(AtFlags::REMOVEDIR.bits(), Ordering::Relaxed);
-        let bytes = kani::any();
-        let result = remove_directory_at(&directory(DIRECTORY), name_of(&bytes));
-        kani::cover!(result.is_ok(), "a directory is removed");
-    }
-}
-
-syscall_proof! {
-    /// `sync_data` syncs only the handle it was given.
     #[kani::stub(std::fs::File::sync_data, sync_model)]
+    #[kani::stub(std::fs::File::sync_all, sync_model)]
     #[kani::unwind(5)]
-    fn sync_data_touches_only_its_handle() {
-        let result = sync_data(&directory(DIRECTORY));
-        kani::cover!(result.is_ok(), "a handle syncs");
+    fn handle_calls_touch_only_their_handle() {
+        let choice = kani::any_where(|choice: &u8| *choice < 5);
+        let is_ok = match choice {
+            0 => {
+                let mode = kani::any();
+                REQUESTED_MODE.store(mode, Ordering::Relaxed);
+                set_mode_file(&Object::Directory(file(DIRECTORY)), mode).is_ok()
+            }
+            1 => {
+                let requested = MetadataChanges {
+                    accessed: any_time(),
+                    modified: any_time(),
+                    ..MetadataChanges::default()
+                };
+                requested.prepare().is_ok_and(|changes| {
+                    changes.times.is_some_and(|times| {
+                        set_times_file(&Object::Directory(file(DIRECTORY)), &times).is_ok()
+                    })
+                })
+            }
+            2 => statfs(&file(DIRECTORY)).is_ok(),
+            3 => sync_data(&file(DIRECTORY)).is_ok(),
+            _ => sync_directory(&file(DIRECTORY)).is_ok(),
+        };
+        kani::cover!(choice == 0 && is_ok, "mode changes");
+        kani::cover!(choice == 1 && is_ok, "times change");
+        kani::cover!(choice == 2 && is_ok, "statfs reports");
+        kani::cover!(choice == 3 && is_ok, "data syncs");
+        kani::cover!(choice == 4 && is_ok, "directory syncs");
     }
 }
 
 syscall_proof! {
-    /// `directory_reader` reopens only the handle it was given, through `.`, without following
-    /// a link. `next_entry` has its own proof over a scripted listing.
-    #[kani::stub(rustix::fs::openat, openat_model)]
+    /// Directory leaf syscalls accept only validated leaves (and validated link targets), read a
+    /// link only after its name showed the expected object, mask `mkdirat` mode, return a
+    /// directory stat for `create_directory_at` and a symlink stat for `symlink_at`, never follow
+    /// links on `linkat`, and pass `REMOVEDIR` only for `rmdir`.
+    #[kani::stub(crate::filesystem::share::unix::stat_at, name_stat_model)]
+    #[kani::stub(rustix::fs::mkdirat, mkdirat_model)]
+    #[kani::stub(rustix::fs::readlinkat, readlinkat_model)]
+    #[kani::stub(rustix::fs::symlinkat, symlinkat_model)]
+    #[kani::stub(rustix::fs::linkat, linkat_model)]
+    #[kani::stub(rustix::fs::renameat, renameat_model)]
+    #[kani::stub(rustix::fs::unlinkat, unlinkat_model)]
     #[kani::unwind(5)]
-    fn directory_reader_reopens_only_its_handle_through_dot() {
-        OPENS_DOT.store(true, Ordering::Relaxed);
-        let result = directory_reader(&directory(DIRECTORY));
-        if result.is_ok() {
-            assert!(OPEN_FLAGS.load(Ordering::Relaxed) & OFlags::DIRECTORY.bits() != 0);
-        }
-        kani::cover!(result.is_ok(), "a directory is reopened");
+    fn leaf_syscalls_use_only_validated_names() {
+        let choice = kani::any_where(|choice: &u8| *choice < 7);
+        let first_bytes = kani::any();
+        let second_bytes = kani::any();
+        let first = name_of(&first_bytes);
+        let second = name_of(&second_bytes);
+        let is_ok = match choice {
+            0 => {
+                let mode = kani::any();
+                REQUESTED_MODE.store(mode, Ordering::Relaxed);
+                let result = create_directory_at(&file(DIRECTORY), first, mode);
+                if let Ok(stat) = &result {
+                    assert!(stat.kind == Kind::Directory);
+                }
+                result.is_ok()
+            }
+            1 => match readlink_at(&file(DIRECTORY), first, any_expected_object()) {
+                Ok(target) => {
+                    assert_target(target);
+                    true
+                }
+                Err(_) => false,
+            },
+            2 => {
+                let result = symlink_at(&file(DIRECTORY), first, second);
+                if let Ok(stat) = &result {
+                    assert!(stat.kind == Kind::SymbolicLink);
+                }
+                result.is_ok()
+            }
+            3 => link_at(&file(DIRECTORY), first, &file(SECOND_DIRECTORY), second).is_ok(),
+            4 => rename_at(&file(DIRECTORY), first, &file(SECOND_DIRECTORY), second).is_ok(),
+            5 => {
+                UNLINK_FLAGS.store(AtFlags::empty().bits(), Ordering::Relaxed);
+                remove_at(&file(DIRECTORY), first, EntryType::NonDirectory).is_ok()
+            }
+            _ => {
+                UNLINK_FLAGS.store(AtFlags::REMOVEDIR.bits(), Ordering::Relaxed);
+                remove_at(&file(DIRECTORY), first, EntryType::Directory).is_ok()
+            }
+        };
+        kani::cover!(choice == 0 && is_ok, "directory made");
+        kani::cover!(choice == 1 && is_ok, "target read");
+        kani::cover!(choice == 2 && is_ok, "link made");
+        kani::cover!(choice == 3 && is_ok, "hard link made");
+        kani::cover!(choice == 4 && is_ok, "leaf moved");
+        kani::cover!(choice == 5 && is_ok, "file unlinked");
+        kani::cover!(choice == 6 && is_ok, "directory removed");
     }
 }
 
-fn refused_listing_model<Fd: Into<OwnedFd>>(fd: Fd) -> rustix::io::Result<rustix::fs::Dir> {
-    drop(fd.into());
+fn refused_listing_model<Fd: AsFd>(directory: Fd) -> rustix::io::Result<rustix::fs::Dir> {
+    assert!(directory.as_fd().as_raw_fd() == DIRECTORY);
     Err(rustix::io::Errno::NOMEM)
 }
 
 syscall_proof! {
-    /// A listing that cannot start reports its error rather than an empty listing.
-    #[kani::stub(rustix::fs::openat, openat_model)]
-    #[kani::stub(rustix::fs::Dir::new, refused_listing_model)]
+    /// A listing of the caller's directory that cannot start reports its error rather than an
+    /// empty listing.
+    #[kani::stub(rustix::fs::Dir::read_from, refused_listing_model)]
     #[kani::unwind(5)]
     fn a_listing_that_cannot_start_reports_its_error() {
-        OPENS_DOT.store(true, Ordering::Relaxed);
-        let result = directory_reader(&directory(DIRECTORY));
+        let directory = file(DIRECTORY);
+        let result = entries(&directory);
         assert!(result.is_err());
         kani::cover!(
-            matches!(result, Err(FileError::OutOfMemory)),
+            matches!(result, Err(FileError(ENOMEM))),
             "the listing itself fails to start"
         );
     }
 }
 
-syscall_proof! {
-    /// `entry_from_dirent` never returns `.` or `..`, returns only the entry's own UTF-8 name, and
-    /// stats an unknown kind only through the reader's own descriptor, by the entry's own name,
-    /// without following a link. `DirectoryReader::next` only calls `next_entry` over
-    /// `RawListing::read_raw`.
-    #[kani::stub(rustix::fs::statat, statat_model)]
-    #[kani::unwind(5)]
-    fn directory_entries_are_utf8_names_statted_only_by_their_own_name() {
-        let bytes: [u8; 2] = kani::any();
-        let length = kani::any_where(|length: &usize| *length <= bytes.len());
-        let name = &bytes[..length];
-        LEAF_ADDRESS[0].store(name.as_ptr() as usize, Ordering::Relaxed);
-        LEAF_LENGTH[0].store(name.len(), Ordering::Relaxed);
-        LEAVES_ACCEPTED.store(1, Ordering::Relaxed);
-        let file_type = match kani::any_where(|choice: &u8| *choice < 8) {
-            0 => RustixFileType::Directory,
-            1 => RustixFileType::RegularFile,
-            2 => RustixFileType::Symlink,
-            3 => RustixFileType::BlockDevice,
-            4 => RustixFileType::CharacterDevice,
-            5 => RustixFileType::Fifo,
-            6 => RustixFileType::Socket,
-            _ => RustixFileType::Unknown,
-        };
-        let directory = directory(DIRECTORY);
-        let entry = entry_from_dirent(Some(directory.as_fd()), name, file_type);
-        if let Some(entry) = &entry {
-            assert!(entry.name != "." && entry.name != "..");
-            assert!(entry.name.as_bytes() == name);
-        }
-        if file_type != RustixFileType::Unknown {
-            assert!(!STATTED_BY_NAME.load(Ordering::Relaxed));
-        }
-        kani::cover!(entry.is_some(), "an entry is returned");
-        kani::cover!(STATTED_BY_NAME.load(Ordering::Relaxed), "an unknown kind is statted");
-        kani::cover!(entry.is_none(), "an entry is skipped");
-    }
+#[kani::proof]
+#[kani::unwind(2)]
+fn host_file_types_map_to_their_own_kind() {
+    let (file_type, kind) = match kani::any_where(|choice: &u8| *choice < 8) {
+        0 => (FileType::Directory, Kind::Directory),
+        1 => (FileType::RegularFile, Kind::RegularFile),
+        2 => (FileType::Symlink, Kind::SymbolicLink),
+        3 => (FileType::BlockDevice, Kind::BlockDevice),
+        4 => (FileType::CharacterDevice, Kind::CharacterDevice),
+        5 => (FileType::Fifo, Kind::Fifo),
+        6 => (FileType::Socket, Kind::Socket),
+        _ => (FileType::Unknown, Kind::Other),
+    };
+    assert!(kind_of(file_type) == kind);
+    kani::cover!(kind == Kind::Other, "an unknown type is mapped");
 }
 
-/// Every u32 mode keeps exactly its permission bits through `mode_bits`, so setuid, setgid,
-/// sticky and file-type bits never survive it.
 #[kani::proof]
 #[kani::unwind(2)]
 fn modes_keep_only_their_permission_bits() {
     let mode: u32 = kani::any();
-    assert!(mode_bits(mode).as_raw_mode() == mode & 0o777);
+    assert!(permissions(mode).as_raw_mode() == mode & 0o777);
     kani::cover!(mode & 0o7000 != 0, "setuid, setgid or sticky is requested");
 }
 
-/// Linux errno numbers, written out so the table `map_errno` follows is pinned by value.
-#[cfg(target_os = "linux")]
-fn expected_error(code: i32) -> FileError {
-    match code {
-        13 => FileError::Access,
-        1 => FileError::NotPermitted,
-        30 => FileError::ReadOnly,
-        2 => FileError::Missing,
-        20 => FileError::NotDirectory,
-        21 => FileError::IsDirectory,
-        17 => FileError::Exists,
-        39 => FileError::NotEmpty,
-        40 => FileError::Loop,
-        22 => FileError::Invalid,
-        36 => FileError::NameTooLong,
-        38 | 95 => FileError::Unsupported,
-        18 => FileError::CrossDevice,
-        16 => FileError::Busy,
-        28 | 122 => FileError::NoSpace,
-        31 => FileError::TooManyLinks,
-        9 => FileError::BadDescriptor,
-        75 => FileError::Overflow,
-        23 | 24 => FileError::DescriptorBudget,
-        12 => FileError::OutOfMemory,
-        27 => FileError::FileTooLarge,
-        26 => FileError::TextFileBusy,
-        _ => FileError::Io,
-    }
-}
-
-/// Every Linux errno from 1 to 4095 maps as the table says, and an I/O error with no OS code is
-/// `Io`: no errno is left unmapped or mapped twice.
+/// A Linux error number reaches the guest as it is, except the two a guest would misread, and an
+/// error without a number is `EIO`.
 #[cfg(target_os = "linux")]
 #[kani::proof]
 #[kani::unwind(2)]
-fn errnos_map_exactly_as_the_table_says() {
+fn errnos_pass_through_but_for_unsupported_calls() {
     let code = kani::any_where(|code: &i32| (1..4096).contains(code));
-    let expected = expected_error(code);
+    let is_unsupported = code == libc::ENXIO || code == libc::ENOSYS;
+    let expected = FileError(if is_unsupported { EOPNOTSUPP } else { code });
     assert!(map_errno(rustix::io::Errno::from_raw_os_error(code)) == expected);
     assert!(map_io(io::Error::from_raw_os_error(code)) == expected);
-    assert!(map_io(io::Error::from(io::ErrorKind::Other)) == FileError::Io);
-    kani::cover!(
-        expected == FileError::Unsupported && code == 95,
-        "ENOTSUP is unsupported"
+    assert!(map_io(io::Error::from(io::ErrorKind::Other)) == FileError(EIO));
+    kani::cover!(is_unsupported, "an unsupported call");
+    kani::cover!(!is_unsupported, "any other error");
+}
+
+static ROOT_OPENS: AtomicUsize = AtomicUsize::new(0);
+
+fn open_root_model<Fd: AsFd, P: rustix::path::Arg>(
+    directory: Fd,
+    path: P,
+    flags: OFlags,
+    mode: Mode,
+    resolve: ResolveFlags,
+) -> rustix::io::Result<OwnedFd> {
+    assert!(directory.as_fd().as_raw_fd() == libc::AT_FDCWD);
+    let path = path_text(&path);
+    assert!(
+        PATH_ADDRESS.load(Ordering::Relaxed) == path.as_ptr() as usize
+            && PATH_LENGTH.load(Ordering::Relaxed) == path.len()
     );
-    kani::cover!(
-        expected == FileError::Io && code > 200,
-        "an unlisted errno is an I/O error"
-    );
+    assert!(resolve == ResolveFlags::NO_SYMLINKS);
+    assert!(flags == OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC);
+    assert!(mode.is_empty());
+    ROOT_OPENS.fetch_add(1, Ordering::Relaxed);
+    any_opened()
 }
 
-/// A scripted listing: each of two raw entries is an error, a name `next_entry` skips, a
-/// name it passes on, or a name that is not UTF-8, and then the listing ends.
-struct ScriptedListing {
-    choices: [u8; 2],
-    read: usize,
-}
-
-impl RawListing for ScriptedListing {
-    fn read_raw<R>(
-        &mut self,
-        handle: impl FnOnce(
-            Result<(&[u8], RustixFileType), rustix::io::Errno>,
-            Option<rustix::fd::BorrowedFd<'_>>,
-        ) -> R,
-    ) -> Option<R> {
-        let choice = *self.choices.get(self.read)?;
-        self.read += 1;
-        let name: &[u8] = match choice {
-            0 => return Some(handle(Err(rustix::io::Errno::NOENT), None)),
-            1 => b".",
-            2 => b"..",
-            3 => b"a",
-            4 => &[0xff],
-            _ => b"b",
-        };
-        Some(handle(Ok((name, RustixFileType::RegularFile)), None))
-    }
-}
-
-/// One `next_entry` call on a listing returns the first name that is neither "." nor ".." nor
-/// invalid UTF-8, or the mapped error of the first read error before it, or the end if the
-/// listing holds neither, and leaves the listing just past what it consumed. Every later call
-/// starts from that state, so a listing is delivered in order, none skipped but those names.
 #[kani::proof]
-#[kani::unwind(6)]
-fn a_listing_call_returns_the_first_deliverable_entry_or_error() {
-    let choices: [u8; 2] = kani::any();
-    kani::assume(choices.iter().all(|choice| *choice < 6));
-    let mut listing = ScriptedListing { choices, read: 0 };
-    let result = next_entry(&mut listing);
-    let deciding = choices
-        .iter()
-        .position(|choice| matches!(choice, 0 | 3 | 5));
-    match deciding {
-        None => {
-            assert!(matches!(result, Ok(None)));
-            assert!(listing.read == 2);
-        }
-        Some(index) => {
-            assert!(listing.read == index + 1);
-            match choices[index] {
-                0 => assert!(result.as_ref().err() == Some(&FileError::Missing)),
-                3 => assert!(result.as_ref().is_ok_and(|entry| {
-                    entry.as_ref().is_some_and(|entry| {
-                        entry.name.as_bytes() == b"a" && entry.kind == Kind::RegularFile
-                    })
-                })),
-                _ => assert!(result.as_ref().is_ok_and(|entry| {
-                    entry.as_ref().is_some_and(|entry| {
-                        entry.name.as_bytes() == b"b" && entry.kind == Kind::RegularFile
-                    })
-                })),
-            }
-        }
-    }
-    kani::cover!(
-        deciding == Some(1) && matches!(result, Ok(Some(_))),
-        "entries are skipped"
-    );
-    kani::cover!(
-        deciding == Some(0) && result.is_err(),
-        "a read error is returned"
-    );
-    kani::cover!(deciding.is_none(), "the end of the listing is returned");
-}
-
-const MOUNT_SOURCE_BYTES: usize = 5;
-
-/// Every mount source of up to five of `/`, `.` and `a` is accepted exactly when it is
-/// absolute without a `..` segment, and then yields exactly its other segments but the empty
-/// ones and `.`, in order, as slices of the source itself.
-#[kani::proof]
-#[kani::unwind(7)]
-fn mount_sources_yield_exactly_their_plain_absolute_names() {
-    let mut bytes = [0_u8; MOUNT_SOURCE_BYTES];
-    for byte in &mut bytes {
-        *byte = [b'/', b'.', b'a'][kani::any_where(|choice: &usize| *choice < 3)];
-    }
-    let length = kani::any_where(|length: &usize| *length <= MOUNT_SOURCE_BYTES);
-    let source = &bytes[..length];
-    let mut expected = [(0_usize, 0_usize); MOUNT_SOURCE_BYTES];
-    let (mut names, mut skipped, mut has_parent, mut start) = (0, 0, false, 0);
-    for end in 0..=length {
-        if end == length || source[end] == b'/' {
-            let segment = &source[start..end];
-            has_parent |= segment == b"..";
-            if !segment.is_empty() && segment != b"." {
-                expected[names] = (start, end - start);
-                names += 1;
-            } else if start > 0 {
-                skipped += 1;
-            }
-            start = end + 1;
-        }
-    }
-    match plain_absolute_names(source) {
-        Ok(yielded) => {
-            assert!(length > 0 && source[0] == b'/' && !has_parent);
-            let mut count = 0;
-            for name in yielded {
-                let (offset, bytes) = expected[count];
-                assert!(std::ptr::eq(name, &source[offset..offset + bytes]));
-                count += 1;
-            }
-            assert!(count == names, "every name is yielded");
-            kani::cover!(names == 2, "a two-name source is accepted");
-            kani::cover!(skipped > 0, "an empty or `.` segment is skipped");
-        }
-        Err(_) => {
-            assert!(length == 0 || source[0] != b'/' || has_parent);
-            kani::cover!(has_parent && source[0] == b'/', "a `..` segment is refused");
-            kani::cover!(
-                length > 0 && source[0] != b'/',
-                "a relative source is refused"
-            );
-        }
+#[kani::unwind(8)]
+#[kani::stub(rustix::fs::openat2::openat2, open_root_model)]
+#[kani::stub(<std::os::fd::OwnedFd as std::ops::Drop>::drop, close_model)]
+#[cfg(target_os = "linux")]
+fn open_share_root_opens_only_a_plain_absolute_source_once() {
+    // Each source is a case of its own, which keeps the search in it concrete.
+    match kani::any_where(|choice: &u8| *choice < 7) {
+        0 => check_root_source("/", true),
+        1 => check_root_source("/a/b", true),
+        2 => check_root_source("/a..", true),
+        3 => check_root_source("", false),
+        4 => check_root_source("a/b", false),
+        5 => check_root_source("/..", false),
+        _ => check_root_source("/a/../b", false),
     }
 }
 
 #[cfg(target_os = "linux")]
-mod root_walk {
-    use super::*;
-    use rustix::fs::{Mode, OFlags};
-    use std::ffi::OsStr;
-    use std::os::fd::AsFd;
-    use std::os::unix::ffi::OsStrExt as _;
-
-    /// For every sequence of up to four names, the walk opens each one, and only those, below
-    /// the descriptor the previous open returned, starting from the one it was given; every open
-    /// refuses links and non-directories, parents are opened for search only and the last name for
-    /// reading; the result is the last descriptor, and a failed open ends the walk.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    #[kani::stub(<std::os::fd::OwnedFd as std::ops::Drop>::drop, close_model)]
-    #[allow(unsafe_code)]
-    fn the_root_walk_opens_each_name_below_the_previous_without_following_links() {
-        const NAMES: [&[u8]; 2] = [b"a", b"b"];
-        let mut names = [NAMES[0]; 4];
-        for name in &mut names {
-            *name = NAMES[kani::any_where(|choice: &usize| *choice < 2)];
-        }
-        let name_count = kani::any_where(|count: &usize| *count <= 4);
-        let names = &names[..name_count];
-        let required = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fail_at: usize = kani::any();
-        let mut opened = 0;
-        let mut last = DIRECTORY;
-        // SAFETY: the models never use the descriptor, and the closing drop is stubbed out.
-        let start = unsafe { File::from_raw_fd(DIRECTORY) };
-        let result = open_each_name(names.iter().copied(), start, |directory, name, flags| {
-            assert!(
-                directory.as_raw_fd() == last,
-                "each open is below the previous one"
-            );
-            assert!(opened < name_count && std::ptr::eq(name, names[opened]));
-            assert!(
-                flags.contains(required),
-                "links and non-directories are refused"
-            );
-            let is_parent = opened + 1 < name_count;
-            assert!(flags.contains(OFlags::PATH) == is_parent);
-            assert!(
-                is_parent || flags.difference(required).is_empty(),
-                "the leaf is read-only"
-            );
-            if opened == fail_at {
-                return Err(io::Error::from(io::ErrorKind::Other));
-            }
-            opened += 1;
-            last += 1;
-            // SAFETY: as above.
-            Ok(unsafe { File::from_raw_fd(last) })
-        });
-        if fail_at < name_count {
-            assert!(
-                result.is_err() && opened == fail_at,
-                "a failed open ends the walk"
-            );
-            kani::cover!(opened > 0, "a walk fails part way");
-            return;
-        }
-        let result = result.expect("the models open every name");
-        assert!(result.as_raw_fd() == last);
-        assert!(opened == name_count, "every name is opened");
-        kani::cover!(opened == 2, "a two-name walk completes");
-        kani::cover!(opened == 0, "the root itself opens nothing");
-    }
-
-    static ROOT_OPENS: AtomicUsize = AtomicUsize::new(0);
-    static NAME_OPENS: AtomicUsize = AtomicUsize::new(0);
-
-    #[allow(unsafe_code)]
-    fn root_open_model<P: AsRef<Path>>(path: P) -> io::Result<File> {
-        assert!(
-            path.as_ref().as_os_str().as_bytes() == b"/",
-            "the walk starts at the host root"
-        );
-        ROOT_OPENS.fetch_add(1, Ordering::Relaxed);
-        if kani::any() {
-            // SAFETY: the models never use the descriptor, and the closing drop is stubbed out.
-            Ok(unsafe { File::from_raw_fd(DIRECTORY) })
-        } else {
-            Err(io::Error::from(io::ErrorKind::PermissionDenied))
-        }
-    }
-
-    /// An open of `/a/b`'s names as the walk hands them over: `a` for search, then `b` to read.
-    #[allow(unsafe_code)]
-    fn openat_model<P: rustix::path::Arg, Fd: AsFd>(
-        directory: Fd,
-        name: P,
-        flags: OFlags,
-        mode: Mode,
-    ) -> rustix::io::Result<OwnedFd> {
-        let opened = NAME_OPENS.fetch_add(1, Ordering::Relaxed);
-        assert!(directory.as_fd().as_raw_fd() == DIRECTORY + opened as i32);
-        assert!(mode.is_empty());
-        assert!(path_text(&name) == ["a", "b"][opened]);
-        let access = if opened == 0 {
-            OFlags::PATH
-        } else {
-            OFlags::RDONLY
-        };
-        assert!(
-            flags == access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            "the walk's flags reach the open unchanged"
-        );
-        // SAFETY: as above.
-        Ok(unsafe { OwnedFd::from_raw_fd(DIRECTORY + opened as i32 + 1) })
-    }
-
-    /// `open_share_root` checks a source before it opens anything, starts its walk at the host
-    /// root and hands the walk its names: a refused source opens nothing, a host root that cannot
-    /// be opened ends the call, and an accepted one reaches every name. The two proofs above cover
-    /// every source and walk; this one ties them to the function the grant calls.
-    #[kani::proof]
-    #[kani::unwind(5)]
-    #[kani::stub(std::fs::File::open, root_open_model)]
-    #[kani::stub(rustix::fs::openat, openat_model)]
-    #[kani::stub(<std::os::fd::OwnedFd as std::ops::Drop>::drop, close_model)]
-    fn open_share_root_checks_then_walks_from_the_host_root() {
-        let source: &[u8] =
-            [b"/a/b".as_slice(), b"a", b"/.."][kani::any_where(|index: &usize| *index < 3)];
-        let result = open_share_root(Path::new(OsStr::from_bytes(source)));
-        let (root_opens, name_opens) = (
-            ROOT_OPENS.load(Ordering::Relaxed),
-            NAME_OPENS.load(Ordering::Relaxed),
-        );
-        if source == b"/a/b" {
-            assert!(root_opens == 1);
-            assert!(result.is_ok() == (name_opens == 2));
-            kani::cover!(result.is_ok(), "an accepted source is walked");
-            kani::cover!(result.is_err(), "an unopenable host root ends the call");
-        } else {
-            assert!(result.is_err() && root_opens == 0 && name_opens == 0);
-            kani::cover!(source == b"a", "a refused source opens nothing");
-        }
-    }
+fn check_root_source(source: &str, is_plain: bool) {
+    PATH_ADDRESS.store(source.as_ptr() as usize, Ordering::Relaxed);
+    PATH_LENGTH.store(source.len(), Ordering::Relaxed);
+    let result = crate::filesystem::share::open_share_root(Path::new(source));
+    assert!(ROOT_OPENS.load(Ordering::Relaxed) == usize::from(is_plain));
+    assert!(is_plain || result.is_err());
+    kani::cover!(result.is_ok() && source.len() == 4, "a plain source opens");
+    kani::cover!(result.is_err() && is_plain, "a refused open ends the call");
+    kani::cover!(source.len() == 7, "a `..` segment is refused");
 }

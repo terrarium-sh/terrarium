@@ -2,18 +2,18 @@ use std::sync::{LazyLock, Mutex};
 
 use terra_device_transport::{
     DeviceError, GuestBytes, MmioTransport, SPLIT_RING_DESC_F_WRITE, SPLIT_RING_DESCRIPTOR_BYTES,
-    SplitRingDescriptor, VIRTIO_F_VERSION_1, WriteOutcome, memory, parse_split_ring_descriptor,
-    read, read_guest_bytes, read_u16, resync_pending_queue_entries, ring_address, split_ring_chain,
-    write, write_guest_bytes,
+    SPLIT_RING_USED_ENTRY_BYTES, SplitRingDescriptor, SplitRingUsedEntry, VIRTIO_F_VERSION_1,
+    WriteOutcome, memory, parse_split_ring_descriptor, read, read_guest_bytes, read_u16,
+    resync_pending_queue_entries, ring_address, split_ring_chain, write, write_guest_bytes,
 };
 use terra_limits::MAX_GUEST_TRANSFER_RANGES;
 use terra_vsock_device::{ConnectionId, Reply, VSOCK_HEADER_BYTES, VsockHeader};
+use zerocopy::IntoBytes;
 
 use crate::relay;
 
 const RX: usize = 0;
 const TX: usize = 1;
-const DESC_BYTES: u64 = SPLIT_RING_DESCRIPTOR_BYTES as u64;
 /// The packet header and the most payload pieces that the host moves at once.
 const MAX_CHAIN: usize = 1 + MAX_GUEST_TRANSFER_RANGES;
 const MAX_PACKET: usize =
@@ -110,7 +110,11 @@ fn capture_queue_batch(
         return Ok(None);
     }
     let entries = read_memory(ring_address(available_ring, 4)?, u64::from(size) * 2)?;
-    let descriptor_table = read_memory(descriptor_table, u64::from(size) * DESC_BYTES).ok();
+    let descriptor_table = read_memory(
+        descriptor_table,
+        u64::from(size) * SPLIT_RING_DESCRIPTOR_BYTES,
+    )
+    .ok();
     let used_index = read_memory(ring_address(used_ring, 2)?, 2)?;
     let heads = available_heads(&entries, size, *next, usize::from(count).min(max_steps));
     Ok(Some(QueueBatch {
@@ -153,15 +157,15 @@ fn publish_batch(
         let slot = used_index % batch.size;
         let (run, rest) =
             completions.split_at(completions.len().min(usize::from(batch.size - slot)));
-        let entries: Vec<u8> = run
+        let entries: Vec<_> = run
             .iter()
-            .flat_map(|&(head, len)| [u32::from(head), len])
-            .flat_map(u32::to_le_bytes)
+            .map(|&(head, len)| SplitRingUsedEntry {
+                head: head.into(),
+                len,
+            })
             .collect();
-        write_memory(
-            ring_address(batch.used_ring, 4 + u64::from(slot) * 8)?,
-            &entries,
-        )?;
+        let offset = 4 + u64::from(slot) * SPLIT_RING_USED_ENTRY_BYTES;
+        write_memory(ring_address(batch.used_ring, offset)?, entries.as_bytes())?;
         used_index =
             used_index.wrapping_add(u16::try_from(run.len()).map_err(|_| DeviceError::BadLen)?);
         completions = rest;
@@ -609,12 +613,13 @@ pub(crate) mod tests {
         let bytes: Vec<u8> = match address {
             0x1000 | 0x4000 => (0..8_u64)
                 .flat_map(|index| {
-                    let mut descriptor = [0; SPLIT_RING_DESCRIPTOR_BYTES];
-                    descriptor[..8].copy_from_slice(&(100 + index).to_le_bytes());
-                    descriptor[8..12]
-                        .copy_from_slice(&u32::try_from(VSOCK_HEADER_BYTES).unwrap().to_le_bytes());
-                    descriptor[12..14].copy_from_slice(&SPLIT_RING_DESC_F_WRITE.to_le_bytes());
-                    descriptor
+                    let descriptor = SplitRingDescriptor {
+                        addr: 100 + index,
+                        len: u32::try_from(VSOCK_HEADER_BYTES).unwrap(),
+                        flags: SPLIT_RING_DESC_F_WRITE,
+                        next: 0,
+                    };
+                    descriptor.as_bytes().to_vec()
                 })
                 .collect(),
             0x2004 | 0x5004 => (0..8_u16).flat_map(u16::to_le_bytes).collect(),
@@ -1313,13 +1318,16 @@ pub(crate) mod tests {
         let pieces = (1_u64..).zip(payload);
         let pieces = pieces.map(|(index, &(len, flags))| (index << 16, len, flags));
         let mut table = Vec::new();
-        for (index, (address, len, flags)) in (0_u16..).zip(std::iter::once(header).chain(pieces)) {
+        for (index, (addr, len, flags)) in (0_u16..).zip(std::iter::once(header).chain(pieces)) {
             let has_next = usize::from(index) < payload.len();
             let next_flag = if has_next { SPLIT_RING_DESC_F_NEXT } else { 0 };
-            table.extend(address.to_le_bytes());
-            table.extend(len.to_le_bytes());
-            table.extend((flags | next_flag).to_le_bytes());
-            table.extend((index + 1).to_le_bytes());
+            let descriptor = SplitRingDescriptor {
+                addr,
+                len,
+                flags: flags | next_flag,
+                next: index + 1,
+            };
+            table.extend(descriptor.as_bytes());
         }
         QueueBatch {
             size: u16::try_from(payload.len() + 1).unwrap(),

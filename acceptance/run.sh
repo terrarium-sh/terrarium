@@ -101,7 +101,7 @@ finish() {
   if [ -d "$project" ]; then
     cd "$project"
     for name in $boxes; do
-      "$terra" "$name" rm --force --purge --timeout 5 >/dev/null 2>&1 || true
+      "$terra" "$name" rm --force --purge --timeout 5s >/dev/null 2>&1 || true
     done
   fi
   if [ -t 1 ]; then
@@ -177,6 +177,14 @@ output() {
   return "$status"
 }
 
+# The output of a terra command that must fail.
+failure() {
+  if output "$@"; then
+    note "terra $* succeeded"
+    return 1
+  fi
+}
+
 exit_status() {
   "$terra" "$@" >> "$log" 2>&1 && echo 0 || echo $?
 }
@@ -200,6 +208,12 @@ expect_contains() {
   case "$1" in
     *"$2"*) ;;
     *) note "$1"; note "expected output containing '$2'"; return 1 ;;
+  esac
+}
+
+expect_absent() {
+  case "$1" in
+    *"$2"*) note "unexpected output containing '$2'"; return 1 ;;
   esac
 }
 
@@ -244,59 +258,64 @@ for recipe in $boxes; do
     "suite/recipes/$recipe.yaml" > "$recipe.yaml"
 done
 
-begin "setup bakes only the reviewed recipe, and again is a no-op"
-if refused=$(output ./probe.yaml setup --dry-run); then
-  note "a dry run of a new recipe without --trust-recipe succeeded"
-  false
-fi
-hash=$(printf '%s\n' "$refused" | sed -n 's/.*--trust-recipe=\([0-9a-f]\{64\}\).*/\1/p' | tail -n 1)
-if [ -z "$hash" ]; then
-  note "the refusal printed no hash"
-  false
-fi
+begin "setup previews a new recipe and accepts its file hash"
+dry_run=$(output probe setup --dry-run)
+hash=$(sha256 probe.yaml)
+expect_contains "$dry_run" "--trust-recipe=$hash"
+expect_absent "$dry_run" --trust-manifest
+expect_contains "$dry_run" "setup would build probe"
+expect_contains "$dry_run" "No changes were made."
+expect_contains "$dry_run" "RECIPE_ENV:"
+expect_contains "$dry_run" "(redacted)"
+expect_absent "$dry_run" recipe-value
+expect_unlisted probe
 cp probe.yaml probe.reviewed
-printf 'components:\n  memory_mib: 32\n' >> probe.yaml
-if stale=$(output ./probe.yaml setup --trust-recipe="$hash"); then
-  note "setup applied a recipe edited after its review"
-  false
-fi
-expect_contains "$stale" "another review"
+printf '\n# Formatting edit\n' >> probe.yaml
+stale=$(failure probe setup --trust-recipe="$hash")
+expect_contains "$stale" --trust-recipe
+expect_contains "$stale" "does not match"
+expect_absent "$stale" "$(sha256 probe.yaml)"
+expect_absent "$stale" RECIPE_ENV
 mv probe.reviewed probe.yaml
-setup_output=$(output ./probe.yaml setup --trust-recipe="$hash")
+setup_output=$(output probe setup --trust-recipe="$hash")
 expect_contains "$setup_output" BAKE_OK
-run probe setup
+refused=$(failure probe setup)
+expect_contains "$refused" --trust-recipe
+setup_output=$(output probe setup --trust-recipe="$hash")
+expect_contains "$setup_output" BAKE_OK
+expect_listed probe stopped
 passed
 
-begin "show prints the hash setup asserts"
+begin "show prints the applied recipe without file pins"
+shown=$(output probe show)
+expect_absent "$shown" 'review hash'
+expect_absent "$shown" "$hash"
 shown=$(output probe show --json)
 expect_contains "$shown" recipe-value
-pinned=$(printf '%s\n' "$shown" | sed -n 's/.*"review_hash": "\([0-9a-f]\{64\}\)".*/\1/p')
-dry_run=$(output probe setup --dry-run --trust-recipe="$pinned")
-expect_contains "$dry_run" "$pinned"
-dry_run=$(output probe setup --dry-run --rebuild --trust-recipe="$pinned")
-expect_contains "$dry_run" "asked for with --rebuild"
+expect_absent "$shown" '"review_hash"'
+expect_absent "$shown" '"recipe_hash"'
+expect_absent "$shown" '"manifest_hash"'
+dry_run=$(output probe setup --dry-run --trust-recipe="$hash")
+expect_contains "$dry_run" "--trust-recipe=$hash"
+expect_contains "$dry_run" "setup would build probe"
 expect_listed probe stopped
-if refused=$(output probe setup --dry-run --trust-recipe="$(printf '%064d' 0)"); then
-  note "setup --dry-run accepted the hash of another recipe"
-  false
-fi
-expect_contains "$refused" "another review"
+refused=$(failure probe setup --dry-run --trust-recipe="$(printf '%064d' 0)")
+expect_contains "$refused" --trust-recipe
+expect_contains "$refused" "does not match"
+expect_absent "$refused" "$hash"
 passed
 
 begin "setup refuses an env_file a writable mount reaches"
 mkdir env-share
 printf 'A=1\n' > env-share/box.env
 printf 'env_file: ./env-share/box.env\nworkload:\n  mounts: [./env-share:/work:rw]\n' > env-file.yaml
-if refused=$(output ./env-file.yaml setup --dry-run --trust-recipe); then
-  note "setup accepted an env_file inside a writable mount"
-  false
-fi
+refused=$(failure env-file setup --dry-run)
 expect_contains "$refused" "inside the writable mount"
 passed
 
 begin "setup mounts: read-write, read-only, phase isolation"
 printf RUNTIME_ONLY > work/runtime-only-seed
-setup_output=$(output ./setup-mounts.yaml setup --trust-recipe)
+setup_output=$(output setup-mounts setup --trust-recipe)
 expect_contains "$setup_output" SETUP_MOUNTS_OK
 test ! -e suite/forbidden
 expect_file setup-work/setup-result SETUP_WROTE
@@ -311,31 +330,25 @@ shown=$(output setup-mounts show --json)
 expect_contains "$shown" '"./suite:/work:ro"'
 passed
 
-begin "storage import defers setup sources and local approval"
+begin "storage import leaves setup sources to the next setup"
 run setup-mounts storage export "$work/setup-mounts.terra"
 run setup-mounts storage import --trust-recipe "$work/setup-mounts.terra"
-run setup-mounts setup --trust-recipe --dry-run
+run setup-mounts reconfigure
 run setup-mounts -d
 run setup-mounts exec --no-tty -- sh -ec 'grep -qx SETUP_COPY /setup-output'
 run setup-mounts stop
 mkdir setup-work
-if refused=$(output setup-mounts setup --rebuild); then
-  note "rebuild after import succeeded without local approval"
-  false
-fi
+refused=$(failure setup-mounts setup)
 expect_contains "$refused" --trust-recipe
-setup_output=$(output setup-mounts setup --rebuild --trust-recipe)
+setup_output=$(output setup-mounts setup --trust-recipe)
 expect_contains "$setup_output" SETUP_MOUNTS_OK
 passed
 
 begin "setup workdirs: created in the root, and a file is refused"
-run ./setup-workdir.yaml setup --trust-recipe
+run setup-workdir setup --trust-recipe
 workload_output=$(output setup-workdir --foreground)
 expect_contains "$workload_output" SETUP_WORKDIR_OK
-if failed=$(output ./setup-bad-workdir.yaml setup --trust-recipe); then
-  note "setup with an unusable workdir succeeded"
-  false
-fi
+failed=$(failure setup-bad-workdir setup --trust-recipe)
 expect_contains "$failed" "terra-agent: setup failed: creating setup workdir /etc/passwd"
 expect_contains "$failed" "setup failed - fix the recipe"
 expect_listed setup-bad-workdir needs_setup
@@ -347,38 +360,73 @@ mkdir "$vars_project"
 cp suite/recipes/vars.yaml "$vars_project/box.yaml"
 printf 'boxes:\n  small: ./box.yaml\n  big: {recipe: ./box.yaml, vars: {cpus: 2, greeting: big}}\n' \
   > "$vars_project/terra.yaml"
+failed=$(failure --project "$vars_project" small show --json)
+expect_contains "$failed" "no applied recipe"
+expect_contains "$failed" "small setup --dry-run"
+run --project "$vars_project" small setup --trust-recipe --trust-manifest
 vars_shown=$(output --project "$vars_project" small show --json)
 expect_contains "$vars_shown" '"cpus": 1'
 expect_contains "$vars_shown" '"echo VARS_SPREAD"'
 expect_contains "$vars_shown" '"echo VARS_AFTER"'
-run --project "$vars_project" big setup --trust-recipe
+recipe_hash=$(sha256 "$vars_project/box.yaml")
+manifest_hash=$(sha256 "$vars_project/terra.yaml")
+run --project "$vars_project" big setup --trust-recipe="$recipe_hash" --trust-manifest="$manifest_hash"
 workload_output=$(output --project "$vars_project" big --foreground)
 expect_contains "$workload_output" "VARS_OK 2 big"
 passed
 
-begin "a project with terra.yaml refuses a recipe path"
-if failed=$(output --project "$vars_project" ./box.yaml setup); then
-  note "setup applied a recipe path beside terra.yaml"
-  false
-fi
-expect_contains "$failed" "names this project's boxes (big, small)"
+begin "a terra.yaml entry needs trust in both files, each pinned"
+manifest="$vars_project/terra.yaml"
+sed 's/greeting: big/greeting: manifest-override-value/' "$manifest" > "$manifest.next"
+mv "$manifest.next" "$manifest"
+manifest_hash=$(sha256 "$manifest")
+refused=$(failure --project "$vars_project" big setup --dry-run --trust-manifest)
+expect_contains "$refused" --trust-recipe
+dry_run=$(output --project "$vars_project" big setup --dry-run --trust-recipe="$recipe_hash")
+expect_contains "$dry_run" "--trust-recipe=$recipe_hash"
+expect_contains "$dry_run" "--trust-manifest=$manifest_hash"
+expect_contains "$dry_run" manifest-override-value
+expect_contains "$dry_run" VARS_SPREAD
+refused=$(failure --project "$vars_project" big reconfigure --trust-recipe="$recipe_hash")
+expect_contains "$refused" "--trust-manifest=$manifest_hash"
+expect_contains "$refused" manifest-override-value
+expect_contains "$refused" VARS_SPREAD
+preview=$(output --project "$vars_project" big show --diff)
+expect_contains "$preview" "--trust-recipe=$recipe_hash"
+expect_contains "$preview" "--trust-manifest=$manifest_hash"
+diff_json=$(output --project "$vars_project" big show --diff --json)
+expect_contains "$diff_json" "\"recipe_hash\": \"$recipe_hash\""
+expect_contains "$diff_json" "\"manifest_hash\": \"$manifest_hash\""
+expect_absent "$diff_json" '"review_hash"'
+sed '/^  small:/d' "$manifest" > "$manifest.next"
+mv "$manifest.next" "$manifest"
+refused=$(failure --project "$vars_project" small setup --dry-run --trust-recipe --trust-manifest)
+expect_contains "$refused" --trust-manifest
+stale=$(failure --project "$vars_project" big reconfigure --trust-recipe="$recipe_hash" --trust-manifest="$manifest_hash")
+manifest_hash=$(sha256 "$manifest")
+expect_contains "$stale" --trust-manifest
+expect_contains "$stale" "does not match"
+expect_absent "$stale" "$manifest_hash"
+expect_absent "$stale" VARS_SPREAD
+run --project "$vars_project" big reconfigure --trust-recipe="$recipe_hash" --trust-manifest="$manifest_hash"
+workload_output=$(output --project "$vars_project" big --foreground)
+expect_contains "$workload_output" "VARS_OK 2 manifest-override-value"
+passed
+
+begin "a recipe path is not a box name"
+failed=$(failure --project "$vars_project" ./box.yaml setup)
+expect_contains "$failed" "is a recipe file, not a box name"
 passed
 
 begin "nested mount targets are refused before setup"
-if failed=$(output ./nested-mounts.yaml setup --trust-recipe); then
-  note "setup with nested mount targets succeeded"
-  false
-fi
+failed=$(failure nested-mounts setup --trust-recipe)
 expect_contains "$failed" "overlap in setup"
 expect_contains "$failed" "mount at separate paths"
 expect_unlisted nested-mounts
 passed
 
 begin "overlapping mount host directories are refused before setup"
-if failed=$(output ./overlapping-mounts.yaml setup --trust-recipe); then
-  note "setup with overlapping mount host directories succeeded"
-  false
-fi
+failed=$(failure overlapping-mounts setup --trust-recipe)
 expect_contains "$failed" "overlap on the host"
 expect_contains "$failed" "Mount separate host directories"
 expect_unlisted overlapping-mounts
@@ -392,7 +440,7 @@ expect_listed probe running
 passed
 
 begin "exec: user, root, hostname, env, workdir, status, streams"
-user_id=$(output probe exec --no-tty -- id -u)
+user_id=$(output probe exec --no-tty --agent-timeout 30s -- id -u)
 expect "$user_id" 1000
 root_id=$(output probe exec --no-tty --root -- id -u)
 expect "$root_id" 0
@@ -466,7 +514,7 @@ expect_contains "$network_output" NETWORK_OK
 passed
 
 begin "network: setup and workload follow their own allowlists"
-network_output=$(output ./isolated.yaml setup --trust-recipe)
+network_output=$(output isolated setup --trust-recipe)
 expect_contains "$network_output" SETUP_REACHED
 expect_contains "$network_output" SETUP_PUBLISHED
 network_output=$(output isolated --foreground)
@@ -474,7 +522,7 @@ expect_contains "$network_output" ISOLATED_OK
 passed
 
 begin "network: a box with networking off keeps loopback"
-run ./offline.yaml setup --trust-recipe
+run offline setup --trust-recipe
 run offline -d
 network_output=$(output offline exec --no-tty -- sh -e /suite/guest/local-only.sh)
 expect_contains "$network_output" LOCAL_ONLY_OK
@@ -483,7 +531,7 @@ expect_listed offline stopped
 passed
 
 begin "network: podman's published port reaches the host"
-run ./podman.yaml setup --trust-recipe
+run podman setup --trust-recipe
 run podman -d
 run podman exec --no-tty -- sh -e /suite/guest/podman-publish.sh
 body=$(curl -fsS --retry 30 --retry-delay 1 --retry-all-errors --max-time 5 \
@@ -493,7 +541,7 @@ run podman stop
 passed
 
 begin "network: wireguard-go encrypts IPv4 and IPv6 through direct UDP sockets"
-run ./wireguard.yaml setup --trust-recipe
+run wireguard setup --trust-recipe
 run wireguard -d
 network_output=$(output wireguard exec --no-tty -- sh -e /suite/guest/wireguard.sh)
 expect_contains "$network_output" WIREGUARD_UNPRIVILEGED_OK
@@ -503,7 +551,7 @@ run wireguard stop
 passed
 
 begin "a read-only root prepares workdirs and refuses writes; boot-lifetime volumes start empty"
-run ./readonly.yaml setup --trust-recipe
+run readonly setup --trust-recipe
 run readonly -d
 workdir=$(output readonly exec --no-tty -- pwd)
 expect "$workdir" /prepared/deep
@@ -520,10 +568,10 @@ run readonly exec --no-tty -- sh -ec 'test ! -e /scratch/value'
 run readonly stop
 passed
 
-begin "a dropped volume retains its data through setup --rebuild"
+begin "a dropped volume retains its data through setup"
 cp readonly.yaml "$work/readonly-original.yaml"
 sed '/^  - [{]name: kept,/d' "$work/readonly-original.yaml" > readonly.yaml
-run ./readonly.yaml setup --rebuild --trust-recipe
+run readonly setup --trust-recipe
 storage=$(output readonly storage show --json)
 if ! printf '%s\n' "$storage" | awk '
   /^[[:space:]]*[{]/ { kept = unused = 0 }
@@ -536,7 +584,7 @@ if ! printf '%s\n' "$storage" | awk '
   false
 fi
 cp "$work/readonly-original.yaml" readonly.yaml
-run ./readonly.yaml setup --trust-recipe
+run readonly setup --trust-recipe
 run readonly -d
 kept_value=$(output readonly exec --no-tty -- cat /kept/value)
 expect "$kept_value" KEPT
@@ -544,7 +592,7 @@ run readonly stop
 passed
 
 begin "a rootfs overlay makes a read-only root writable for one boot"
-run ./overlay.yaml setup --trust-recipe
+run overlay setup --trust-recipe
 run overlay -d
 run overlay exec --no-tty --root -- sh -ec 'echo CHANGED > /etc/overlay-probe'
 overlay_value=$(output overlay exec --no-tty -- cat /etc/overlay-probe)
@@ -575,10 +623,7 @@ expect_contains "$restart_output" RESTART_OK
 run probe stop
 hooks=$(tr '\n' ' ' 2>> "$log" < work/hooks)
 expect "$hooks" "start stop start stop "
-if refused=$(output probe storage import "$work/storage.terra"); then
-  note "import without --trust-recipe succeeded"
-  false
-fi
+refused=$(failure probe storage import "$work/storage.terra")
 expect_contains "$refused" gate.test
 expect_contains "$refused" --trust-recipe
 run probe storage import --trust-recipe "$work/storage.terra"
@@ -606,40 +651,103 @@ run probe logs --diagnostics --tail 20
 passed
 
 begin "a failing bake fails setup and is diagnosable"
-if bake=$(output ./bad-bake.yaml setup --trust-recipe); then
-  note "setup succeeded"
-  false
-fi
+bake=$(failure bad-bake setup --trust-recipe)
 expect_contains "$bake" FAILED_BAKE
 diagnostics=$(output bad-bake logs --diagnostics)
 expect_contains "$diagnostics" "init failed"
 expect_listed bad-bake needs_setup
 passed
 
-begin "setup rebuilds from scratch only when the recipe says something new"
-setup_output=$(output ./rebuild.yaml setup --trust-recipe)
-expect_contains "$setup_output" BAKED_ONE
-expect_setup_untouched() {
-  untouched=$(output ./rebuild.yaml setup) || { note "setup failed"; return 1; }
-  case "$untouched" in
-    *"from scratch"* | *BAKED_*) note "an unchanged recipe was rebuilt"; return 1 ;;
-  esac
-}
-expect_setup_untouched
-{ echo "# only a comment"; cat rebuild.yaml; } > rebuild.next
-mv rebuild.next rebuild.yaml
-expect_setup_untouched
-sed 's/BAKED_ONE/BAKED_TWO/' rebuild.yaml > rebuild.next
-mv rebuild.next rebuild.yaml
-changed=$(output ./rebuild.yaml setup --trust-recipe)
-expect_contains "$changed" "from scratch: the recipe changed"
-expect_contains "$changed" BAKED_TWO
+begin "setup --timeout stops a setup that hangs"
+sed 's/exit 9/sleep 600/' bad-bake.yaml > bad-bake.next
+mv bad-bake.next bad-bake.yaml
+late=$(failure bad-bake setup --trust-recipe --timeout 15s)
+expect_contains "$late" "did not finish within --timeout 15s"
+expect_listed bad-bake needs_setup
 passed
 
-begin "a new run keeps the root, and a foreground workload's exit status is terra's"
-printf 'workload: {run: exit 7}\n' >> rebuild.yaml
-kept=$(output ./rebuild.yaml setup --trust-recipe)
-expect_contains "$kept" "keeps its root"
+begin "reconfigure applies run-time changes in place and refuses setup changes"
+setup_output=$(output rebuild setup --trust-recipe)
+expect_contains "$setup_output" BAKED_ONE
+run rebuild -d
+run rebuild exec --no-tty -- sh -ec 'echo KEPT > /data/value; echo KEPT > /cache/value; echo KEPT > ~/value'
+sed 's/^hw: .*/hw: {cpus: 2, mem_mib: 512, rootfs_mib: 1024}/; s/size_mib: 8/size_mib: 64/g' rebuild.yaml > rebuild.next
+mv rebuild.next rebuild.yaml
+preview=$(output rebuild show --diff)
+recipe_hash=$(sha256 rebuild.yaml)
+expect_contains "$preview" 'hw.cpus: 1 -> 2'
+expect_contains "$preview" 'terra rebuild reconfigure'
+expect_contains "$preview" "--trust-recipe=$recipe_hash"
+diff_json=$(output rebuild show --diff --json)
+expect_contains "$diff_json" '"action": "reconfigure"'
+expect_contains "$diff_json" "\"recipe_hash\": \"$recipe_hash\""
+expect_absent "$diff_json" '"manifest_hash"'
+expect_absent "$diff_json" '"review_hash"'
+expect_contains "$(output rebuild show)" 'cpus: 1'
+expect_contains "$(output rebuild setup --dry-run --trust-recipe)" 'setup would build rebuild'
+expect_listed rebuild running
+run rebuild stop
+refused=$(failure rebuild reconfigure)
+expect_contains "$refused" --trust-recipe
+expect_contains "$refused" 'cpus: 2'
+run rebuild reconfigure --trust-recipe
+unchanged=$(output rebuild reconfigure)
+expect_contains "$unchanged" "nothing changed"
+run rebuild -d
+run rebuild exec --no-tty -- sh -ec 'test $(nproc) = 2; set -- $(grep MemTotal /proc/meminfo); test $2 -gt 262144; set -- $(df -m / | tail -n 1); test $2 -gt 600; set -- $(df -m /data | tail -n 1); test $2 -gt 40; set -- $(df -m /cache | tail -n 1); test $2 -gt 40; grep -qx KEPT /data/value; grep -qx KEPT /cache/value; grep -qx KEPT ~/value'
+run rebuild stop
+sed 's/BAKED_ONE/BAKED_TWO/' rebuild.yaml > rebuild.next
+mv rebuild.next rebuild.yaml
+expect_contains "$(output rebuild show --diff --json)" '"action": "setup"'
+refused=$(failure rebuild reconfigure --trust-recipe)
+expect_contains "$refused" '`setup.run` changed - run `terra rebuild setup`'
+expect_listed rebuild stopped
+passed
+
+begin "reconfigure refuses a missing volume and names setup's cost"
+cp rebuild.yaml rebuild.next
+sed 's/BAKED_TWO/BAKED_ONE/' rebuild.next > rebuild.yaml
+data_image=$(echo "$HOME"/.terra/box/*/rebuild/vol-data.img)
+mv "$data_image" "$work/vol-data.img"
+refused=$(failure rebuild reconfigure --trust-recipe)
+expect_contains "$refused" "vol-data.img is missing"
+expect_contains "$refused" 'run `terra rebuild setup`, which replaces the root filesystem'
+test ! -e "$data_image"
+mv "$work/vol-data.img" "$data_image"
+unchanged=$(output rebuild reconfigure)
+expect_contains "$unchanged" "nothing changed"
+mv rebuild.next rebuild.yaml
+passed
+
+begin "setup starts from scratch: it empties setup volumes and keeps box volumes"
+setup_output=$(output rebuild setup --trust-recipe)
+expect_contains "$setup_output" "deletes any data in these volumes: cache."
+expect_contains "$setup_output" BAKED_TWO
+run rebuild -d
+run rebuild exec --no-tty -- sh -ec 'grep -qx KEPT /data/value; test ! -e /cache/value; test ! -e ~/value'
+run rebuild stop
+passed
+
+begin "a failed setup leaves a finished box in need of setup"
+sed 's/echo BAKED_TWO/exit 9/' rebuild.yaml > rebuild.next
+mv rebuild.next rebuild.yaml
+failed=$(failure rebuild setup --trust-recipe)
+expect_contains "$failed" "setup failed - fix the recipe"
+expect_contains "$failed" '`terra rebuild setup`'
+expect_listed rebuild needs_setup
+refused=$(failure rebuild -d)
+expect_contains "$refused" "is not set up"
+expect_contains "$(output rebuild setup --dry-run)" "deletes any data in these volumes: cache."
+sed 's/exit 9/echo BAKED_THREE/' rebuild.yaml > rebuild.next
+mv rebuild.next rebuild.yaml
+setup_output=$(output rebuild setup --trust-recipe)
+expect_contains "$setup_output" BAKED_THREE
+passed
+
+begin "a foreground workload's exit status is terra's"
+sed 's/exec sleep 600/exit 7/' rebuild.yaml > rebuild.next
+mv rebuild.next rebuild.yaml
+run rebuild reconfigure --trust-recipe
 expect "$(exit_status rebuild --foreground)" 7
 passed
 
@@ -647,7 +755,7 @@ begin "prune removes boxes whose project is gone, and only those"
 for gone_box in leftover stray; do
   mkdir "$work/$gone_box"
   printf 'setup: {network: {enabled: false}}\n' > "$work/$gone_box/$gone_box.yaml"
-  run --project "$work/$gone_box" "$work/$gone_box/$gone_box.yaml" setup --trust-recipe
+  run --project "$work/$gone_box" "$gone_box" setup --trust-recipe
   rm -rf "$work/$gone_box"
 done
 tab=$(printf '\t')

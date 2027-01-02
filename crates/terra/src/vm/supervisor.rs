@@ -1,4 +1,4 @@
-use super::boot::{self, BootSpec, LaunchedVm};
+use super::boot::{self, BootSpec, LaunchedVm, VM_STARTUP_TIMEOUT, VmStartup};
 use crate::process::SupervisedChild;
 use crate::state::{self, BoxRef};
 use crate::sys;
@@ -16,7 +16,6 @@ use terra_platform::local_socket::{
     send_sockets,
 };
 use terra_sandbox::{Launch, Role};
-use tokio::sync::oneshot;
 
 pub(crate) const SUPERVISOR_ARG: &str = "__supervisor";
 pub(crate) const NETWORK_ARG: &str = "__network";
@@ -24,7 +23,6 @@ pub(crate) const NETWORK_FD: i32 = 7;
 pub(crate) const AGENT_LISTENER_FD: i32 = 10;
 pub(crate) const CONTROL_LISTENER_FD: i32 = 11;
 const CONFIG_FD: i32 = 8;
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const BROKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -35,7 +33,7 @@ pub(super) fn spawn(bx: &BoxRef, spec: &BootSpec, lock: &File, exe: &Path) -> Re
         "broker metadata must be supplied by the supervisor"
     );
     let bytes = boot::encode_boot_spec(spec)?;
-    let diagnostics = sys::create_regular_file(&bx.get_dir().join("launcher.log"))?;
+    let diagnostics = sys::create_regular_file(&bx.get_dir().join(state::LAUNCHER_LOG))?;
     let mut command = Command::new(exe);
     command
         .arg(SUPERVISOR_ARG)
@@ -114,11 +112,7 @@ fn run_box(dir: PathBuf, lock: &File) -> Result<ExitCode> {
     let bx = BoxRef::from_state_dir(dir, &boot.project_dir);
     let supervisor_identity =
         sys::create_regular_file(&bx.get_dir().join(state::SUPERVISOR_PID_FILE))?;
-    BoxRef::publish_pid(
-        &supervisor_identity,
-        std::process::id(),
-        terra_protocol::PlanMode::Run,
-    )?;
+    BoxRef::publish_pid(&supervisor_identity, std::process::id())?;
     let identity = sys::create_regular_file(&bx.get_dir().join(state::HOST_PID_FILE))?;
     std::fs::create_dir_all(bx.get_dir().join(state::RUNTIME_LOG_DIR))?;
     let executable = std::env::current_exe()?;
@@ -144,12 +138,10 @@ fn run_box(dir: PathBuf, lock: &File) -> Result<ExitCode> {
     drop((inherited, inherited_lock, inherited_listeners));
     let vm_pid = spawned.pid;
     let mut vm = SupervisedChild::from_launch(spawned, guard)?;
-    boot::publish_vm_pid(vm_pid, &bx, lock, &identity, boot.mode)?;
+    BoxRef::publish_pid(&identity, vm_pid)
+        .with_context(|| format!("publishing the VM's pid for {bx}"))?;
     boot::send_startup_input(vm.child_mut(), boot::encode_boot_spec(&boot)?)?;
-    let (sender, startup) = tokio::sync::oneshot::channel();
-    boot::start_ready_reader(vm.child_mut(), move |notification| {
-        let _ = sender.send(notification);
-    })?;
+    let startup = boot::watch_vm_startup(vm.child_mut().stdout.take())?;
     terra_sandbox::restrict_role(Role::Supervisor)?;
     let result = runtime.block_on(supervise(
         &bx,
@@ -157,7 +149,7 @@ fn run_box(dir: PathBuf, lock: &File) -> Result<ExitCode> {
         broker.as_mut(),
         startup,
         interrupt,
-        STARTUP_TIMEOUT,
+        VM_STARTUP_TIMEOUT,
     ));
     drop((vm, broker));
     super::resources::remove_boot_lifetime_volume_images(&boot, &bx);
@@ -199,11 +191,7 @@ fn pass_vm_listeners(
     }
     let mut inherited = Vec::new();
     for (descriptor, path) in paths {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("removing previous VM listener"),
-        }
+        sys::remove_file_if_present(&path).context("removing previous VM listener")?;
         let listener = LocalListener::bind(&path)?;
         sys::set_owner_only(&path, false)?;
         inherited.push(sys::pass_listener(command, &listener, descriptor)?);
@@ -211,11 +199,11 @@ fn pass_vm_listeners(
     Ok(inherited)
 }
 
-async fn supervise(
+async fn supervise<S: Future<Output = Result<VmStartup>>>(
     bx: &BoxRef,
     vm: &mut SupervisedChild,
     mut broker: Option<&mut SupervisedChild>,
-    startup: oneshot::Receiver<Result<bool>>,
+    startup: S,
     interrupt: impl Future<Output = ()>,
     startup_timeout: Duration,
 ) -> Result<ExitCode> {
@@ -248,7 +236,7 @@ async fn supervise(
                 }
                 stop_deadline = Some(
                     tokio::time::Instant::now()
-                        + Duration::from_secs(crate::cli::DEFAULT_STOP_TIMEOUT_SECS),
+                        + crate::cli::DEFAULT_STOP_TIMEOUT,
                 );
             }
             () = &mut vm_exited => {
@@ -273,19 +261,18 @@ async fn supervise(
                 anyhow::bail!("{bx}'s network broker stopped unexpectedly ({status}); stopping the box");
             }
             notification = &mut startup, if !is_ready => match notification {
-                Ok(Ok(true)) => {
+                Ok(VmStartup::AgentReady) => {
                     is_ready = true;
                     boot::write_agent_ready();
                 }
                 // A startup failure as the VM exits: its exit status explains the failure best.
-                Ok(failure) => {
+                failure @ (Ok(VmStartup::PipeClosed) | Err(_)) => {
                     if tokio::time::timeout(CLEANUP_TIMEOUT, vm_exited.as_mut()).await.is_ok() {
-                        return report_vm_exit(bx, vm, broker, None, is_ready).await;
+                        return report_vm_exit(bx, vm, broker, None::<Pin<&mut S>>, is_ready).await;
                     }
                     failure?;
                     anyhow::bail!("VM closed its startup pipe before readiness");
                 }
-                Err(_) => anyhow::bail!("VM startup reader disconnected"),
             },
             () = tokio::time::sleep_until(deadline), if !is_ready => {
                 anyhow::bail!("timed out waiting for guest agent readiness")
@@ -303,12 +290,12 @@ async fn report_vm_exit(
     bx: &BoxRef,
     vm: &mut SupervisedChild,
     broker: Option<&mut SupervisedChild>,
-    startup: Option<Pin<&mut oneshot::Receiver<Result<bool>>>>,
+    startup: Option<Pin<&mut impl Future<Output = Result<VmStartup>>>>,
     is_ready: bool,
 ) -> Result<ExitCode> {
     let status = vm.wait(CLEANUP_TIMEOUT, false)?;
     if let Some(startup) = startup
-        && let Ok(Ok(Ok(true))) = tokio::time::timeout(CLEANUP_TIMEOUT, startup).await
+        && let Ok(Ok(VmStartup::AgentReady)) = tokio::time::timeout(CLEANUP_TIMEOUT, startup).await
     {
         boot::write_agent_ready();
     }
@@ -616,7 +603,7 @@ mod tests {
             boot.mode = mode;
             let error = spawn(&bx, &boot, &lock, &executable).err().unwrap();
             assert!(
-                error.to_string().contains("emptying volume image"),
+                error.to_string().contains("preparing volume image"),
                 "{error:#}"
             );
         }
@@ -752,16 +739,14 @@ mod tests {
         bx: &BoxRef,
         vm: &mut SupervisedChild,
         broker: Option<&mut SupervisedChild>,
-        notification: Option<Result<bool>>,
+        notification: Option<Result<VmStartup>>,
         startup_timeout: Duration,
     ) -> Result<ExitCode> {
-        let (sender, startup) = oneshot::channel();
-        let _silent_reader = match notification {
-            Some(notification) => {
-                let _ = sender.send(notification);
-                None
+        let startup = async {
+            match notification {
+                Some(notification) => notification,
+                None => std::future::pending().await,
             }
-            None => Some(sender),
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -791,10 +776,10 @@ mod tests {
         let mut broker = spawn_test_worker("success");
         broker.wait(CLEANUP_TIMEOUT, false).unwrap();
         assert!(vm.try_wait().unwrap().is_none());
-        let notification = if mode == "invalid" {
-            Err(anyhow::anyhow!("invalid readiness"))
-        } else {
-            Ok(mode == "ready")
+        let notification = match mode {
+            "ready" => Ok(VmStartup::AgentReady),
+            "invalid" => Err(anyhow::anyhow!("invalid readiness")),
+            _ => Ok(VmStartup::PipeClosed),
         };
         let mut input = vm.child_mut().stdin.take().unwrap();
         let release = std::thread::spawn(move || {
@@ -841,7 +826,7 @@ mod tests {
                 &bx,
                 &mut vm,
                 Some(&mut broker),
-                Some(Ok(true)),
+                Some(Ok(VmStartup::AgentReady)),
                 Duration::from_secs(5),
             )
             .unwrap(),
@@ -904,7 +889,12 @@ mod tests {
                 let directory = tempfile::tempdir().unwrap();
                 let bx = BoxRef::from_state_dir(directory.path().into(), directory.path());
                 for (vm_mode, broker_mode, notification, expected) in [
-                    ("fail", Some("wait"), Some(Ok(false)), Some(23)),
+                    (
+                        "fail",
+                        Some("wait"),
+                        Some(Ok(VmStartup::PipeClosed)),
+                        Some(23),
+                    ),
                     ("wait", Some("fail"), None, None),
                     ("wait", Some("success"), None, None),
                     (
@@ -914,8 +904,8 @@ mod tests {
                         None,
                     ),
                     ("wait", Some("wait"), None, None),
-                    ("success", None, Some(Ok(true)), Some(0)),
-                    ("fail", None, Some(Ok(false)), Some(23)),
+                    ("success", None, Some(Ok(VmStartup::AgentReady)), Some(0)),
+                    ("fail", None, Some(Ok(VmStartup::PipeClosed)), Some(23)),
                     ("wait", None, Some(Err(anyhow::anyhow!("bad ready"))), None),
                     ("wait", None, None, None),
                 ] {
@@ -959,7 +949,14 @@ mod tests {
         let mut vm = spawn_test_worker("fail-after-input");
         let mut input = vm.child_mut().stdin.take().unwrap();
         let supervisor = std::thread::spawn(move || {
-            supervise_with(&bx, &mut vm, None, Some(Ok(true)), Duration::from_secs(5)).unwrap()
+            supervise_with(
+                &bx,
+                &mut vm,
+                None,
+                Some(Ok(VmStartup::AgentReady)),
+                Duration::from_secs(5),
+            )
+            .unwrap()
         });
         std::thread::sleep(Duration::from_millis(300));
         assert!(
@@ -991,8 +988,7 @@ mod tests {
             assert_eq!(byte, [terra_protocol::STOP_SIGNAL]);
             vm_input.write_all(&[1]).unwrap();
         });
-        let (sender, startup) = oneshot::channel();
-        sender.send(Ok(true)).unwrap();
+        let startup = std::future::ready(Ok(VmStartup::AgentReady));
         let code = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

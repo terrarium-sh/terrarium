@@ -1,7 +1,11 @@
 //! Loading the embedded guest kernel and installing boot and filesystem images.
 
-use anyhow::{Context, Result, bail};
-use std::fs::{File, OpenOptions};
+use crate::recipe::Volume;
+use crate::staging::{StagedFile, stage_file};
+use crate::state::BoxRef;
+use anyhow::{Context, Result};
+use std::cmp::Ordering;
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use terra_protocol::guest_image::GuestImage;
@@ -36,7 +40,17 @@ const fn marked_image(bytes: &'static [u8], kind: GuestImage) -> &'static [u8] {
 
 pub(crate) const BYTES_PER_MIB: u64 = 1024 * 1024;
 
-pub(crate) fn write_sparse_chunk(out: &mut File, chunk: &[u8]) -> std::io::Result<()> {
+pub(crate) const MIN_ROOTFS_MIB: u32 = read_unpacked_mib(ROOTFS_IMG_GZ);
+pub(crate) const MIN_VOLUME_MIB: u32 = read_unpacked_mib(VOLUME_IMG_GZ);
+
+const fn read_unpacked_mib(gz: &[u8]) -> u32 {
+    match gz.last_chunk::<4>() {
+        Some(unpacked_bytes) => u32::from_le_bytes(*unpacked_bytes).div_ceil(1 << 20),
+        None => 0,
+    }
+}
+
+fn write_sparse_chunk(out: &mut File, chunk: &[u8]) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     if chunk.iter().all(|byte| *byte == 0) {
         let offset = i64::try_from(chunk.len()).map_err(std::io::Error::other)?;
@@ -47,229 +61,143 @@ pub(crate) fn write_sparse_chunk(out: &mut File, chunk: &[u8]) -> std::io::Resul
     }
 }
 
-fn to_stage_path(path: &Path, attempt: u64) -> PathBuf {
-    path.with_file_name(format!(".terra-stage.{attempt}.{}.tmp", std::process::id()))
-}
-
-fn parse_staged_pid(name: &str) -> Option<u32> {
-    name.strip_prefix('.')?
-        .strip_suffix(".tmp")?
-        .rsplit('.')
-        .next()?
-        .parse()
-        .ok()
-}
-
-/// Remove staging temporaries whose writer is gone: `is_alive` answers for
-/// the pid in a temp's name, and a live writer keeps its temporary - only it
-/// knows how far the write got.
-pub(crate) fn sweep_staging_temps(dir: &Path, is_alive: impl Fn(u32) -> bool) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            continue;
+/// Copy `src` into `out`, leaving a hole for each all-zero chunk, and return the bytes copied. The
+/// caller sets the length: a hole at the end does not extend the file.
+fn copy_sparse(src: &mut impl Read, out: &mut File) -> Result<u64> {
+    crate::sys::make_sparse(out).context("making the image sparse")?;
+    let mut buf = vec![0; 64 * 1024];
+    let mut copied = 0;
+    loop {
+        let read = match src.read(&mut buf) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result.context("reading the image")?,
         };
-        let Some(pid) = entry.file_name().to_str().and_then(parse_staged_pid) else {
-            continue;
-        };
-        if !is_alive(pid) {
-            let _ = std::fs::remove_file(entry.path());
+        if read == 0 {
+            return Ok(copied);
         }
+        write_sparse_chunk(out, &buf[..read]).context("writing the image")?;
+        copied += u64::try_from(read)?;
     }
 }
 
-pub(crate) struct StagedFile {
-    file: File,
-    staging: StagedPath,
-}
-
-struct StagedPath {
-    temporary: PathBuf,
-    destination: PathBuf,
-    #[cfg(unix)]
-    parent: File,
-}
-
-impl Drop for StagedPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.temporary);
-    }
-}
-
-impl StagedFile {
-    pub(crate) fn file_mut(&mut self) -> &mut File {
-        &mut self.file
-    }
-
-    pub(crate) fn new(path: &Path) -> Result<Self> {
-        #[cfg(unix)]
-        let parent = File::open(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new(".")),
-        )?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut attempt = 0u64;
-        let (temporary, file) = loop {
-            let temporary = to_stage_path(path, attempt);
-            if temporary != path {
-                match options.open(&temporary) {
-                    Ok(file) => break (temporary, file),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        return Err(error)
-                            .with_context(|| format!("creating {}", temporary.display()));
-                    }
-                }
-            }
-            attempt = attempt.checked_add(1).context("too many staging files")?;
-        };
-        Ok(Self {
-            file,
-            staging: StagedPath {
-                temporary,
-                destination: path.to_owned(),
-                #[cfg(unix)]
-                parent,
-            },
-        })
-    }
-
-    pub(crate) fn commit(self) -> Result<()> {
-        let Self { file, staging } = self;
-        let result = file.sync_all().context("syncing the staged file");
-        drop(file);
-        result?;
-        std::fs::rename(&staging.temporary, &staging.destination)
-            .with_context(|| format!("installing {}", staging.destination.display()))?;
-        #[cfg(unix)]
-        staging
-            .parent
-            .sync_all()
-            .context("syncing the parent directory")?;
-        Ok(())
-    }
-}
-
-pub(crate) fn staged_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    let mut staged = StagedFile::new(path)?;
-    write(&mut staged.file)?;
-    staged.commit()
-}
-
-fn install_sparse(
+pub(crate) fn stage_sparse(
     path: &Path,
     src: &mut impl Read,
     finish: impl FnOnce(&File, u64) -> Result<()>,
-) -> Result<()> {
-    staged_write(path, |out| {
-        crate::sys::make_sparse(out)
-            .with_context(|| format!("making {} sparse", path.display()))?;
-        let mut buf = vec![0; 64 * 1024];
-        let mut written = 0;
-        loop {
-            let read = match src.read(&mut buf) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                result => result.with_context(|| format!("unpacking {}", path.display()))?,
-            };
-            if read == 0 {
-                break;
-            }
-            write_sparse_chunk(out, &buf[..read])
-                .with_context(|| format!("unpacking {}", path.display()))?;
-            written += u64::try_from(read).unwrap_or_default();
-        }
-        finish(out, written)
+) -> Result<StagedFile> {
+    stage_file(path, |out| {
+        let copied = copy_sparse(src, out)?;
+        finish(out, copied)
     })
 }
 
-/// Write the prebaked root filesystem to `path`, sized to `size_mib` (sparse;
-/// setup's VM grows the filesystem into it).
-pub fn install_or_grow_rootfs_image(path: &Path, size_mib: u32) -> Result<()> {
-    install_or_grow_image(path, size_mib, ROOTFS_IMG_GZ, "hw.rootfs_mib")
+pub(crate) fn stage_rootfs_image(path: &Path, size_mib: u32) -> Result<StagedFile> {
+    stage_image(path, size_mib, ROOTFS_IMG_GZ)
 }
 
-pub fn install_or_grow_volume_image(path: &Path, size_mib: u32) -> Result<()> {
-    install_or_grow_image(path, size_mib, VOLUME_IMG_GZ, "size_mib")
+pub fn install_volume_image(path: &Path, size_mib: u32) -> Result<()> {
+    stage_image(path, size_mib, VOLUME_IMG_GZ)?.commit()
 }
 
-fn install_or_grow_image(path: &Path, size_mib: u32, gz: &[u8], field: &str) -> Result<()> {
-    let target = u64::from(size_mib) * BYTES_PER_MIB;
-    if path.exists() {
-        return grow_image(path, target, field);
-    }
-    // One byte past the cap proves it does not fit without unpacking it all.
-    let mut bounded = flate2::read::GzDecoder::new(gz).take(target + 1);
-    install_sparse(path, &mut bounded, |out, baked| {
-        if target < baked {
-            bail!(
-                "{field} is {size_mib} MiB, but the prebaked filesystem needs at least {} MiB; raise {field}",
-                unpacked_size(gz).div_ceil(BYTES_PER_MIB)
-            );
-        }
-        out.set_len(target)
+fn stage_image(path: &Path, size_mib: u32, gz: &[u8]) -> Result<StagedFile> {
+    stage_sparse(path, &mut flate2::read::GzDecoder::new(gz), |out, _| {
+        out.set_len(u64::from(size_mib) * BYTES_PER_MIB)
             .with_context(|| format!("sizing {}", path.display()))
     })
 }
 
-/// The gzip trailer's ISIZE: the unpacked length modulo 4 GiB, exact for the baked images.
-fn unpacked_size(gz: &[u8]) -> u64 {
-    gz.last_chunk::<4>()
-        .map_or(0, |isize| u64::from(u32::from_le_bytes(*isize)))
+pub(crate) struct ImageGrowth {
+    path: PathBuf,
+    target_bytes: u64,
 }
 
-/// Growing a sparse image is free; shrinking would truncate the filesystem
-/// inside it, so a smaller size only warns and keeps the current size.
-fn grow_image(path: &Path, target: u64, field: &str) -> Result<()> {
-    let image = crate::sys::open_regular_file_for_write(path, false)
-        .with_context(|| format!("opening {}", path.display()))?;
-    let current = image
-        .metadata()
-        .with_context(|| format!("reading {}", path.display()))?
-        .len();
-    let mib = |n: u64| n.div_ceil(BYTES_PER_MIB);
-    let name = path.file_name().unwrap_or(path.as_os_str()).display();
-    match target.cmp(&current) {
-        std::cmp::Ordering::Equal => {}
-        std::cmp::Ordering::Greater => {
-            crate::sys::make_sparse(&image)
-                .with_context(|| format!("making {} sparse", path.display()))?;
-            image
-                .set_len(target)
-                .with_context(|| format!("growing {}", path.display()))?;
-            log::info!(
-                "{field} raised to {} MiB; guest filesystem {} will expand on boot",
-                mib(target),
-                name
-            );
-            eprintln!(
-                "terra: {field} raised to {} MiB - the guest will expand {} on this boot",
-                mib(target),
-                name
-            );
+pub(crate) enum ImageResize {
+    /// The image is the wanted size, or missing.
+    Keep,
+    GrowAndSync(ImageGrowth),
+    TooSmall(String),
+}
+
+impl ImageResize {
+    pub(crate) fn plan(
+        path: PathBuf,
+        size_field: &str,
+        size_mib: u32,
+        applied_size_mib: Option<u32>,
+    ) -> Result<Self> {
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Keep),
+            metadata => metadata.with_context(|| format!("checking {}", path.display()))?,
+        };
+        anyhow::ensure!(
+            metadata.is_file(),
+            "{} is not a regular file",
+            path.display()
+        );
+        let target_bytes = u64::from(size_mib) * BYTES_PER_MIB;
+        Ok(match metadata.len().cmp(&target_bytes) {
+            Ordering::Equal if applied_size_mib == Some(size_mib) => Self::Keep,
+            Ordering::Less | Ordering::Equal => {
+                Self::GrowAndSync(ImageGrowth { path, target_bytes })
+            }
+            Ordering::Greater => {
+                let current_mib = metadata.len().div_ceil(BYTES_PER_MIB);
+                Self::TooSmall(format!(
+                    "{size_field} is {size_mib}, but {} is {current_mib} MiB and cannot shrink - \
+                     set it to {current_mib} or more",
+                    crate::render::escape_printable_path(&path)
+                ))
+            }
+        })
+    }
+
+    pub(crate) fn plan_volume(
+        bx: &BoxRef,
+        volume: &Volume,
+        applied_volumes: &[Volume],
+    ) -> Result<Self> {
+        let applied_size_mib = applied_volumes
+            .iter()
+            .find(|applied| applied.name == volume.name)
+            .map(|applied| applied.size_mib);
+        Self::plan(
+            bx.get_volume_image_path(&volume.name),
+            &format!("`size_mib` of volume '{}'", volume.name),
+            volume.size_mib,
+            applied_size_mib,
+        )
+    }
+}
+
+impl ImageGrowth {
+    fn grow_and_sync(
+        &self,
+        sync: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        let image =
+            crate::sys::open_regular_file_for_write(&self.path, crate::sys::WriteOpen::Existing)?;
+        let grew = image.metadata()?.len() < self.target_bytes;
+        if grew {
+            crate::sys::make_sparse(&image)?;
+            image.set_len(self.target_bytes)?;
         }
-        std::cmp::Ordering::Less => {
-            log::warn!(
-                "{field} is {} MiB but {} is {} MiB; keeping existing filesystem size (`terra rm`, then `terra setup`, rebuilds it)",
-                mib(target),
-                name,
-                mib(current)
-            );
+        sync(&image)?;
+        Ok(grew)
+    }
+}
+
+/// A failure leaves the images it reached larger under the old recipe; running the command again
+/// finishes the change.
+pub(crate) fn grow_images(images: &[ImageGrowth]) -> Result<()> {
+    for image in images {
+        let path = image.path.display();
+        if image
+            .grow_and_sync(File::sync_all)
+            .with_context(|| format!("growing and syncing {path}"))?
+        {
             eprintln!(
-                "terra: warning: {field} is {} MiB but {} is already {} MiB; \
-                 shrinking would truncate the filesystem, so the existing size is kept \
-                 (`terra rm`, then `terra setup`, rebuilds the box at the smaller size)",
-                mib(target),
-                name,
-                mib(current),
+                "terra: {path} grew to {} MiB - the guest expands it at its next writable boot",
+                image.target_bytes / BYTES_PER_MIB
             );
         }
     }
@@ -304,6 +232,10 @@ mod tests {
         assert_eq!(std::fs::read_dir(home.get_path()).unwrap().count(), 0);
     }
 
+    fn plan_resize(path: &Path, size_mib: u32) -> Result<ImageResize> {
+        ImageResize::plan(path.to_path_buf(), "`size_mib`", size_mib, Some(size_mib))
+    }
+
     #[test]
     fn resizing_grows_but_never_shrinks() {
         let dir = tempfile::tempdir().unwrap();
@@ -317,14 +249,101 @@ mod tests {
             .set_len(4 * mib)
             .unwrap();
 
-        grow_image(&img, 4 * mib, "hw.rootfs_mib").unwrap(); // unchanged
-        assert_eq!(std::fs::metadata(&img).unwrap().len(), 4 * mib);
-
-        grow_image(&img, 16 * mib, "hw.rootfs_mib").unwrap(); // grows
+        assert!(matches!(plan_resize(&img, 4).unwrap(), ImageResize::Keep));
+        let ImageResize::GrowAndSync(growth) = plan_resize(&img, 16).unwrap() else {
+            panic!("expected image growth")
+        };
+        grow_images(&[growth]).unwrap();
         assert_eq!(std::fs::metadata(&img).unwrap().len(), 16 * mib);
-
-        grow_image(&img, 8 * mib, "hw.rootfs_mib").unwrap(); // refuses to shrink
+        assert!(matches!(
+            plan_resize(&img, 8).unwrap(),
+            ImageResize::TooSmall(_)
+        ));
         assert_eq!(std::fs::metadata(&img).unwrap().len(), 16 * mib);
+    }
+
+    /// A growth that stops part-way keeps what it did, and the next plan holds only the rest.
+    #[test]
+    fn a_failed_growth_is_finished_by_planning_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second] = ["first.img", "second.img"].map(|name| dir.path().join(name));
+        for image in [&first, &second] {
+            std::fs::write(image, [0; 16]).unwrap();
+        }
+        let plan = || -> Vec<ImageGrowth> {
+            [&first, &second]
+                .into_iter()
+                .filter_map(|image| match plan_resize(image, 1).unwrap() {
+                    ImageResize::GrowAndSync(growth) => Some(growth),
+                    ImageResize::Keep => None,
+                    ImageResize::TooSmall(reason) => panic!("{reason}"),
+                })
+                .collect()
+        };
+        let growth = plan();
+        std::fs::remove_file(&second).unwrap();
+        let error = grow_images(&growth).unwrap_err().to_string();
+        assert!(error.contains("second.img"), "{error}");
+        assert_eq!(std::fs::metadata(&first).unwrap().len(), BYTES_PER_MIB);
+
+        std::fs::write(&second, [0; 16]).unwrap();
+        let rest = plan();
+        assert_eq!(rest.len(), 1);
+        grow_images(&rest).unwrap();
+        assert!(plan().is_empty());
+    }
+
+    /// Once the file length changes, a failed sync still leaves that growth pending until the
+    /// new recipe can be published. This applies to the root and every persistent volume.
+    #[test]
+    fn reconfigure_retries_growth_whose_file_sync_failed() {
+        use crate::state::RecipeUpdate;
+
+        let _home = crate::sys::TestHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let original = "hw: {rootfs_mib: 64}
+setup: {network: {enabled: false}}
+workload: {network: {enabled: false}}
+volumes:
+  - {name: kept, guest: /data, size_mib: 8}
+  - {name: cache, guest: /cache, size_mib: 8, lifetime: setup}
+  - {name: scratch, guest: /scratch, size_mib: 8, lifetime: boot}
+";
+        let bx = crate::cmd::setup::tests::set_up_box(dir.path(), original);
+        let applied = bx.read_applied_recipe().unwrap();
+        let wanted = crate::recipe::parse_recipe(
+            &original
+                .replace("rootfs_mib: 64", "rootfs_mib: 65")
+                .replace("size_mib: 8", "size_mib: 9"),
+            &dir.path().join("dev.yaml"),
+        )
+        .unwrap();
+        let plan = |applied| {
+            let RecipeUpdate::Reconfigure(growth) =
+                bx.plan_recipe_update(applied, &wanted).unwrap()
+            else {
+                panic!("larger images can be applied in place");
+            };
+            growth
+        };
+        let growth = plan(&applied);
+        assert_eq!(growth.len(), 3);
+        for image in &growth {
+            let error = image
+                .grow_and_sync(|file| {
+                    assert_eq!(file.metadata().unwrap().len(), image.target_bytes);
+                    Err(std::io::Error::other("image sync failed"))
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "image sync failed");
+        }
+
+        let retry = plan(&applied);
+        assert_eq!(retry.len(), 3);
+        for image in &retry {
+            assert!(!image.grow_and_sync(File::sync_all).unwrap());
+        }
+        assert!(plan(&wanted).is_empty());
     }
 
     #[test]
@@ -336,17 +355,9 @@ mod tests {
         crate::sys::symlink_file(&redirected, &image).unwrap();
 
         for target in [0, 8, 16] {
-            assert!(grow_image(&image, target, "size_mib").is_err());
+            assert!(plan_resize(&image, target).is_err());
             assert_eq!(std::fs::read(&redirected).unwrap(), b"original");
         }
-        assert!(install_or_grow_rootfs_image(&image, 1).is_err());
-        assert!(install_or_grow_volume_image(&image, 1).is_err());
-    }
-
-    #[test]
-    fn a_rootfs_smaller_than_the_prebaked_image_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(install_or_grow_rootfs_image(&dir.path().join("tiny.img"), 1).is_err());
     }
 
     #[test]
@@ -359,35 +370,13 @@ mod tests {
         bytes.extend(vec![0; 64 * 1024]);
         let mut source = bytes.as_slice();
 
-        install_sparse(&path, &mut source, |out, written| {
-            out.set_len(written)?;
-            Ok(())
-        })
-        .unwrap();
+        stage_sparse(&path, &mut source, |out, copied| Ok(out.set_len(copied)?))
+            .unwrap()
+            .commit()
+            .unwrap();
 
         assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes.len() as u64);
         assert_eq!(std::fs::read(path).unwrap(), bytes);
-    }
-
-    /// Nothing is renamed into place until it is whole, and a payload that was
-    /// refused takes its temporary with it. A leftover named like the thing it
-    /// was going to be is the failure: in a box's state directory
-    /// [`crate::state::BoxRef::unused_volume_images`] would read it as a
-    /// volume image.
-    #[test]
-    fn a_refused_payload_leaves_nothing_behind() {
-        let dir = tempfile::tempdir().unwrap();
-        let img = dir.path().join("vol-data.img");
-
-        // A prebaked filesystem that does not fit is the refusal every caller
-        // can actually reach.
-        assert!(install_or_grow_volume_image(&img, 1).is_err());
-        assert!(!img.exists(), "a half-written image was installed");
-        let left: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert!(left.is_empty(), "a temporary was left behind: {left:?}");
     }
 
     /// resize2fs aborts growing a filesystem with a resize inode past 1024x its
@@ -406,197 +395,17 @@ mod tests {
         }
     }
 
-    /// The refusal names the smallest size that fits, and that size does fit.
+    /// A new image is cut to the size the recipe asks for, so the smallest size a recipe may ask
+    /// for must hold the whole prebaked filesystem.
     #[test]
-    fn a_volume_too_small_for_the_prebaked_filesystem_names_the_minimum() {
-        let dir = tempfile::tempdir().unwrap();
-        let minimum = u32::try_from(unpacked_size(VOLUME_IMG_GZ).div_ceil(BYTES_PER_MIB)).unwrap();
-
-        let err = install_or_grow_volume_image(&dir.path().join("small.img"), minimum - 1)
-            .expect_err("one MiB under the prebaked filesystem");
-        assert!(
-            err.to_string()
-                .contains(&format!("needs at least {minimum} MiB")),
-            "{err}"
-        );
-        install_or_grow_volume_image(&dir.path().join("fits.img"), minimum).unwrap();
-    }
-
-    /// A staged write replaces its target only through the final rename: a
-    /// failure anywhere in filling the temporary leaves what was installed
-    /// byte-identical and takes the temporary with it.
-    #[test]
-    fn a_failed_staged_write_leaves_the_installed_file_alone() {
-        use std::io::Write as _;
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join(crate::state::ROOTFS_FILE);
-        std::fs::write(&target, b"old bytes").unwrap();
-
-        let err = staged_write(&target, |out| {
-            out.write_all(b"half of something")?;
-            anyhow::bail!("the write failed")
-        })
-        .expect_err("the closure failed on purpose");
-        assert!(err.to_string().contains("the write failed"), "{err}");
-        assert_eq!(
-            std::fs::read(&target).unwrap(),
-            b"old bytes",
-            "a failed write replaced the live file"
-        );
-        let left: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(left.len(), 1, "no temporary was left behind: {left:?}");
-
-        staged_write(&target, |out| {
-            out.write_all(b"fresh bytes")?;
-            Ok(())
-        })
-        .expect("an uneventful write installs");
-        assert_eq!(std::fs::read(&target).unwrap(), b"fresh bytes");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+    fn the_smallest_images_hold_the_prebaked_filesystems() {
+        for (gz, min_mib) in [
+            (ROOTFS_IMG_GZ, MIN_ROOTFS_MIB),
+            (VOLUME_IMG_GZ, MIN_VOLUME_MIB),
+        ] {
+            let mut unpacked = flate2::read::GzDecoder::new(gz);
+            let bytes = std::io::copy(&mut unpacked, &mut std::io::sink()).unwrap();
+            assert!(bytes <= u64::from(min_mib) * BYTES_PER_MIB, "{bytes}");
         }
-
-        let target_dir = dir.path().join("target-dir");
-        std::fs::create_dir(&target_dir).unwrap();
-        assert!(staged_write(&target_dir, |_| Ok(())).is_err());
-        assert!(!to_stage_path(&target_dir, 0).exists());
-    }
-
-    #[test]
-    fn stale_staging_files_do_not_block_installation() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("image.img");
-        for attempt in 0..3 {
-            std::fs::write(to_stage_path(&target, attempt), b"stale").unwrap();
-        }
-        staged_write(&target, |out| {
-            std::io::Write::write_all(out, b"new")?;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
-        assert_eq!(std::fs::read(to_stage_path(&target, 0)).unwrap(), b"stale");
-        assert!(!to_stage_path(&target, 3).exists());
-    }
-
-    #[test]
-    fn staging_names_stay_bounded_and_do_not_use_the_destination() {
-        let dir = tempfile::tempdir().unwrap();
-        let reserved_name = to_stage_path(&dir.path().join("file"), 0);
-        for target in [dir.path().join("x".repeat(255)), reserved_name] {
-            let mut staged = StagedFile::new(&target).unwrap();
-            assert_ne!(staged.staging.temporary, target);
-            assert_eq!(staged.staging.temporary.parent(), target.parent());
-            assert_eq!(
-                parse_staged_pid(
-                    staged
-                        .staging
-                        .temporary
-                        .file_name()
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                ),
-                Some(std::process::id())
-            );
-            std::io::Write::write_all(staged.file_mut(), b"new").unwrap();
-            assert!(!target.exists());
-            staged.commit().unwrap();
-            assert_eq!(std::fs::read(&target).unwrap(), b"new");
-            std::fs::remove_file(target).unwrap();
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        }
-    }
-
-    #[test]
-    fn a_staged_symlink_is_not_followed() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("image.img");
-        let redirected = dir.path().join("redirected");
-        std::fs::write(&redirected, b"original").unwrap();
-        crate::sys::symlink_file(&redirected, to_stage_path(&target, 0)).unwrap();
-
-        staged_write(&target, |_| Ok(())).unwrap();
-        assert!(target.is_file());
-        assert_eq!(std::fs::read(&redirected).unwrap(), b"original");
-    }
-
-    #[test]
-    fn a_staged_write_replaces_a_symlink_destination() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("image.img");
-        let redirected = dir.path().join("redirected");
-        std::fs::write(&redirected, b"original").unwrap();
-        crate::sys::symlink_file(&redirected, &target).unwrap();
-
-        staged_write(&target, |_| Ok(())).unwrap();
-        assert!(std::fs::symlink_metadata(&target).unwrap().is_file());
-        assert_eq!(std::fs::read(&redirected).unwrap(), b"original");
-    }
-
-    #[test]
-    fn a_staged_write_follows_a_parent_symlink() {
-        let dir = tempfile::tempdir().unwrap();
-        let real_parent = dir.path().join("real");
-        std::fs::create_dir(&real_parent).unwrap();
-        let linked_parent = dir.path().join("linked");
-        crate::sys::symlink_dir(&real_parent, &linked_parent).unwrap();
-
-        staged_write(&linked_parent.join("image.img"), |_| Ok(())).unwrap();
-        assert!(real_parent.join("image.img").is_file());
-    }
-
-    #[test]
-    fn read_stage_pid_from_the_writer_name() {
-        assert_eq!(parse_staged_pid(".rootfs.img.42.tmp"), Some(42));
-        assert_eq!(parse_staged_pid(".boot-deadbeef.7.tmp"), Some(7));
-        for other in ["vol-data.img", ".half", ".x.nopid.tmp", "", ".tmp"] {
-            assert_eq!(
-                parse_staged_pid(other),
-                None,
-                "{other:?} is not a staging temp"
-            );
-        }
-    }
-
-    /// The staging sweep trusts only the pid in the name: a writer
-    /// that may still be running keeps its temporary, a dead one's is taken,
-    /// and anything not named like a staging temp is nobody's to remove.
-    #[test]
-    fn a_sweep_takes_a_dead_writers_temp_and_keeps_a_live_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let mine = format!(".rootfs.img.{}.tmp", std::process::id());
-        std::fs::write(dir.path().join(&mine), b"staging").unwrap();
-        std::fs::write(dir.path().join(".vmlinux-abc.4242.tmp"), b"staging").unwrap();
-        std::fs::write(dir.path().join("vol-data.img"), b"installed").unwrap();
-        std::fs::write(dir.path().join(".stray"), b"?").unwrap();
-
-        sweep_staging_temps(dir.path(), |pid| pid == std::process::id());
-
-        assert!(
-            dir.path().join(&mine).exists(),
-            "our own staging temp was swept"
-        );
-        assert!(!dir.path().join(".vmlinux-abc.4242.tmp").exists());
-        assert!(
-            dir.path().join("vol-data.img").exists(),
-            "an installed file was swept"
-        );
-        assert!(
-            dir.path().join(".stray").exists(),
-            "something not ours was swept"
-        );
-
-        // Under a box's lock no writer predates the run: everything staged goes.
-        sweep_staging_temps(dir.path(), |_| false);
-        assert!(!dir.path().join(&mine).exists());
     }
 }

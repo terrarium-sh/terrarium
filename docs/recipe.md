@@ -1,21 +1,43 @@
 # Recipe reference
 
-A recipe is the YAML policy for one box: its resources, host access, network
-and workload. `terra setup` applies a copy to the box; edit the source recipe and
-run setup again to apply a change. A project's `terra.yaml` maps box names to
-recipes; see [the manifest reference](manifest.md).
+A recipe is a YAML file that defines a box's resources, host access, network
+policy and workload.
 
-A key written twice in one mapping is refused, and so is a document whose
-aliases expand it past the 2 MiB recipe limit.
+`terra <box> setup` builds a fresh guest root filesystem and saves the
+approved configuration as the **applied recipe**. The box uses that copy
+on subsequent boots. To update it, see [applying changes](#applying-changes).
 
-Keep recipes and manifests out of writable shares, because the guest could edit
-them. Setup shows a new or changed recipe and asks before applying it. See
-[where recipes live](security.md#where-recipes-live).
+- Configure [resources and storage](#resources-and-storage), [mounts](#mounts)
+  and [network access](#network).
+- Set [environment variables](#environment) or reuse YAML values with
+  [recipe variables](#variables).
+- Define [setup and workload commands](#processes), run [containers](#containers)
+  or use [WireGuard](#wireguard).
 
-An empty recipe gives 2 vCPUs, 1024 MiB RAM, a 512 MiB root filesystem, an
-interactive shell and no setup or workload mounts. Networking is enabled with
-an empty allowlist, so external connections are blocked. Every field except
-[`vars`](#variables):
+## Example recipe
+
+In a project without a manifest, name the file after the lowercase box name,
+such as `dev.yaml`. A [project manifest](manifest.md) can name an explicit
+recipe path. Keep both files outside writable mounts so the guest cannot edit
+them. See [where recipes live](security.md#where-recipes-live).
+
+Recipes have a 2 MiB limit, including after YAML alias expansion and variable
+substitution. Write each key once per mapping.
+
+An empty recipe gives the box 2 vCPUs, 1024 MiB of RAM, a 512 MiB root
+filesystem and an interactive shell. It shares no host directories. Networking
+is enabled with an empty allowlist, which blocks external connections.
+
+This example installs Node.js during setup and publishes the app on host
+port 3000 when the workload runs.
+
+- Create an empty `./setup` directory in the project directory.
+- Put a Node.js project in `./app` with its dependencies already installed
+  for Alpine Linux. Its `dev` script must accept `--host` and `--port`.
+- Create `~/.config/dev.env` or omit `env_file`.
+
+See [variables](#variables) and [overlay volume](#overlay-volume) for the
+other recipe fields.
 
 ```yaml
 hw:
@@ -30,16 +52,11 @@ volumes:
     guest: /data
     size_mib: 1024
     lifetime: box
-  # rootfs_overlay: true needs hw.rootfs_readonly: true
-  # - name: changes
-  #   rootfs_overlay: true
-  #   size_mib: 1024
-  #   lifetime: boot
 env:
   MODEL: example
-env_file: ~/.config/dev.env  # outside every :rw mount; create it, or omit env_file
+env_file: ~/.config/dev.env
 setup:
-  run: [apk add --no-cache git]
+  run: [apk add --no-cache git nodejs npm]
   workdir: /setup
   mounts:
     - ./setup:/setup:ro
@@ -52,85 +69,105 @@ setup:
 workload:
   workdir: /work
   mounts:
-    - .:/work:rw
+    - ./app:/work:rw
   network:
     enabled: true
     mode: allowlist
     allow: [db.local:5432]
     hosts:
       - { name: db.local, addr: HOST_LOOPBACK }
-    ports: ["3000:80"]
+    ports: ["3000"]
   on_start: [echo ready]
   pre_stop: [echo stopping]
   daemons: []
   sudo: [apk]
-  run: exec npm run dev
+  run: exec npm run dev -- --host 0.0.0.0 --port 3000
 ```
 
 ## Resources and storage
 
-- `hw.cpus`, `hw.mem_mib` and `hw.rootfs_mib` set the vCPUs, guest RAM and root
-  filesystem size. The root filesystem is sparse but never grows past
-  `rootfs_mib`.
-- `hw.rootfs_readonly: true` keeps the root image unchanged on every boot after
-  setup. See [read-only root](#read-only-root).
-- `components.memory_mib` caps the memory of each of Terra's device
-  components: 16 MiB by default and at minimum. Most recipes leave it out.
+- `hw.cpus` and `hw.mem_mib` set the vCPU count and guest RAM. Applied
+  changes take effect on the next boot.
+- `hw.rootfs_mib` sets the size of the root filesystem. The root image is
+  sparse, so it allocates host disk space as the guest writes data.
+- `hw.rootfs_readonly: true` makes the root image [read-only](#read-only-root)
+  during workload boots.
+- `components.memory_mib` sets the per-device limit on Wasm linear memory.
+  The default and minimum are 16 MiB. With networking enabled, the vsock
+  frontend uses a higher minimum to accommodate its flow table. See
+  [security limits](security.md#limits).
 
-`volumes` are private guest disks, deleted by `terra rm`. Each needs:
+### Volumes
 
-- a `name` of up to 247 ASCII letters, digits, `.`, `-` or `_`, unique ignoring
-  case. It cannot end in a dot or be a Windows device name such as `CON`.
-- an absolute `guest` path other than `/`, or `rootfs_overlay: true` to take a
-  read-only root's writes instead (see [overlay volume](#overlay-volume)).
-- a `size_mib` of at least 8. Writes past it fail.
+`volumes` defines private disks for a box. Each entry needs a `name`, a
+`size_mib` of at least 8 and an absolute `guest` mount path below `/`. Use
+`rootfs_overlay: true` in place of `guest` for an [overlay volume](#overlay-volume).
+A name can use 1–247 ASCII letters, digits, dots, hyphens or underscores.
+Names are case-insensitively unique. Trailing dots and Windows device names
+such as `CON` are reserved.
 
-`lifetime` says how long a volume's data lasts. The default, `box`, keeps it
-across restarts. `boot` gives the volume an empty filesystem of `size_mib` on
-every boot, even after a crash, so nothing written to it survives a restart.
+| `lifetime` | When Terra creates an empty volume |
+| --- | --- |
+| `box` (default) | At setup, if the volume has no image yet. Data survives workload boots and later setups. |
+| `setup` | On every setup. Data survives workload boots. |
+| `boot` | On every boot, including setup and the first boot after a crash. |
 
-Each phase has at most 32 mounts and volumes combined on x86_64, or 11 on
-AArch64.
+Each phase supports up to 32 host mounts and volumes combined on x86-64, or
+11 on ARM64. `terra <box> rm` deletes the box's storage, including all its
+volumes, and keeps the applied recipe. To remove
+images the applied recipe no longer names, run `terra <box> storage prune`.
+Renaming a volume creates an empty one and leaves the old image available
+until you prune it.
 
-Changing `rootfs_mib` rebuilds the root filesystem at the new size at the next
-`terra <box> setup`, so it can shrink as well as grow. Any change to
-`volumes`, a size included, also rebuilds the root and reruns setup, because
-setup can write into volumes. Growing a
-`lifetime: box` volume takes effect at that setup; its image never shrinks. A
-`lifetime: boot` volume
-is recreated at its configured size on every boot, so it can shrink as well as
-grow. Renaming a volume creates a new empty one and leaves the old image
-behind.
-`terra <box> storage prune` removes images no longer named by the recipe. To
-start with empty volumes, run `terra <box> rm` and set the box up again.
-`terra <box> storage export` writes the applied recipe, including inline `env:`
-values, and the images. `storage import` asks before applying that recipe;
-without a terminal, pass the hash its refusal prints with `--trust-recipe=HASH`.
-Import leaves the box stopped and ready to start with `terra <box>`.
-The imported recipe's `workload.mounts` and `env_file` resolve against the
-importing project, so those paths must exist there. Import does not ask about
-setup, which already ran where the box was exported; the box's first rebuild on
-this host asks for approval of its `setup.network`, `setup.run` and local
-`setup.mounts` targets.
+### Resizing images
+
+`terra <box> reconfigure` grows the root image or the image of a `box` or
+`setup` volume in place. On the next boot that can write to the image, the
+guest expands the filesystem to fill it. If that expansion fails, the boot
+fails. To build a larger filesystem for a root that stays read-only on workload
+boots, run `terra <box> setup`.
+
+For a smaller root or a smaller `lifetime: setup` volume, run setup to
+recreate them. To start with a smaller `lifetime: box` volume, give it a new
+name and run setup. A `lifetime: boot` volume can grow or shrink with
+`reconfigure` because Terra creates it at the next boot.
+
+### Export and import
+
+After setup or import, stop the box and run `terra <box> storage export FILE`.
+The export contains the applied recipe (including inline `env` values), the
+root image and each `box` and `setup` volume image named in the recipe.
+Supply any `env_file` and host mount contents separately.
+
+`terra <box> storage import FILE` restores the export into a new or stopped
+box. Relative host paths in `workload.mounts` and `env_file` resolve against
+the destination project. Their targets must exist on that host. See
+[export and import](usage.md#export-and-import) for image checks and
+approval of the embedded recipe.
+
+Import leaves the box stopped. Run `terra <box>` to boot the imported root
+image. A later setup replaces the image and requires the `setup.mounts` host
+directories.
 
 ### Read-only root
 
-With `hw.rootfs_readonly: true`, the root image never changes after setup. Setup
-prepares and writes it as usual; every other boot attaches it read-only on the
-host, so not even guest root can change it. `lifetime: box` volumes and
-writable workload mounts still persist.
+With `hw.rootfs_readonly: true`, setup prepares the root image with write
+access. For workload boots, the host attaches the image read-only, which
+protects it from writes even by guest root. Package installs and `terra put`
+fail with `EROFS` when they write to a read-only path on the root filesystem.
 
-Without an [overlay volume](#overlay-volume), every later write to the root
-fails with `EROFS`: from the workload, daemons, `on_start`, `pre_stop`, `workload.sudo`,
-`exec --root` and `terra put`, so a runtime `apk add` fails too. The
-workload's home, `/home/terri`, is read-only as well. To get a writable home,
-add a `lifetime: boot` volume at `/home/terri`; it starts empty on every boot.
-`/tmp`, `/var/tmp` and `/run` are tmpfs in guest RAM.
+Use an [overlay volume](#overlay-volume) for a writable root during one boot,
+or mount a `lifetime: boot` volume at `/home/terri` for a writable home
+directory. That volume starts empty at every boot, including setup, so files
+that `setup.run` writes to `/home/terri` are lost. `/run` always uses tmpfs in
+guest RAM. With a read-only root and no overlay, `/tmp` and `/var/tmp` also use
+tmpfs.
 
 #### Overlay volume
 
-A volume with `rootfs_overlay: true` in place of `guest` makes a read-only root
-writable for one boot:
+A volume with `rootfs_overlay: true` holds a workload boot's writes to the
+root filesystem. The root image is the read-only lower layer. The overlay
+volume is the writable upper layer.
 
 ```yaml
 hw: {rootfs_readonly: true}
@@ -138,116 +175,104 @@ volumes:
   - {name: changes, rootfs_overlay: true, size_mib: 4096, lifetime: boot}
 ```
 
-The guest's root is an overlay: the root image below, unchanged, and the volume
-on top, which takes every write to the root. The volume is never mounted at a
-guest path. It needs `hw.rootfs_readonly: true` and `lifetime: boot`, and a box
-has at most one. Root writes past its `size_mib` fail with `ENOSPC`.
+A box can have one overlay volume. Set `hw.rootfs_readonly: true` and
+`lifetime: boot`, and omit `guest`. Writes fail with `ENOSPC` when the volume
+fills up.
 
-Everything written to the root lasts until the box stops: installed packages,
-edits under `/etc`, the home directory, `/tmp`, `/var/tmp` and `/var/log`. The
-next boot, even after a crash, starts again from the image setup left. To keep
-something, install it in `setup.run` and run setup, or write it to a mount or a
-`lifetime: box` volume, such as one at `/var/log`.
+Each workload boot starts with an empty overlay over the root image from
+setup. Package installs, changes in `/etc` and other overlay writes last for
+that boot. To keep changes across boots, make them in `setup.run` or write
+data to a writable host mount or a `lifetime: box` volume. A
+`lifetime: setup` volume keeps data until the next setup.
 
-Programs can tell the root is an overlay:
-
-- Renaming a directory that came from the image fails with `EXDEV`; `mv` falls
+- Renaming a directory from the lower layer fails with `EXDEV`. `mv` falls
   back to copying.
-- A file's inode number changes when it is first modified, and hard links to a
-  file from the image split.
-- Container engines cannot keep their storage on the root; see
-  [containers](#containers).
+- Modifying a file from the lower layer changes its inode number and splits
+  any hard links to it.
+- Podman's overlay driver needs a [separate volume for storage](#containers).
 
 ## Mounts
 
-A recipe has two mount lists, one per phase. `setup.mounts` exist only while
-setup prepares the root image. `workload.mounts` exist only during normal runs -
-`on_start`, the workload, daemons, `pre_stop` and `exec`. There is no
-inheritance: a host directory needed in both phases is listed in both.
+`setup.mounts` shares host directories while setup builds the root filesystem.
+`workload.mounts` shares directories during workload boots, including for
+lifecycle commands and `exec`. To share a directory in both phases, list it
+in both sections.
 
-Each mount is written `HOST:GUEST:MODE`. `MODE` is required: `ro` protects host
-inputs from changes, `rw` lets the guest write them. `GUEST` is an absolute path
-other than `/` and holds no `:`. terra reads a mount from the right: `MODE`
-after the last `:`, `GUEST` after the one before it, so a Windows host such as
-`C:\src:/src:ro` keeps its drive. Host paths are relative to the project
-directory, and `~` means your own home: `~/src:/src:rw`,
-`~/.cache/pip:/root/.cache/pip:ro`.
-Terra checks the `setup.mounts` host directories when setup creates or
-rebuilds the root image. A dry run checks them if it would build the root.
-`terra show` displays the setup mount declarations without checking their
-host targets. Normal boots, imports and setup runs that keep the root can
-proceed even when setup mount sources are missing.
+Write each mount as `HOST:GUEST:MODE`. Use `ro` for read-only access or `rw`
+for read-write access. `GUEST` is an absolute path below `/` and cannot contain
+a colon. Relative host paths start at the project directory. Use `~` for your
+home directory or `~/` for a path inside it. A Windows drive letter is part of
+`HOST`, as in `C:\src:/src:ro`.
 
-The same guest path may appear in both lists because those shares attach in
-separate phases.
-Within each phase, mount and volume guest paths must be separate: neither
-duplicate nor nested targets are allowed. Mount at separate paths and use a
-symlink in a guest-owned directory where a tool needs a different layout.
-Mount host directories must be separate the same way, whatever their modes:
-through an outer mount the guest could move an inner one aside, so that the
-next boot mounts a directory the guest made.
+### Path rules
 
-A mount gives the guest that directory and nothing outside it: guest paths and
-symlinks cannot escape it. Read-only mounts reject writes and metadata changes.
-File names containing `\` or `:` are refused on every host with `Invalid
-argument`, because Windows would store them as subfolders and alternate data
-streams. A host file named so still shows in listings but cannot be opened.
+- Within a phase, choose separate guest paths for mounts and volumes so no
+  path contains another. The same guest path can appear in both mount lists.
+  Use a symlink in a guest-owned directory if a tool needs a different layout.
+- Within a phase, choose distinct host directories with no directory nested
+  inside another. This applies to both access modes. A writable outer mount
+  would let the guest replace an inner source before the next boot.
+- Setup checks its host directories even on a dry run. `terra <box> show`
+  verifies the applied workload mounts and displays the setup declarations
+  even after their directories are gone. Workload boots, import and
+  `reconfigure` can proceed without the setup directories.
 
-What works through a mount:
+### File operations
 
-- Ordinary file I/O, executing files and `mmap`.
-- Relative symlinks. Windows hosts store them WSL-style, and Windows itself
-  does not follow them.
-- Permission bits on Linux and macOS hosts. On Windows, only the write bits
-  work: they map to the file's read-only attribute.
+Mounts support file I/O, executable files, `mmap` and relative symlinks.
+Paths and symlinks stay within the shared host directory. On Windows hosts,
+Terra stores symlinks in the WSL format, which Windows itself cannot follow.
+Names containing `\` or `:` can appear in listings, but opening them fails
+with `Invalid argument` on every host. Windows interprets those characters as
+a path separator or an alternate data stream.
 
-What does not: host `chmod`/`chown`, xattrs, locks shared between boxes, and
-non-UTF-8 names. Guest file ownership is synthetic. Use a volume when an
-application needs full Linux filesystem behavior.
+Read-only mounts reject writes and metadata changes. On writable mounts,
+`chmod` works on Linux and macOS hosts. On Windows, it maps write bits to a
+regular file's read-only attribute. Guest ownership on a mount is synthetic,
+so use a volume if you need to change ownership or use extended attributes or
+non-UTF-8 names. File locks on mounts are local to the box.
 
-**Shutdown.** Guest writes reach the host file as they happen, so stopping a box
-does not lose them. Terra also gives each mount one second to sync open files
-to disk; if that fails or times out, Terra logs an I/O error and the host OS
-writes the data out as usual.
-
-**File events.** Host edits reach the guest through the cache below, not as
-`inotify` events. Guest `inotify` reports changes made inside the box, so a
-watcher that must see host edits needs its polling mode.
-
-**Caching.** The guest trusts a looked-up name and its attributes for up to
-one second. Host changes show within that second to lookups and new opens; a file the
-guest already holds open or has mapped can keep its cached contents.
+- **File events.** Guest `inotify` reports changes made inside the box.
+  Configure file watchers to poll for host edits.
+- **Caching.** The guest caches names and attributes for up to one second, and
+  also that a name does not exist. Lookups and new opens see host changes within
+  that interval. Open or memory-mapped files can keep cached contents.
+- **Shutdown.** Terra passes guest writes to the host file as they arrive. At
+  shutdown, it waits up to one second per mount to sync open writable files
+  to disk. If the sync fails or times out, Terra reports an I/O error and the
+  host OS writes the data to disk later.
 
 ## Environment
 
-`env` sets literal variables for both phases and guest processes. Interactive
-reviews show the values. Unattended refusals hide them, but the hash still
-covers them. `env_file` names a dotenv file. Relative paths start at the project
-directory and `~/` starts at your home directory. The file's `KEY=VALUE` lines
-override `env`. Blank lines and `#` comments are allowed. Setup and import
-refuse an `env_file` that a `:rw` mount of either phase reaches, since the
-guest could rewrite it. A `:ro` mount is fine.
-`terra <box> show` prints inline `env` values but never the contents of `env_file`.
+`env` sets literal environment variables for guest processes in both phases.
+`terra <box> show` displays applied inline values. Interactive reviews can show
+proposed values. Unattended dry runs, unattended approval errors and
+`show --diff` redact them. Recipe and manifest hashes cover the values written
+in those files.
+
+`env_file` points to a host file of up to 1 MiB. On every boot, Terra reads its
+`KEY=VALUE` lines and applies them over `env`. Write one assignment per line
+and use lines starting with `#` for comments. Terra skips blank lines and treats
+values as text. Use a path relative to the project directory or a leading `~/`
+for a path under your home directory. Keep the file outside writable mounts
+in both phases. `terra <box> show` omits its contents.
 
 ## Variables
 
-`vars` declares named values and their defaults, so boxes that share one recipe
-through [`terra.yaml`](manifest.md) can differ. A var is any YAML value, with
-YAML's type.
+`vars` declares YAML values for reuse in a recipe. A box can override those
+defaults in [`terra.yaml`](manifest.md).
 
-- **`${{ name }}`** as a whole value puts the var's value there, with its type:
-  `cpus: ${{ cpus }}` is a number when `cpus` is. Quotes around the placeholder
-  change nothing.
-- **`${{ ...name }}`** as one item of a list puts the items of the list var
-  `name` in its place; an empty list leaves nothing. A list var as a plain item
-  is one item holding a list.
-- **`${{ ...name }}:`** as a key with no value puts the entries of the map var
-  `name` in its place. When a spread key collides with another key, the later
-  one wins.
-- **Inside other text**, as in `listen: 127.0.0.1:${{ port }}`, a placeholder
-  takes a text, number or boolean var as its text, and an empty var adds
-  nothing. The text is added after YAML is read, so a value may hold quotes,
-  `#`, `: ` or line breaks.
+| Where the placeholder appears | Effect |
+| --- | --- |
+| `${{ name }}` as the whole value | Preserves the variable's type even when quoted. `cpus: ${{ cpus }}` inserts an integer if the variable holds an integer. |
+| `${{ name }}` within text | Inserts a string, number or boolean as text. A null variable inserts empty text. |
+| `${{ ...name }}` as a list item | Inserts each item from the variable's list. An empty list adds zero items. `${{ name }}` adds the entire list as one item. |
+| `${{ ...name }}:` as a mapping key with no value | Inserts the entries of the variable's mapping. If a spread introduces a duplicate key, the later entry wins. |
+
+Every placeholder must name a declared variable. A placeholder in a key must
+be a whole mapping spread. Quote placeholders inside `[ ]` or `{ }`. In the
+example, both phases use the shared mount and the Alpine package server.
+The workload adds a mount and another allowed destination.
 
 ```yaml
 vars:
@@ -266,6 +291,7 @@ setup:
   network:
     allow: ${{ base_allow }}
 workload:
+  workdir: /work
   mounts:
     - ${{ ...shared_mounts }}
     - ./out:/out:rw
@@ -274,71 +300,86 @@ workload:
   run: ./start.sh --mode ${{ mode }}
 ```
 
-A recipe with `vars`, or one given vars by `terra.yaml`, is read as YAML and
-written back out, so quote text whose spelling matters. Unquoted, `True`, `0x1F`
-and `+5` become `true`, `31` and `5`, while `'True'` and `'007'` stay as
-written. An unquoted decimal such as `3.10` is refused anywhere in such a
-recipe and in `terra.yaml`'s vars; write `'3.10'`. A quoted number is text,
-which a number field such as `cpus` refuses. A key or list item with no value
-is left out, whether written empty or filled from an empty var, so an empty
-section reads as its defaults.
+Terra parses YAML before inserting variables. Inserted text can contain
+quotes, `#`, `: ` or line breaks. Terra substitutes each variable once and
+leaves shell expressions such as `${HOME}` alone. To insert a literal `${{`,
+put it in a variable value.
 
-In a recipe with vars, every placeholder must name a declared var. A key takes a
-placeholder only as a whole `${{ ...name }}` spread, and a var's value is not
-filled again, so a literal `${{` goes in a var's value.
-Quote a placeholder inside `[ ]` or `{ }`. Shell syntax such as `${HOME}` is
-left alone, and a recipe without `vars` is used exactly as written. Setup
-applies the filled-in recipe, without `vars` and comments, so storage exports
-include the values. Keep secrets in `env_file` outside every `:rw` mount.
+Quote values whose spelling matters. With substitution, unquoted `True`, `0x1F`
+and `+5` become `true`, `31` and `5`. Quoted values such as `'True'`, `'007'`
+and `'3.10'` keep their spelling. Always quote decimals. In a recipe with
+variables, Terra refuses an unquoted decimal such as `3.10`, including in the
+manifest's `vars`. Fields such as `cpus` require integers. Terra drops null
+values and list items during expansion, so a section set to null uses its
+defaults.
+
+When Terra expands variables, the applied recipe and storage export contain
+the expanded YAML with `vars` and comments removed. Keep secrets in an
+`env_file` outside writable mounts.
 
 ## Network
 
-Each phase has its own rules: `setup.network` applies while setup builds the
-root, and `workload.network` applies to every other boot. Both take the same
-fields; a port in `setup.network.ports` is published only while setup runs. A
-phase without `network` gets the defaults: networking on, nothing allowed. To give both
-phases the same rules, keep them in a [var](#variables).
+`setup.network` and `workload.network` accept the same fields. Each applies
+only during its own phase. Both default to enabled networking with an empty
+allowlist. Use a [variable](#variables) to share rules between phases.
 
-`enabled` defaults to `true`. `enabled: false`, as in
-`workload: {network: {enabled: false}}`, keeps only guest-local networking:
-loopback and terra sessions work, external connections fail and no broker runs.
-Such a phase must use allowlist mode with empty `allow`, `hosts` and `ports`.
-For how rules are enforced, see [network](security.md#network).
+`enabled: false` disables external networking and the network broker. Guest
+loopback and Terra sessions still work. Terra refuses it in a phase that sets
+`mode: unrestricted-public` or has entries in `allow`, `hosts` or `ports`.
 
-- **`mode: allowlist`** (default) allows nothing until an `allow` entry names a
-  hostname, IP or CIDR, optionally with `:PORT`. Hostnames match exactly;
-  `*.example.com` matches subdomains but not `example.com`. No address range
-  opens the host's loopback, not even `0.0.0.0/0`: allow `HOST_LOOPBACK` for it.
-- **`mode: unrestricted-public`** allows public addresses, including public
-  addresses on your LAN. The host's own interface IPs, private and link-local
-  ranges, and cloud-metadata addresses still need an explicit rule.
-- **`hosts`** adds local DNS records. `HOST_LOOPBACK` names the Terra host. A
-  record alone allows nothing; add a matching `allow` rule.
-- **`ports`** publishes a guest listener on host loopback. `"8080"` maps the
-  same port, `"3000:80"` maps host 3000 to guest 80, and `/udp` selects UDP, as
-  in `"5353:53/udp"`. TCP and UDP can share a host port. The guest service must
-  listen on all interfaces, such as `0.0.0.0`: a listener on `127.0.0.1` alone
-  is unreachable.
+### Outbound access
 
-Limits:
+- **`mode: allowlist`** permits destinations listed in `allow`. Use a
+  hostname, IP address or CIDR range. Add `:PORT` to limit the rule to one
+  port, with brackets around an IPv6 address as in `[2001:db8::1]:443`.
+  `*.example.com` matches subdomains. Add `example.com` to cover the domain
+  itself.
+- **`mode: unrestricted-public`** permits public addresses, including public
+  addresses on your LAN. The host's own interface addresses, private and
+  link-local ranges, and cloud-metadata addresses still need explicit rules.
+- **`hosts`** adds local DNS records. To let the guest reach a service on
+  host loopback, use `HOST_LOOPBACK` in `allow` or as the address of a `hosts`
+  record with a matching `allow` rule. Address ranges such as `0.0.0.0/0`
+  leave host loopback closed.
 
-- A box has at most 1024 network flows at once, outbound and published
-  together.
+In both modes, Terra drops private, link-local, cloud-metadata and host
+interface addresses from DNS answers. An `allow` rule such as `nas.lan:445` is
+not enough if the name resolves to one of them. To reach such a host by name,
+define the name in `hosts` and list it in `allow`. You can also allow its IP
+address and connect to that address.
+
+See [network enforcement](security.md#network) for how destination rules
+are checked.
+
+### Published ports
+
+`ports` publishes guest services on host loopback. `"8080"` uses the same port
+on both sides. `"3000:80"` maps host port 3000 to guest port 80. TCP is the
+default. Add `/udp` for UDP, as in `"5353:53/udp"`. TCP and UDP can share a
+host port. Bind the guest service to an address reachable from its network,
+such as `0.0.0.0`, so Terra can forward traffic to it.
+
+### Network limits and DNS
+
+- A box supports at most 1024 network flows at once, counting outbound
+  flows and published-port traffic together.
 - A UDP datagram carries at most 4 KiB.
-- DNS answers A and AAAA queries only; MX, TXT, SRV and other types come back
-  empty. The host follows CNAMEs, so the guest gets addresses under the name it
-  asked for, and only that name needs an `allow` rule.
-- In allowlist mode, or with `hosts` records, all guest DNS goes to Terra's
-  resolver, so an `allow` rule for port 53 is refused.
-- An address learned from a lookup allows new connections for 60 seconds unless
-  a new lookup renews it; open connections are unaffected.
-- `ping` to external hosts does not work: there is no ICMP forwarding.
+- In allowlist mode, or with `hosts` records, Terra handles DNS traffic on
+  port 53 and rejects `allow` rules that explicitly target that port. Terra's
+  resolver returns records for A and AAAA queries and empty answers for other
+  types. The host follows CNAMEs. In allowlist mode, add an `allow` rule for
+  the name the guest queries.
+- In allowlist mode, a successful lookup for an allowed external name allows
+  new connections for 60 seconds to the returned addresses on the rule's
+  ports. Another lookup renews the window. Open TCP connections continue.
+  Terra checks the grant for outbound UDP sends and replies.
+- Terra forwards TCP and UDP only, so external `ping` fails.
 
 ### Proxies
 
-Rules match addresses, not TLS names or request contents. To filter by
-hostname, or to keep API keys out of the box, allow only a proxy and point the
-guest at it:
+To filter requests by hostname or keep API keys out of the box, allow only a
+proxy and configure guest clients to use it. This recipe gives both phases
+access to a proxy on the host's loopback interface.
 
 ```yaml
 vars:
@@ -357,71 +398,74 @@ env:
   http_proxy: http://proxy.local:3128
 ```
 
-The proxy decides which names the guest reaches, and it can add credentials to
-requests so the real key never enters the box. Setup commands use the proxy too,
-because the example gives both phases the same rules.
-Adding headers to HTTPS requests needs a proxy that terminates TLS, with its CA
-installed in the guest. Tools that ignore the proxy variables cannot connect.
+The proxy decides which destinations the guest can reach and can add
+credentials to requests. To add headers to HTTPS requests, configure the
+proxy to terminate TLS and install the proxy's CA certificate in the guest.
 
 ## Processes
 
-- Setup prepares the root image in an isolated VM with `setup.mounts` and the
-  recipe's volumes, and sizes the root image and `lifetime: box` volumes. A
-  start never prepares the root image. Running setup again on an unchanged
-  recipe boots no VM.
-- `setup.run` runs as guest root whenever setup builds a new root image (the
-  first setup, a recipe change that rebuilds and `--rebuild`). The workload
-  user `terri` already exists. Setup's writes under a volume's `guest` path
-  land in the volume, so a `lifetime: boot` volume loses them at the next boot.
-  Setup runs under `setup.network` and prints its output. A failed setup
-  leaves no successful stamp, so the next setup builds the root again.
-- Both phases start in their own `workdir`: `setup.workdir` defaults to `/`,
-  and `workload.workdir` defaults to `/home/terri`. Setup enters its workdir
-  after attaching setup mounts and volumes; a missing directory is created when
-  its filesystem is writable, and an unusable path fails setup. Setup creates
-  runtime mount points as root and missing `workload.workdir` directories as
-  `terri`. Existing directories keep their ownership, including a directory
-  created for `setup.workdir`; use `setup.run` to change its ownership if the
-  workload needs write access. Paths prepared in the root image support a
-  read-only runtime root.
-  Mounts can hide those paths: the workdir must exist on the filesystem visible
-  at runtime, or that filesystem must be writable so the directory can be created.
-- Every workload boot writes `/terra/README.md` for software inside the box.
-  It describes the user, root filesystem, workload, mounts and egress policy.
-  Its configuration lists environment variable names and omits their values,
-  the host `env_file` path and the setup section.
-- `workload.on_start` runs as guest root before every workload start.
-- `workload.pre_stop` runs during an orderly stop.
-- `on_start` and `pre_stop` output go to the box's session.
-- Lifecycle commands write to the box's terminal, so tools that detect one show
-  colors and progress bars.
-- `on_start`, `pre_stop`, daemons and the workload run in `workload.workdir`.
-- `workload.daemons` are background shell commands. A nonzero exit restarts the
-  daemon after one second; exit zero ends it.
+### Setup commands
 
-The workload and daemons run as `terri` (UID 1000). `workload.run` is a shell
-command run with `/bin/sh -c`, like a daemon; unset, the workload is an interactive
-`/bin/sh`. Write `exec PROGRAM ...` to make the program the workload process, so
-stop signals reach it directly; `terra <box> exec -- CMD` runs anything else in
-the running box. Both workdirs must be absolute. `workload.sudo` lets the workload user run the named
-commands as guest root, with any arguments. `terra <box> --root` runs that boot's workload and daemons
-as root; `terra <box> exec --root -- CMD` runs only that command as root.
+Setup builds a fresh root filesystem in its own VM with the setup mounts,
+volumes and network rules. It runs each `setup.run` command in order as guest
+root and prints the output. The `terri` user already exists. A command failure
+ends setup. If setup fails while building the root filesystem, run setup
+again before starting the workload.
+
+`setup.workdir` defaults to `/`. After attaching mounts and volumes, setup
+creates its working directory if needed and enters it. Setup fails if either
+operation fails.
+
+### Workload commands
+
+Lifecycle commands, daemons and the workload run in `workload.workdir`, which
+defaults to `/home/terri`.
+
+- `workload.on_start` runs shell commands as guest root before the daemons and
+  workload start. If a command fails, workload startup fails.
+- `workload.daemons` starts background shell commands. A failed daemon restarts
+  after one second. A daemon that exits successfully ends.
+- `workload.run` runs the main command with `/bin/sh -c`. Leave it unset for
+  an interactive `/bin/sh`. Use `exec PROGRAM ...` to deliver stop signals
+  directly to the program.
+- `workload.pre_stop` runs shell commands as guest root after the workload
+  exits and before Terra stops the daemons. Terra reports a failed stop hook
+  and continues with the remaining hooks.
+
+Lifecycle output goes to the box's session and can include terminal colors and
+progress bars. Each workload boot writes `/terra/README.md` with the guest
+user, filesystem, workload, mounts, network policy and environment variable
+names. It omits environment values, the host `env_file` path and the setup
+section.
+
+### Working directories and users
+
+Use absolute guest paths for both working directories. Setup creates workload
+mount points as guest root and gives `terri` ownership of any directories it
+creates for `workload.workdir`. Existing directories keep their ownership.
+Use `setup.run` to change ownership if the workload needs write access. If a
+mount or volume covers the working directory, the directory must exist on the
+mounted filesystem or be creatable there.
+
+The workload and daemons run as `terri` (UID 1000) by default. Use
+`terra <box> --root` to run them as guest root for that boot. `workload.sudo`
+allows `terri` to run specific commands as guest root with any arguments.
+List each command by name or path, without arguments, quotes or backslashes.
+To run a separate command in a running box, use `terra <box> exec -- CMD`
+or `terra <box> exec --root -- CMD` for guest root.
 
 ## Containers
 
-Rootless podman runs as `terri`. The image already ships `terri`'s
-subordinate IDs and a `containers.conf` that suits the guest, so on a writable
-root `setup: {network: {allow: [cdn.alpinelinux.org:443]}, run: [apk add podman]}`
-is all it takes. Images then live on
-the root, so size `hw.rootfs_mib` for them.
+Rootless Podman runs as `terri`. The root image includes the user's
+subordinate IDs and a `containers.conf`. Install Podman with `apk add podman`
+in `setup.run` and allow `cdn.alpinelinux.org:443` in `setup.network.allow`.
 
-Podman's storage must be on a writable filesystem that is not an overlay. Its
-default, `~/.local/share/containers/storage`, is on the root, so a read-only
-root needs a volume for it, with or without an overlay volume: a plain
-read-only root refuses the write, and on an overlay root podman stops with
-`'overlay' is not supported over overlayfs`. Point `graphroot` at the volume in
-a `storage.conf` written by setup. Setup installs podman from Alpine, and the
-workload pulls from Docker Hub:
+Podman stores images under `~/.local/share/containers/storage` by default.
+With a writable root, set `hw.rootfs_mib` large enough for those images. With
+a read-only root, point `graphroot` in `storage.conf` to a separate writable
+volume. Podman's overlay driver needs storage outside the root overlay
+filesystem. This recipe installs Podman from Alpine and allows the workload
+to pull images from Docker Hub.
 
 ```yaml
 hw: {rootfs_readonly: true}
@@ -448,55 +492,87 @@ workload:
       - production.cloudfront.docker.com:443
 ```
 
-A `lifetime: box` volume keeps pulled images across restarts; `lifetime: boot`
-starts every boot clean. Keep the volume outside `/home/terri`: setup creates a
-volume's missing parent directories as root, so `terri` could not write in
-them.
+Use `lifetime: box` to keep pulled images or `lifetime: boot` to start with an
+empty image store each boot. Mount the volume outside `/home/terri` so setup
+can create the mount's parent directories without adding root-owned
+directories to `terri`'s home.
 
 ## WireGuard
 
-Use `wireguard-go` in the guest. Install `wireguard-go`, `wireguard-tools`
-and `iproute2` in `setup.run`, with `cdn.alpinelinux.org:443` in
-`setup.network.allow`, then create and configure the TUN interface as
-guest root (`terra <box> exec --root -- ...`). Start the interface with
-`wireguard-go wg0` and configure it with `wg` and `ip`.
+Install `wireguard-go`, `wireguard-tools` and `iproute2` in `setup.run`, with
+`cdn.alpinelinux.org:443` in `setup.network.allow`. As guest root, run
+`wireguard-go wg0` to create the TUN interface, then configure it with `wg`
+and `ip`. To run those commands from the host, use `terra <box> exec --root -- CMD`.
 
-The encrypted UDP socket goes through Terra's network broker directly. Allow
-the remote peer's address and port in `workload.network.allow`. No separate UDP relay
-is needed. A 1280-byte MTU, the IPv6 minimum, fits comfortably inside Terra's
-4 KiB UDP datagram limit and leaves room for WireGuard's outer headers. Use a
-persistent keepalive for idle connections.
+Allow the peer's address and port in `workload.network.allow`. Terra's
+network broker carries the encrypted UDP traffic. An MTU of 1280 bytes
+leaves room for WireGuard headers within Terra's 4 KiB UDP datagram limit.
+Use a persistent keepalive for idle connections.
 
-Keep the peer's outer UDP traffic outside the tunnel routes. For a full tunnel,
-start `wireguard-go` in the initial guest network namespace, then move its TUN
-interface into a separate workload network namespace and install the default
-routes there. The process's UDP sockets remain in the initial namespace.
-An ordinary `wg-quick` default-route setup is not covered by this configuration.
+Keep the peer's UDP route outside the tunnel. For a full tunnel, start
+`wireguard-go` in the initial guest network namespace. Move its TUN interface
+into a separate workload network namespace and set the default routes there.
+The WireGuard UDP sockets stay in the initial namespace. These steps do not
+cover a default route set up by `wg-quick`.
 
-The broker checks the VPN peer's address and port, not destinations inside the
-encrypted tunnel. Only allow a VPN peer you trust to enforce the intended
-access restrictions. See [network security](security.md#network).
+The broker checks the VPN peer's address and port. Set access rules for
+destinations inside the tunnel at the peer. See [network security](security.md#network).
 
 ## Applying changes
 
-Stop the box after editing its recipe. In a project with a
-[manifest](manifest.md), run `terra <box> setup`. Without one, pass the recipe
-path again with `terra <recipe-path> setup`, which reads that file and names the
-box by its file stem: a box name alone reuses the applied copy.
-`--dry-run` checks the recipe without applying it. A change that affects
-the root filesystem rebuilds it from scratch and reruns setup. Terra keeps
-`lifetime: box` volumes.
-A change only to fields that do not shape the root filesystem is applied
-without a rebuild: `workload.run`, `workload.on_start`,
-`workload.pre_stop`, `workload.daemons`, `workload.sudo`,
-`workload.network`, `hw.rootfs_readonly`, `components`, and a workload mount's
-host and mode. A workload mount's guest path and
-`workload.workdir` are baked into the root as directories, so changing either
-rebuilds. `setup.run`, `setup.workdir` and `setup.mounts` all shape the root and
-rebuild it. Setup runs under `setup.network`, so editing it rebuilds. Comments, layout,
-quoting, key order and a field written with the value it has when left out
-(`cpus: 2`) are not changes. With an unchanged recipe, run `setup --rebuild`
-to pick up changes to values in `env_file` that setup uses, files a setup
-mount consumes, or a setup mount source symlink. A build that uses a different
-target for a previously approved setup mount asks for approval again. Read
-[usage](usage.md) and [security](security.md) before granting host access.
+For a box named `dev`, run `terra dev show --diff` to see pending recipe edits
+and the command Terra can use to apply them. `terra dev show` displays the
+applied recipe. You can run either command while the box is running.
+
+Stop the box before applying the edits. `reconfigure` and `setup` read the
+`dev` [manifest entry](manifest.md) or, in a project without a manifest,
+`dev.yaml`. Without that entry or file, they reuse the applied recipe when one
+exists. A manifest without a `dev` entry also skips an existing `dev.yaml`. If
+a manifest entry names a missing file, fix the path or restore the file.
+
+| Change | Command |
+| --- | --- |
+| vCPUs, guest RAM, `hw.rootfs_readonly` or `components` | `reconfigure` |
+| Workload command, hooks, daemons, network or sudo rules | `reconfigure` |
+| Host path or access mode of a workload mount | `reconfigure` |
+| Larger root image, larger `box` or `setup` volume, or a new size for a `boot` volume | `reconfigure` |
+| Any `setup` field, inline `env` values or the `env_file` path | `setup` |
+| `workload.workdir` | `setup` |
+| Adding, removing or reordering workload mounts, or changing their guest paths | `setup` |
+| Adding, removing, renaming or reordering volumes, or changing their guest path, overlay setting or lifetime | `setup` |
+| Smaller root or `lifetime: setup` volume | `setup` |
+
+See [resizing images](#resizing-images) for filesystem growth and how to
+start with a smaller `lifetime: box` volume.
+
+### Reconfigure in place
+
+`terra dev reconfigure` needs a stopped box with a completed setup or import.
+It applies changes without booting a VM and keeps the root and volume data.
+The next workload boot uses the new configuration. If an edit needs a fresh
+root, Terra reports the affected fields and the setup command before writing
+box state. If image growth fails, fix the cause and run `reconfigure` again.
+
+`reconfigure` asks for approval when the recipe changes or a workload mount
+or `env_file` path needs approval again. A symlink pointing to a different
+target needs a new approval. Edits to comments, formatting or explicit
+defaults such as `cpus: 2` change the source file's hash. If the effective
+recipe and the approved paths stay the same, `reconfigure` reports that nothing
+changed and does not ask.
+
+If a `box` or `setup` volume image is missing, restore the image before
+reconfiguring. Setup can create an empty replacement as part of rebuilding
+the root filesystem.
+
+### Build a fresh root
+
+`terra dev setup` replaces the root filesystem and empties the declared
+`lifetime: setup` volumes. It also applies recipe changes. Run setup again
+when its commands need fresh packages, changed files or a new symlink target
+in a setup mount, different CPU or RAM settings, or new values from `env_file`.
+
+Every setup requires approval. The review shows the recipe and names the
+volumes setup empties. Run `terra dev setup --dry-run` to check the recipe and
+preview these effects. To [approve an unattended setup](usage.md#trust-files-in-unattended-runs),
+use the reported `--trust-recipe=HASH` and, for a manifest entry,
+`--trust-manifest=HASH`.

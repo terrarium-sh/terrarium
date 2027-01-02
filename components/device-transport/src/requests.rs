@@ -62,6 +62,13 @@ impl RequestDevice {
         self.mmio(|mmio| mmio.read(offset, width))?
     }
 
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.registers()
+            .as_ref()
+            .is_some_and(|registers| registers.is_retired)
+    }
+
     pub fn mmio_write(&self, offset: u64, width: u8, value: u64) -> Result<(), DeviceError> {
         let mut registers = self.registers();
         let registers = registers.as_mut().ok_or(DeviceError::NotReady)?;
@@ -114,7 +121,7 @@ impl RequestDevice {
         // An unaddressable ring cannot be served; wait for another doorbell.
         let head = read_split_ring_available(available_ring, size, next, read_u16).ok()??;
         *next = next.wrapping_add(1);
-        let descriptors = read(table, u64::from(size) * SPLIT_RING_DESCRIPTOR_BYTES as u64)
+        let descriptors = read(table, u64::from(size) * SPLIT_RING_DESCRIPTOR_BYTES)
             .ok()
             .and_then(|table| split_ring_chain(&table, head, size, MAX_REQUEST_DESCRIPTORS).ok());
         Some((head, descriptors.unwrap_or_default()))

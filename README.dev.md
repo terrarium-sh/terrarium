@@ -1,84 +1,114 @@
 # Terrarium development
 
-Users start at the [README](README.md). Outstanding implementation and validation
-work lives in [todo.md](docs/todo.md).
-The guest network uses [per-socket TCP and UDP vsock streams](#network-transport).
-Native validation on hosts other than Linux x86_64 remains pending.
+Start with the [README](README.md) to use Terra. See the [project task list](docs/todo.md)
+for implementation work and outstanding host validation.
+
+- [Build Terra](#build) and [run the CLI acceptance suite](#acceptance-gates).
+- Find the [code](#code-layout) and follow [guest boot](#guest-boot),
+  [network transport](#network-transport), and [shared mounts](#shared-mounts).
+- Run [verification](#verification), [native VM tests](#native-vm-gates), and
+  [benchmarks](#performance-tools).
 
 ## Build
 
-Linux builds need Rust (pinned by [rust-toolchain.toml](rust-toolchain.toml)),
-Podman for kernel compilation, Zig for the musl C toolchain, a host C compiler
-for host-target tests, Make, Python 3, `curl`, `tar`, `gzip`, and `unshare`.
-Building guest filesystem images requires working unprivileged user
-namespaces. Running Linux guests requires readable and writable `/dev/kvm`.
+On Linux, install Rustup, Make, Zig 0.17.1, a native C compiler, Python 3.11
+or newer, and the command-line tools `curl`, `tar`, `gzip`, `xz`, and
+`unshare`. Install Podman to build the kernel. Zig supplies the musl C
+toolchain, and [rust-toolchain.toml](rust-toolchain.toml) pins the host Rust
+toolchain. Building guest filesystem images requires unprivileged user
+namespaces. Running the VM on a Linux host requires read and write access to
+`/dev/kvm`.
 
-Install the separate component toolchain and validator:
+From the repository root, initialize the submodules, install the component
+toolchain and Wasm validator, and build the distribution.
 
 ```sh
 git submodule update --init --recursive
-rustup toolchain install nightly-2026-12-24 --component rustfmt,clippy --target wasm32-unknown-unknown --target wasm32-wasip3
+rustup toolchain install nightly-2026-12-31 --profile minimal \
+    --component rustfmt,clippy --target wasm32-unknown-unknown,wasm32-wasip3
 cargo install wasm-tools --version 1.264.0 --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
 make dist
 ```
 
-`make dist` produces `dist/terra` with embedded guest images and trusted,
-precompiled Wasmtime components and, on Linux, Bubblewrap, plus license notices.
-Linux releases target static musl; ordinary Cargo commands use the native host
-target. Production loads embedded AOT components without a Wasm compiler. Run
-image-building Make targets sequentially in a shared checkout.
-A musl build of a target with a checked-in policy compiles in the per-role
-syscall and ioctl allowlists; see [host sandbox policy](docs/sandbox-policy.md).
+`make dist` builds `dist/terra` with the guest images, Bubblewrap, and trusted
+Wasm components compiled ahead of time (AOT) for Wasmtime. It also packages the
+man pages and license notices. Linux releases link statically against musl. On
+every host, Terra loads the precompiled components and ships no Wasm compiler.
+Plain Cargo commands use the native host target. Run image-building Make
+invocations one at a time in a shared checkout because they write to the same
+paths in `build/`.
 
-The guest is Alpine Linux on the host's CPU architecture. Guest images are
-built on Linux; macOS and Windows builds consume those images and compile AOT
-components for their own host target. See [native host builds](packaging/README.md#native-host-builds)
-for the Windows build command, Linux asset staging, platform requirements, and
-signing. Windows builds use PowerShell and require a checkout with the shared
-WIT [interface symlinks](components/wit/README.md) materialized correctly.
+For musl targets with a checked-in policy, Terra embeds the syscall and ioctl
+allowlists for each process role. See [host sandbox policy](docs/sandbox-policy.md).
+
+Every host runs an Alpine Linux guest on the same CPU architecture. Build the
+guest assets on Linux, then stage them on macOS or Windows and build the AOT
+components for that host. Windows builds use PowerShell and require Git to
+check out the shared WIT interface symlinks. See the [WIT layout](components/wit/README.md)
+and [native host build instructions](packaging/README.md#native-host-builds).
 
 ## Acceptance gates
 
-The acceptance suite boots throwaway boxes and runs every user-facing feature
-through the `terra` CLI. It needs only `terra`, `curl`, `tar` and access to the
-Alpine package mirror (the podman step installs podman), takes a few minutes,
-and leaves existing boxes alone. Each one-liner downloads the suite, so you can
-run it on any test machine without a checkout.
+The acceptance suite exercises the CLI in disposable boxes under a temporary
+home and project. Allow a few minutes. The suite needs `curl` and access to
+the Alpine package mirror for its Podman step.
 
-A development build reports its version as `dev+<hash>`. Run it against the
-suite from the branch it was built from. Replace `main` with your branch and
-`./terra` with the binary to test:
+Run the checkout's suite after building Terra.
 
 ```sh
-curl -fsSL https://codeload.github.com/terrarium-sh/terrarium/tar.gz/main | tar -xz --strip-components=1 terrarium-main/acceptance && sh acceptance/run.sh --terra ./terra
+sh acceptance/run.sh --terra dist/terra
 ```
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing https://codeload.github.com/terrarium-sh/terrarium/zip/main -OutFile terra-src.zip; if ($?) { Expand-Archive terra-src.zip -Force; powershell -ExecutionPolicy Bypass -File terra-src/terrarium-main/acceptance/run.ps1 -Terra .\terra.exe }
+powershell -File acceptance/run.ps1 -Terra dist/terra.exe
 ```
 
-A release build is checked against its own release. Each release publishes the
-runners as `terra-acceptance.sh` and `terra-acceptance.ps1`. Run on its own, a
-runner downloads the suite of the version `terra` reports, checks it against
-that release's `SHA256SUMS`, and runs it:
+A development build reports `dev+<hash>`. If you only have the binary, fetch
+the suite from the source revision used to build it. Replace `<revision>` with
+the full commit hash.
 
 ```sh
-v=$(./terra --version | cut -d' ' -f2 | cut -d+ -f1) && curl -fsSL "https://github.com/terrarium-sh/terrarium/releases/download/v$v/terra-acceptance.sh" -o terra-acceptance.sh && sh terra-acceptance.sh --terra ./terra
+revision='<revision>'
+curl -fsSL "https://codeload.github.com/terrarium-sh/terrarium/tar.gz/$revision" -o terra-src.tar.gz &&
+    tar -xzf terra-src.tar.gz --strip-components=1 "terrarium-$revision/acceptance" &&
+    sh acceptance/run.sh --terra ./terra
 ```
 
 ```powershell
-$v = ((.\terra.exe --version) -split ' ')[1] -replace '\+.*'; curl.exe -fsSL "https://github.com/terrarium-sh/terrarium/releases/download/v$v/terra-acceptance.ps1" -o terra-acceptance.ps1; if ($LASTEXITCODE -eq 0) { powershell -ExecutionPolicy Bypass -File terra-acceptance.ps1 -Terra .\terra.exe }
+$revision = "<revision>"
+Invoke-WebRequest -UseBasicParsing "https://codeload.github.com/terrarium-sh/terrarium/zip/$revision" -OutFile terra-src.zip
+Expand-Archive terra-src.zip -DestinationPath terra-src -Force
+powershell -ExecutionPolicy Bypass -File "terra-src/terrarium-$revision/acceptance/run.ps1" -Terra .\terra.exe
 ```
 
-Or download `terra-acceptance.tar.gz` from the release page, extract it, and run
-its `run.sh --terra ./terra` or `run.ps1 -Terra .\terra.exe`.
+Each release publishes `terra-acceptance.sh` and `terra-acceptance.ps1`. The
+standalone runner uses the binary's version to download the matching suite,
+verify its archive against the release's `SHA256SUMS`, and run it. This path
+requires `tar`.
 
-From a checkout, run `make dist && sh acceptance/run.sh --terra dist/terra` (on
-Windows: `powershell -File acceptance/run.ps1 -Terra dist/terra.exe`). The
-runner prints a timed summary of all steps. When a step fails, the runner prints
-that step's log and keeps its working directory, `/tmp/terraa*` (Windows:
-`%TEMP%\terraa*`).
-A new user-facing feature gets a step in both `run.sh` and `run.ps1`.
+```sh
+v=$(./terra --version | cut -d' ' -f2 | cut -d+ -f1)
+curl -fsSL "https://github.com/terrarium-sh/terrarium/releases/download/v$v/terra-acceptance.sh" -o terra-acceptance.sh &&
+    sh terra-acceptance.sh --terra ./terra
+```
+
+```powershell
+$v = ((.\terra.exe --version) -split ' ')[1] -replace '\+.*'
+curl.exe -fsSL "https://github.com/terrarium-sh/terrarium/releases/download/v$v/terra-acceptance.ps1" -o terra-acceptance.ps1
+if ($LASTEXITCODE -eq 0) {
+    powershell -ExecutionPolicy Bypass -File terra-acceptance.ps1 -Terra .\terra.exe
+}
+```
+
+You can also extract `terra-acceptance.tar.gz` from the release into an empty
+directory. From there, run `sh run.sh --terra /path/to/terra`, or on Windows
+`powershell -ExecutionPolicy Bypass -File run.ps1 -Terra C:\path\to\terra.exe`.
+
+The runner reports each step's result and shows a timed summary in an
+interactive terminal. On failure, it prints the step log and keeps the working
+directory under `/tmp/terraa*` or, on Windows, `%TEMP%\terraa*`. For each new
+user-facing feature, add the same step to `acceptance/run.sh` and
+`acceptance/run.ps1`.
 
 ## Code layout
 
@@ -86,171 +116,183 @@ A new user-facing feature gets a step in both `run.sh` and `run.ps1`.
 | --- | --- |
 | `crates/terra` | CLI, recipes and manifests, box storage, VM launch and clients |
 | `crates/terra-agent` | Linux guest initialization, setup, workload lifecycle and interactive services |
-| `crates/terra-protocol` | Shared guest wire protocol |
+| `crates/terra-protocol` | Guest and broker wire formats, kernel ABI, and guest image formats |
 | `crates/terra-policy` | Shared network policy rules and address decisions |
 | `crates/terra-network` | Host network broker and its IPC client |
 | `crates/terra-limits` | Shared resource limits |
-| `crates/terra-hypervisor` | Native VMs, vCPU threads and guest memory over KVM, Hypervisor.framework and WHP |
+| `crates/terra-hypervisor` | Native VMs, vCPU threads, and guest memory on KVM, Hypervisor.framework, and Windows Hypervisor Platform (WHP) |
 | `crates/terra-platform` | Host filesystem, local-socket and child-process APIs |
-| `crates/terra-sandbox` | Host confinement of VM and broker workers: Bubblewrap and seccomp, macOS Seatbelt profiles, Windows Less-Privileged AppContainers and jobs |
-| `crates/terra-build` | Build-script logic: seccomp role filters and allowlist compiler, policy file format, Bubblewrap asset lookup, version string |
-| `crates/terra-runtime` | Wasmtime stores, guest layout, scoped host capabilities, network configuration and policy contracts, and component/VM lifecycle orchestration |
+| `crates/terra-sandbox` | Host confinement with Linux Bubblewrap and seccomp, macOS Seatbelt, and Windows Less-Privileged AppContainers and jobs |
+| `crates/terra-build` | Build scripts for seccomp allowlists, policy files, Bubblewrap assets and version strings |
+| `crates/terra-runtime` | Machine layout, Wasmtime stores, component host functions, and VM startup and shutdown |
 | `components` | Wasm devices and services, reusable transport code, and shared WIT interfaces |
-| `kernel`, `pins.mk` | Guest kernel configuration, integration patches, owned source overlay and pinned inputs |
+| `kernel`, `pins.mk` | Guest kernel configuration, patches, overlay sources, and build input pins |
 | `fuzz` | Boundary fuzz targets and corpus |
 | `scripts` | Build checks, benchmarks and pin maintenance |
 | `packaging` | Host packages, service unit and bundled licenses |
 | `web` | Project website |
 
-Host confinement lives in `crates/terra-sandbox`, with one module per platform;
-every launch is confined, with each role's built-in policy. VM launch planning
-supplies explicit filesystem grants and environment values; the common
-prepared-launch API owns platform dispatch, descriptors, and host-PID handoff.
-`crates/terra-sandbox/src/linux/generator` (the `seccomp-policy` tool behind
-`make policy`) derives the Linux syscall allowlists from per-role binaries,
-built from `crates/terra/examples/role-*.rs`, which call the same
-`terra::role` entry points as production.
+### Host processes
 
-Runtime derives the fixed machine layout and asks platform to create the VM,
-RAM, disks and vCPUs. A short-lived boot component plans kernel placement;
-runtime validates its writes and result before CPUs start. The VMM component
-then owns exit interpretation and lifecycle decisions. Native MMIO routing connects
-device components through bounded request/reply streams.
-`component/interrupts.rs` keeps each device's pending interrupt, answers the two
-registers of the guest's interrupt handler on the vCPU thread, and pulses the
-device's edge-triggered line. A pulse the guest leaves unanswered for
-`REPEAT_AFTER` is repeated, so a platform that drops one delays a device instead
-of hanging it. WHP on x86 has no IOAPIC, so one runs there as a component in its
-own store with no imported host functions. Hypervisor operations and authority
-checks remain native. See the
-[security model](docs/security.md) for trust boundaries and resource limits.
+The supervisor launches the VM worker and, when networking is enabled, the
+network broker. The launch plan supplies filesystem grants and environment
+values. `terra-sandbox` applies the policy for the process role, manages
+inherited descriptors or handles, and returns the child PID.
 
-`components/vsock-frontend` owns one stock virtio-vsock device, using
-`components/vsock-device` for packet/credit mechanics; see
-[network transport](#network-transport). One fixed bounded pipe connects the
-frontend to `components/agent` in a separate store. The frontend receives guest
-RAM, its IRQ and broker imports; the agent receives authorized service streams
-without RAM, IRQ or broker imports.
+The broker authorizes socket operations in `crates/terra-network/src/server.rs`.
+The CLI and broker both use `terra-policy` to validate network policy.
+On Linux, `make policy` uses the generator in
+`crates/terra-sandbox/src/linux/generator` to derive syscall allowlists.
+It scans binaries built from the `crates/terra/examples/role-*.rs` entry
+points, which call the same `terra::role` functions as the release binary.
 
-Runtime entry points live in `terra-runtime::orchestration`; `machine` owns
-layout, validated machine configuration, and conversion to native VM configuration.
-A prepared VM runs through `PreparedVm::run`, which keeps its component runtime
-and outcome observer paired. `box_runtime/setup.rs` owns device preparation and
-startup sequencing. `component/vmm.rs` initializes the VMM; `component/mmio.rs` owns routing and device
-streams, and `component/interrupt_controller.rs` validates the IOAPIC component's interrupts
-before native injection. `component/vmm/vcpu.rs` hosts the vCPU rendezvous.
-Device module roots own registration and selected public exports; private
-`bindings.rs` files hold generated interfaces, and `host.rs` implements native imports.
-Network socket authorization lives in `crates/terra-network/src/server.rs`;
-`crates/terra-policy` validates network policy natively in the CLI and broker.
+### VM runtime
 
-Shutdown responsibilities stay with their resource owners:
+The runtime entry points are in `terra_runtime::orchestration`. The `machine`
+module defines the guest layout and validates configuration for the native
+backend. The runtime prepares the VM, memory, disks, and vCPUs. A short-lived
+boot component plans where to place the kernel and boot data in guest RAM.
+Native code checks the plan and performs the writes before starting the vCPUs.
+
+`box_runtime/setup.rs` prepares devices and sequences startup. Device modules
+register their components, keep generated WIT bindings in `bindings.rs`, and
+implement native imports in `host.rs`. `component/vmm.rs` initializes the VMM
+component, which manages the VM lifecycle and handles vCPU exits other than
+device and IOAPIC register accesses.
+`component/vmm/vcpu.rs` exchanges exits and responses with native vCPU threads.
+`component/mmio.rs` routes MMIO through bounded request and reply streams to
+the device components.
+
+`component/interrupts.rs` tracks pending device interrupts, answers guest
+status and acknowledgment register accesses, and pulses each device's
+edge-triggered line. It repeats unanswered pulses every `REPEAT_AFTER` to
+recover from dropped interrupts. On x86 WHP, an isolated Wasm component
+emulates the IOAPIC without host imports. `component/interrupt_controller.rs`
+validates its interrupts before injecting them through the hypervisor.
+See the [security model](docs/security.md) for host checks and resource limits.
+
+`components/vsock-frontend` implements the virtio-vsock device and uses
+`components/vsock-device` for packet handling and flow control. The frontend
+has access to guest RAM, its interrupt line, and broker operations. A bounded
+pipe connects it to `components/agent`, whose separate Wasmtime store gets
+only the authorized service streams. See [network transport](#network-transport).
+
+### Shutdown
+
+`PreparedVm::run` starts the component runtime and observes its outcome.
+Each module shuts down the resources it owns.
 
 | Owner | Responsibility |
 | --- | --- |
-| `orchestration/observation.rs` | Observe the VM outcome and await final cleanup |
+| `orchestration/observation.rs` | Wait for guest readiness and the VM outcome, then coordinate cleanup |
 | `component/vmm/lifecycle.rs` | Publish events and outcomes and establish the shared shutdown deadline |
 | `box_runtime` | Stop and join Wasmtime tasks |
 | `component/vmm/teardown.rs` | Sequence native cleanup and retain resources when cleanup cannot finish |
-| `component/vmm/native_task.rs` | Run cleanup independently of cancellation of a waiter |
-| `terra-hypervisor` `vcpus.rs` | Stop and join native vCPU threads |
+| `component/vmm/native_task.rs` | Keep native cleanup running if the caller stops waiting |
+| `crates/terra-hypervisor/src/vcpus.rs` | Stop and join native vCPU threads |
 
 ## Guest boot
 
-`crates/terra/src/vm.rs` builds each VM's boot plan: `PlanMode::Setup` for
-setup's VM, `PlanMode::Run` for a start. The plan, environment values included,
-travels over vsock; no plan file is written on the host.
+`crates/terra/src/vm.rs` builds the boot plan and selects `PlanMode::Setup` or
+`PlanMode::Run`. The host sends the plan, including environment values, over
+the agent vsock stream.
 
-The agent (`crates/terra-agent`) starts as PID 1 from the read-only 3 MiB
-memory-backed boot disk. `bootstrap.rs` reads the plan from the fixed agent
-vsock stream, grows the root and volume filesystems to fill their images and
-enters the Alpine root with `pivot_root`. `agent.rs` then runs the plan's mode:
+The guest agent in `crates/terra-agent` runs as PID 1 from a read-only 3 MiB
+boot disk backed by embedded bytes. It reads the plan in `bootstrap.rs`,
+grows the volume filesystems and any writable root or overlay filesystem to
+fill their images, and switches to the Alpine root with `pivot_root`.
+The code in `agent.rs` configures guest networking and mounts shares and
+volumes before starting hooks or workloads.
 
-- **Setup** mounts `setup.mounts` and the volumes, enters
-  `setup.workdir`, and runs `setup.run`. Setup boots it only to create or
-  rebuild a root; it also creates the directories normal runs need.
-- **Run** mounts `workload.mounts` and the volumes, enters
-  `workload.workdir`, runs `workload.on_start`, starts the daemons and workload,
-  and runs `workload.pre_stop` on an orderly stop.
-
-Every mount in both lists names its mode: `HOST:GUEST:rw` or `HOST:GUEST:ro`.
+- **Setup** starts from a fresh root filesystem. The agent uses `setup.mounts`
+  and `setup.workdir` to run `setup.run` and prepares the directories needed
+  for workload boots.
+- **Run** uses `workload.mounts` and `workload.workdir` to run the startup hooks
+  in `workload.on_start`. It starts the daemons and workload. After the
+  workload ends, it runs `workload.pre_stop` and then stops the daemons.
 
 Setup unmounts its volumes and host shares, prepares the root's runtime paths,
-then remounts the root read-only so the next boot needs no journal replay.
-Setup retries busy mounts and fails if cleanup cannot finish. Run makes one
-best-effort attempt to remount its volumes and root read-only and ignores busy
-filesystems.
+and remounts the root read-only to leave a clean journal for the next boot.
+It retries busy mounts and fails if cleanup cannot finish. Workload shutdown
+tries once to remount volumes and the root filesystem read-only, and continues
+if a filesystem is busy.
 
 ## Network transport
 
-External guest sockets never touch host networking directly. The guest kernel
-code (`kernel/overlay/net/terra/`) and its upstream integration patch
-(`kernel/patches/0004-terra-socket-vsock.patch`) redirect each external
-TCP or UDP socket to its own vsock stream; guest-local addresses, loopback,
-namespaces and bridges stay on ordinary Linux networking. The frontend relays
-each stream to the restricted broker, which authorizes every destination.
+The guest kernel opens a vsock stream for each external TCP or UDP socket.
+The host frontend relays the stream to the broker, which checks network
+policy before opening a TCP connection or sending a UDP datagram.
+Guest-local traffic keeps using ordinary Linux networking, including
+loopback, namespaces, and bridges. The guest implementation lives in
+[`kernel/overlay/net/terra/`](kernel/overlay/net/terra/) and the
+[`0004-terra-socket-vsock.patch`](kernel/patches/0004-terra-socket-vsock.patch).
 
 | Stream | Opened by | Guest port | Host port |
 | --- | --- | --- | --- |
 | Agent | Guest agent | 6000 | 6000 |
-| Network control (readiness, DNS) | Guest agent, userspace AF_VSOCK | 6001 | 6001 |
-| One per external TCP socket | Guest kernel | any other | 6002 |
-| One per external UDP socket | Guest kernel | any other | 6003 |
-| One per published TCP connection or UDP listener | Frontend | 6004 | `0x100000..0x200000` |
+| Network control (readiness and DNS) | Guest agent via `AF_VSOCK` | 6001 | 6001 |
+| One per external TCP socket | Guest kernel | Nonzero, excluding 6000, 6001, and 6004 | 6002 |
+| One per external UDP socket | Guest kernel | Nonzero, excluding 6000, 6001, and 6004 | 6003 |
+| One per published TCP connection or UDP listener family | Frontend | 6004 | `0x100000..0x200000` |
 
-One virtio-vsock device carries everything (guest CID 3, host CID 2). TCP, UDP
-and publication streams share a 1024-stream admission limit; the agent and control
-streams are reserved separately. Any guest process can reach ports 6001–6003, so
-a port never selects a host capability. Local-only mode
-(`enabled: false` in the booting phase's `setup.network` or `workload.network`)
-admits only the agent stream and runs no broker.
+One virtio-vsock device carries all streams. The guest's context ID (CID) is 3
+and the host's is 2. TCP, UDP, and publication streams share a 1024-stream
+admission limit. The agent and control streams have reserved slots. Guest
+processes can connect to ports 6001–6003 directly. The broker applies the
+same policy to those requests. Set `enabled: false` in `setup.network` or
+`workload.network` for a local-only boot with just the agent stream.
 
-The frontend reads headers, credits and control frames. Payload bytes move
-between guest RAM and the host's queue for their flow without entering Wasm,
-except for what the guest sends before its flow has a host peer; see
-[the authority inventory](docs/component-authority.md).
+The frontend reads headers, credits, and control frames. Once a flow has a
+host peer, the native runtime can move payload bytes directly between guest
+RAM and host buffers. See the [component authority inventory](docs/component-authority.md).
 
-Frames are an 8-byte header (opcode, reserved, payload length) plus payload; the
-opcodes, endpoint encoding and error codes are defined in
-`crates/terra-protocol/src/application.rs` and `socket.rs`, and the
-broker IPC in `network.rs`. The kernel, agent, components and runtime must be
-built together: packaged kernel and boot images carry ABI markers checked before
-boot, and `make kernel-abi` renders the kernel's copy of the constants.
-`scripts/kernel/check-vsock-abi.py` checks the kernel's endpoint set and its kernel-only buffer limits.
+Application frames have an 8-byte header with an opcode, a reserved field, and
+the payload length. In `crates/terra-protocol/src/`, `application.rs` and
+`socket.rs` define opcodes, endpoint encoding, and error codes. `network.rs`
+defines broker IPC. Build the kernel, agent, components, and runtime from the
+same revision. Terra checks the ABI markers in the packaged kernel and boot
+images. `make kernel-abi` generates the kernel's header from `terra-protocol`,
+and `scripts/kernel/check-vsock-abi.py` checks the kernel's endpoints and
+kernel-only buffer limits.
 
-- **TCP:** the guest sends TcpOpen; the frontend connects through the broker and
-  answers Opened before guest `connect` returns. After that the stream carries
-  raw bytes, and stock vsock provides backpressure and half-close. Accepted bytes
-  drain through every queue before FIN. Opening errors are precise; afterwards a
-  reset is `ECONNRESET` and EOF is EOF. The opening deadline is 30 seconds.
-- **UDP:** the first external use connects the stream, which the frontend
-  answers with Opened (the only synchronous round trip); `sendto` then returns once the datagram is queued. Denied or failed sends
-  come back as UdpError, which sets the socket's asynchronous error and, with
-  `IP_RECVERR`, an error-queue entry. `connect` is guest-local filtering. The
-  broker accepts inbound datagrams only from the 128 most recent peers the socket
-  sent to within 60 seconds. The guest's datagram frames travel unchanged to the
-  broker over the socket's own yamux stream; sends are never acknowledged.
-- **QUIC compatibility:** external UDP accepts the options QUIC stacks set, as
-  documented no-ops where the host cannot honor them: DF/MTU discovery
-  (`IP_MTU_DISCOVER`, `IPV6_DONTFRAG`), ECN (`IP_RECVTOS`, `IP_TOS` and their IPv6
-  forms, with markings dropped) and `SO_BROADCAST`. Each datagram carries at
-  most 4096 bytes. `UDP_SEGMENT` (GSO) sends up to 64 such segments in one
-  atomic run; a run larger than the carrier's credit returns `EMSGSIZE`.
-  `UDP_GRO` coalesces received runs and reports their segment size. `sendmsg` accepts ECN, `UDP_SEGMENT` and same-source
-  `PKTINFO` control messages; others return `EOPNOTSUPP`. With DF a no-op, the
-  host may fragment a PMTU probe, so QUIC can choose a larger MTU than the path's.
-- **Control:** the agent connects and waits for Ready before configuring DNS.
-  It serves DNS at `100.96.0.53:53` and forwards queries (16 in flight) over this
-  stream for broker resolution. Losing the control stream retires all network
-  streams; agent control continues.
-- **Publication:** only trusted configuration creates host loopback listeners (at
-  most 32 mappings); the supervisor binds them and hands them to the broker,
-  which cannot listen itself. The frontend opens a stream to guest port 6004 per accepted
-  TCP connection, or one per UDP listener family, and sends a header naming the
-  configured guest port. The agent checks it against the boot plan and relays to
-  the service from source `169.254.96.1`, delivering to `100.96.0.2:<port>`.
+- **TCP.** The guest sends `TcpOpen`. The frontend asks the broker to connect
+  and replies `Opened`. A blocking `connect` waits for that result. The opening
+  deadline is 30 seconds. Open failures return the corresponding error. Once
+  open, the stream carries raw bytes with vsock backpressure and half-close.
+  Queues drain accepted bytes before sending FIN. A reset returns
+  `ECONNRESET`, and an orderly close yields EOF.
+- **UDP.** The first external `connect` or send opens a stream and waits for
+  `Opened`. UDP `connect` selects a peer in the guest. A send returns once the
+  datagram is queued. Datagram frames travel unchanged to the broker over the
+  socket's yamux stream. A denied or failed send returns an asynchronous
+  `UdpError` that sets the socket error and adds an error-queue entry if
+  `IP_RECVERR` is enabled. The broker accepts inbound datagrams only from the
+  128 most recent peers the socket sent to within 60 seconds.
+- **QUIC compatibility.** External UDP accepts options used by QUIC stacks,
+  including DF/MTU discovery (`IP_MTU_DISCOVER`, `IPV6_DONTFRAG`), ECN
+  (`IP_RECVTOS`, `IP_TOS` and their IPv6 forms, with markings dropped) and
+  `SO_BROADCAST`. Each datagram carries at most 4096 bytes. `UDP_SEGMENT`
+  (GSO) sends up to 64 such segments in one atomic run. A run larger than the
+  carrier's credit returns `EMSGSIZE`. `UDP_GRO` coalesces received runs and
+  reports their segment size. `sendmsg` accepts ECN, `UDP_SEGMENT` and
+  same-source `PKTINFO` control messages. Other messages return `EOPNOTSUPP`.
+  Unsupported socket options return `ENOPROTOOPT`. Accepted options that the
+  host cannot honor are no-ops. For example, the host may fragment a path MTU
+  probe because it ignores DF, so QUIC can choose an MTU larger than the path
+  supports.
+- **Control.** The agent connects and waits for `Ready` before configuring DNS.
+  It serves DNS at `100.96.0.53:53` and forwards queries (16 in flight) to the
+  broker. Losing this stream retires all network streams. The agent stream
+  stays connected.
+- **Publication.** The supervisor binds the configured host loopback listeners
+  (at most 32 mappings) and passes the listening sockets to the broker.
+  The frontend opens a stream to guest port 6004 for each TCP connection or UDP
+  listener family and sends a header naming the configured guest port. The
+  agent checks the port against the boot plan and relays traffic from
+  `169.254.96.1` to `100.96.0.2:<port>`.
 
-Queued-payload budgets per stream:
+Each stream has separate limits for guest-to-host payload and host-to-guest
+replies.
 
 | Stream | Upstream | Replies |
 | --- | ---: | ---: |
@@ -259,93 +301,124 @@ Queued-payload budgets per stream:
 | Each TCP/UDP/publication stream | 64 KiB | 80 KiB |
 
 The 1024 flows' upstream windows total 64 MiB, the most flow payload they can
-queue inside the frontend's 152-MiB Wasm memory floor, which applies whatever
-`components.memory_mib` says. A flow's reply figure caps its unacknowledged
-bytes; reply payload stays outside Wasm.
-Local-only boxes use the ordinary component limit. Guest UDP sockets keep a 64-KiB carrier window and a decoded queue
-of at most 48 datagrams. VM process and broker share one yamux connection, which
-grants each stream a 256 KiB receive window, so 1024 flows can queue about 256 MiB
-in each direction. The broker admits 2048 resources and 16 DNS lookups at once,
-and raises its open-file soft limit to fit them. These are admission bounds,
-not resident-memory measurements.
+queue inside the frontend's 152-MiB Wasm memory floor. With networking enabled,
+the frontend uses the greater of that floor and `components.memory_mib`. The
+reply budget caps unacknowledged bytes, and reply payload stays outside Wasm.
+In a local-only VM, the frontend uses the configured component limit.
+
+Guest UDP sockets have a 64 KiB carrier window and a decoded receive queue
+with room for up to 48 frames within a 128 KiB buffer budget. The VM worker and
+broker share one yamux connection. Yamux grants each stream a 256 KiB receive
+window, so 1024 flows can queue about 256 MiB in each direction. The broker
+admits 2048 resources and 16 DNS lookups at once. On Unix, it raises its
+open-file soft limit to accommodate them.
 
 ## Boot readiness and failures
 
-The guest boot deadline is 60 seconds (`terra_runtime::orchestration::GUEST_BOOT_TIMEOUT`),
-starting when guest execution starts. The agent sends `AgentReady` after
-initialization and before `setup.run` or `workload.on_start`. Readiness
-permanently cancels this deadline. Each setup and startup command has a
-five-minute limit. `--agent-timeout` bounds a client's connection wait.
+The guest boot deadline is 60 seconds
+(`terra_runtime::orchestration::GUEST_BOOT_TIMEOUT`). Once the VM starts, the
+runtime waits for the agent to send `AgentReady`. The agent sends it after
+initialization and before running `setup.run` or `workload.on_start`. Each
+workload startup or shutdown hook has a five-minute limit.
+`terra <box> setup --timeout` sets a separate deadline for the setup VM,
+including boot and `setup.run`. `--agent-timeout` controls how long a client
+waits to connect to the agent.
 
-Detached startup waits for the VM child's readiness notification. Its parent
-wait is bounded to 90 seconds: the guest deadline plus 30 seconds for preparation
-and cleanup. If the child never responds, the parent kills it and waits at most
-2 seconds for reaping. An uninterruptible child cannot hold the CLI indefinitely;
-the CLI reports a cleanup failure if the child still cannot exit. A child that exits before
-readiness retains its nonzero exit code, including `128 + signal` on Unix.
+For a detached start, the CLI waits for its supervisor child to report readiness.
+That wait is bounded to 90 seconds to accommodate VM preparation and cleanup.
+On timeout, the CLI kills the child and allows 2 seconds for reaping before
+reporting a cleanup failure. If the child exits before reporting readiness,
+the CLI preserves a nonzero exit code, including `128 + signal` on Unix.
 
-Boot failures replay bounded host and guest log tails, explicitly noting empty
-guest diagnostics. Native KVM failures include the vCPU and operation or hardware
-exit reason, even if the guest agent never runs.
+A failed boot names the host log, guest diagnostics, and `launcher.log` in
+the box directory. A native KVM failure can report the vCPU and failing
+operation or hardware exit reason even during early boot.
 
-`host.pid` in the box directory holds the VM's host PID and start identity for
-stop and liveness checks; the supervisor writes it, and the sandboxed VM sees it
-read-only.
+The supervisor writes its own PID to `supervisor.pid` and the VM worker's PID
+to `host.pid` in the box directory, each with the process start identity. The
+VM worker cannot change either file. A box is in use while a process holds the
+lock on `terra.pid`. `terra <box> stop` asks the guest to shut down. If the box
+is still running when the wait ends, it kills the supervisor, or the VM worker
+if there is no supervisor record.
 
 ## Shared mounts
 
-Each mount runs the guest's filesystem requests side by side; the guest kernel
-holds back a request that depends on another until that one is answered. Each
-mount has its own runtime with at most `MAX_BLOCKING_THREADS` blocking threads,
-so a stalled mount does not starve other mounts or disks, and a disk runs at most
-`MAX_ACTIVE_DISK_REQUESTS` at once. A released file closes off the worker and
-keeps its pool slot until it has closed; teardown waits at most one second for
-remaining tasks.
+Each share has its own Tokio runtime with up to `MAX_BLOCKING_THREADS`
+threads for blocking file operations. Independent requests can run
+concurrently, and the guest kernel orders requests that depend on each other.
+A stalled share leaves the other shares and disks free to run. Each disk
+handles up to `MAX_ACTIVE_DISK_REQUESTS` requests at a time. A blocking task
+closes a released file and holds its place in the budget until the close
+completes.
+During shutdown, the share component waits up to one second to flush data
+from writable files it still has open.
 
-Host edits reach the guest only through the share's one-second name and
-attribute cache, never as guest inotify events. To keep the node table bounded, the
-component answers the guest kernel's parked `FUSE_TERRA_RECEIVE_PRUNE` request
-with up to 32 nodes to drop.
+The share component keeps the guest's view: node IDs, names, lookup counts and
+open-file tables. The host keeps each share's root directory open and the files
+and directories the guest has open. A lookup returns metadata and identity
+without keeping a handle. Every other request names an object by its path below
+the root and the identity expected there. The host resolves the path for that
+call, refuses to leave the share, and answers `ESTALE` if it finds another
+object. See the [share component](components/share/README.md).
 
-The VM sets its open-file limit to the host's hard `NOFILE` capped at
-`MAX_VM_OPEN_FILES`. 128 descriptors are held back and three quarters of the
-rest form one descriptor pool shared by every mount: 2,976 slots at 4,096 and
-7,584 at 10,240. Each mounted root reserves one slot, and open files and cached
-directories share the rest; a cached directory closes after three idle seconds.
-An idle, unborrowed directory cached by one mount
-can be evicted for another mount's open or lookup, so a busy mount reclaims
-capacity instead of stranding it behind a per-mount partition. The VM refuses a
-limit too low for its roots plus the minimum working set for a single
-operation. Each mount keeps independent limits of 8,192 nodes, 2,048 file opens,
-2,048 directory opens and a 4 MiB directory snapshot budget. The guest sees `ENFILE`
-when the shared pool is spent and `EMFILE` when a store's local limits or
-resource table are exhausted; a low hard limit (`LimitNOFILE`, `ulimit -Hn`)
-shrinks the pool and so shows up as `ENFILE`.
+Open files survive rename and unlink. A host-side rename or replacement makes
+an unopened node stale until the guest looks it up again. That includes the
+working directory of a guest process. The guest notices host edits as its
+one-second name and attribute caches expire. Pages already mapped by the guest
+keep their cached data. Guest inotify reports only guest-side changes.
 
-Host edits do not invalidate pages the guest has mapped. An object no host
-descriptor holds open is reopened through its parent and name and checked
-against its recorded identity, so a host rename or delete makes it report a
-stale handle until the guest looks it up again.
+On Unix, the VM worker sets its soft open-file limit to the inherited hard
+`RLIMIT_NOFILE`, capped at `MAX_VM_OPEN_FILES`. Windows uses
+`MAX_VM_OPEN_FILES` as the basis for the budget. All shares of a VM draw on one
+budget of open files. It gets three quarters of what remains after reserving 128
+descriptors for other work: 2,976 at a limit of 4,096 and 7,584 at 10,240. A
+lower hard limit (`LimitNOFILE` or `ulimit -Hn`) shrinks it. Each mounted root,
+open file and open directory takes one place and returns it when it closes.
+Lookups and changes take none. The handles one operation opens for itself come
+out of the reserve.
+
+A single mount can use all remaining places in the VM's descriptor budget.
+Each mount tracks up to 8,192 nodes and holds up to 4 MiB of directory snapshots.
+Paths of new names can span up to 8 KiB below the root. The guest sees `ENFILE`
+when the shares exhaust their common budget and `EMFILE` when a mount runs out
+of room for nodes or directory snapshots.
 
 ## Guest kernel and images
 
-[pins.mk](pins.mk) records source URLs and SHA-256 hashes for the kernel,
-Alpine and filesystem tools. The kernel combines
-[kernel/terra.config](kernel/terra.config) with the architecture seed using
-`allnoconfig`; `scripts/kernel/check-kernel-config.py` checks the resolved result.
-Boot drivers are built in. The boot volume contains the agent and resize helper;
-Terra does not ship a general-purpose module tree. Packages requiring other
-kernel drivers need a built-in equivalent.
+### Kernel build and packaging
 
-The kernel's gzip artifact carries a [trusted ABI marker](#network-transport).
-Terra embeds the kernel and boot disk packed as chunked LZ4 (`.tlz4`): independently compressed
-LZ4-HC chunks behind a header that carries the same marker. Packing decodes the result back
-before writing it, so a bad block fails the build rather than a boot.
-The kernel uses 1 MiB chunks and is streamed into guest RAM at boot. The boot
-disk uses 64 KiB chunks and is read in place, decoding only the chunks the
-guest touches. Markers are checked before any decompression and VM creation.
-Make targets package both automatically. To package verified matching raw
-images manually:
+The build combines the common and architecture-specific kernel configurations
+with `allnoconfig`, then runs `scripts/kernel/check-kernel-config.py` on the
+result. Drivers that the guest needs must be built into the kernel. See
+[`pins.mk`](pins.mk) for source URLs and checksums, and the
+[kernel guide](kernel/README.md) for patches and exports.
+
+The [kernel container](kernel/Containerfile) supplies the build tools and the
+AArch64 compiler. It uses a native compiler on AArch64 and a cross-compiler on
+x86_64. The wrapper mounts the checkout read-only and `build/` writable, with
+network access disabled during compilation.
+
+```sh
+make kernel
+make kernel-export
+# Import an archive for the target architecture after verifying its provenance.
+make KERNEL_ARCHIVE=/path/to/terra-kernel-x86_64.tar.gz KERNEL_ARCHIVE_SHA256=... kernel
+```
+
+Kernel exports contain the compressed kernel, resolved configuration, and
+build input digest. The companion `.sha256` records the archive checksum.
+The [kernel workflow](.github/workflows/kernel.yml) can export both guest
+architectures.
+
+Terra embeds the kernel and boot disk as `.tlz4` files. Each header carries
+an ABI marker, followed by independently compressed LZ4-HC chunks. The packer
+verifies each chunk by decoding it. The build checks the markers at compile
+time, and the VM worker parses the images before creating the VM. The runtime
+decodes the kernel in 1 MiB chunks and copies it into guest RAM. The block
+device decodes the boot disk's 64 KiB chunks on demand from the embedded image.
+
+Make packages both images automatically. To package matching kernel and
+boot images by hand, run these commands.
 
 ```sh
 cargo run --locked -p terra-protocol --example package-kernel -- build/vmlinux build/vmlinux.gz
@@ -353,207 +426,216 @@ cargo run --locked -p terra-protocol --features packed-image --example pack-gues
 cargo run --locked -p terra-protocol --features packed-image --example pack-guest-image -- boot build/boot.img build/boot.img.tlz4
 ```
 
-The kernel's 7-byte standard gzip `TK` subfield records the little-endian kernel
-ABI version (`kernel_abi::VERSION`); the boot image's `TB` marker adds the agent
-protocol version. `terra` refuses to compile with a stale embedded image. Direct
-`VmInput` callers supplying their own images are responsible for matching their
-trusted artifacts.
+The kernel's gzip header has a 7-byte `TK` subfield that records the
+little-endian kernel ABI version (`kernel_abi::VERSION`). The boot image's
+`TB` marker also records the agent protocol version. Callers constructing
+`VmInput` supply images and trusted component artifacts from the same
+revision. See [network transport](#network-transport) for the kernel ABI header
+and checks.
 
-The pinned [kernel container](kernel/Containerfile) supplies the build tools and
-the AArch64 compiler, native on AArch64 hosts and cross on x86_64. Its wrapper
-mounts the repository read-only and `build/` writable, and disables network
-access during compilation.
+The [x86 timer patch](kernel/patches/0001-x86-discard-unavailable-legacy-clockevent.patch)
+lets virtual guests calibrate an always-running local APIC timer against a
+known TSC frequency. This avoids relying on a legacy timer IRQ that the guest
+can register even when the VMM provides no PIT. The patch also clears the
+legacy clock event if IRQ registration fails, as it does on WHP. The ignored
+`local_apic_timers_work_without_a_legacy_clockevent` boot
+test checks active local APIC timers and the absence of an IRQ 0 clock event
+with one and two vCPUs. Run it on x86 KVM with the required timer capabilities.
 
-```sh
-make kernel
-make kernel-export
-# Import an architecture-matched archive after verifying its source/provenance:
-make KERNEL_ARCHIVE=/path/to/terra-kernel-x86_64.tar.gz KERNEL_ARCHIVE_SHA256=... kernel
-```
+### Filesystem images
 
-Exports contain the compressed kernel, resolved configuration and input digest;
-the companion `.sha256` records the archive checksum. The
-[kernel workflow](.github/workflows/kernel.yml) exports both architectures.
-Cross-compilation does not establish hardware boot acceptance.
+The boot disk contains a read-only ext4 filesystem without a journal, with the
+guest agent and resize helper. Each VM uses the kernel and boot disk embedded
+in the Terra binary that starts it.
 
-The x86 timer patch lets virtual guests calibrate the local APIC timer against
-a known TSC frequency when the APIC timer is always running, avoiding a PIT
-clockevent whose IRQ can register without a timer behind it. The existing
-fallback for failed legacy IRQ registration remains for WHP. The ignored
-`local_apic_timers_work_without_a_legacy_clockevent` boot test checks one and two
-vCPUs for active local timers and no IRQ 0 clockevent on x86 KVM; Intel acceptance
-still requires running it on the affected host.
+Terra creates root and volume disks from formatted ext4 images embedded in the
+binary. Setup sizes a fresh root disk, resets setup-lifetime volumes, and
+preserves box-lifetime volumes. `reconfigure` can grow existing disk images.
+Each workload boot recreates boot-lifetime volumes. The guest expands writable
+root and volume filesystems to fill their images during boot. A grow failure
+fails the boot.
 
-Root and volume images are prebaked ext4 files. Setup decompresses and sizes
-the root and box-lifetime images; run boots recreate boot-lifetime images.
-The guest grows the root filesystem during setup and volume filesystems on
-every boot. Runtime hosts need no filesystem formatting tools or image downloads.
-The kernel and boot disk are embedded in `terra` as chunked LZ4 containers:
-each boot decodes the kernel into guest memory, while the boot disk stays packed
-and the block device decodes only the chunks a read touches. The read-only boot
-filesystem has no journal.
-Each boot selects the payloads bundled with the binary starting the box, so
-upgrading Terra and stopping/starting an existing box updates its kernel and
-boot disk without rebuilding its root filesystem.
+Filesystem UUIDs, timestamps, and compression metadata can vary between ext4
+builds. To reproduce the inputs for a historical release, keep verified build
+downloads. Pinned APK URLs can disappear from Alpine's rolling repositories.
+
+### Guest RAM
 
 On x86_64, guest RAM skips the device region from 3.25 GiB to 4 GiB, where
 virtio devices and interrupt controllers sit, and continues above 4 GiB.
-`hw.mem_mib` counts mapped RAM only; Linux reserves some of it for boot data.
-Guest RAM is demand-backed and Linux reports free pages through the memory
-component for native discard. Guest capacity stays fixed; host RSS includes
-runtime overhead and reclaim is asynchronous. The kernel command line uses
-`init_on_alloc=1 init_on_free=0`: memory is cleared on allocation, avoiding a
-full RAM clear during boot. Freed memory is cleared when reused rather than
-immediately on release. Free memory is reported in 2 MiB blocks
-(`page_reporting.page_reporting_order=9`); on Linux, guest RAM's host mapping
-starts on a 2 MiB boundary, so each report frees whole transparent huge pages.
-Once a minute the agent reclaims inactive file cache, which the host still
-caches, and compacts when fragmented free memory has grown by 32 MiB; the
-kernel never compacts on its own timer. Free memory compaction cannot
-consolidate, such as pages pinned between unmovable kernel allocations, stays
-with the guest. See [usage](docs/usage.md) and [security](docs/security.md) for
-the user contract and isolation limits.
+`hw.mem_mib` counts mapped RAM, including memory Linux reserves for boot data.
+The host backs guest RAM on demand. Guest capacity stays fixed, and the host
+process's resident set size (RSS) includes runtime overhead. The guest kernel
+uses `init_on_alloc=1 init_on_free=0` to clear memory at allocation and avoid a
+full RAM clear during boot.
 
-Guest ext4 images are not byte reproducible: filesystem UUIDs, timestamps, and
-compression metadata vary between builds. Pinned APK URLs can disappear from
-Alpine's rolling package repositories; retain verified build downloads when
-rebuilding historical releases.
+The guest reports free memory in 2 MiB blocks through the memory component
+(`page_reporting.page_reporting_order=9`). The host reclaims these pages
+asynchronously. The Linux host mapping is aligned on a 2 MiB boundary so a
+report can free a whole transparent huge page. Once a minute, the agent
+reclaims inactive guest file cache while the host retains its own file cache.
+The agent also compacts memory when fragmented free memory has grown by 32 MiB.
+The kernel's own background compaction is off. Free pages that cannot be
+consolidated stay with the guest. See [usage](docs/usage.md) and
+[security](docs/security.md) for the user contract and isolation limits.
 
 ## Verification
 
-Real HTTP/3 tests and benchmarks use a static Rust quinn/h3 fixture
-(`crates/terra/tests/assets/http3_probe`), with certificate verification and no
-TCP fallback. After `make dist`, run `make test-http3` on native Linux/KVM. This checks GET/POST
-compatibility and verified 1-MiB uploads/downloads on the host and inside a Terra box.
-For throughput:
+From a Linux build environment, run `make verify` before handing off changes.
+It builds the guest assets and components, checks formatting, runs Clippy and
+the repository scripts, builds the Rust API docs, and runs tests for both Rust
+workspaces. Set `KEEP_GOING=1` to continue independent checks after a failure.
+`make verify-source` runs source checks and formatters without guest assets.
 
 ```sh
-python3 scripts/bench/bench-http3.py --terra dist/terra --runs 5 --mib 64 --output build/http3-benchmark/report.json
+make verify
+make verify KEEP_GOING=1
+make verify-source
 ```
 
-The benchmark measures one HTTP/3 stream after warming its QUIC connection.
-Uploads receive a small acknowledgment; downloads verify the response body.
-Reports retain every sample, command output, fixture log and executable/source
-hash. The native client uses the same UDP-only server. These loopback results
-measure application throughput, not WAN performance. Keep the host otherwise
-idle; `--probe` reuses an already built static fixture.
-
-Build CI runs `verify-source → guest-assets → native host builds`. The first gate
-checks formatting, WIT links, tool pins, and build scripts without guest images;
-Rust/component tests run in the host jobs against the staged guest assets.
-Build runs on pull requests and `main`; `v*` tags trigger releases for every
-platform. Release reuses the Build workflow, adds source archives, then publishes
-after required build and check jobs pass. Security audits run on dependency changes and weekly. Kernel changes
-run tooling checks; kernel archive export is available through manual dispatch.
-
-Each Linux build job runs `make policy-check`, which regenerates the seccomp
-allowlists by statically scanning that architecture's role binaries and fails
-when they differ from the checked-in policy. It needs no KVM. The KVM gates then
-run the boot and guest suites against the distribution, whose compiled-in
-allowlists kill any syscall the generator missed.
-
-Releases build every platform but run VM gates on Linux amd64, plus any host
-with a configured native runner. On the other hosts, run the
-[acceptance suite](#acceptance-gates) that each release ships.
-
-After a change that can alter the syscalls a sandboxed role makes, including
-dependency and toolchain bumps, regenerate and review the policy:
+With build assets in place, you can run the native Rust fast path.
 
 ```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+`make verify-platform` tests `terra-platform` and `terra-hypervisor` on musl
+without building guest images or the runtime. `make verify-dependency-boundaries`
+checks Cargo's dependency graphs for the supported targets. The platform and
+hypervisor crates stay independent of the runtime, guest protocol, Wasmtime,
+and WASI. The broker stays independent of the runtime, platform, hypervisor,
+Wasmtime, and WASI.
+The platform and runtime use Tokio, and synchronous platform APIs can run
+without starting a Tokio runtime.
+
+`crates/terra/src/cli.rs` defines the CLI used by `terra completions <shell>`
+and `make man`. Run `make man` to regenerate the man pages.
+
+### CI and seccomp policy
+
+The [Build workflow](.github/workflows/build.yml) runs on pull requests and
+`main`. It checks sources in a separate job and uses staged guest assets to
+build and test each host target. A `v*` tag triggers the
+[Release workflow](.github/workflows/release.yml), which reuses Build and
+publishes binaries and source archives after the required checks pass.
+Security audits run daily and on dependency changes. Kernel edits trigger
+tooling checks. Use manual dispatch to export kernel archives.
+
+Each Linux build job runs `make policy-check`. The generator scans that
+architecture's role binaries and the check fails if its result differs from
+the checked-in seccomp allowlists. This scan runs without KVM. The KVM boot
+tests exercise the shipped allowlists, which terminate a confined process if
+it makes a syscall outside its policy.
+
+After a change that can alter a sandboxed role's syscalls, including a
+dependency or toolchain update, regenerate and review the policy on each Linux
+architecture. Build with `make dist` first so the generator has the guest
+assets and compiled components for that architecture.
+
+```sh
+make dist
 make policy
-make TERRA_TARGET=aarch64-unknown-linux-musl policy
 git diff crates/terra-sandbox/src/linux/policy/
 ```
 
-[Host sandbox policy](docs/sandbox-policy.md) explains the analysis and what makes
-it refuse a site. New host operations also need boot-test coverage, which runs
-under the allowlists, as [AGENTS.md](AGENTS.md) requires.
+New host operations need boot-test coverage under the allowlists. See
+[host sandbox policy](docs/sandbox-policy.md) for what the generator analyzes
+and [AGENTS.md](AGENTS.md) for the verification requirements.
 
-`make kani` proves the VM boundary with
-[Kani](https://model-checking.github.io/kani/). Four walls stand between a
-guest and the host:
+### Kani proofs
 
-1. hardware virtualization: KVM, Hypervisor.framework, WHP;
-2. the device sandbox: each device is a Wasm component in its own Wasmtime
-   store, reaching the host only through the imports
-   `scripts/checks/component-authority.json` pins;
-3. gates, the host code that takes guest-controlled data, which the proofs
-   cover;
-4. the process jail: the VM worker, network process and supervisor run
-   sandboxed by role (bubblewrap with a generated seccomp allowlist on Linux,
-   AppContainer on Windows, Seatbelt on macOS).
+`make kani` runs [Kani](https://model-checking.github.io/kani/) proofs for
+host code, the guest agent, and device components. The harnesses live in
+`proofs.rs` files beside the code they check. A harness's assertions, input
+bounds, and stubs define what it proves.
 
-Not every path crosses all four. A device import crosses wall 1, an exit gate,
-wall 2, an import gate and the VM worker's jail. vCPU exit handling runs
-outside Wasmtime, so it crosses wall 1, an exit gate and the jail. A message to
-the network process or the supervisor crosses a message gate and that role's
-jail. Guest data that unjailed code acts on (session replies, `terra put` and `get`, the
-recipe, share roots at boot, the Windows symlink broker) has only its gate. A
-hypervisor bug crosses wall 1 alone.
+There are two kinds of proofs.
 
-Every gate comes from a derived list, and `scripts/checks/boundary-gates.json`
-records each one as proved (its harnesses), trusted (its reason) or unproved
-(what is missing); `make kani` prints the tally:
+- **Gate proofs** cover host code that accepts guest-controlled data. They show
+  that a gate handles the data without panicking and keeps its effects within
+  the VM's grants for RAM, disks, shares, interrupts, vCPUs, egress, file
+  copies, and host processes. Denial of service is out of scope.
+- **Correctness proofs** check that code computes the right result, such as when
+  the guest agent can skip growing a filesystem. All guest agent and component
+  proofs are of this kind and do not count toward gate coverage. For example,
+  the block component proves that it decodes discard requests correctly. The
+  host separately checks that the disk is writable and that the discard range
+  fits inside it.
 
-- the device imports in `component-authority.json`;
-- each backend's exit decoding (`crates/terra-hypervisor/src/<hypervisor>/<arch>.rs`)
-  and each `VcpuExit` variant;
-- the messages a host process outside the VM worker decodes;
-- what the host reads from where the guest or the VM worker can write: beneath
-  writable shares (share roots at boot, the recipe, `put`'s source and `get`'s
-  destination), the runtime logs, the disk images, the run lock and the terminal.
+The VM worker handles vCPU exits and checks device imports inside its OS
+sandbox. The network broker and supervisor check the messages they decode.
+The CLI checks data it receives through session replies, file transfers, or
+host files that the guest or VM worker can write. See
+[host process sandboxing](docs/sandboxing.md) for the process restrictions.
 
-The check script derives the import and backend gates; unit tests named
+The [gate inventory](scripts/checks/boundary-gates.json) names the harnesses
+for each proved gate, records the reason for trusting a gate, or describes
+the work left to prove it. It covers the following entry points.
+
+- The device imports in `scripts/checks/component-authority.json`.
+- Each backend's exit decoding (`crates/terra-hypervisor/src/<hypervisor>/<arch>.rs`)
+  and each `VcpuExit` variant.
+- The messages a host process outside the VM worker decodes.
+- Host reads from locations writable by the guest or VM worker. These
+  include writable shares (share roots at boot, the recipe, `put`'s source and
+  `get`'s destination), runtime logs, disk images, the run lock and the terminal.
+
+The check script derives import and backend gates. Unit tests named
 `…_is_a_recorded_boundary_gate` and
-`symlink_requests_are_a_recorded_boundary_gate` pin the rest to their enums,
-grants and CLI verbs in both directions. Every gate proves one contract: for every value the
-guest controls, the host effect stays inside this VM's grants (its RAM, disks,
-shares, interrupt lines and vCPUs, what its egress policy admits, the file a
-`put` or `get` names and its own host processes), and the gate does not panic.
-Denial of service is out of scope. Each harness's doc comment says what it shows.
+`symlink_requests_are_a_recorded_boundary_gate` match the other inventory
+entries against the relevant enums, grants, and CLI verbs.
 
-`make kani` runs every crate's harnesses into `build/kani.log`, then
-`scripts/checks/check-boundary-gates.py` checks the log and the record. It fails
-when a run or harness fails, leaves a `kani::cover!` unreached or has none, when the
-record's keys differ from the derived gates, when a harness the record
-names is missing from the log, and when a trusted reason cites a test that no
-Rust function defines. It prints the tally:
+`make kani` saves the harness output to `build/kani.log`.
+`scripts/checks/check-boundary-gates.py` checks that all runs and harnesses
+succeeded, that each harness has at least one `kani::cover!` and reached all of
+them, and that the inventory matches the derived entries and cites existing
+harnesses and tests. It prints a tally.
 
 ```
 gates: P proved, T trusted, U unproved of M
 ```
 
-CI runs `make kani` in its own job once the guest assets are built, alongside the
-host builds. To run one harness, use
-`cargo kani -p <crate> -Z stubbing --harness <name>` with `TMPDIR` on disk and a
-memory cap (`ulimit -v 16000000`).
+CI runs `make kani` in a dedicated job with staged guest assets. To run it
+locally on Linux, install the `kani-verifier` version in `Makefile`, run
+`cargo kani setup`, and build the guest assets with `make guest-assets`.
+To run one harness, use `cargo kani -p <crate> --harness <name>` with a
+disk-backed `TMPDIR` and a memory cap (`ulimit -v 16000000`). Copy the crate's
+other arguments from the `kani` target, such as `-Z stubbing`, `--lib` or
+`--features packed-image`. For a device component, add
+`--manifest-path components/Cargo.toml`.
 
-Stated, not proved: the host kernel (KVM, HVF, WHP, namespaces, seccomp,
-AppContainer, Seatbelt), bubblewrap, Wasmtime and wasmtime-wasi, tokio,
-kvm-ioctls and applevisor, Rust std with rustix's and windows-sys's syscall
-wrappers, the build, and the syscalls themselves.
+The proofs trust kernel and hypervisor behavior, Bubblewrap, Wasmtime,
+wasmtime-wasi, Tokio, kvm-ioctls, applevisor, the Rust standard library,
+the rustix and windows-sys wrappers, and the build.
 
-Two weekly workflows open pin-update PRs: `Guest pins bump` checks same-series
-kernel LTS patches, stable e2fsprogs releases, and Alpine releases with doas and
-its shim for both guest architectures. `Build tools bump` checks Rust stable
-and nightly, Zig, Cargo build tools, container digests, abuild, and Debian
-snapshot timestamps. Cargo dependencies and GitHub Actions remain covered by
-Dependabot. Kernel LTS-series changes stay manual.
+### Pin update workflows
 
-The updaters download guest artifacts before recording their SHA-256 hashes.
-e2fsprogs tarballs and Alpine rootfs images are verified against PGP signatures
-from the committed [.github/keys](.github/keys); Alpine indexes and packages are
-verified against the committed Alpine repository keys and each package's
-signed datahash. Alpine and its packages move together, and mismatched architecture
-versions stop the update. Tool updates keep build entry points synchronized and
-refresh wit-bindgen lockfiles. CI reads tool versions from the committed pins,
-so generated PRs do not change workflow files. Generated PRs require review
-and use `GITHUB_TOKEN`; enable **Settings → Actions → General → Workflow
-permissions → Allow GitHub Actions to create and approve pull requests** for
-PR creation. The jobs explicitly dispatch Build so token-created PRs receive
-validation.
+[Guest pins bump](.github/workflows/guest-pins-bump.yml) checks weekly for
+patch releases in the current kernel LTS series, stable e2fsprogs releases,
+and Alpine releases with doas and its `sudo` shim for both guest
+architectures. Update the kernel LTS series manually.
+[Build tools bump](.github/workflows/build-tools-bump.yml) checks stable and
+nightly Rust, Zig, Cargo build tools, container digests, abuild, and Debian
+snapshot timestamps each week. Dependabot covers Cargo dependencies and
+GitHub Actions.
 
-Preview updates without modifying files:
+The guest updater verifies downloaded kernel and e2fsprogs tarballs and Alpine
+root filesystem images against PGP signatures using [.github/keys](.github/keys)
+before recording their SHA-256 hashes. It verifies Alpine indexes and packages
+with the repository keys and each package's signed data hash. Alpine and its
+packages update together, with matching versions required across guest
+architectures.
+
+Tool updates keep build entry points synchronized and refresh the component
+lockfile when wit-bindgen changes. CI reads tool versions from the committed
+pins. Workflows open PRs with `GITHUB_TOKEN` and explicitly dispatch Build
+to validate them. Enable **Settings → Actions → General → Workflow permissions
+→ Allow GitHub Actions to create and approve pull requests** to let these
+jobs open PRs for review.
+
+Use `--dry-run` to preview pin updates.
 
 ```sh
 python3 scripts/pins/update-pins.py alpine --dry-run
@@ -564,38 +646,10 @@ python3 scripts/pins/update-build-tools.py zig --dry-run
 python3 scripts/pins/update-build-tools.py containers --dry-run
 ```
 
-```sh
-make verify                 # component builds/tests, kernel-tool tests, fmt, Clippy, rustdoc, workspace tests
-make verify KEEP_GOING=1    # run all independent checks and test suites, then report failure (CI mode)
-make man                    # generated man pages
-```
+### Native VM gates
 
-[crates/terra/src/cli.rs](crates/terra/src/cli.rs) is the source of truth for
-CLI help, man pages and completions (`terra completions <shell>`). Generated man
-pages are not committed.
-After build assets exist, the native Rust fast path is:
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-make verify-platform        # platform tests independently of runtime
-make verify-dependency-boundaries
-```
-
-`verify-dependency-boundaries` reads the supported-target Cargo metadata graphs
-and rejects platform paths to runtime, Wasmtime, WASI, or the guest protocol.
-Tokio is a required dependency of platform and runtime; synchronous platform
-APIs remain usable without starting a Tokio runtime. CI also cross-checks
-platform for Windows; native VM gates remain required for execution behavior.
-
-Windows tests run symlink fixtures by default. Enable Developer Mode or grant
-the account permission to create symbolic links before running the suite.
-Guest symlinks in host shares are stored WSL-style rather than as Windows
-symlinks, through the VM's wrapper when sandboxed; see
-[Windows sandboxing](docs/sandboxing-windows.md).
-
-Real Linux guest gates require `/dev/kvm`:
+On Linux, use a host with read and write access to `/dev/kvm` and unprivileged
+user namespaces. Build the distribution and run the native test targets.
 
 ```sh
 make dist
@@ -604,86 +658,96 @@ make test-platform-native-vm
 make test-component-vmm
 ```
 
-These exercise runtime/device integration, CLI boots, mounts, networking,
-capacity and memory growth/reclamation. Ignored tests are not covered by an
-ordinary workspace test pass.
+| Target | Tests |
+| --- | --- |
+| `test-component-boot` | Runtime integration with guest images and device components |
+| `test-platform-native-vm` | Native VM setup, cleanup, and repeated stop and join calls, with no guest artifacts required |
+| `test-component-vmm` | Packaged CLI boot and memory tests |
 
-CI runs the [acceptance gates](#acceptance-gates) against each platform's build.
-The suite's guest-side checks in `acceptance/guest/` are shared with the `guest_suite`
-cargo test. Releases ship the suite as `terra-acceptance.tar.gz` and the runners
-as `terra-acceptance.sh` and `terra-acceptance.ps1`; a runner fetched on its own
-downloads the suite of the installed release and hands over to that release's
-runner. `scripts/checks/test-native-gates.py` keeps the two
-runners' steps and guest scripts identical.
+These targets run ignored tests that require native virtualization. On Apple
+Silicon, `make test-platform-native-vm` signs its test executables with the
+hypervisor entitlement. On Windows, enable Developer Mode or grant the test
+account permission to create symlinks. See [Windows sandboxing](docs/sandboxing-windows.md)
+for how host shares store guest symlinks in WSL format.
 
-`make test-platform-native-vm` checks preparation cleanup and repeated stop/join
-on a native hypervisor without guest artifacts. On Apple Silicon the target
-signs the test executable with the hypervisor entitlement before running it.
-
-Build and release CI require native platform, runtime, and packaged VM acceptance
-on Linux amd64. ARM64 Linux, macOS and Windows VM gates are opt-in until native
-runners are available. Set `native_vm_tests` to request those gates explicitly;
-an explicitly requested gate fails when virtualization is unavailable. Configure
-`LINUX_X64_VM_RUNNER`, `LINUX_ARM64_VM_RUNNER`, `MACOS_ARM64_VM_RUNNER`,
-`WINDOWS_X64_VM_RUNNER`, and `WINDOWS_ARM64_VM_RUNNER` with native runner labels.
-Linux needs read/write KVM and unprivileged user namespaces, macOS needs Apple
-Silicon with Hypervisor.framework access, and Windows needs working WHP. Configured
-native runners run the full gates automatically. Hosted builds on the other
-platforms run compiler and unit checks and report missing boot coverage; the
-[build workflow](.github/workflows/build.yml) has the exact conditions.
-Hosted Linux jobs give the runner account ownership of an existing `/dev/kvm`
-with mode `0600` and a persistent udev rule before VM and policy checks. A missing
-device still fails required VM gates; self-hosted runners must configure their
-own KVM permissions.
-
-After a native host build (and signing on macOS), install Zig 0.17.1 for the guest
-probes. Use a short temporary directory with enough disk space (`TMPDIR` on Unix,
-`TEMP`/`TMP` on Windows); fixture control sockets must fit the local-socket path
-limit. Run the packaged gates:
+After building the distribution for your host and signing it on macOS, install
+Zig 0.17.1 for the guest probes. Use a short temporary directory with enough
+disk space (`TMPDIR` on Unix, `TEMP` and `TMP` on Windows) so fixture control
+socket paths fit the platform limit. Run the tests against the packaged binary.
 
 ```sh
 TMPDIR=/tmp TERRA_BIN="$PWD/dist/terra" cargo test --locked -p terra --test native_boot --test boot --test memory -- --ignored --test-threads=1 --nocapture
 ```
 
-On Windows PowerShell:
+Run the equivalent command in Windows PowerShell.
 
 ```powershell
 $env:TERRA_BIN = (Resolve-Path ./dist/terra.exe).Path
 cargo test --locked -p terra --test native_boot --test boot --test memory -- --ignored --test-threads=1 --nocapture
 ```
 
-Those gates cover guest CPUs, setup and workload lifecycle commands, writable
-and read-only mounts, granted networking, volume persistence, and rootless
-Podman image import/run/stop on a private disk.
-The Podman gate downloads Alpine packages during setup and needs public egress. Native adapter code and a cross-target check alone do
-not establish guest acceptance; outstanding host validation is in [todo.md](docs/todo.md).
+These tests cover guest CPUs, setup and workload lifecycle commands, mounts,
+granted networking, volume persistence, and rootless Podman on a private disk.
+The Podman test downloads Alpine packages during setup. On Linux, add
+`--test guest_suite` to exercise the guest checks shared with
+`acceptance/guest/`. For full CLI acceptance, run the
+[acceptance suite](#acceptance-gates). `scripts/checks/test-native-gates.py`
+checks that the Unix and Windows runners use the same steps and guest scripts.
 
-Network policy coverage and boundary fuzzing use the existing tools:
+Build and Release CI require the VM tests and CLI acceptance on Linux x86_64.
+On the other targets, configure a runner label for automatic VM testing or set
+the Build workflow's `native_vm_tests` input. Required VM tests fail if the
+runner lacks working virtualization. Jobs with VM tests disabled run compiler
+and unit checks and report the missing boot coverage. See the [Build
+workflow](.github/workflows/build.yml).
+
+| Target | Runner variable | Requirements |
+| --- | --- | --- |
+| Linux x86_64 | `LINUX_X64_VM_RUNNER` | Read and write access to KVM and unprivileged user namespaces |
+| Linux AArch64 | `LINUX_ARM64_VM_RUNNER` | Read and write access to KVM and unprivileged user namespaces |
+| macOS | `MACOS_ARM64_VM_RUNNER` | Apple Silicon with Hypervisor.framework access |
+| Windows x64 | `WINDOWS_X64_VM_RUNNER` | Windows Hypervisor Platform |
+| Windows ARM64 | `WINDOWS_ARM64_VM_RUNNER` | Windows Hypervisor Platform with ARM64 support |
+
+Hosted Linux jobs give the runner account ownership of an existing
+`/dev/kvm` with mode `0600` and add a persistent udev rule. Configure KVM
+permissions yourself on self-hosted runners.
+
+### Coverage and fuzzing
+
+Run the network policy coverage and boundary fuzzing tools from the checkout.
 
 ```sh
 python3 scripts/checks/coverage-network-policy.py
-cargo +nightly-2026-12-24 fuzz run network_policy -- -max_total_time=60 -max_len=4096
-cargo +nightly-2026-12-24 fuzz run native_memory -- -max_total_time=60 -max_len=32768
+cargo +nightly-2026-12-31 fuzz run network_policy -- -max_total_time=60 -max_len=4096
+cargo +nightly-2026-12-31 fuzz run native_memory -- -max_total_time=60 -max_len=32768
 ```
 
-Coverage requires matching LLVM tools (`LLVM_COV` and `LLVM_PROFDATA` can override
-the paths); fuzzing requires cargo-fuzz. Coverage measures the native `terra-policy` logic, and native sanitizers do not instrument AOT Wasm. Preserve
-minimized findings in `fuzz/corpus/` and add regressions for the violated property.
+The coverage script measures native `terra-policy` code and requires LLVM tools
+matching the Rust toolchain. Set `LLVM_COV` and `LLVM_PROFDATA` to override
+their paths. Install cargo-fuzz for the fuzz targets. The sanitizers instrument
+the Rust host code and leave out the precompiled Wasm components. Save
+minimized inputs in `fuzz/corpus/` and add regression tests.
 
 ## Component toolchain
 
-Runtime versions are pinned in [terra-runtime/Cargo.toml](crates/terra-runtime/Cargo.toml),
-component bindings in the component manifests, and component build commands in
-[Makefile](Makefile). Vendored [WASI interfaces](components/wit/wasi/README.md)
-are version 0.3.1. The `component_grants` runtime integration tests check that the
-share linker grants no WASI filesystem interface and enough to instantiate the
-share component; update those tests, the WIT and host
-bindings together when changing runtime versions.
+The runtime manifest pins Wasmtime and WASI, the component manifests pin
+wit-bindgen, and the Makefile defines how to build, validate, and precompile
+each component. See [terra-runtime/Cargo.toml](crates/terra-runtime/Cargo.toml),
+[components/Cargo.toml](components/Cargo.toml), and [Makefile](Makefile).
+
+The vendored WASI interfaces use version 0.3.3. Terra keeps cooperative
+threading disabled. Devices use scoped host interfaces such as
+`terra:share/host` for file access. The `component_grants`
+integration tests check that only the share linker exposes that interface and
+that all linkers reject WASI filesystem imports. Update the tests, WIT
+interfaces, and bindings together when changing runtime versions. See
+[WASI interface provenance](components/wit/wasi/README.md).
 
 ## Performance tools
 
 Keep comparison binaries outside version control and record their hashes with
-results. Existing Linux/KVM tools provide repeatable comparisons:
+results. Run the VMM and network benchmarks on Linux/KVM.
 
 ```sh
 python3 scripts/bench/bench-vmm.py --legacy /path/to/baseline --component dist/terra --output build/vmm-comparison.json
@@ -691,18 +755,34 @@ python3 scripts/bench/bench-network.py --terra dist/terra --output build/network
 ```
 
 Use `--help` for repetitions and workloads. The VMM tool measures readiness,
-CPU/block/mount workloads, sampled RSS, idle CPU and terminal round trips; the
-network tool measures TCP and UDP throughput, latency and connection churn.
-Historical snapshots and test counts are available in Git history rather than
-maintained as current performance claims.
+CPU, block and mount workloads, sampled RSS, idle CPU and terminal round trips.
+The network tool measures TCP and UDP throughput, latency and connection churn.
+
+### HTTP/3
+
+The HTTP/3 tests use a static Rust quinn/h3 fixture with TLS certificate
+verification over UDP. After `make dist`, run `make test-http3` on Linux with
+KVM to verify HTTP/3 GET and POST requests and 1 MiB transfers on the host
+and in a box. See the [probe source](crates/terra/tests/assets/http3_probe).
+
+```sh
+python3 scripts/bench/bench-http3.py --terra dist/terra --runs 5 --mib 64 --output build/http3-benchmark/report.json
+```
+
+The benchmark runs the host and guest clients against the same UDP server.
+It measures loopback throughput for one HTTP/3 stream on a warmed QUIC
+connection, including payload verification. Reports retain each sample,
+command output, and hashes of the executable and source. The capture directory
+also contains the server log. Keep the host idle and use `--probe` to reuse
+a built static fixture.
 
 ## Release source archives
 
 `make source-dist` packages the committed checkout, the pinned Bubblewrap
-submodule, Linux, e2fsprogs and libcap sources, and the Alpine package recipes,
-patches and upstream sources used by the guest image. Source collection needs
-network access and Podman; `abuild`
-checks downloads against the checksums in each pinned APKBUILD.
+submodule, Linux, e2fsprogs, libcap, and the Alpine package recipes, patches,
+and upstream sources used by the guest image. Source collection needs
+network access and Podman. `abuild` checks downloads against the checksums in
+each pinned APKBUILD.
 
 Releases publish `terra-source.tar.gz` beside the binaries. The ARM64 guest
 job also publishes `terra-alpine-aarch64-source.tar.gz` from its own package
@@ -711,7 +791,14 @@ and a manifest recording source origins and aports commits.
 
 ## Troubleshooting
 
-- **musl C compiler not found:** put Zig on `PATH`; `scripts/toolchain/zig-musl-*` supplies the toolchain.
-- **kernel build fails:** check unprivileged Podman, then rerun `make kernel`. Fix pin/configuration mismatches before retrying an import.
-- **image build fails at `unshare`:** check the host's unprivileged-user-namespace policy. Images must be built with correct root ownership.
-- **guest network is blocked:** inspect `terra logs`, adjust the recipe's `workload.network` (or `setup.network` for setup commands) `allow:` rules or mode, then run `terra setup` to apply the change.
+- If the build cannot find the musl C compiler, check that the pinned Zig is
+  on `PATH`. The wrappers in `scripts/toolchain/zig-musl-*` invoke it.
+- If kernel compilation fails, check rootless Podman and rerun `make kernel`.
+  For an archive import, check that the archive matches the architecture,
+  configuration, and kernel inputs in your checkout.
+- If image construction fails at `unshare`, check whether `unshare -U -r true`
+  succeeds. The build needs a user namespace to give image files guest root
+  ownership.
+- If guest network traffic is denied, check `terra <box> logs` and the recipe's
+  network mode and `allow` rules. Apply a `workload.network` change with
+  `terra <box> reconfigure` and a `setup.network` change with `terra <box> setup`.

@@ -511,13 +511,13 @@ def measure_box(binary, probe, run, args, fixtures):
         if local_only:
             recipe["setup"] = {"network": {"enabled": False}}
             recipe["workload"]["network"] = {"enabled": False}
-        recipe_path = root / "bench.yaml"
+        recipe_path = project / "bench.yaml"
         recipe_path.write_text(json.dumps(recipe))
         env = os.environ | {"HOME": str(home)}
         env.pop("RUST_LOG", None)
         try:
             for phase, command in [
-                ("setup", [str(binary), str(recipe_path), "setup", "--trust-recipe", "--project", str(project)]),
+                ("setup", [str(binary), "bench", "setup", "--trust-recipe", "--project", str(project)]),
                 ("boot_to_agent_ready", [str(binary), "bench", "-d", "--project", str(project)]),
             ]:
                 started_at = datetime.now(UTC).isoformat()

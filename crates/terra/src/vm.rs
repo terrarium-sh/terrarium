@@ -216,7 +216,9 @@ fn build_plan(spec: &BootSpec, box_name: &str) -> Result<Plan> {
             daemons: Vec::new(),
             await_initial_session: true,
             workload: None,
-            workload_workdir,
+            workload_workdir: Some(
+                workload_workdir.unwrap_or_else(|| terra_protocol::WORKLOAD_HOME.to_owned()),
+            ),
             sandbox_info,
             host_tz,
         },
@@ -278,18 +280,19 @@ fn generate_sandbox_info(spec: &BootSpec, rootfs: &RootfsMount) -> String {
         rootfs = match rootfs {
             RootfsMount::Writable => {
                 "The root filesystem is a private disk image. It PERSISTS across restarts of \
-                 this sandbox; rebuilding or removing the box clears it. Its size is capped, \
+                 this sandbox; setting the box up again or removing it clears it. Its size is capped, \
                  so it can fill up: writes past the cap fail with ENOSPC."
             }
             RootfsMount::ReadOnly => {
                 "The root filesystem is READ-ONLY: every write to it fails with EROFS, as \
                  root too. `/tmp`, `/var/tmp` and `/run` are in-memory and reset on every \
-                 boot; only the `workload.mounts` and `lifetime: box` volumes below keep data."
+                 boot; only the `workload.mounts` and the `lifetime: box` or `lifetime: setup` \
+                 volumes below keep data."
             }
             RootfsMount::Overlay { .. } => {
                 "The root filesystem is writable for this boot only: writes go to the \
                  `rootfs_overlay` volume and are gone after a restart; only the `workload.mounts` and \
-                 `lifetime: box` volumes below keep data."
+                 the `lifetime: box` or `lifetime: setup` volumes below keep data."
             }
         },
         cmd = format_workload_line(&recipe.workload),
@@ -422,10 +425,13 @@ mod tests {
         assert!(info.contains("```yaml"), "{info}");
         assert!(info.contains("- /srv/models:/models:ro"), "{info}");
         assert!(
-            info.contains("`workload` - `mounts` are host directories shared"),
+            info.contains("`workload.mounts` are host directories shared"),
             "{info}"
         );
-        assert!(info.contains("`workload.sudo` - the commands"), "{info}");
+        assert!(
+            info.contains("`workload.sudo` lists the commands"),
+            "{info}"
+        );
 
         // --root: no privilege drop, and the doc says so.
         spec.root = true;
@@ -541,6 +547,24 @@ mod tests {
         assert_eq!(plan.daemons, ["sleep 60"]);
         assert_eq!(plan.published_ports, [80]);
         assert_eq!(plan.net, Net::Brokered);
+    }
+
+    /// Setup must restore even the default workdir before the root becomes read-only.
+    #[test]
+    fn setup_prepares_the_default_workload_directory() {
+        let spec = BootSpec {
+            recipe: Recipe::default(),
+            project_dir: PathBuf::from("/proj"),
+            root: false,
+            mode: PlanMode::Setup,
+            foreground: false,
+            broker_listeners: None,
+        };
+        let plan = build_plan(&spec, "dev").unwrap();
+        assert_eq!(
+            plan.workload_workdir.as_deref(),
+            Some(terra_protocol::WORKLOAD_HOME)
+        );
     }
 
     /// Setup with networking off runs local-only and publishes nothing, even

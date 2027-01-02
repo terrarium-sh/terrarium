@@ -1,23 +1,25 @@
 //! Leaf-name and link-target rules shared by the host shims.
 
 use super::FileError;
+use terra_limits::MAX_LINK_TARGET_BYTES;
+use terra_limits::errno::{EINVAL, ENAMETOOLONG, EPERM};
 
-pub const MAX_LEAF_BYTES: usize = 255;
-pub const MAX_TARGET_BYTES: usize = 4095;
+const MAX_LEAF_BYTES: usize = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeafRules {
+pub(super) enum LeafRules {
+    #[cfg(any(unix, test, kani))]
     Unix,
     Windows,
 }
 
-pub fn validate_leaf_for(name: &str, rules: LeafRules) -> Result<(), FileError> {
+pub(super) fn validate_leaf_for(name: &str, rules: LeafRules) -> Result<(), FileError> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes == b"." || bytes == b".." {
-        return Err(FileError::Invalid);
+        return Err(FileError(EINVAL));
     }
     if bytes.len() > MAX_LEAF_BYTES {
-        return Err(FileError::NameTooLong);
+        return Err(FileError(ENAMETOOLONG));
     }
     // Windows would store `\` and `:` as subfolders and alternate data streams; every host refuses
     // them so a share's names stay portable.
@@ -25,12 +27,18 @@ pub fn validate_leaf_for(name: &str, rules: LeafRules) -> Result<(), FileError> 
         .iter()
         .any(|&byte| matches!(byte, b'/' | b'\\' | b':' | 0))
     {
-        return Err(FileError::Invalid);
+        return Err(FileError(EINVAL));
     }
     if matches!(rules, LeafRules::Windows) && is_dos_device_name(name) {
-        return Err(FileError::Invalid);
+        return Err(FileError(EINVAL));
     }
     Ok(())
+}
+
+/// Accepts leaf names joined by `/`, so the path names something below the directory it starts at.
+pub(super) fn validate_path_for(path: &str, rules: LeafRules) -> Result<(), FileError> {
+    path.split('/')
+        .try_for_each(|name| validate_leaf_for(name, rules))
 }
 
 pub(super) fn is_dos_device_name(name: &str) -> bool {
@@ -49,13 +57,13 @@ pub(super) fn is_dos_device_name(name: &str) -> bool {
             && matches!(bytes[3..], [b'1'..=b'9'] | [0xC2, 0xB2 | 0xB3 | 0xB9]))
 }
 
-pub fn validate_target(target: &str) -> Result<(), FileError> {
+pub(super) fn validate_target(target: &str) -> Result<(), FileError> {
     let bytes = target.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_TARGET_BYTES || bytes.contains(&0) {
-        return Err(FileError::Invalid);
+    if bytes.is_empty() || bytes.len() > MAX_LINK_TARGET_BYTES || bytes.contains(&0) {
+        return Err(FileError(EINVAL));
     }
     if bytes[0] == b'/' || bytes[0] == b'\\' || bytes.get(1) == Some(&b':') {
-        return Err(FileError::NotPermitted);
+        return Err(FileError(EPERM));
     }
     Ok(())
 }
@@ -63,8 +71,8 @@ pub fn validate_target(target: &str) -> Result<(), FileError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileError, LeafRules, MAX_LEAF_BYTES, MAX_TARGET_BYTES, is_dos_device_name,
-        validate_leaf_for, validate_target,
+        EINVAL, ENAMETOOLONG, FileError, LeafRules, MAX_LEAF_BYTES, MAX_LINK_TARGET_BYTES,
+        is_dos_device_name, validate_leaf_for, validate_target,
     };
 
     /// Non-ASCII byte limits and padded names past `leaf_names_are_exactly_single_components`' six
@@ -75,7 +83,7 @@ mod tests {
         for rules in [LeafRules::Unix, LeafRules::Windows] {
             assert_eq!(
                 validate_leaf_for(&"é".repeat(MAX_LEAF_BYTES / 2 + 1), rules),
-                Err(FileError::NameTooLong)
+                Err(FileError(ENAMETOOLONG))
             );
             assert_eq!(
                 validate_leaf_for(&"é".repeat(MAX_LEAF_BYTES / 2), rules),
@@ -91,10 +99,10 @@ mod tests {
     #[test]
     fn validate_target_bounds_targets_by_bytes() {
         assert_eq!(
-            validate_target(&"a".repeat(MAX_TARGET_BYTES + 1)),
-            Err(FileError::Invalid)
+            validate_target(&"a".repeat(MAX_LINK_TARGET_BYTES + 1)),
+            Err(FileError(EINVAL))
         );
-        assert_eq!(validate_target(&"a".repeat(MAX_TARGET_BYTES)), Ok(()));
+        assert_eq!(validate_target(&"a".repeat(MAX_LINK_TARGET_BYTES)), Ok(()));
     }
 
     /// Names past `dos_device_names_are_exactly_the_reserved_set`'s five ASCII bytes.
@@ -114,7 +122,7 @@ mod tests {
             assert_eq!(validate_leaf_for(name, LeafRules::Unix), Ok(()), "{name}");
             assert_eq!(
                 validate_leaf_for(name, LeafRules::Windows),
-                Err(FileError::Invalid),
+                Err(FileError(EINVAL)),
                 "{name}"
             );
         }

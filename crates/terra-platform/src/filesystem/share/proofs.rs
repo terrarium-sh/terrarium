@@ -1,97 +1,95 @@
-//! Every native call is a model asserting what it receives: the handle's own file, and a
-//! handle that was writable for every mutation. Models record their calls in statics.
+//! Every native call is a model asserting what it receives: the handle's own descriptor, and a
+//! handle that was writable for every mutation.
 use super::*;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use terra_limits::errno::EIO;
 
-const FIRST_DESCRIPTOR: i32 = 3;
-const OPENED_DESCRIPTOR: i32 = 10;
+const DESCRIPTOR: i32 = 3;
 
-static IS_READ_ONLY: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static IS_READ_ONLY: AtomicBool = AtomicBool::new(false);
 static NATIVE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static GUEST_BYTES: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
 
-fn handle(index: usize, is_read_only: bool) -> ShareHandle {
-    handle_in(index, is_read_only, ShareId::mint())
-}
-
 #[allow(unsafe_code)]
-fn handle_in(index: usize, is_read_only: bool, share: ShareId) -> ShareHandle {
-    IS_READ_ONLY[index].store(is_read_only, Ordering::Relaxed);
-    let access = if is_read_only {
-        AccessMode::ReadOnly
-    } else {
-        AccessMode::ReadWrite
-    };
+fn handle(access: AccessMode, is_file: bool) -> ShareHandle {
+    IS_READ_ONLY.store(access.is_read_only(), Ordering::Relaxed);
     // SAFETY: the models never use the descriptor, and the closing drop is stubbed out.
-    let file = unsafe { File::from_raw_fd(FIRST_DESCRIPTOR + index as i32) };
+    let file = unsafe { File::from_raw_fd(DESCRIPTOR) };
     ShareHandle {
-        file,
+        object: if is_file {
+            Object::File(file)
+        } else {
+            Object::Directory(file)
+        },
         access,
-        share,
+        share: ShareId::mint(),
     }
 }
 
-/// A handle of the same share as `other` when `is_same` holds, and of a fresh one otherwise.
-fn handle_beside(index: usize, other: &ShareHandle, is_same: bool) -> ShareHandle {
-    let share = if is_same {
-        other.share
-    } else {
-        ShareId::mint()
-    };
-    handle_in(index, kani::any(), share)
-}
-
-#[allow(unsafe_code)]
-fn opened_file() -> File {
-    // SAFETY: as in `handle`.
-    unsafe { File::from_raw_fd(OPENED_DESCRIPTOR) }
-}
-
-fn close_model(_descriptor: &mut OwnedFd) {}
+pub(super) fn close_model(_descriptor: &mut OwnedFd) {}
 
 fn calls() -> usize {
     NATIVE_CALLS.load(Ordering::Relaxed)
 }
 
-/// Records a native call that gets exactly the files of handles `0..files.len()`.
-fn reach(files: &[&File]) {
-    for (index, file) in files.iter().enumerate() {
-        assert!(
-            file.as_raw_fd() == FIRST_DESCRIPTOR + index as i32,
-            "a native call gets the handle's own file"
-        );
-    }
+fn reach(file: impl AsFd) {
+    assert!(
+        file.as_fd().as_raw_fd() == DESCRIPTOR,
+        "a native call gets the handle's own descriptor"
+    );
     NATIVE_CALLS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Records a native call that changes the share.
-fn mutate(files: &[&File]) {
-    reach(files);
-    for index in 0..files.len() {
-        assert!(
-            !IS_READ_ONLY[index].load(Ordering::Relaxed),
-            "a mutating native call never gets a read-only handle"
-        );
-    }
+fn mutate(file: impl AsFd) {
+    reach(file);
+    assert!(
+        !IS_READ_ONLY.load(Ordering::Relaxed),
+        "a mutating native call never gets a read-only handle"
+    );
 }
 
-fn outcome<T>(value: T) -> Result<T, FileError> {
+fn any_error() -> FileError {
+    FileError(kani::any_where(|errno: &i32| (1..134).contains(errno)))
+}
+
+pub(super) fn outcome<T>(value: T) -> Result<T, FileError> {
     if kani::any() {
         Ok(value)
     } else {
-        Err(FileError::Io)
+        Err(any_error())
+    }
+}
+
+pub(super) fn kind_from(choice: u8) -> Kind {
+    match choice {
+        0 => Kind::Directory,
+        1 => Kind::RegularFile,
+        2 => Kind::SymbolicLink,
+        3 => Kind::BlockDevice,
+        4 => Kind::CharacterDevice,
+        5 => Kind::Fifo,
+        6 => Kind::Socket,
+        _ => Kind::Other,
+    }
+}
+
+fn any_kind() -> Kind {
+    kind_from(kani::any_where(|choice: &u8| *choice < 8))
+}
+
+fn any_identity() -> FileId {
+    FileId {
+        volume: kani::any(),
+        high: kani::any(),
+        low: kani::any(),
     }
 }
 
 fn any_stat() -> Stat {
     Stat {
-        identity: FileId {
-            volume: kani::any(),
-            high: kani::any(),
-            low: kani::any(),
-        },
-        kind: Kind::RegularFile,
+        identity: any_identity(),
+        kind: any_kind(),
         mode: None,
         link_count: kani::any(),
         size: kani::any(),
@@ -101,14 +99,15 @@ fn any_stat() -> Stat {
     }
 }
 
-fn any_time() -> Option<Time> {
-    kani::any::<bool>().then(|| Time {
-        seconds: kani::any(),
-        nanoseconds: kani::any(),
-    })
+pub(super) fn any_access_mode() -> AccessMode {
+    if kani::any() {
+        AccessMode::ReadOnly
+    } else {
+        AccessMode::ReadWrite
+    }
 }
 
-fn any_access() -> Access {
+pub(super) fn any_access() -> Access {
     match kani::any_where(|choice: &u8| *choice < 3) {
         0 => Access::Read,
         1 => Access::Write,
@@ -116,478 +115,267 @@ fn any_access() -> Access {
     }
 }
 
-fn any_disposition() -> Disposition {
-    match kani::any_where(|choice: &u8| *choice < 3) {
-        0 => Disposition::Open,
-        1 => Disposition::Create,
-        _ => Disposition::Exclusive,
-    }
-}
-
 fn stat_file_model(file: &File) -> Result<Stat, FileError> {
-    reach(&[file]);
+    reach(file);
     outcome(any_stat())
 }
 
 fn stat_at_model(directory: &File, _name: &str) -> Result<Stat, FileError> {
-    reach(&[directory]);
+    reach(directory);
     outcome(any_stat())
 }
 
-fn create_open_at_model(
-    directory: &File,
-    _name: &str,
-    access: Access,
-    disposition: Disposition,
-    _mode: u32,
-) -> Result<(File, Stat), FileError> {
-    if access.writes() || disposition != Disposition::Open {
-        mutate(&[directory]);
-    } else {
-        reach(&[directory]);
-    }
-    outcome((opened_file(), any_stat()))
-}
-
-fn open_directory_at_model(directory: &File, _name: &str) -> Result<File, FileError> {
-    reach(&[directory]);
-    outcome(opened_file())
-}
-
-fn create_directory_at_model(directory: &File, _name: &str, _mode: u32) -> Result<(), FileError> {
-    mutate(&[directory]);
-    outcome(())
-}
-
-fn set_mode_file_model(file: &File, _mode: u32) -> Result<(), FileError> {
-    mutate(&[file]);
-    outcome(())
-}
-
-fn set_mode_at_model(directory: &File, _name: &str, _mode: u32) -> Result<(), FileError> {
-    mutate(&[directory]);
-    outcome(())
-}
-
-fn statfs_model(file: &File) -> Result<FilesystemStat, FileError> {
-    reach(&[file]);
-    outcome(FilesystemStat {
-        blocks: kani::any(),
-        blocks_free: kani::any(),
-        blocks_available: kani::any(),
-        files: kani::any(),
-        files_free: kani::any(),
-        block_size: kani::any(),
-        name_max: kani::any(),
-    })
-}
-
-fn set_times_file_model(
-    file: &File,
-    _accessed: Option<Time>,
-    _modified: Option<Time>,
-) -> Result<(), FileError> {
-    mutate(&[file]);
-    outcome(())
-}
-
-fn set_times_at_model(
-    directory: &File,
-    _name: &str,
-    _accessed: Option<Time>,
-    _modified: Option<Time>,
-) -> Result<(), FileError> {
-    mutate(&[directory]);
-    outcome(())
-}
-
-fn readlink_at_model(root: &File, directory: &File, _name: &str) -> Result<String, FileError> {
-    reach(&[root, directory]);
-    Err(FileError::Io)
-}
-
-fn symlink_at_model(
-    root: &File,
-    directory: &File,
-    _name: &str,
-    _target: &str,
-) -> Result<(), FileError> {
-    mutate(&[root, directory]);
-    outcome(())
-}
-
-fn link_at_model(
-    source_directory: &File,
-    _source_name: &str,
-    destination_directory: &File,
-    _destination_name: &str,
-) -> Result<(), FileError> {
-    mutate(&[source_directory, destination_directory]);
-    outcome(())
-}
-
-fn unlink_file_at_model(directory: &File, _name: &str) -> Result<(), FileError> {
-    mutate(&[directory]);
-    outcome(())
-}
-
 fn read_at_model(file: &File, _offset: u64, guest: &[&[AtomicU8]]) -> io::Result<usize> {
-    reach(&[file]);
+    reach(file);
     Ok(guest[0].len() + guest[1].len())
 }
 
-fn sync_data_model(file: &File) -> Result<(), FileError> {
-    reach(&[file]);
+fn write_all_at_model(file: &File, _offset: u64, _guest: &[&[AtomicU8]]) -> io::Result<()> {
+    mutate(file);
+    Ok(())
+}
+
+fn sync_model(file: &File) -> Result<(), FileError> {
+    mutate(file);
     outcome(())
 }
 
-fn directory_reader_model(file: &File) -> Result<DirectoryReader, FileError> {
-    reach(&[file]);
-    Err(FileError::Io)
+fn read_from_model<Fd: AsFd>(directory: Fd) -> rustix::io::Result<rustix::fs::Dir> {
+    reach(directory);
+    Err(rustix::io::Errno::IO)
 }
 
-fn set_len_model(file: &File, _size: u64) -> std::io::Result<()> {
-    mutate(&[file]);
-    Ok(())
-}
-
-fn sync_all_model(file: &File) -> std::io::Result<()> {
-    reach(&[file]);
-    Ok(())
-}
-
-fn write_all_at_model(file: &File, _offset: u64, guest: &[&[AtomicU8]]) -> io::Result<()> {
-    mutate(&[file]);
-    Ok(())
-}
-
-/// A proof with the listed native calls replaced by their asserting models.
-macro_rules! share_proof {
+macro_rules! handle_proof {
     (
         $(#[$meta:meta])*
-        stubs [$($native:path => $model:ident),+]
-        unwind $unwind:literal
         fn $name:ident() $body:block
     ) => {
         $(#[$meta])*
         #[kani::proof]
-        #[kani::unwind($unwind)]
+        #[kani::unwind(5)]
         #[kani::stub(<std::os::fd::OwnedFd as std::ops::Drop>::drop, close_model)]
-        $(#[kani::stub($native, $model)])+
-        #[allow(unsafe_code)]
+        #[kani::stub(crate::filesystem::share::unix::stat_file, stat_file_model)]
+        #[kani::stub(crate::filesystem::share::unix::stat_at, stat_at_model)]
+        #[kani::stub(crate::filesystem::share::unix::sync_data, sync_model)]
+        #[kani::stub(crate::filesystem::share::unix::sync_directory, sync_model)]
+        #[kani::stub(crate::filesystem::positional::read_at, read_at_model)]
+        #[kani::stub(crate::filesystem::positional::write_all_at, write_all_at_model)]
+        #[kani::stub(rustix::fs::Dir::read_from, read_from_model)]
         fn $name() $body
     };
 }
 
-/// The method on a read-only handle returns `ReadOnly` and reaches no native call; on a
-/// writable handle it reaches native code with the handle's own file.
-macro_rules! refusal_proof {
-    ($(#[$meta:meta])* $name:ident, $native:path => $model:ident, |$handle:ident| $call:expr) => {
-        share_proof! {
-            $(#[$meta])*
-            stubs [$native => $model]
-            unwind 5
-            fn $name() {
-                let $handle = handle(0, true);
-                assert!($call.err() == Some(FileError::ReadOnly));
-                assert!(calls() == 0);
-                let $handle = handle(0, false);
-                let _ = $call;
-                kani::cover!(calls() == 1, "a writable handle reaches the native call");
-            }
-        }
-    };
-}
-
-refusal_proof!(
-    /// `create_directory_at` refuses a read-only handle.
-    create_directory_refuses_read_only,
-    crate::filesystem::share::unix::create_directory_at => create_directory_at_model,
-    |directory| directory.create_directory_at("a", kani::any())
-);
-refusal_proof!(
-    /// `set_mode` refuses a read-only handle.
-    set_mode_refuses_read_only,
-    crate::filesystem::share::unix::set_mode_file => set_mode_file_model,
-    |file| file.set_mode(kani::any())
-);
-refusal_proof!(
-    /// `set_mode_at` refuses a read-only handle.
-    set_mode_at_refuses_read_only,
-    crate::filesystem::share::unix::set_mode_at => set_mode_at_model,
-    |directory| directory.set_mode_at("a", kani::any())
-);
-refusal_proof!(
-    /// `set_times` refuses a read-only handle.
-    set_times_refuses_read_only,
-    crate::filesystem::share::unix::set_times_file => set_times_file_model,
-    |file| file.set_times(any_time(), any_time())
-);
-refusal_proof!(
-    /// `set_times_at` refuses a read-only handle.
-    set_times_at_refuses_read_only,
-    crate::filesystem::share::unix::set_times_at => set_times_at_model,
-    |directory| directory.set_times_at("a", any_time(), any_time())
-);
-refusal_proof!(
-    /// `unlink_file_at` refuses a read-only handle.
-    unlink_refuses_read_only,
-    crate::filesystem::share::unix::unlink_file_at => unlink_file_at_model,
-    |directory| directory.unlink_file_at("a")
-);
-refusal_proof!(
-    /// `remove_directory_at` refuses a read-only handle.
-    remove_directory_refuses_read_only,
-    crate::filesystem::share::unix::remove_directory_at => unlink_file_at_model,
-    |directory| directory.remove_directory_at("a")
-);
-refusal_proof!(
-    /// `set_size` refuses a read-only handle.
-    set_size_refuses_read_only,
-    std::fs::File::set_len => set_len_model,
-    |file| file.set_size(kani::any())
-);
-refusal_proof!(
-    /// `write_at` refuses a read-only handle.
-    write_refuses_read_only,
-    crate::filesystem::positional::write_all_at => write_all_at_model,
-    |file| file.write_at(0, &[&GUEST_BYTES[..1], &GUEST_BYTES[..1]])
-);
-
-share_proof! {
-    /// `create_open_at` refuses a read-only handle exactly when the access writes or the
-    /// disposition creates; a read open reaches native code.
-    stubs [crate::filesystem::share::unix::create_open_at => create_open_at_model]
-    unwind 5
-    fn create_open_refuses_read_only_writes_and_creations() {
-        let access = any_access();
-        let disposition = any_disposition();
-        let directory = handle(0, true);
-        let result = directory.create_open_at("a", access, disposition, kani::any());
-        if access.writes() || disposition != Disposition::Open {
-            assert!(result.err() == Some(FileError::ReadOnly));
-            assert!(calls() == 0);
-        } else {
-            assert!(calls() == 1);
-            kani::cover!(result.is_ok(), "a read-only handle opens a file to read");
-        }
-    }
-}
-
-share_proof! {
-    /// `open_at` refuses a read-only handle exactly when the access writes.
-    stubs [crate::filesystem::share::unix::create_open_at => create_open_at_model]
-    unwind 5
-    fn open_refuses_read_only_writes() {
-        let access = any_access();
-        let directory = handle(0, true);
-        let result = directory.open_at("a", access);
-        if access.writes() {
-            assert!(result.err() == Some(FileError::ReadOnly));
-            assert!(calls() == 0);
-        } else {
-            assert!(calls() == 1);
-            kani::cover!(result.is_ok(), "a read-only handle opens a file to read");
-        }
-    }
-}
-
-/// A two-handle method refuses handles of different shares with `CrossDevice`, then, when
-/// it mutates, a read-only handle with `ReadOnly`, all before any native call. It reaches
-/// native code, with each handle's own file in argument order, otherwise.
-macro_rules! two_handle_proof {
-    ($(#[$meta:meta])* $name:ident, mutates: $mutates:expr, $native:path => $model:ident, |$first:ident, $second:ident| $call:expr) => {
-        share_proof! {
-            $(#[$meta])*
-            stubs [$native => $model]
-            unwind 5
-            fn $name() {
-                let $first = handle(0, kani::any());
-                let is_same_share = kani::any();
-                let $second = handle_beside(1, &$first, is_same_share);
-                let is_read_only = $first.access().is_read_only() || $second.access().is_read_only();
-                let result = $call;
-                if !is_same_share {
-                    assert!(result.err() == Some(FileError::CrossDevice));
-                    assert!(calls() == 0);
-                    kani::cover!(true, "handles of different shares are refused");
-                } else if $mutates && is_read_only {
-                    assert!(result.err() == Some(FileError::ReadOnly));
-                    assert!(calls() == 0);
-                    kani::cover!(true, "a read-only handle of one share is refused");
-                } else {
-                    assert!(calls() == 1);
-                    kani::cover!(calls() == 1, "two handles of one share reach the native call");
-                }
-            }
-        }
-    };
-}
-
-two_handle_proof!(
-    /// `symlink_at` refuses a root and directory of different shares, or either read-only.
-    symlink_refuses_other_shares_and_read_only,
-    mutates: true,
-    crate::filesystem::share::unix::symlink_at => symlink_at_model,
-    |root, directory| root.symlink_at(&directory, "a", "b")
-);
-two_handle_proof!(
-    /// `link_at` refuses directories of different shares, or either read-only.
-    link_refuses_other_shares_and_read_only,
-    mutates: true,
-    crate::filesystem::share::unix::link_at => link_at_model,
-    |source, destination| source.link_at("a", &destination, "b")
-);
-two_handle_proof!(
-    /// `rename_at` refuses directories of different shares, or either read-only.
-    rename_refuses_other_shares_and_read_only,
-    mutates: true,
-    crate::filesystem::share::unix::rename_at => link_at_model,
-    |source, destination| source.rename_at("a", &destination, "b")
-);
-two_handle_proof!(
-    /// `readlink_at` refuses a root and directory of different shares.
-    readlink_refuses_other_shares,
-    mutates: false,
-    crate::filesystem::share::unix::readlink_at => readlink_at_model,
-    |root, directory| root.readlink_at(&directory, "a")
-);
-
-share_proof! {
-    /// Every handle an opening method returns carries its parent's access and share.
-    stubs [crate::filesystem::share::unix::create_open_at => create_open_at_model, crate::filesystem::share::unix::open_directory_at => open_directory_at_model, crate::filesystem::share::unix::open_metadata_at => open_directory_at_model]
-    unwind 5
-    fn opened_handles_carry_their_parents_access() {
-        let parent = handle(0, kani::any());
-        let child = match kani::any_where(|choice: &u8| *choice < 4) {
-            0 => parent.open_directory_at("a"),
-            1 => parent.open_metadata_at("a"),
-            2 => parent.open_at("a", any_access()).map(|(child, _)| child),
-            _ => parent
-                .create_open_at("a", any_access(), any_disposition(), kani::any())
-                .map(|(child, _)| child),
-        };
-        if let Ok(child) = child {
-            assert!(child.access() == parent.access());
-            assert!(child.share == parent.share);
-            kani::cover!(
-                child.access() == AccessMode::ReadOnly,
-                "a read-only parent opens a read-only child"
-            );
-            kani::cover!(
-                child.access() == AccessMode::ReadWrite,
-                "a writable parent opens a writable child"
-            );
-        }
-    }
-}
-
-share_proof! {
-    /// Every read-only call hands native code the handle's own file.
-    stubs [crate::filesystem::share::unix::stat_file => stat_file_model, crate::filesystem::share::unix::stat_at => stat_at_model, crate::filesystem::share::unix::statfs => statfs_model, crate::filesystem::share::unix::readlink_at => readlink_at_model, crate::filesystem::share::unix::sync_data => sync_data_model, std::fs::File::sync_all => sync_all_model, crate::filesystem::share::unix::directory_reader => directory_reader_model, crate::filesystem::share::unix::open_directory_at => open_directory_at_model, crate::filesystem::share::unix::open_metadata_at => open_directory_at_model]
-    unwind 5
+handle_proof! {
+    /// A stat reaches either kind of handle, and a listing or a name lookup only a directory; on a
+    /// file they reach no native call and return `ENOTDIR`.
     fn reading_calls_get_the_handles_own_file() {
-        let first = handle(0, kani::any());
-        let second = handle_beside(1, &first, true);
-        let choice = kani::any_where(|choice: &u8| *choice < 7);
-        match choice {
-            0 => drop(first.stat()),
-            1 => drop(first.stat_at("a")),
-            2 => drop(first.statfs()),
-            3 => drop(first.readlink_at(&second, "a")),
-            4 => drop(first.directory_reader()),
-            5 => drop(first.open_directory_at("a")),
-            _ => drop(first.open_metadata_at("a")),
+        let is_file: bool = kani::any();
+        let handle = handle(any_access_mode(), is_file);
+        let choice = kani::any_where(|choice: &u8| *choice < 3);
+        let error = match choice {
+            0 => handle.stat().err(),
+            1 => handle.stat_at("a").err(),
+            _ => handle.read_directory().err(),
+        };
+        if is_file && choice != 0 {
+            assert!(error == Some(FileError(ENOTDIR)) && calls() == 0);
+        } else {
+            assert!(calls() == 1);
         }
-        assert!(calls() == 1);
-        kani::cover!(choice == 0, "stat reaches its own file");
-        kani::cover!(choice == 6, "open_metadata_at reaches its own file");
+        kani::cover!(choice == 0 && is_file && error.is_none(), "a file is statted");
+        kani::cover!(choice == 1 && error.is_none(), "a name is looked up");
+        kani::cover!(choice == 2 && calls() == 1, "a directory is listed");
+        kani::cover!(choice == 2 && is_file, "a file is not listed");
     }
 }
 
-share_proof! {
-    /// `sync_data` on a read-only handle succeeds without a native call, which could reopen
-    /// the file for writing; a writable handle reaches native code with its own file.
-    stubs [crate::filesystem::share::unix::sync_data => sync_data_model]
-    unwind 5
-    fn sync_data_skips_native_for_read_only() {
-        assert!(handle(0, true).sync_data() == Ok(()));
-        assert!(calls() == 0);
-        let result = handle(0, false).sync_data();
-        assert!(calls() == 1);
-        kani::cover!(result.is_ok(), "a writable handle syncs");
+handle_proof! {
+    /// A transfer reaches the handle's own file unless the share is read-only and it writes
+    /// (`EROFS`), its end overflows (`EOVERFLOW`), or the handle is a directory (`EISDIR`).
+    fn transfers_refuse_read_only_shares_overflows_and_directories() {
+        let is_write: bool = kani::any();
+        let is_file: bool = kani::any();
+        let handle = handle(any_access_mode(), is_file);
+        let length = kani::any_where(|length: &usize| *length <= GUEST_BYTES.len());
+        let offset: u64 = kani::any();
+        let split = kani::any_where(|split: &usize| *split <= length);
+        let guest = [&GUEST_BYTES[..split], &GUEST_BYTES[split..length]];
+        let error = if is_write {
+            handle.write_at(offset, &guest).err()
+        } else {
+            handle.read_at(offset, &guest).err()
+        };
+        let refusal = if is_write && handle.access().is_read_only() {
+            Some(FileError(EROFS))
+        } else if offset.checked_add(length as u64).is_none() {
+            Some(FileError(EOVERFLOW))
+        } else if !is_file {
+            Some(FileError(EISDIR))
+        } else {
+            None
+        };
+        assert!(error == refusal);
+        assert!(calls() == usize::from(refusal.is_none()));
+        kani::cover!(error.is_none() && length > 0 && !is_write, "a read reaches the file");
+        kani::cover!(error.is_none() && length > 0 && is_write, "a write reaches the file");
+        kani::cover!(error == Some(FileError(EROFS)), "a read-only share is not written");
+        kani::cover!(error == Some(FileError(EOVERFLOW)), "an overflowing offset");
+        kani::cover!(error == Some(FileError(EISDIR)), "a directory has no contents");
     }
 }
 
-share_proof! {
-    /// `sync_directory` on a read-only handle succeeds without calling `sync_all`; a writable
-    /// handle calls `sync_all` on its own file.
-    stubs [std::fs::File::sync_all => sync_all_model]
-    unwind 5
-    fn sync_directory_skips_native_for_read_only() {
-        assert!(handle(0, true).sync_directory() == Ok(()));
-        assert!(calls() == 0);
-        let result = handle(0, false).sync_directory();
-        assert!(calls() == 1);
-        kani::cover!(result.is_ok(), "a writable handle syncs a directory");
-    }
-}
-
-macro_rules! transfer_proof {
-    ($(#[$meta:meta])* $name:ident, $native:path => $model:ident, $transfer:ident) => {
-        share_proof! {
-            $(#[$meta])*
-            stubs [$native => $model]
-            unwind 5
-            fn $name() {
-                let file = handle(0, false);
-                let length = kani::any_where(|length: &usize| *length <= GUEST_BYTES.len());
-                let offset: u64 = kani::any();
-                let split = kani::any_where(|split: &usize| *split <= length);
-                let guest = [&GUEST_BYTES[..split], &GUEST_BYTES[split..length]];
-                let result = file.$transfer(offset, &guest);
-                let is_overflow = offset.checked_add(length as u64).is_none();
-                assert!(calls() == usize::from(!is_overflow));
-                assert!(result.err() == is_overflow.then_some(FileError::Overflow));
-                kani::cover!(!is_overflow && length > 0, "a transfer reaches the file");
-                kani::cover!(is_overflow, "an overflowing offset");
-            }
+handle_proof! {
+    /// `sync` skips native code on a read-only share and reaches the handle's own file or
+    /// directory on a writable one.
+    fn sync_skips_native_for_read_only() {
+        let is_file: bool = kani::any();
+        let handle = handle(any_access_mode(), is_file);
+        let result = handle.sync();
+        if handle.access().is_read_only() {
+            assert!(result == Ok(()) && calls() == 0);
+            kani::cover!(result.is_ok(), "a read-only share has nothing to sync");
+        } else {
+            assert!(calls() == 1);
+            kani::cover!(is_file && result.is_ok(), "a file syncs");
+            kani::cover!(!is_file && result.is_ok(), "a directory syncs");
         }
+    }
+}
+
+const LISTED_NAMES: [&str; 2] = ["a", "bcd"];
+
+/// Lists a directory that fails after `listed` entries, or never if it has no more.
+fn check_listing(listed: usize, max_bytes: usize) {
+    let entries = (0..LISTED_NAMES.len()).map(|index| {
+        if index == listed {
+            return Err(FileError(EIO));
+        }
+        Ok(DirectoryEntry {
+            name: LISTED_NAMES[index].to_owned(),
+            kind: Kind::Other,
+        })
+    });
+    let used_bytes = LISTED_NAMES[..listed]
+        .iter()
+        .map(|name| size_of::<DirectoryEntry>() + name.len())
+        .sum();
+    let result = collect_listing(entries, max_bytes);
+    if max_bytes < used_bytes {
+        assert!(matches!(&result, Err(FileError(EMFILE))));
+        kani::cover!(max_bytes + 1 == used_bytes, "one byte too many");
+    } else if listed < LISTED_NAMES.len() {
+        assert!(matches!(&result, Err(FileError(EIO))));
+    } else {
+        let listing = result.as_deref().unwrap_or_default();
+        assert!(listing.len() == LISTED_NAMES.len());
+        assert!(listing[0].name == LISTED_NAMES[0] && listing[1].name == LISTED_NAMES[1]);
+        kani::cover!(max_bytes == used_bytes, "a listing fills its limit");
+    }
+}
+
+/// A listing holds every entry the directory yields, in order. The first error, or the entry that
+/// would take it past the limit, refuses it whole.
+#[kani::proof]
+#[kani::unwind(5)]
+fn a_listing_is_complete_and_within_its_limit_or_refused() {
+    let max_bytes = kani::any();
+    check_listing(0, max_bytes);
+    check_listing(1, max_bytes);
+    check_listing(2, max_bytes);
+}
+
+const PINNED: FileId = FileId {
+    volume: 1,
+    high: 2,
+    low: 3,
+};
+static IS_PINNED: AtomicBool = AtomicBool::new(false);
+
+#[allow(unsafe_code)]
+fn open_root_model(_root: &Path) -> io::Result<File> {
+    if kani::any() {
+        // SAFETY: as in `handle`.
+        Ok(unsafe { File::from_raw_fd(DESCRIPTOR) })
+    } else {
+        Err(io::ErrorKind::NotFound.into())
+    }
+}
+
+fn file_identity_model(file: &File) -> io::Result<FileId> {
+    reach(file);
+    if kani::any() {
+        let identity = any_identity();
+        IS_PINNED.store(identity == PINNED, Ordering::Relaxed);
+        Ok(identity)
+    } else {
+        Err(io::ErrorKind::Other.into())
+    }
+}
+
+/// The worker opens a granted share root only if it is the directory that the launcher pinned.
+#[kani::proof]
+#[kani::unwind(5)]
+#[kani::stub(<std::os::fd::OwnedFd as std::ops::Drop>::drop, close_model)]
+#[kani::stub(crate::filesystem::share::unix::open_share_root, open_root_model)]
+#[kani::stub(crate::filesystem::share::unix::file_identity, file_identity_model)]
+fn a_granted_share_root_is_the_pinned_directory() {
+    let result = open_granted_share_root(Path::new("/"), PINNED);
+    let is_pinned = IS_PINNED.load(Ordering::Relaxed);
+    assert!(result.is_ok() == is_pinned);
+    if let Ok(directory) = &result {
+        assert!(directory.as_raw_fd() == DESCRIPTOR);
+    }
+    kani::cover!(is_pinned, "the pinned directory opens");
+    kani::cover!(calls() == 1 && !is_pinned, "another directory is refused");
+}
+
+/// `ensure_is` accepts a stat exactly when identity and kind equal the expected object's, and
+/// answers `ESTALE` otherwise.
+#[kani::proof]
+#[kani::unwind(2)]
+fn ensure_is_accepts_exactly_the_same_object() {
+    let stat = any_stat();
+    let expected = ObjectId {
+        file: any_identity(),
+        kind: any_kind(),
     };
+    let is_same = stat.identity.volume == expected.file.volume
+        && stat.identity.high == expected.file.high
+        && stat.identity.low == expected.file.low
+        && stat.kind == expected.kind;
+    let answer = if is_same {
+        Ok(())
+    } else {
+        Err(FileError(ESTALE))
+    };
+    assert!(stat.ensure_is(expected) == answer);
+    kani::cover!(is_same, "the expected object");
+    kani::cover!(
+        stat.identity == expected.file && stat.kind != expected.kind,
+        "a reused identity of another kind is stale"
+    );
 }
 
-transfer_proof!(
-    /// `read_at` refuses an offset overflow before any native call and passes on every other read.
-    read_refuses_overflowing_requests,
-    crate::filesystem::positional::read_at => read_at_model,
-    read_at
-);
-transfer_proof!(
-    /// `write_at` refuses an offset overflow before any native call and passes on every other
-    /// write.
-    write_refuses_overflowing_data,
-    crate::filesystem::positional::write_all_at => write_all_at_model,
-    write_at
-);
-
-/// Every share root is a share of its own and keeps the access it was given, and `reads` and
-/// `writes` are exactly the read and write rights of each access.
+/// Every share root is a share of its own and keeps the access it was given, a handle opened below
+/// one keeps both, and `reads` and `writes` are exactly the read and write rights of each access.
 #[kani::proof]
 #[kani::unwind(5)]
 #[kani::stub(<std::os::fd::OwnedFd as std::ops::Drop>::drop, close_model)]
 #[allow(unsafe_code)]
 fn share_roots_are_distinct_shares_with_their_own_access() {
     let access = any_access();
-    let mode = if kani::any() {
-        AccessMode::ReadOnly
-    } else {
-        AccessMode::ReadWrite
-    };
-    let first = handle(0, kani::any());
-    let second = ShareHandle::share_root(opened_file(), mode);
-    let third = ShareHandle::share_root(opened_file(), mode);
-    assert!(second.share != third.share && second.share != first.share);
-    assert!(second.access() == mode && third.access() == mode);
+    let mode = any_access_mode();
+    // SAFETY: as in `handle`.
+    let file = || unsafe { File::from_raw_fd(DESCRIPTOR) };
+    let first = ShareHandle::share_root(file(), mode);
+    let second = ShareHandle::share_root(file(), mode);
+    assert!(matches!(first.object, Object::Directory(_)));
+    assert!(first.object.as_raw_fd() == DESCRIPTOR);
+    assert!(first.share != second.share);
+    assert!(first.ensure_same_share(&second) == Err(FileError(EXDEV)));
+    assert!(first.access() == mode && second.access() == mode);
+    let below = first.opened_below(Object::File(file()));
+    assert!(below.access() == mode && first.ensure_same_share(&below) == Ok(()));
     assert!(access.reads() == (access != Access::Write));
     assert!(access.writes() == (access != Access::Read));
     kani::cover!(mode == AccessMode::ReadOnly, "a read-only root is minted");

@@ -50,7 +50,7 @@ pub fn run(args: &crate::cli::LsArgs, project_dir: Option<&Path>) -> Result<Exit
             .map(|(bx, box_state)| {
                 let (pid, process_identity) = if *box_state == BoxState::Running {
                     bx.read_vm_process()
-                        .map_or((None, None), |vm| (Some(vm.pid), vm.process_identity))
+                        .map_or((None, None), |vm| (Some(vm.pid), Some(vm.process_identity)))
                 } else {
                     (None, None)
                 };
@@ -74,9 +74,11 @@ pub fn run(args: &crate::cli::LsArgs, project_dir: Option<&Path>) -> Result<Exit
         if !args.states.is_empty() {
             eprintln!("terra: no boxes match the requested states");
         } else if let Some(project_dir) = project_dir {
+            let example = BoxRef::resolve(project_dir, "dev")?;
             eprintln!(
-                "terra: no boxes in {} - `terra <box> setup` makes one",
-                render::escape_printable_path(project_dir)
+                "terra: no boxes in {} - a setup such as `{}` makes one",
+                render::escape_printable_path(project_dir),
+                example.build_box_command("setup")
             );
         } else {
             eprintln!("terra: no boxes on this machine");
@@ -290,10 +292,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::sys::TestHome::new();
         let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
-        std::fs::create_dir_all(bx.get_dir()).unwrap();
-        std::fs::write(bx.get_dir().join(crate::state::ROOTFS_FILE), b"image").unwrap();
-        std::fs::write(bx.get_dir().join(crate::state::RECIPE_FILE), "{}").unwrap();
-        bx.write_setup_stamp().unwrap();
+        bx.write_finished_setup("{}");
 
         let line = format_tsv_line(&bx, bx.get_state().unwrap());
         let fields: Vec<&str> = line.split('\t').collect();
@@ -314,10 +313,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::sys::TestHome::new();
         let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
-        std::fs::create_dir_all(bx.get_dir()).unwrap();
-        std::fs::write(bx.get_dir().join(crate::state::ROOTFS_FILE), b"image").unwrap();
-        std::fs::write(bx.get_dir().join(crate::state::RECIPE_FILE), "{}").unwrap();
-        bx.write_setup_stamp().unwrap();
+        bx.write_finished_setup("{}");
 
         let entries = vec![
             BoxEntry {

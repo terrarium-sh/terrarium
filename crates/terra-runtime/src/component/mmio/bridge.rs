@@ -2,7 +2,7 @@
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use super::{
     Arc, Command, DeviceChannel, Mutex, Operation, Ordering, Pending, Queue, QueueError,
@@ -82,14 +82,10 @@ fn command_slot(context: &BridgeContext, command: &Command) -> Option<u32> {
 
 fn next_pending(
     pending: &VecDeque<(Pending, Option<u32>)>,
-    active_slots: &HashSet<u32>,
+    channels: &[Option<DeviceChannel>],
 ) -> Option<usize> {
-    pending.iter().enumerate().find_map(|(index, (_, slot))| {
-        let predecessor = pending
-            .iter()
-            .take(index)
-            .any(|(_, earlier_slot)| earlier_slot == slot && slot.is_some());
-        (!predecessor && slot.is_none_or(|slot| !active_slots.contains(&slot))).then_some(index)
+    pending.iter().position(|(_, slot)| {
+        slot.is_none_or(|slot| channels.get(slot as usize).is_none_or(Option::is_some))
     })
 }
 
@@ -208,15 +204,11 @@ async fn run_bridge(
     mut channels: Vec<Option<DeviceChannel>>,
 ) -> wasmtime::Result<()> {
     let mut operations = Operations::new();
-    let mut active_slots = HashSet::new();
     let mut pending: VecDeque<(Pending, Option<u32>)> = VecDeque::new();
     loop {
-        let next = next_pending(&pending, &active_slots);
+        let next = next_pending(&pending, &channels);
         if let Some((request, slot)) = next.and_then(|index| pending.remove(index)) {
-            let channel = slot.and_then(|slot| {
-                active_slots.insert(slot);
-                channels.get_mut(slot as usize)?.take()
-            });
+            let channel = slot.and_then(|slot| channels.get_mut(slot as usize)?.take());
             operations.push(dispatch_pending(&context, request, slot, channel));
             continue;
         }
@@ -231,7 +223,6 @@ async fn run_bridge(
             }
             Some(BridgeEvent::Completion((reply, channel, result))) => {
                 if let Some((slot, channel)) = channel {
-                    active_slots.remove(&slot);
                     channels[slot as usize] = Some(channel);
                 }
                 let failure = result.as_ref().err().and_then(|error| match error {
@@ -740,8 +731,15 @@ mod tests {
             (receiver.try_recv().unwrap(), Some(1)),
         ]);
 
-        assert_eq!(next_pending(&pending, &HashSet::new()), Some(0));
-        assert_eq!(next_pending(&pending, &HashSet::from([0])), Some(2));
+        let (_, first, _, _) = native_device(1);
+        let (_, second, _, _) = native_device(1);
+        let mut channels = [Some(first), Some(second)];
+        assert_eq!(next_pending(&pending, &channels), Some(0));
+        channels[0] = None;
+        assert_eq!(next_pending(&pending, &channels), Some(2));
+        channels[1] = None;
+        assert_eq!(next_pending(&pending, &channels), None);
+        assert_eq!(next_pending(&pending, &channels[..1]), Some(2));
     }
 
     #[test]

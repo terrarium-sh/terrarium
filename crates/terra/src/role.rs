@@ -86,6 +86,9 @@ fn run_network() -> Result<ExitCode> {
 /// the runtime's own.
 fn prepare_vm() -> Result<PathBuf> {
     prepare_internal_role(Role::Vm, VM_DESCRIPTORS)?;
+    // This process creates files only for the guest, which has applied its own umask.
+    #[cfg(unix)]
+    rustix::process::umask(rustix::fs::Mode::empty());
     terra_sandbox::restrict_role(Role::Vm)?;
     let dir = std::env::args_os()
         .nth(2)

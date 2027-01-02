@@ -2,7 +2,7 @@
 """Record docs/demo.gif: type the README quickstart into a real terminal and render it with agg.
 
 Needs /dev/kvm, a built dist/terra, and agg:
-cargo install --locked --git https://github.com/asciinema/agg --tag v1.7.0
+cargo install --locked --git https://github.com/asciinema/agg --tag v1.9.0
 """
 
 import argparse
@@ -33,7 +33,7 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 
 # Each step types its keys, waits for the prompt that marks it done, then pauses for reading.
 STEPS = [
-    ("terra ./dev.yaml setup\r", "[y/N] ", 6.0),
+    ("terra dev setup\r", "[y/N] ", 6.0),
     ("y\r", HOST_PROMPT, 3.5),
     ("terra\r", GUEST_PROMPT, 2.0),
     ("ls\r", GUEST_PROMPT, 2.0),
@@ -135,11 +135,12 @@ def main():
     terra = args.terra.resolve()
     # A private home keeps the user's own boxes off the recording and out of its reach.
     home = Path(tempfile.mkdtemp())
-    project = home / "myapp"
-    project.mkdir()
+    project = home / "project"
+    app = project / "app"
+    app.mkdir(parents=True)
     try:
         (project / "dev.yaml").write_text(read_quickstart_recipe())
-        (project / "index.js").write_text('console.log("hello from the box")\n')
+        (app / "index.js").write_text('console.log("hello from the box")\n')
         with tempfile.TemporaryDirectory() as scratch:
             cast = Path(scratch) / "demo.cast"
             record(home, project, terra, cast)

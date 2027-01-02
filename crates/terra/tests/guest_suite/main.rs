@@ -83,11 +83,10 @@ impl Suite {
 
     fn setup(&mut self, name: &str, recipe: &Value, expected: Option<i32>) -> Result<Output> {
         self.boxes.push(name.to_owned());
-        let path = self.directory.join(format!("{name}.yaml"));
-        fs::write(&path, yaml_serde::to_string(recipe)?)?;
+        let path = self.project.join(format!("{name}.yaml"));
+        fs::write(path, yaml_serde::to_string(recipe)?)?;
         Self::capture(
-            self.command([path.as_os_str()])
-                .args(["setup", "--trust-recipe"]),
+            &mut self.command([name, "setup", "--trust-recipe"]),
             expected,
             STORAGE_TIMEOUT,
         )
@@ -138,7 +137,7 @@ impl Suite {
         let mut failures = Vec::new();
         for name in self.boxes.iter().rev() {
             if let Err(error) = self.run_expected(
-                &[name, "rm", "--force", "--purge", "--timeout", "5"],
+                &[name, "rm", "--force", "--purge", "--timeout", "5s"],
                 Some(0),
                 Duration::from_secs(60),
             ) {
@@ -302,7 +301,7 @@ fn run_exercises(suite: &mut Suite) -> Result<()> {
         &readonly,
     )?;
     require_output(&suite.setup("exercise", &recipe, Some(0))?, "BAKE_OK")?;
-    suite.run(&["exercise", "setup"])?;
+    suite.run(&["exercise", "reconfigure"])?;
     let resolved = suite.read_json(&["exercise", "show", "--json"])?;
     ensure!(
         resolved["recipe"]["env"]["WORKLOAD_ENV"] == "recipe-value",

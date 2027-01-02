@@ -127,11 +127,14 @@ fn arm_mmio(
     };
     let pc = pc.checked_add(4).ok_or("ARM PC overflow")?;
     let mut registers = vec![(boot::WHV_ARM64_REGISTER_PC, pc)];
-    let access = ArmMmioAccess::decode(syndrome)?.ok_or_else(|| {
-        format!("WHP memory access exit without a data abort (syndrome {syndrome:#x})")
-    })?;
-    let ArmRegisterWrite { register, value } =
-        access.complete(handler.exchange(access.exit(gpa, read_register)?)?)?;
+    let access = ArmMmioAccess::decode(syndrome)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!("WHP memory access exit without a data abort (syndrome {syndrome:#x})")
+        })?;
+    let ArmRegisterWrite { register, value } = access
+        .complete(handler.exchange(access.exit(gpa, read_register)?)?)
+        .map_err(|error| error.to_string())?;
     if let Some(register) = register {
         registers.push((arm_general_register(register)?, value));
     }

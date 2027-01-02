@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashSet};
 
 use super::{MIN_MEM_MIB, Recipe, VolumeLifetime};
+use crate::vm::image::{MIN_ROOTFS_MIB, MIN_VOLUME_MIB};
 use std::path::Path;
 
 pub(crate) fn validate_env(env: &BTreeMap<String, String>) -> Result<()> {
@@ -67,14 +68,14 @@ fn validate_shell_lines(recipe: &Recipe) -> Result<()> {
 }
 
 fn validate_hw(recipe: &Recipe) -> Result<()> {
-    if recipe.hw.rootfs_mib == 0 {
+    if recipe.hw.rootfs_mib < MIN_ROOTFS_MIB {
         bail!(
-            "hw.rootfs_mib must be > 0 (the state is always a bounded image; use mounts for uncapped scratch)"
+            "hw.rootfs_mib is {} MiB; the base filesystem needs at least {MIN_ROOTFS_MIB} MiB",
+            recipe.hw.rootfs_mib
         );
     }
-    // A VM the VMM cannot build fails in a
-    // background process whose only report is a replayed log - so the numbers
-    // that decide whether it can be built are checked against the recipe.
+    // A VM the VMM cannot build fails in a background process that reports only
+    // to a log, so the numbers that decide it are checked against the recipe.
     if recipe.hw.cpus == 0 {
         bail!("hw.cpus must be > 0 (a VM needs at least one vCPU)");
     }
@@ -97,17 +98,16 @@ fn validate_hw(recipe: &Recipe) -> Result<()> {
 }
 
 fn validate_sudo(recipe: &Recipe) -> Result<()> {
-    // doas fails *closed* on a parse error, silently revoking every grant - so
-    // anything that could break a rule out of its own line is refused here.
-    for c in &recipe.workload.sudo {
-        if c.is_empty() {
+    for command in &recipe.workload.sudo {
+        if command.is_empty() {
             bail!("sudo entries must be command names, not empty strings");
         }
-        if c.split_whitespace().count() > 1 || c.chars().any(char::is_control) {
+        if terra_protocol::render_sudo_rule(command).is_none() {
             bail!(
-                "sudo entry '{}' must be a bare command, without arguments \
-                 (it permits the command with any arguments)",
-                crate::render::escape_printable(c)
+                "sudo entry '{}' must be a bare command of at most {} bytes, without arguments \
+                 (it permits the command with any arguments), quotes or backslashes",
+                crate::render::escape_printable(command),
+                terra_protocol::MAX_SUDO_COMMAND_BYTES
             );
         }
     }
@@ -129,10 +129,11 @@ fn validate_volumes(recipe: &Recipe) -> Result<()> {
                 crate::render::escape_printable(&v.name)
             );
         }
-        if v.size_mib == 0 {
+        if v.size_mib < MIN_VOLUME_MIB {
             bail!(
-                "volume '{}' must have size_mib > 0",
-                crate::render::escape_printable(&v.name)
+                "volume '{}' has size_mib {}; its filesystem needs at least {MIN_VOLUME_MIB} MiB",
+                crate::render::escape_printable(&v.name),
+                v.size_mib
             );
         }
         let name = crate::render::escape_printable(&v.name);

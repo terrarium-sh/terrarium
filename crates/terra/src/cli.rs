@@ -2,6 +2,8 @@
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::time::Duration;
 use terra_protocol::DEFAULT_STOP_GRACE_SECS;
 
 #[derive(Parser, Debug)]
@@ -16,13 +18,15 @@ use terra_protocol::DEFAULT_STOP_GRACE_SECS;
                   up and neither a terminal to attach from nor `-d`, terra exits 125.\n\n\
                   Native sandboxes with built-in policies always isolate the VM and network broker.",
     after_long_help = "EXAMPLES:\n    \
-                       terra dev                   Start this directory's box `dev`, or attach\n    \
+                       terra dev setup             Build `dev` from its project recipe\n    \
+                       terra dev                   Start `dev` or attach to it\n    \
                        terra dev exec -- ls        Run a command in the running box\n    \
-                       terra ./example.yaml setup  Set up a box from a recipe (no terra.yaml)\n    \
+                       terra dev show --diff       See what changed before stopping the box\n    \
+                       terra dev reconfigure       Apply edits to a stopped box and keep its files\n    \
                        terra dev logs -f           Follow the box's log"
 )]
 pub struct Cli {
-    /// Box name. Default: this directory's only box.
+    /// Box name. Defaults to this directory's only box.
     #[arg(value_name = "BOX")]
     pub name: Option<String>,
     #[command(subcommand)]
@@ -52,18 +56,14 @@ impl Cli {
             return Ok(());
         };
         let verb = cmd.verb();
-        let boot_hint = if cmd.takes_the_box() {
-            format!(
-                "or run the box first (`terra {box_name} -d`) and then `terra {box_name} {verb}`",
-                box_name = self.name.as_deref().unwrap_or("<box>"),
-            )
-        } else {
-            format!("or run `terra {verb}` without a box")
-        };
-        anyhow::ensure!(
-            !self.has_boot_flags(),
-            "the boot flags shape a boot, and `{verb}` is not one - drop them, {boot_hint}",
-        );
+        if self.has_boot_flags() {
+            let hint = if cmd.takes_the_box() {
+                format!("drop them, or drop `{verb}` to start the box")
+            } else {
+                format!("run `terra {verb}` without them")
+            };
+            anyhow::bail!("boot flags cannot be used with `{verb}` - {hint}");
+        }
         anyhow::ensure!(
             cmd.takes_the_box() || self.name.is_none(),
             "`{verb}` takes no box before it - write `terra {verb}`",
@@ -74,43 +74,6 @@ impl Cli {
         );
         Ok(())
     }
-}
-
-/// The box-first fix for a verb-first spelling like `terra stop dev` or `terra stop dev -t 5`.
-fn build_reversal_hint(typed: &[String]) -> Option<String> {
-    let command = Cli::command();
-    let (verb_idx, verb) = typed
-        .iter()
-        .enumerate()
-        .find_map(|(i, arg)| command.find_subcommand(arg).map(|sub| (i, sub.get_name())))?;
-
-    for (idx, arg) in typed.iter().enumerate() {
-        if idx <= verb_idx
-            || arg.starts_with('-')
-            || crate::recipe::resolve::BoxArg::parse(arg).is_err()
-        {
-            continue;
-        }
-        let mut fixed = Vec::with_capacity(typed.len() + 1);
-        fixed.push("terra");
-        for prev in &typed[..verb_idx] {
-            fixed.push(prev.as_str());
-        }
-        fixed.push(arg.as_str());
-        fixed.push(verb);
-        for (i, rem) in typed.iter().enumerate().skip(verb_idx + 1) {
-            if i != idx {
-                fixed.push(rem.as_str());
-            }
-        }
-        if Cli::try_parse_from(&fixed).is_ok_and(|c| c.validate().is_ok()) {
-            return Some(format!(
-                "terra: the box comes before the verb - `{}`",
-                fixed.join(" ")
-            ));
-        }
-    }
-    None
 }
 
 #[must_use]
@@ -124,16 +87,7 @@ pub fn parse_or_exit() -> Cli {
                 let escaped = crate::render::escape_printable(value);
                 reported.insert(ContextKind::InvalidValue, ContextValue::String(escaped));
             }
-            let typed: Vec<String> = std::env::args_os()
-                .skip(1)
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-            let Some(hint) = build_reversal_hint(&typed) else {
-                reported.exit()
-            };
-            let _ = reported.print();
-            eprintln!("{hint}");
-            std::process::exit(2)
+            reported.exit()
         }
     };
     if let Err(refused) = cli.validate() {
@@ -146,23 +100,36 @@ pub fn parse_or_exit() -> Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Set up a box: apply its recipe, build the guest filesystem and run
-    /// `setup.run`. Safe to run again.
+    /// Build a fresh root filesystem and run `setup.run`.
     ///
-    /// A changed recipe rebuilds the filesystem and reruns setup, keeping
-    /// volumes; a change only to run-time fields (`workload.run`,
-    /// `workload.daemons`, …) applies without a rebuild. Comments, formatting
-    /// and default-valued fields are not changes. Each build checks the host
-    /// targets in `setup.mounts`, as does a dry run that would build.
+    /// Every setup asks for approval, deletes any existing root and empties
+    /// `lifetime: setup` volumes, even when the recipe has not changed.
+    /// A failed setup leaves the box needing setup.
+    /// `lifetime: box` volumes keep their data and can grow but cannot shrink.
+    /// To keep the root too, try `terra <box> reconfigure` first.
     ///
-    /// With a readable `terra.yaml`, a box name applies its entry and a recipe
-    /// path is refused. Without one, a recipe path names the box by its file
-    /// stem; a box name reuses the applied recipe, so pass the path again to
-    /// apply edits.
+    /// Reads the exact path in the box's `terra.yaml` entry. Without a
+    /// manifest, reads `<box>.yaml` in the project directory. If the entry
+    /// or standalone file is absent, Terra uses the saved recipe.
     #[command(after_long_help = "EXAMPLES:\n    \
-                           terra dev setup              Apply the box's terra.yaml entry\n    \
-                           terra ./example.yaml setup   Apply a recipe file, without a terra.yaml")]
+                           terra dev setup --dry-run   Review the recipe without building\n    \
+                           terra dev setup             Build a fresh root for dev")]
     Setup(SetupArgs),
+    /// Apply recipe changes while keeping the root filesystem and volumes.
+    ///
+    /// Preview edits with `terra <box> show --diff` while the box runs.
+    /// Stop the box to apply them. Changes take effect at the next boot. You can
+    /// update CPU, memory, components, root mode, workload commands, network
+    /// rules and mount sources or modes. Existing images can grow. If a
+    /// change needs a fresh root or a volume image is missing, Terra refuses
+    /// and names the setup command.
+    ///
+    /// Reads the same recipe as `setup`. Use `terra.yaml` to select
+    /// a file other than `<box>.yaml`.
+    /// Terra asks again if a workload host path has moved.
+    #[command(after_long_help = "EXAMPLES:\n    \
+                           terra dev reconfigure   Apply edits to dev and keep its root")]
+    Reconfigure(TrustArgs),
     /// Run a command in a running box, as a new process beside the workload.
     ///
     /// Runs as the workload's user; `--root` grants root to this one command,
@@ -199,9 +166,8 @@ pub enum Cmd {
     Get(GetArgs),
     /// Show a box's host log, or its guest VM diagnostics with `--diagnostics`.
     ///
-    /// The host log is trimmed to the newest as it grows; both are replayed
-    /// after a failed boot. The workload's terminal goes to the session -
-    /// attach to the box to see it.
+    /// The host log is trimmed to the newest as it grows. The workload's
+    /// terminal goes to the session - attach to the box to see it.
     Logs(LogsArgs),
     /// List the clients attached to the box's session, with their ids and
     /// terminal sizes.
@@ -212,12 +178,15 @@ pub enum Cmd {
     /// Detach one client from the box's session, or all, as if it pressed the
     /// detach key.
     Detach(DetachArgs),
-    /// Print the box's applied recipe - or, for a new box or a recipe path,
-    /// the one setup would apply - with its review hash.
+    /// Show the applied recipe.
     ///
-    /// Shows inline `env:` values, normalized guest paths and host paths as
-    /// written, with notes for symlinks. Omits `env_file` contents. Use
-    /// `setup --dry-run` to check a pending manifest change or setup mounts.
+    /// Reads the box's saved copy, even when the project recipe has changed.
+    /// Includes inline `env:` values, normalized guest paths and host paths
+    /// as written, with notes for symlinks. Omits `env_file` contents.
+    /// Before the first setup, review the project recipe with `setup --dry-run`.
+    #[command(after_long_help = "EXAMPLES:\n    \
+                           terra dev show              Inspect the applied recipe\n    \
+                           terra dev show --diff       Review pending edits, even while dev runs")]
     Show(ShowArgs),
     /// List this directory's boxes and their states, or every box with `--all`.
     #[command(
@@ -254,6 +223,7 @@ impl Cmd {
     fn verb(&self) -> &'static str {
         match self {
             Self::Setup(_) => "setup",
+            Self::Reconfigure(_) => "reconfigure",
             Self::Exec(_) => "exec",
             Self::Put(_) => "put",
             Self::Get(_) => "get",
@@ -275,6 +245,7 @@ impl Cmd {
     fn takes_the_box(&self) -> bool {
         match self {
             Cmd::Setup(_)
+            | Cmd::Reconfigure(_)
             | Cmd::Exec(_)
             | Cmd::Put(_)
             | Cmd::Get(_)
@@ -291,50 +262,81 @@ impl Cmd {
 }
 
 #[derive(Args, Debug, Clone, Default)]
-pub struct TrustRecipeArg {
-    /// Apply without asking. =HASH requires a matching recipe review.
+pub struct TrustArgs {
+    /// Approve the recipe file. =HASH checks its SHA-256 before variable expansion.
     ///
-    /// Required for a new or changed recipe without a terminal. Use =HASH
-    /// from the refusal or `terra <box> show` to require a match, even for
-    /// an already applied recipe. The hash covers the recipe and the symlink
-    /// redirects shown in its notes. Other host paths can change without
-    /// changing the hash. Check them before reusing a hash in another project.
-    /// Omit the hash only for a trusted recipe that cannot have changed since review.
+    /// Without a hash, trust whichever recipe the project selects. If Terra uses
+    /// a saved recipe, the hash covers that copy. Check host paths separately.
+    /// If a `terra.yaml` entry selects the recipe, unattended use also needs
+    /// `--trust-manifest`.
     #[arg(
         long,
         value_name = "HASH",
         require_equals = true,
-        value_parser = crate::approval::parse_review_hash
+        value_parser = crate::approval::parse_file_hash
     )]
     pub trust_recipe: Option<Option<String>>,
+    /// Approve the selected manifest entry. Requires `--trust-recipe`.
+    ///
+    /// Use =HASH to check the SHA-256 of the entire `terra.yaml`, including
+    /// other entries. Omit the hash to trust the current file unconditionally.
+    /// Only valid when this box uses a manifest entry.
+    #[arg(
+        long,
+        value_name = "HASH",
+        require_equals = true,
+        requires = "trust_recipe",
+        value_parser = crate::approval::parse_file_hash
+    )]
+    pub trust_manifest: Option<Option<String>>,
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct SetupArgs {
     #[command(flatten)]
-    pub trust: TrustRecipeArg,
-    /// Rebuild the guest filesystem even when the recipe is unchanged, keeping
-    /// volumes.
+    pub trust: TrustArgs,
+    /// Review setup without applying the recipe or building a filesystem.
     ///
-    /// Use after changing files setup consumes or retargeting a setup mount
-    /// source symlink. To drop volumes the recipe no longer names, run
-    /// `terra <box> storage prune`; to start them empty, `terra <box> rm` first.
-    #[arg(long)]
-    pub rebuild: bool,
-    /// Check setup without applying the recipe or building a filesystem.
-    ///
-    /// Exits 0 when setup checks pass and prints the review hash.
-    /// Without a terminal, an unapproved change exits non-zero.
-    /// Pass the same `--trust-recipe` and `--rebuild` as the setup it checks.
+    /// Prints the recipe and the file hashes, and exits 0 when checks pass.
+    /// No approval is needed. Without a terminal, the review hides inline
+    /// environment values. Supplied hashes must still match.
     #[arg(long)]
     pub dry_run: bool,
+    /// Limit setup VM runtime. Defaults to no limit.
+    ///
+    /// Use a positive duration such as `30s`, `10m` or `1h`. The timer covers VM boot
+    /// and all of `setup.run`. It starts after approval.
+    /// The next setup starts over with a fresh root filesystem.
+    #[arg(long, value_name = "DURATION", value_parser = parse_setup_timeout)]
+    pub timeout: Option<Duration>,
 }
 
-#[derive(Args, Debug)]
+fn parse_timeout(value: &str) -> Result<Duration, String> {
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("include a time unit, for example 30s or 5m".into());
+    }
+    humantime::parse_duration(value).map_err(|error| error.to_string())
+}
+
+fn parse_setup_timeout(value: &str) -> Result<Duration, String> {
+    let timeout = parse_timeout(value)?;
+    if timeout.is_zero() {
+        return Err("use a positive duration or omit --timeout for no limit".into());
+    }
+    Ok(timeout)
+}
+
+#[derive(Args, Debug, Default)]
 pub struct ShowArgs {
-    /// Output `{"recipe": ..., "notes": [...], "review_hash": ...}` as JSON instead of YAML.
+    /// List edits since the last application and how to apply them.
     ///
-    /// Warnings go to stderr. Use `setup --dry-run` to check the recipe.
+    /// Works while the box runs. Hides inline env values and prints the
+    /// proposed file hashes. Host paths are checked when the recipe is applied.
+    #[arg(long)]
+    pub diff: bool,
+    /// Print the recipe or diff as JSON.
+    ///
+    /// Warnings go to stderr.
     #[arg(long)]
     pub json: bool,
 }
@@ -406,24 +408,26 @@ pub struct GetArgs {
 
 #[derive(Args, Debug)]
 pub struct AgentTimeoutArg {
-    /// Give up if the agent has not answered within SECS. Default: wait while
-    /// the box runs.
+    /// Limit the wait for the agent to answer. Defaults to waiting while the box runs.
     ///
-    /// Bounds only the wait to connect, never hooks or the command. A new VM
-    /// must still have its agent ready within 60 seconds.
-    #[arg(long, value_name = "SECS")]
-    pub agent_timeout: Option<u64>,
+    /// A duration such as `30s` or `5m` bounds only the wait to connect, never hooks
+    /// or the command. A new VM must still have its agent ready within 60 seconds.
+    #[arg(long, value_name = "DURATION", value_parser = parse_timeout)]
+    pub agent_timeout: Option<Duration>,
 }
 
 const STOP_TEARDOWN_ALLOWANCE_SECS: u64 = 35;
-pub(crate) const DEFAULT_STOP_TIMEOUT_SECS: u64 =
-    DEFAULT_STOP_GRACE_SECS + STOP_TEARDOWN_ALLOWANCE_SECS;
+pub(crate) const DEFAULT_STOP_TIMEOUT: Duration =
+    Duration::from_secs(DEFAULT_STOP_GRACE_SECS + STOP_TEARDOWN_ALLOWANCE_SECS);
+static DEFAULT_STOP_TIMEOUT_ARG: LazyLock<String> =
+    LazyLock::new(|| format!("{}s", DEFAULT_STOP_TIMEOUT.as_secs()));
 
 #[derive(Args, Debug)]
 pub struct StopArgs {
-    /// Seconds to wait for the guest to shut down before killing the VM.
-    #[arg(short = 't', long = "timeout", value_name = "SECS", default_value_t = DEFAULT_STOP_TIMEOUT_SECS)]
-    pub timeout: u64,
+    /// Wait for the guest to shut down before killing the VM. Use `0s` to skip the wait.
+    #[arg(short = 't', long, value_name = "DURATION", value_parser = parse_timeout,
+          default_value = DEFAULT_STOP_TIMEOUT_ARG.as_str())]
+    pub timeout: Duration,
 }
 
 #[derive(Args, Debug)]
@@ -431,12 +435,15 @@ pub struct RmArgs {
     /// Remove the recipe too, leaving nothing of the box at all.
     #[arg(long)]
     pub purge: bool,
-    /// Remove it even while running, after asking for a graceful stop.
+    /// Stop it first, even during setup, and kill it if it does not stop in time.
+    ///
+    /// Nothing is removed if the box cannot be stopped.
     #[arg(long)]
     pub force: bool,
-    /// Seconds to wait for that graceful stop; requires `--force`.
-    #[arg(short = 't', long = "timeout", value_name = "SECS", default_value_t = DEFAULT_STOP_TIMEOUT_SECS, requires = "force")]
-    pub timeout: u64,
+    /// Wait for graceful shutdown with `--force`. Use `0s` to skip the wait.
+    #[arg(short = 't', long, value_name = "DURATION", value_parser = parse_timeout,
+          default_value = DEFAULT_STOP_TIMEOUT_ARG.as_str(), requires = "force")]
+    pub timeout: Duration,
 }
 
 #[derive(Args, Debug)]
@@ -468,12 +475,13 @@ pub enum StorageCmd {
     /// Write the box's applied recipe and images to one file, for `storage import`.
     ///
     /// Inline `env:` values travel with it; `env_file` does not. The box must
-    /// be set up and stopped.
+    /// be set up and stopped, with every volume image in place.
     Export(StorageFileArgs),
     /// Restore an exported recipe and images into a stopped or new box.
     ///
-    /// The box stays stopped. Like any recipe from outside the project, the
-    /// recipe is put to you first.
+    /// The artifact must carry exactly the images its recipe needs. The box
+    /// stays stopped. Like any recipe from outside the project, the recipe is
+    /// put to you first.
     Import(StorageImportArgs),
     /// Remove the volume images the recipe no longer names, with their data.
     Prune,
@@ -483,8 +491,11 @@ pub enum StorageCmd {
 pub struct StorageImportArgs {
     #[command(flatten)]
     pub file: StorageFileArgs,
-    #[command(flatten)]
-    pub trust: TrustRecipeArg,
+    /// Approve the embedded recipe. =HASH checks the SHA-256 of its exact bytes.
+    ///
+    /// The hash excludes the disk images. Import only artifacts you trust.
+    #[arg(long, value_name = "HASH", require_equals = true, value_parser = crate::approval::parse_file_hash)]
+    pub trust_recipe: Option<Option<String>>,
 }
 
 #[derive(Args, Debug)]
@@ -638,12 +649,6 @@ mod tests {
             // spelled the other way round, which put two orders in one CLI.
             (vec!["terra", "dev", "setup"], Some("dev")),
             (vec!["terra", "setup"], None),
-            // …and its box may be a recipe path, which is why it looked like it
-            // needed a positional of its own.
-            (
-                vec!["terra", "./example.yaml", "setup"],
-                Some("./example.yaml"),
-            ),
         ] {
             let cli = Cli::parse_from(&argv);
             assert_eq!(cli.name.as_deref(), name, "{argv:?}");
@@ -667,79 +672,6 @@ mod tests {
         }
     }
 
-    /// …and that error is clap's "unexpected argument", which names neither the
-    /// mistake nor the fix - so the reversal is named beside it. This is the
-    /// spelling every other container tool takes, which makes it the first
-    /// thing anyone types.
-    ///
-    /// The hint is offered only for verbs whose bare form cannot consume the
-    /// box word as an argument.
-    #[test]
-    fn the_reversed_spelling_is_named_rather_than_left_to_clap() {
-        let command = Cli::command();
-        for sub in command.get_subcommands() {
-            let word = sub.get_name();
-            // A verb needing arguments cannot be parsed bare - and so can never
-            // reach the hint at all; the loop below is what pins those.
-            let Ok(Some(cmd)) = Cli::try_parse_from(["terra", word]).map(|c| c.cmd) else {
-                continue;
-            };
-            if !cmd.takes_the_box() {
-                let typed = [word.to_string(), "dev".to_string()];
-                assert_eq!(build_reversal_hint(&typed), None, "`terra {word} dev`");
-                continue;
-            }
-            if sub.get_positionals().count() > 0 {
-                continue;
-            }
-            assert!(Cli::try_parse_from(["terra", word, "dev"]).is_err());
-            let hint = build_reversal_hint(&[word.to_string(), "dev".to_string()])
-                .unwrap_or_else(|| panic!("`terra {word} dev` goes unexplained"));
-            assert!(hint.contains(&format!("terra dev {word}")), "{hint}");
-        }
-
-        // …and a verb with a positional of its own is never guessed at: the
-        // word could be something the verb wanted.
-        for sub in command
-            .get_subcommands()
-            .filter(|s| s.get_positionals().count() > 0)
-        {
-            let typed = [sub.get_name().to_string(), "dev".to_string()];
-            assert_eq!(build_reversal_hint(&typed), None, "{}", sub.get_name());
-        }
-
-        // A recipe path is a box argument too - and `terra setup ./ci.yaml` is
-        // the spelling every doc carried before the box came first, so it is
-        // the one people still have in their fingers and their CI scripts.
-        let hint = build_reversal_hint(&["setup".to_string(), "./ci.yaml".to_string()])
-            .expect("the old setup spelling goes unexplained");
-        assert!(hint.contains("terra ./ci.yaml setup"), "{hint}");
-
-        // With flags or command arguments, the reversal hint still identifies the box.
-        for (reversed, expected) in [
-            (vec!["stop", "dev", "-t", "5"], "terra dev stop -t 5"),
-            (vec!["logs", "dev", "-f"], "terra dev logs -f"),
-            (vec!["rm", "dev", "--purge"], "terra dev rm --purge"),
-            (vec!["exec", "dev", "--", "ls"], "terra dev exec -- ls"),
-        ] {
-            let typed: Vec<String> = reversed.iter().map(|w| (*w).to_string()).collect();
-            let hint = build_reversal_hint(&typed)
-                .unwrap_or_else(|| panic!("`terra {}` goes unexplained", reversed.join(" ")));
-            assert!(hint.contains(expected), "{hint}");
-        }
-
-        // Nothing else is guessed at.
-        for quiet in [
-            &["stop"][..],          // no word to be the box
-            &["exec", "dev"],       // missing command after --
-            &["stop", "not a box"], // nothing a box could be called
-            &["nonsense", "dev"],   // not a terra command
-        ] {
-            let typed: Vec<String> = quiet.iter().map(|w| (*w).to_string()).collect();
-            assert_eq!(build_reversal_hint(&typed), None, "{quiet:?}");
-        }
-    }
-
     /// `--project` is one global flag rather than a copy per verb, so it can be
     /// written on either side of the verb and is read once.
     #[test]
@@ -754,11 +686,7 @@ mod tests {
         }
     }
 
-    /// The boot flags shape a boot, and a verb is not one. clap's
-    /// `args_conflicts_with_subcommands` used to say so, but it also forbids the
-    /// box a verb now needs, so [`Cli::validate`] says it instead. Without this the
-    /// flag is silently dropped, which is the failure `cmd::start::plan` refuses on
-    /// its own side once a box is already up.
+    /// clap's `args_conflicts_with_subcommands` would also reject the box before a verb.
     #[test]
     fn a_boot_flag_with_a_verb_is_refused_not_dropped() {
         for argv in [
@@ -773,6 +701,12 @@ mod tests {
                 .expect_err("a boot flag was accepted alongside a verb")
                 .to_string();
             assert!(err.contains("boot flags"), "{argv:?}: {err}");
+            if argv.contains(&"stop") {
+                assert!(
+                    err.ends_with("drop them, or drop `stop` to start the box"),
+                    "{err}"
+                );
+            }
             if argv.len() == 3 && argv[1] == "--root" && argv[2] == "ls" {
                 assert!(err.contains("terra ls"), "{argv:?}: {err}");
                 assert!(!err.contains("terra <box> ls"), "{argv:?}: {err}");
@@ -888,7 +822,7 @@ mod tests {
         }
     }
 
-    /// Every "look here" line prints [`crate::state::BoxRef::logs_command`],
+    /// Every "look here" line prints [`crate::state::BoxRef::build_box_command`],
     /// and a hint is only worth printing if it is a command that runs - so the
     /// spelling is parsed back here rather than trusted. It used to be written
     /// out at each site as `terra logs <box>`, which is the verb-first spelling
@@ -901,7 +835,7 @@ mod tests {
         // carrying one comes back out of a real shell whole is
         // `render::tests::a_word_of_a_printed_command_survives_the_shell_it_is_pasted_into`.
         let bx = crate::state::BoxRef::from_state_dir(PathBuf::from("/p/dev"), Path::new("/p"));
-        let hint = bx.build_logs_command();
+        let hint = bx.build_box_command("logs");
         let argv: Vec<&str> = hint.split_whitespace().collect();
 
         let cli = Cli::try_parse_from(&argv)
@@ -920,6 +854,7 @@ mod tests {
         // both what was typed and what `word` has to answer.
         let typed: &[&[&str]] = &[
             &["setup"],
+            &["reconfigure"],
             &["exec", "--", "ls"],
             &["put", "./a", "/b"],
             &["get", "/b", "./a"],
@@ -998,42 +933,123 @@ mod tests {
         );
     }
 
-    /// `--rebuild` rebuilds the filesystem; `--trust-recipe` applies a changed
-    /// recipe without asking. One flag must never mean both.
     #[test]
-    fn rebuilding_and_trusting_are_separate_flags() {
-        let Some(Cmd::Setup(args)) =
-            Cli::parse_from(["terra", "dev", "setup", "--trust-recipe"]).cmd
-        else {
-            panic!("expected setup")
-        };
-        assert!(args.trust.trust_recipe == Some(None) && !args.rebuild);
+    fn timeouts_require_explicit_units() {
+        for flags in [
+            &["setup", "--timeout"][..],
+            &["stop", "-t"],
+            &["rm", "--force", "--timeout"],
+            &["--agent-timeout"],
+            &["sessions", "--agent-timeout"],
+        ] {
+            for value in ["", "0", "30", "-1s", "1x", "18446744073709551616s"] {
+                let args = ["terra", "dev"]
+                    .into_iter()
+                    .chain(flags.iter().copied())
+                    .chain([value]);
+                let error = Cli::try_parse_from(args).unwrap_err();
+                assert_eq!(error.exit_code(), 2, "{flags:?} {value}");
+                if matches!(value, "0" | "30") {
+                    assert!(error.to_string().contains("30s or 5m"), "{error}");
+                }
+            }
+        }
+    }
 
-        let Some(Cmd::Setup(args)) = Cli::parse_from(["terra", "dev", "setup", "--rebuild"]).cmd
-        else {
-            panic!("expected setup")
+    #[test]
+    fn a_setup_timeout_is_positive_and_defaults_to_no_limit() {
+        let parse = |flags: &[&str]| match Cli::try_parse_from(
+            ["terra", "dev", "setup"].iter().chain(flags),
+        )?
+        .cmd
+        {
+            Some(Cmd::Setup(args)) => Ok::<_, clap::Error>(args.timeout),
+            cmd => panic!("expected setup, got {cmd:?}"),
         };
-        assert!(args.rebuild && args.trust.trust_recipe.is_none());
-
-        // A dry run checks a rebuild too: `--rebuild` changes what is approved.
-        assert!(Cli::try_parse_from(["terra", "dev", "setup", "--dry-run", "--rebuild"]).is_ok());
+        assert_eq!(parse(&[]).unwrap(), None);
+        for (text, secs) in [("30s", 30), ("10m", 600), ("1h", 3600), ("1h30m", 5400)] {
+            assert_eq!(
+                parse(&["--timeout", text]).unwrap(),
+                Some(Duration::from_secs(secs)),
+                "{text}"
+            );
+        }
+        assert!(parse(&["--timeout", "0s"]).is_err());
     }
 
     /// A space leaves the next word for a positional argument, such as the import archive.
     #[test]
-    fn a_trusted_hash_is_64_hex_digits_after_an_equals_sign() {
+    fn file_hashes_are_64_hex_digits_after_an_equals_sign() {
         let printed = "ab".repeat(32);
         let flag = format!("--trust-recipe={}", printed.to_uppercase());
-        let Some(Cmd::Setup(args)) = Cli::parse_from(["terra", "dev", "setup", &flag]).cmd else {
+        let manifest = format!("--trust-manifest={}", printed.to_uppercase());
+        let Some(Cmd::Setup(args)) =
+            Cli::parse_from(["terra", "dev", "setup", &flag, &manifest]).cmd
+        else {
             panic!("expected setup")
         };
         assert_eq!(args.trust.trust_recipe, Some(Some(printed.clone())));
-        for malformed in ["abc", &"g".repeat(64), &printed[1..]] {
+        assert_eq!(args.trust.trust_manifest, Some(Some(printed.clone())));
+        for malformed in [
+            "",
+            "abc",
+            &"g".repeat(64),
+            &printed[1..],
+            &format!("{printed}a"),
+        ] {
             let flag = format!("--trust-recipe={malformed}");
             assert!(Cli::try_parse_from(["terra", "dev", "setup", &flag]).is_err());
+            let flag = format!("--trust-manifest={malformed}");
+            assert!(
+                Cli::try_parse_from(["terra", "dev", "reconfigure", "--trust-recipe", &flag])
+                    .is_err()
+            );
         }
         assert!(
             Cli::try_parse_from(["terra", "dev", "setup", "--trust-recipe", &printed]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "terra",
+                "dev",
+                "setup",
+                "--trust-recipe",
+                "--trust-manifest",
+                &printed
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn manifest_trust_requires_recipe_trust_and_a_project_recipe_command() {
+        for verb in ["setup", "reconfigure"] {
+            for flag in [
+                "--trust-manifest",
+                &format!("--trust-manifest={}", "ab".repeat(32)),
+            ] {
+                let error = Cli::try_parse_from(["terra", "dev", verb, flag]).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::MissingRequiredArgument
+                );
+                assert!(error.to_string().contains("--trust-recipe"));
+                assert!(
+                    Cli::try_parse_from(["terra", "dev", verb, flag, "--trust-recipe"]).is_ok()
+                );
+            }
+        }
+        assert!(
+            Cli::try_parse_from([
+                "terra",
+                "dev",
+                "storage",
+                "import",
+                "--trust-recipe",
+                "--trust-manifest",
+                "dev.terra"
+            ])
+            .is_err()
         );
     }
 
@@ -1053,37 +1069,29 @@ mod tests {
         assert!(!args.all);
     }
 
-    /// The timeout a stop uses is one number per role: the guest escalates to
-    /// SIGKILL after [`DEFAULT_STOP_GRACE_SECS`], and the host
-    /// waits that plus a teardown budget before killing the VM - taken from
-    /// the flag whether or not the flag was given.
     #[test]
-    fn the_stop_grace_has_one_default() {
-        let Some(Cmd::Stop(stop_args)) = Cli::parse_from(["terra", "stop"]).cmd else {
-            panic!("expected stop")
+    fn stop_and_forced_removal_share_the_same_grace_period() {
+        let parse = |args: &[&str]| match Cli::parse_from(args).cmd {
+            Some(Cmd::Stop(args)) => args.timeout,
+            Some(Cmd::Rm(args)) => args.timeout,
+            cmd => panic!("expected stop or rm, got {cmd:?}"),
         };
-        assert_eq!(
-            stop_args.timeout,
-            DEFAULT_STOP_GRACE_SECS + STOP_TEARDOWN_ALLOWANCE_SECS
-        );
-        let Some(Cmd::Stop(stop_args)) = Cli::parse_from(["terra", "stop", "-t", "5"]).cmd else {
-            panic!("expected stop")
-        };
-        assert_eq!(stop_args.timeout, 5);
-        let Some(Cmd::Stop(stop_args)) = Cli::parse_from(["terra", "stop", "--timeout", "5"]).cmd
-        else {
-            panic!("expected stop")
-        };
-        assert_eq!(stop_args.timeout, 5);
-        assert!(Cli::try_parse_from(["terra", "stop", "-t"]).is_err());
-        assert!(Cli::try_parse_from(["terra", "stop", "--timeout"]).is_err());
-        assert!(Cli::try_parse_from(["terra", "stop", "--wait", "5"]).is_err());
-        // Nothing times out for a stop `rm` never asked for.
-        assert!(Cli::try_parse_from(["terra", "rm", "-t", "5"]).is_err());
-        assert!(Cli::try_parse_from(["terra", "rm", "--timeout", "5"]).is_err());
-        assert!(Cli::try_parse_from(["terra", "rm", "--force", "-t", "5"]).is_ok());
-        assert!(Cli::try_parse_from(["terra", "rm", "--force", "--timeout", "5"]).is_ok());
-        assert!(Cli::try_parse_from(["terra", "rm", "--force", "--wait", "5"]).is_err());
+        assert_eq!(parse(&["terra", "stop"]), DEFAULT_STOP_TIMEOUT);
+        assert_eq!(parse(&["terra", "rm", "--force"]), DEFAULT_STOP_TIMEOUT);
+        for flag in ["-t", "--timeout"] {
+            assert!(Cli::try_parse_from(["terra", "stop", flag]).is_err());
+            assert!(Cli::try_parse_from(["terra", "rm", flag, "5s"]).is_err());
+            for (value, limit) in [
+                ("0s", Duration::ZERO),
+                ("500ms", Duration::from_millis(500)),
+                ("5m", Duration::from_mins(5)),
+            ] {
+                assert_eq!(parse(&["terra", "stop", flag, value]), limit);
+                assert_eq!(parse(&["terra", "rm", "--force", flag, value]), limit);
+            }
+        }
+        assert!(Cli::try_parse_from(["terra", "stop", "--wait", "5s"]).is_err());
+        assert!(Cli::try_parse_from(["terra", "rm", "--force", "--wait", "5s"]).is_err());
     }
 
     /// `terra setup` sets up; booting is `terra <box>`'s job. The boot flags
@@ -1190,11 +1198,6 @@ mod tests {
         assert!(Cli::try_parse_from(["terra", "dev", "exec", "-t", "-T", "--", "true"]).is_err());
     }
 
-    /// The two commands that talk to the agent wait for it by default - both
-    /// are used interactively, and a bound that cannot be turned off would cut
-    /// off a shell somebody is typing into. `--agent-timeout` is how a script
-    /// asks for one; the name says what it bounds, because a bare `--timeout`
-    /// read as a bound on the command itself.
     #[test]
     fn waiting_for_the_agent_is_unbounded_until_a_timeout_is_asked_for() {
         let Some(Cmd::Exec(args)) = Cli::parse_from(["terra", "exec", "--", "true"]).cmd else {
@@ -1207,24 +1210,27 @@ mod tests {
         assert_eq!(args.copy.agent.agent_timeout, None);
 
         let Some(Cmd::Exec(args)) =
-            Cli::parse_from(["terra", "exec", "--agent-timeout", "5", "--", "true"]).cmd
+            Cli::parse_from(["terra", "exec", "--agent-timeout", "5m", "--", "true"]).cmd
         else {
             panic!("expected exec")
         };
-        assert_eq!(args.agent.agent_timeout, Some(5));
+        assert_eq!(args.agent.agent_timeout, Some(Duration::from_mins(5)));
         assert_eq!(
-            Cli::parse_from(["terra", "--agent-timeout", "5"])
+            Cli::parse_from(["terra", "--agent-timeout", "0s"])
                 .boot
                 .agent
                 .agent_timeout,
-            Some(5)
+            Some(Duration::ZERO)
         );
         let Some(Cmd::Get(args)) =
-            Cli::parse_from(["terra", "get", "--agent-timeout", "5", "/b", "./a"]).cmd
+            Cli::parse_from(["terra", "get", "--agent-timeout", "50ms", "/b", "./a"]).cmd
         else {
             panic!("expected get")
         };
-        assert_eq!(args.copy.agent.agent_timeout, Some(5));
+        assert_eq!(
+            args.copy.agent.agent_timeout,
+            Some(Duration::from_millis(50))
+        );
     }
 
     #[test]

@@ -174,9 +174,7 @@ fn pair_mounts_by_phase<'a>(
         );
         for (mount, resolved) in written_mounts.iter().zip(granted_mounts) {
             anyhow::ensure!(
-                mount.mode == resolved.mode
-                    && (mount.guest == resolved.guest
-                        || crate::recipe::normalize_guest_path(&mount.guest)? == resolved.guest),
+                mount.mode == resolved.mode && mount.guest == resolved.guest,
                 "cannot match {phase}.mounts: guest path or mode changed during resolution"
             );
         }
@@ -248,7 +246,7 @@ pub(crate) fn find_detours(
         {
             if locate_as_written(&mount.host, project_dir)? != granted_mount.host {
                 detours.push(Detour {
-                    at: format!("{phase}.mounts.{index}"),
+                    at: format!("{phase}.mounts[{index}]"),
                     resolved: granted_mount.host.clone(),
                 });
             }
@@ -565,7 +563,7 @@ mod tests {
         resolve_env_file(&mut approved).unwrap();
         std::fs::write(
             bx.get_dir().join(state::PINNED_PATHS_FILE),
-            yaml_serde::to_string(&state::PinnedPaths::new(&approved, Some(Vec::new()))).unwrap(),
+            yaml_serde::to_string(&state::PinnedPaths::new(&approved)).unwrap(),
         )
         .unwrap();
 
@@ -580,7 +578,7 @@ mod tests {
             .verify_workload_pins(&changed)
             .expect_err("a changed target must not be granted")
             .to_string();
-        assert!(error.contains("moved since the last setup"), "{error}");
+        assert!(error.contains("moved since the last approval"), "{error}");
     }
 
     /// A guest that can write the terra binary picks what the next run does, as
@@ -635,7 +633,7 @@ mod tests {
         let bx = resolve_box_ref(project);
         let check = |text: &str| {
             let mut granted =
-                crate::recipe::parse_recipe(text, project, Path::new("r.yaml")).unwrap();
+                crate::recipe::tests::parse_in_project(text, project, Path::new("r.yaml")).unwrap();
             resolve_workload_mounts(&mut granted, &bx).unwrap();
             resolve_setup_mounts(&mut granted, &bx).unwrap();
             resolve_env_file(&mut granted).unwrap();
@@ -780,7 +778,7 @@ mod tests {
         );
         let written: Recipe = yaml_serde::from_str(&text).unwrap();
         let mut granted =
-            crate::recipe::parse_recipe(&text, &project, Path::new("r.yaml")).unwrap();
+            crate::recipe::tests::parse_in_project(&text, &project, Path::new("r.yaml")).unwrap();
         resolve_mount_prefixes(&mut granted.setup.mounts);
         resolve_workload_mounts(&mut granted, &BoxRef::resolve(&project, "dev").unwrap()).unwrap();
         let detours = || find_detours(&written, &granted, &project).unwrap();
@@ -789,14 +787,14 @@ mod tests {
             resolved,
         };
         let all = [
-            detour("setup.mounts.1", target.join("inner").join("x")),
+            detour("setup.mounts[1]", target.join("inner").join("x")),
             // Windows collapses `link/..` before following the symlink.
             #[cfg(unix)]
-            detour("setup.mounts.2", target.join("x")),
-            detour("workload.mounts.0", target.clone()),
-            detour("workload.mounts.2", other),
+            detour("setup.mounts[2]", target.join("x")),
+            detour("workload.mounts[0]", target.clone()),
+            detour("workload.mounts[2]", other),
             detour(
-                "workload.mounts.3",
+                "workload.mounts[3]",
                 std::fs::canonicalize(&real).unwrap().join("data"),
             ),
         ];

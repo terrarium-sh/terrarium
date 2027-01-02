@@ -1,9 +1,8 @@
 //! FUSE requests and replies as the share device suites encode and decode them. A reply shorter
 //! than its field is the device's failure, so the readers panic on it.
 
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, clippy::missing_panics_doc)]
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use wasmtime::Engine;
@@ -13,11 +12,15 @@ use super::{read_memory, virtio, write_memory};
 use crate::box_runtime::{BoxHost, BoxRuntime, BoxRuntimeHandle};
 use crate::component::MmioDevice;
 use crate::component::context::DeviceContext;
-use crate::component::share::{ShareHost, ShareLinker, SharePool, register_device_with_linker};
+use crate::component::share::{
+    OpenFiles, ShareGrant, ShareHost, ShareLinker, register_device_with_linker,
+};
 use crate::memory::GuestRam;
 
 /// The node every share starts with.
 pub const ROOT: u64 = 1;
+/// What LOOKUP replies after its header, and READDIRPLUS in front of each name.
+pub const ENTRY_BYTES: usize = 128;
 
 pub const LOOKUP: u32 = 1;
 pub const FORGET: u32 = 2;
@@ -42,14 +45,18 @@ pub const OPENDIR: u32 = 27;
 pub const READDIR: u32 = 28;
 pub const RELEASEDIR: u32 = 29;
 pub const CREATE: u32 = 35;
-pub const RECEIVE_PRUNE: u32 = 4096;
-pub const CANCEL_PRUNE: u32 = 4097;
+pub const DESTROY: u32 = 38;
+pub const BATCH_FORGET: u32 = 42;
+pub const READDIRPLUS: u32 = 44;
+pub const RENAME2: u32 = 45;
 
 /// Replies carry an errno negated, so these are the values a reply holds.
 pub const EPERM: i32 = -1;
 pub const ENOENT: i32 = -2;
 pub const EBADF: i32 = -9;
 pub const ENODEV: i32 = -19;
+pub const ENOTDIR: i32 = -20;
+pub const EISDIR: i32 = -21;
 pub const EINVAL: i32 = -22;
 pub const ENFILE: i32 = -23;
 pub const EMFILE: i32 = -24;
@@ -64,15 +71,7 @@ pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
 pub const O_TRUNC: u32 = 0o1000;
 
-/// The INIT flag that carries extended flags, and the extended flag that asks for pruning.
-const INIT_EXT: u32 = 1 << 30;
-pub const INIT_PRUNE: u32 = 1 << 31;
-
 /// A whole request: the 40-byte FUSE header followed by `body`.
-///
-/// # Panics
-///
-/// Panics when the request is longer than a header's `u32` length can state.
 #[must_use]
 pub fn request(opcode: u32, unique: u64, node: u64, body: &[u8]) -> Vec<u8> {
     let length = u32::try_from(40 + body.len()).expect("request length");
@@ -94,12 +93,16 @@ pub fn init_body() -> Vec<u8> {
     body
 }
 
-/// INIT that also asks for pruning, answered with [`INIT_PRUNE`] at reply offset 48.
+/// `BATCH_FORGET` carries a count and padding, then each node and its lookup count.
 #[must_use]
-pub fn init_prune_body() -> Vec<u8> {
-    let mut body = init_body();
-    body[12..16].copy_from_slice(&INIT_EXT.to_le_bytes());
-    body.extend_from_slice(&INIT_PRUNE.to_le_bytes());
+pub fn batch_forget_body(items: &[(u64, u64)]) -> Vec<u8> {
+    let mut body = vec![0; 8];
+    let count = u32::try_from(items.len()).expect("batch count");
+    body[..4].copy_from_slice(&count.to_le_bytes());
+    for (node, lookups) in items {
+        body.extend_from_slice(&node.to_le_bytes());
+        body.extend_from_slice(&lookups.to_le_bytes());
+    }
     body
 }
 
@@ -128,9 +131,6 @@ pub fn io_body(handle: u64, offset: u64, size: u32) -> Vec<u8> {
     body
 }
 
-/// # Panics
-///
-/// Panics when `data` is longer than a `u32` size can state.
 #[must_use]
 pub fn write_body(handle: u64, offset: u64, data: &[u8]) -> Vec<u8> {
     let mut body = io_body(
@@ -189,7 +189,7 @@ pub fn link_body(node: u64, name: &str) -> Vec<u8> {
 /// SETATTR of the mode and the size, whichever are given.
 #[must_use]
 pub fn setattr_body(mode: Option<u32>, size: Option<u64>) -> Vec<u8> {
-    let mut body = vec![0; 84];
+    let mut body = vec![0; 88];
     let valid = u32::from(mode.is_some()) | (u32::from(size.is_some()) << 3);
     body[..4].copy_from_slice(&valid.to_le_bytes());
     body[16..24].copy_from_slice(&size.unwrap_or(0).to_le_bytes());
@@ -212,26 +212,16 @@ pub fn fsync_body(handle: u64) -> Vec<u8> {
 }
 
 /// The errno a reply carries, negated; 0 for success.
-///
-/// # Panics
-///
-/// Panics when `reply` is shorter than its header.
 #[must_use]
 pub fn reply_error(reply: &[u8]) -> i32 {
     i32::from_le_bytes(reply[4..8].try_into().expect("reply error"))
 }
 
-/// # Panics
-///
-/// Panics when `reply` has no field at `offset`.
 #[must_use]
 pub fn reply_u32(reply: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(reply[offset..offset + 4].try_into().expect("reply field"))
 }
 
-/// # Panics
-///
-/// Panics when `reply` has no field at `offset`.
 #[must_use]
 pub fn reply_u64(reply: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(reply[offset..offset + 8].try_into().expect("reply field"))
@@ -241,9 +231,45 @@ pub fn reply_u64(reply: &[u8], offset: usize) -> u64 {
 /// misaligned or not UTF-8.
 #[must_use]
 pub fn dirents(reply: &[u8]) -> Option<Vec<(u64, String)>> {
+    let entries = described_dirents(reply, 0)?;
+    Some(entries.into_iter().map(|(_, entry)| entry).collect())
+}
+
+/// What a READDIRPLUS reply tells about one name.
+#[derive(Debug, PartialEq)]
+pub struct ListedEntry {
+    pub name: String,
+    /// What LOOKUP replies for the name after its header.
+    pub entry: Vec<u8>,
+}
+
+impl ListedEntry {
+    /// The node the listing counted a lookup of, or 0 if the guest must look the name up.
+    #[must_use]
+    pub fn node(&self) -> u64 {
+        reply_u64(&self.entry, 0)
+    }
+}
+
+/// The entries of a READDIRPLUS reply, or `None` when one is malformed.
+#[must_use]
+pub fn listed_entries(reply: &[u8]) -> Option<Vec<ListedEntry>> {
+    let listed = |(entry, (_, name))| ListedEntry { name, entry };
+    let entries = described_dirents(reply, ENTRY_BYTES)?;
+    Some(entries.into_iter().map(listed).collect())
+}
+
+/// Every directory entry in a reply, with the `description_bytes` in front of it.
+#[allow(clippy::type_complexity)]
+fn described_dirents(
+    reply: &[u8],
+    description_bytes: usize,
+) -> Option<Vec<(Vec<u8>, (u64, String))>> {
     let mut entries = Vec::new();
     let mut offset = 16;
     while offset < reply.len() {
+        let description = reply.get(offset..offset.checked_add(description_bytes)?)?;
+        offset = offset.checked_add(description_bytes)?;
         let cookie = u64::from_le_bytes(
             reply
                 .get(offset.checked_add(8)?..offset.checked_add(16)?)?
@@ -258,7 +284,8 @@ pub fn dirents(reply: &[u8]) -> Option<Vec<(u64, String)>> {
         let name_start = offset.checked_add(24)?;
         let name_end = name_start.checked_add(length)?;
         let name = reply.get(name_start..name_end)?;
-        entries.push((cookie, std::str::from_utf8(name).ok()?.to_owned()));
+        let name = std::str::from_utf8(name).ok()?.to_owned();
+        entries.push((description.to_vec(), (cookie, name)));
         offset = offset.checked_add(24_usize.checked_add(length)?.checked_next_multiple_of(8)?)?;
     }
     (offset == reply.len()).then_some(entries)
@@ -268,7 +295,18 @@ pub const REQUEST_QUEUE: u32 = 1;
 pub const DESCRIPTORS: u64 = 0x1000;
 pub const AVAILABLE: u64 = 0x2000;
 pub const USED: u64 = 0x3000;
-pub const REPLY_WAIT: Duration = Duration::from_secs(5);
+const REPLY_WAIT: Duration = Duration::from_secs(5);
+/// The slot of requests whose reply is awaited at once. Tests keep others pending beside it.
+const REQUEST_SLOT: u16 = 1;
+
+const FORGET_QUEUE: u32 = 0;
+const FORGET_RING: virtio::QueueLayout = virtio::QueueLayout {
+    size: 2,
+    descriptors: 0x3500,
+    available: 0x3600,
+    used: 0x3700,
+};
+const FORGET_BUFFER_BYTES: u64 = 4096;
 
 /// Guest-physical layout for one split request queue and its per-slot buffers.
 #[derive(Clone, Copy)]
@@ -314,36 +352,22 @@ impl ShareLayout {
     }
 }
 
-/// Limits a mounted share lowers below production defaults.
-#[derive(Clone, Copy)]
-pub struct ShareLimits {
-    pub resources: Option<usize>,
-    pub nodes: Option<u32>,
-}
-
-impl ShareLimits {
-    pub const UNLIMITED: Self = Self {
-        resources: None,
-        nodes: None,
-    };
-}
-
 #[derive(Clone, Copy)]
 pub struct PendingRequest {
     pub output: u64,
     pub unique: u64,
     pub head: u16,
     used_start: u16,
-    queue_size: u16,
+    ring: virtio::QueueLayout,
     reply_capacity: u32,
 }
 
 impl PendingRequest {
     pub fn try_read_reply(self, ram: &GuestRam) -> wasmtime::Result<Option<Vec<u8>>> {
-        let used = read_u16(ram, USED + 2)?;
+        let used = read_u16(ram, self.ring.used + 2)?;
         for offset in 0..used.wrapping_sub(self.used_start) {
             let index = self.used_start.wrapping_add(offset);
-            let at = USED + 4 + u64::from(index % self.queue_size) * 8;
+            let at = self.ring.used + 4 + u64::from(index % self.ring.size) * 8;
             let entry = read_memory(ram, at, 8)?;
             if entry[..4] != u32::from(self.head).to_le_bytes() {
                 continue;
@@ -367,6 +391,21 @@ impl PendingRequest {
     }
 }
 
+/// A share, and the budget for open files of the VM it belongs to.
+pub type Share = (ShareGrant, OpenFiles);
+
+/// The shares of one VM, over a budget of `capacity` descriptors or the usual one.
+#[must_use]
+pub fn open_shares(grants: &[ShareGrant], capacity: Option<usize>) -> Vec<Share> {
+    let open_files = match capacity {
+        Some(capacity) => OpenFiles::with_capacity(grants.len(), capacity),
+        None => OpenFiles::for_shares(grants.len()),
+    }
+    .expect("open files");
+    let share = |grant: &ShareGrant| (grant.clone(), open_files.clone());
+    grants.iter().map(share).collect()
+}
+
 /// Share device wired to a split virtio request queue in guest RAM.
 pub struct MountedShare {
     channel: MmioDevice,
@@ -374,55 +413,36 @@ pub struct MountedShare {
     runtime: BoxRuntimeHandle,
     layout: ShareLayout,
     published: u16,
+    forget_published: u16,
 }
 
 impl MountedShare {
     pub async fn mount(
         component: &Component,
         engine: &Engine,
-        pool: Arc<SharePool>,
-        share_index: usize,
+        share: Share,
         tag: &str,
         layout: ShareLayout,
-        limits: ShareLimits,
+        max_nodes: u32,
     ) -> wasmtime::Result<Self> {
-        Self::mount_with_linker(
-            component,
-            engine,
-            pool,
-            share_index,
-            tag,
-            layout,
-            limits,
-            |_| Ok(()),
-        )
-        .await
+        Self::mount_with_linker(component, engine, share, tag, layout, max_nodes, |_| Ok(())).await
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn mount_with_linker(
         component: &Component,
         engine: &Engine,
-        pool: Arc<SharePool>,
-        share_index: usize,
+        share: Share,
         tag: &str,
         layout: ShareLayout,
-        limits: ShareLimits,
+        max_nodes: u32,
         extend_linker: impl FnOnce(&mut ShareLinker) -> wasmtime::Result<()> + Send + 'static,
     ) -> wasmtime::Result<Self> {
         let ram = GuestRam::new(layout.ram_bytes)
             .ok_or_else(|| wasmtime::Error::msg("share RAM allocation"))?;
         let device = DeviceContext::with_ram(ram.clone());
-        let host = match limits.resources {
-            Some(capacity) => {
-                ShareHost::with_resource_capacity(device, pool, share_index, capacity)
-            }
-            None => ShareHost::new(device, pool, share_index),
-        };
-        let max_nodes = match limits.nodes {
-            Some(max_nodes) => max_nodes,
-            None => u32::try_from(terra_limits::MAX_SHARE_NODES)?,
-        };
+        let (grant, open_files) = share;
+        let host = ShareHost::new(device, &grant, open_files);
         let mut runtime = BoxRuntime::new(engine, BoxHost::new())?;
         runtime.initialize_mmio()?;
         runtime.connect_interrupts(|_| Ok(()))?;
@@ -440,6 +460,7 @@ impl MountedShare {
             runtime: runtime.prepare().await?.start(),
             layout,
             published: 0,
+            forget_published: 0,
         };
         share.initialize_transport()?;
         Ok(share)
@@ -462,30 +483,77 @@ impl MountedShare {
 
     pub fn initialize_transport(&mut self) -> wasmtime::Result<()> {
         self.published = 0;
-        write_memory(&self.ram, AVAILABLE + 2, &[0; 2])?;
-        write_memory(&self.ram, USED + 2, &[0; 2])?;
-        virtio::start_single_queue(
-            &self.channel,
-            0,
-            REQUEST_QUEUE,
-            virtio::QueueLayout {
-                size: self.layout.queue_size,
-                descriptors: DESCRIPTORS,
-                available: AVAILABLE,
-                used: USED,
-            },
-        )
+        self.forget_published = 0;
+        virtio::negotiate_features(&self.channel, 0)?;
+        for (queue, ring) in [
+            (FORGET_QUEUE, FORGET_RING),
+            (REQUEST_QUEUE, self.request_ring()),
+        ] {
+            write_memory(&self.ram, ring.available + 2, &[0; 2])?;
+            write_memory(&self.ram, ring.used + 2, &[0; 2])?;
+            virtio::enable_queue(&self.channel, queue, ring)?;
+        }
+        virtio::set_driver_ok(&self.channel)
     }
 
-    pub async fn initialize(&mut self) -> wasmtime::Result<()> {
-        self.try_request(INIT, ROOT, &init_body(), 0).await?;
-        Ok(())
+    pub async fn initialize(&mut self) {
+        self.request(INIT, ROOT, &init_body(), 0).await;
     }
 
-    pub async fn initialize_prune(&mut self) -> wasmtime::Result<()> {
-        let reply = self.try_request(INIT, ROOT, &init_prune_body(), 0).await?;
-        wasmtime::ensure!(reply_u32(&reply, 48) == INIT_PRUNE, "prune negotiation");
-        Ok(())
+    fn request_ring(&self) -> virtio::QueueLayout {
+        virtio::QueueLayout {
+            size: self.layout.queue_size,
+            descriptors: DESCRIPTORS,
+            available: AVAILABLE,
+            used: USED,
+        }
+    }
+
+    /// Publishes a request without a reply buffer to the hiprio queue. Wait for its completion
+    /// before reusing this queue's test buffer.
+    pub fn submit_forget(
+        &mut self,
+        opcode: u32,
+        node: u64,
+        body: &[u8],
+    ) -> wasmtime::Result<PendingRequest> {
+        wasmtime::ensure!(
+            matches!(opcode, FORGET | BATCH_FORGET),
+            "not a forget opcode"
+        );
+        let unique = self.next_unique();
+        let payload = request(opcode, unique, node, body);
+        let length = u32::try_from(payload.len())?;
+        wasmtime::ensure!(
+            u64::from(length) <= FORGET_BUFFER_BYTES,
+            "forget request exceeds input buffer"
+        );
+        let input = self.layout.ram_bytes - FORGET_BUFFER_BYTES;
+        write_memory(&self.ram, input, &payload)?;
+        let mut descriptor = [0; 16];
+        descriptor[..8].copy_from_slice(&input.to_le_bytes());
+        descriptor[8..12].copy_from_slice(&length.to_le_bytes());
+        write_memory(&self.ram, FORGET_RING.descriptors, &descriptor)?;
+        let used_start = read_u16(&self.ram, FORGET_RING.used + 2)?;
+        let slot =
+            FORGET_RING.available + 4 + u64::from(self.forget_published % FORGET_RING.size) * 2;
+        write_memory(&self.ram, slot, &[0; 2])?;
+        self.forget_published = self.forget_published.wrapping_add(1);
+        write_memory(
+            &self.ram,
+            FORGET_RING.available + 2,
+            &self.forget_published.to_le_bytes(),
+        )?;
+        self.channel
+            .write(virtio::QUEUE_NOTIFY, &FORGET_QUEUE.to_le_bytes())?;
+        Ok(PendingRequest {
+            output: 0,
+            unique,
+            head: 0,
+            used_start,
+            ring: FORGET_RING,
+            reply_capacity: 0,
+        })
     }
 
     pub fn stage(
@@ -526,7 +594,7 @@ impl MountedShare {
             unique,
             head,
             used_start,
-            queue_size: self.layout.queue_size,
+            ring: self.request_ring(),
             reply_capacity: self.layout.reply_capacity,
         })
     }
@@ -542,24 +610,16 @@ impl MountedShare {
             .write(virtio::QUEUE_NOTIFY, &REQUEST_QUEUE.to_le_bytes())
     }
 
-    pub fn submit(
-        &mut self,
-        slot: u16,
-        opcode: u32,
-        node: u64,
-        body: &[u8],
-    ) -> wasmtime::Result<PendingRequest> {
-        let pending = self.stage(slot, opcode, self.next_unique(), node, body)?;
-        self.publish(&[slot])?;
-        Ok(pending)
+    pub fn submit(&mut self, slot: u16, opcode: u32, node: u64, body: &[u8]) -> PendingRequest {
+        let pending = self
+            .stage(slot, opcode, self.next_unique(), node, body)
+            .expect("stage request");
+        self.publish(&[slot]).expect("publish request");
+        pending
     }
 
-    pub async fn try_receive(
-        &self,
-        pending: PendingRequest,
-        timeout: Duration,
-    ) -> wasmtime::Result<Vec<u8>> {
-        tokio::time::timeout(timeout, async {
+    async fn try_receive(&self, pending: PendingRequest) -> wasmtime::Result<Vec<u8>> {
+        tokio::time::timeout(REPLY_WAIT, async {
             loop {
                 if let Some(reply) = pending.try_read_reply(&self.ram)? {
                     return Ok(reply);
@@ -573,39 +633,100 @@ impl MountedShare {
         .await?
     }
 
+    pub async fn receive(&self, pending: PendingRequest) -> Vec<u8> {
+        self.try_receive(pending).await.expect("request completion")
+    }
+
+    /// Sends a request and waits for its reply, whatever its error.
     pub async fn try_send(
         &mut self,
         opcode: u32,
         node: u64,
         body: &[u8],
     ) -> wasmtime::Result<Vec<u8>> {
-        let pending = self.submit(0, opcode, node, body)?;
-        self.try_receive(pending, REPLY_WAIT).await
+        let pending = if matches!(opcode, FORGET | BATCH_FORGET) {
+            self.submit_forget(opcode, node, body)?
+        } else {
+            let pending = self.stage(REQUEST_SLOT, opcode, self.next_unique(), node, body)?;
+            self.publish(&[REQUEST_SLOT])?;
+            pending
+        };
+        self.try_receive(pending).await
     }
 
-    pub async fn try_request(
-        &mut self,
-        opcode: u32,
-        node: u64,
-        body: &[u8],
-        expected_error: i32,
-    ) -> wasmtime::Result<Vec<u8>> {
-        let unique = self.next_unique();
-        let reply = self.try_send(opcode, node, body).await?;
-        wasmtime::ensure!(
-            reply_u64(&reply, 8) == unique,
-            "filesystem opcode {opcode} reply identity"
-        );
+    pub async fn send(&mut self, opcode: u32, node: u64, body: &[u8]) -> Vec<u8> {
+        let sent = self.try_send(opcode, node, body).await;
+        sent.expect("request completion")
+    }
+
+    /// Sends a request that must answer `errno`.
+    pub async fn request(&mut self, opcode: u32, node: u64, body: &[u8], errno: i32) -> Vec<u8> {
+        let reply = self.send(opcode, node, body).await;
         let error = reply_error(&reply);
-        wasmtime::ensure!(
-            error == expected_error,
-            "filesystem opcode {opcode} on node {node}: expected {expected_error}, got {error}"
-        );
-        Ok(reply)
+        assert_eq!(error, errno, "FUSE opcode {opcode} on node {node}");
+        reply
     }
 
-    pub fn close(&self) -> wasmtime::Result<()> {
-        self.channel.close()
+    pub async fn lookup(&mut self, parent: u64, name: &str) -> u64 {
+        let entry = self.request(LOOKUP, parent, &name_body(name), 0).await;
+        reply_u64(&entry, 16)
+    }
+
+    /// Looks up a name the share does not have. Linux remembers that for a second only if the
+    /// reply is an entry without a node, not an error.
+    pub async fn lookup_missing(&mut self, parent: u64, name: &str) {
+        let entry = self.request(LOOKUP, parent, &name_body(name), 0).await;
+        assert_eq!(reply_u64(&entry, 16), 0, "{name} has a node");
+        assert_eq!(reply_u64(&entry, 32), 1, "seconds {name} stays missing");
+    }
+
+    pub async fn open(&mut self, node: u64, flags: u32) -> u64 {
+        let opened = self.request(OPEN, node, &open_body(flags), 0).await;
+        reply_u64(&opened, 16)
+    }
+
+    /// Opens the file for reading once the host has closed what an earlier release gave back.
+    pub async fn open_after_release(&mut self, node: u64) -> u64 {
+        tokio::time::timeout(REPLY_WAIT, async {
+            loop {
+                let opened = self.send(OPEN, node, &open_body(O_RDONLY)).await;
+                match reply_error(&opened) {
+                    0 => return reply_u64(&opened, 16),
+                    error => assert_eq!(error, ENFILE),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the released descriptor frees its slot")
+    }
+
+    pub async fn read(&mut self, node: u64, handle: u64, size: u32) -> Vec<u8> {
+        let read = self.request(READ, node, &io_body(handle, 0, size), 0).await;
+        read[16..].to_vec()
+    }
+
+    pub async fn release(&mut self, node: u64, handle: u64) {
+        self.request(RELEASE, node, &release_body(handle), 0).await;
+    }
+
+    pub async fn forget(&mut self, node: u64) {
+        let reply = self.send(FORGET, node, &1_u64.to_le_bytes()).await;
+        assert_eq!(reply, Vec::<u8>::new());
+    }
+
+    pub async fn open_directory(&mut self, node: u64) -> u64 {
+        let opened = self.request(OPENDIR, node, &[0; 8], 0).await;
+        reply_u64(&opened, 16)
+    }
+
+    pub async fn release_directory(&mut self, node: u64, handle: u64) {
+        self.request(RELEASEDIR, node, &release_body(handle), 0)
+            .await;
+    }
+
+    pub fn close(&self) {
+        self.channel.close().expect("close");
     }
 
     pub async fn shutdown(self) -> wasmtime::Result<()> {

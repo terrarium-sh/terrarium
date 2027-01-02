@@ -3,9 +3,9 @@ use std::path::Path;
 use wasmtime::{Engine, Result};
 
 use crate::component::AccessMode;
-use crate::component::share::{ShareGrant, SharePool, root_handles};
+use crate::component::share::{OpenFiles, ShareGrant};
 
-use super::fuse::{MountedShare, ShareLayout, ShareLimits};
+use super::fuse::{MountedShare, ShareLayout};
 
 async fn mount_share(
     component: &wasmtime::component::Component,
@@ -19,21 +19,17 @@ async fn mount_share(
             directory.display()
         ))
     })?;
-    let pool = SharePool::new(root_handles(&[grant])).map_err(wasmtime::Error::msg)?;
+    let open_files = OpenFiles::for_shares(1).map_err(wasmtime::Error::msg)?;
     let mut share = MountedShare::mount(
         component,
         engine,
-        pool,
-        0,
+        (grant, open_files),
         "device_suite",
         ShareLayout::STANDARD,
-        ShareLimits {
-            nodes: Some(128),
-            ..ShareLimits::UNLIMITED
-        },
+        128,
     )
     .await?;
-    share.initialize_prune().await?;
+    share.initialize().await;
     Ok(share)
 }
 
@@ -104,19 +100,16 @@ mod tests {
             .await
             .unwrap();
         let looked_up = share
-            .try_request(LOOKUP, ROOT, &fuse::name_body("file"), 0)
-            .await
-            .unwrap();
+            .request(LOOKUP, ROOT, &fuse::name_body("file"), 0)
+            .await;
         let node = fuse::reply_u64(&looked_up, 16);
         let opened = share
-            .try_request(OPEN, node, &fuse::open_body(O_RDONLY), 0)
-            .await
-            .unwrap();
+            .request(OPEN, node, &fuse::open_body(O_RDONLY), 0)
+            .await;
         let handle = fuse::reply_u64(&opened, 16);
         let read = share
-            .try_request(READ, node, &fuse::io_body(handle, 0, 4096), 0)
-            .await
-            .unwrap();
+            .request(READ, node, &fuse::io_body(handle, 0, 4096), 0)
+            .await;
         assert!(
             &read[16..] == b"readonly fixture",
             "readonly filesystem read"
@@ -130,23 +123,17 @@ mod tests {
             (LINK, ROOT, fuse::link_body(node, "linked")),
             (SYMLINK, ROOT, fuse::symlink_body("symlink", "file")),
         ] {
-            share
-                .try_request(opcode, target, &body, EROFS)
-                .await
-                .unwrap();
+            share.request(opcode, target, &body, EROFS).await;
         }
         share
-            .try_request(UNLINK, ROOT, &fuse::name_body("file"), EROFS)
-            .await
-            .unwrap();
+            .request(UNLINK, ROOT, &fuse::name_body("file"), EROFS)
+            .await;
         share
-            .try_request(RMDIR, ROOT, &fuse::name_body("directory"), EROFS)
-            .await
-            .unwrap();
+            .request(RMDIR, ROOT, &fuse::name_body("directory"), EROFS)
+            .await;
         share
-            .try_request(WRITE, node, &fuse::write_body(handle, 0, b"x"), EBADF)
-            .await
-            .unwrap();
+            .request(WRITE, node, &fuse::write_body(handle, 0, b"x"), EBADF)
+            .await;
         assert!(
             std::fs::read(directory.join("file")).unwrap() == b"readonly fixture",
             "readonly filesystem preserves host contents"

@@ -2,9 +2,9 @@
 
 use crate::cli::{CopyArgs, GetArgs, PutArgs};
 use crate::recipe::resolve;
+use crate::staging::{StagedFile, create_staging_file};
 use crate::state::BoxRef;
 use crate::sys;
-use crate::vm::image::StagedFile;
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::Read;
@@ -286,7 +286,7 @@ async fn get<S: AsyncRead + AsyncWrite + Unpin>(
     connect: impl Future<Output = Result<S>>,
 ) -> Result<()> {
     let entry = place_download(destination, source.file_name()?)?;
-    let mut staged = StagedFile::new(&entry)?;
+    let mut copy = create_staging_file(&entry)?;
     let mut stream = connect.await?;
     send_request(
         &mut stream,
@@ -297,14 +297,14 @@ async fn get<S: AsyncRead + AsyncWrite + Unpin>(
     )
     .await?;
     let announced = check_sending(read_reply(&mut stream).await?)?;
-    receive_exactly(&mut stream, staged.file_mut(), announced.size).await?;
+    receive_exactly(&mut stream, copy.as_file_mut(), announced.size).await?;
     check_done(read_reply(&mut stream).await?)?;
     sys::set_open_file_mode(
-        staged.file_mut(),
+        copy.as_file_mut(),
         terra_protocol::copy_mode(announced.executable) & !sys::person_umask(),
     )
     .with_context(|| format!("setting the mode of {}", entry.display()))?;
-    staged.commit()
+    StagedFile::finish(copy, &entry)?.commit()
 }
 
 /// A file the guest is about to send: exactly `size` raw bytes follow.
