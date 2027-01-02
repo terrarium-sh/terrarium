@@ -25,8 +25,8 @@ pub struct ProcessIdentity {
     pub pid: u32,
     /// The process start identity when the pid was published, by which
     /// [`crate::sys::terminate_process`] tells this process from a stranger later
-    /// recycled onto the pid. `None` cannot be signalled.
-    pub process_identity: Option<u64>,
+    /// recycled onto the pid.
+    pub process_identity: u64,
 }
 
 /// Who holds a box's run lock.
@@ -93,7 +93,7 @@ impl BoxRef {
         let line = std::fs::read_to_string(self.dir.join(file_name)).ok()?;
         let mut words = line.split_whitespace();
         let pid = words.next()?.parse().ok().filter(|pid| *pid > 0)?;
-        let process_identity = Some(words.next()?.parse().ok()?);
+        let process_identity = words.next()?.parse().ok()?;
         if words.next().is_some() {
             return None;
         }
@@ -251,7 +251,7 @@ mod tests {
     use super::*;
     use crate::state::PID_FILE;
     use crate::state::tests::publish_host_pid;
-    use crate::state::{self, resolve_box_ref};
+    use crate::state::{self, tests::resolve_box_ref};
     use crate::sys::TestHome;
     use std::fs::OpenOptions;
 
@@ -477,7 +477,7 @@ mod tests {
             bx.read_vm_process(),
             Some(ProcessIdentity {
                 pid: std::process::id(),
-                process_identity: crate::sys::read_process_start_time(std::process::id()),
+                process_identity: crate::sys::read_process_start_time(std::process::id()).unwrap(),
             })
         );
         for invalid in [
@@ -544,7 +544,7 @@ mod tests {
             bx.read_supervisor_process(),
             Some(ProcessIdentity {
                 pid: 123,
-                process_identity: Some(456),
+                process_identity: 456,
             })
         );
         assert_eq!(bx.read_vm_process().map(|process| process.pid), Some(42));

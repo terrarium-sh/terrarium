@@ -17,13 +17,8 @@ impl VcpuHandler for Device {
     }
 }
 
-fn ignore_error_text(_: std::fmt::Arguments<'_>) -> String {
-    String::new()
-}
-
 /// Check the width guard for every length and the exchange for up to nine bytes.
 #[kani::proof]
-#[kani::stub(std::fmt::format, ignore_error_text)]
 #[kani::unwind(11)]
 fn mmio_exchanges_only_the_requested_bytes_with_the_matching_reply() {
     let len = kani::any();
@@ -72,6 +67,11 @@ fn mmio_exchanges_only_the_requested_bytes_with_the_matching_reply() {
         };
         assert!(device.exit == Some(VcpuExit::MmioWrite(write)));
         assert!(result.is_ok() == (reply == Some(VcpuAction::Reenter)));
+    }
+    if reply.is_none() {
+        assert!(matches!(result, Err(KvmError::Handler(_))));
+    } else if result.is_err() {
+        assert!(matches!(result, Err(KvmError::UnexpectedAction(_))));
     }
     kani::cover!(read && result.is_ok());
     kani::cover!(!read && result.is_ok());

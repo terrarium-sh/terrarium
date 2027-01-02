@@ -1,4 +1,4 @@
-use super::boot::{self, BootSpec, LaunchedVm, VmStartup};
+use super::boot::{self, BootSpec, LaunchedVm, VM_STARTUP_TIMEOUT, VmStartup};
 use crate::process::SupervisedChild;
 use crate::state::{self, BoxRef};
 use crate::sys;
@@ -23,7 +23,6 @@ pub(crate) const NETWORK_FD: i32 = 7;
 pub(crate) const AGENT_LISTENER_FD: i32 = 10;
 pub(crate) const CONTROL_LISTENER_FD: i32 = 11;
 const CONFIG_FD: i32 = 8;
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const BROKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -150,7 +149,7 @@ fn run_box(dir: PathBuf, lock: &File) -> Result<ExitCode> {
         broker.as_mut(),
         startup,
         interrupt,
-        STARTUP_TIMEOUT,
+        VM_STARTUP_TIMEOUT,
     ));
     drop((vm, broker));
     super::resources::remove_boot_lifetime_volume_images(&boot, &bx);

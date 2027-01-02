@@ -12,32 +12,33 @@ use terra_device_transport::{
     SPLIT_RING_DESC_F_WRITE, SplitRingDescriptor, VIRTIO_F_VERSION_1, memory, read_guest_bytes,
 };
 use terra_limits::{MAX_GUEST_COPY_BYTES, MAX_SHARE_NODES};
+use zerocopy::{Immutable, IntoBytes};
 
-use self::nodes::{NodeKey, NodeRecord, OpenDirectory, OpenHandle, ROOT, forget, node_key};
+use self::nodes::{NodeKey, NodeRecord, OpenHandle, ROOT, forget, node_key};
 use crate::terra::share::host;
-use crate::wire;
+use crate::wire::{self, Opcode};
 
 const DEVICE_ID: u32 = 26;
+const MAX_TAG_BYTES: usize = 36;
 const WRITE_PAYLOAD_START: u64 = (wire::HEADER + wire::WRITE_IN) as u64;
-const MAX_HANDLES: usize = 2048;
-const MAX_DIRECTORIES: usize = 2048;
 const CLOSE_FLUSH_TIMEOUT_NANOS: u64 = 1_000_000_000;
 const PRESSURE_RETRY_INTERVAL_NANOS: u64 = 5_000_000;
 const MAX_PRESSURE_RETRIES: usize = 2;
 const CACHED_ENTRY_TTL_SECS: u64 = 1;
+
+/// The kernel's `virtio_fs_config`, with its field names.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct Config {
+    tag: [u8; MAX_TAG_BYTES],
+    num_request_queues: u32,
+}
 
 /// What follows the reply header.
 enum ReplyBody {
     Bytes(Vec<u8>),
     /// This many bytes, which the host already copied behind the header's place in guest RAM.
     InGuest(u32),
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct Slots {
-    pub nodes: usize,
-    pub handles: usize,
-    pub directories: usize,
 }
 
 #[derive(Default)]
@@ -48,9 +49,9 @@ struct State {
     node_id_by_object: BTreeMap<NodeKey, u64>,
     /// Counts the renames and removals that have finished.
     namespace_changes: u64,
-    handles: BTreeMap<u64, OpenHandle>,
-    directories: BTreeMap<u64, OpenDirectory>,
-    reserved: Slots,
+    handles: BTreeMap<(u64, u64), OpenHandle>,
+    /// Places that requests hold for the nodes they are about to add.
+    reserved_nodes: usize,
     next_handle: u64,
     next_node: u64,
 }
@@ -63,9 +64,8 @@ impl State {
         }
     }
 
-    /// Returns whether `count` more nodes fit beside the live and reserved ones.
-    fn has_room_for(&self, count: usize) -> bool {
-        self.nodes.len() + self.reserved.nodes + count <= self.max_nodes
+    fn has_room_for_a_node(&self) -> bool {
+        self.nodes.len() + self.reserved_nodes < self.max_nodes
     }
 
     fn set_root(&mut self, root: host::Object) {
@@ -153,7 +153,7 @@ fn read_request_buffers(chain: &[SplitRingDescriptor]) -> Result<RequestBuffers<
     let input = GuestBytes::new(input);
     let (head, rest) = input.split_at(WRITE_PAYLOAD_START);
     let mut bytes = read_guest_bytes(head)?;
-    if wire::opcode(&bytes) != Ok(wire::WRITE) {
+    if wire::opcode(&bytes) != Some(Opcode::Write) {
         let (body, _) = rest.split_at(MAX_GUEST_COPY_BYTES);
         bytes.append(&mut read_guest_bytes(body)?);
     }
@@ -173,23 +173,22 @@ async fn answer(_queue: usize, chain: Vec<SplitRingDescriptor>) -> u32 {
     else {
         return 0;
     };
-    let parsed = wire::request(&bytes, usize::try_from(input.len()).unwrap_or(usize::MAX));
-    if matches!(wire::opcode(&bytes), Ok(wire::FORGET | wire::BATCH_FORGET)) {
-        // A malformed FORGET has no reply buffer for an error either.
-        if let Ok(request) = &parsed {
-            let _ = with_state(|state| {
-                wire::for_each_forget(request, |node, count| forget(state, node, count))
-            });
-        }
+    let request = wire::request(&bytes, usize::try_from(input.len()).unwrap_or(usize::MAX));
+    if let Ok(request) = &request
+        && matches!(request.opcode, Some(Opcode::Forget | Opcode::BatchForget))
+    {
+        let _ = with_state(|state| {
+            wire::for_each_forget(request, |node, count| forget(state, node, count))
+        });
         return 0;
     }
     if output.is_empty() {
         return 0;
     }
-    let unique = parsed.as_ref().map_or(0, |request| request.unique);
-    let result = match parsed {
+    let unique = request.as_ref().map_or(0, |request| request.unique);
+    let result = match request {
         Ok(request) => {
-            let guest_data = if request.opcode == wire::WRITE {
+            let guest_data = if request.opcode == Some(Opcode::Write) {
                 input.split_at(WRITE_PAYLOAD_START).1
             } else {
                 output.split_at(wire::OUT_HEADER as u64).1
@@ -214,19 +213,27 @@ async fn answer(_queue: usize, chain: Vec<SplitRingDescriptor>) -> u32 {
 
 pub async fn configure(tag: &str, max_nodes: u32) -> Result<(), DeviceError> {
     let max_nodes = usize::try_from(max_nodes).map_err(|_| DeviceError::BadLen)?;
-    if tag.is_empty() || tag.len() > 36 || !(1..=MAX_SHARE_NODES).contains(&max_nodes) {
+    if tag.is_empty() || tag.len() > MAX_TAG_BYTES || !(1..=MAX_SHARE_NODES).contains(&max_nodes) {
         return Err(DeviceError::BadLen);
     }
-    let mut config = vec![0; 40];
-    config[..tag.len()].copy_from_slice(tag.as_bytes());
-    config[36..40].copy_from_slice(&1_u32.to_le_bytes());
+    let mut config = Config {
+        tag: [0; MAX_TAG_BYTES],
+        num_request_queues: 1,
+    };
+    config.tag[..tag.len()].copy_from_slice(tag.as_bytes());
     let root = host::root().await.map_err(|_| DeviceError::Io)?;
     let mut state = State::new(max_nodes);
     state.set_root(root);
     *lock_state() = Some(state);
     let limit = memory::address_limit();
     DEVICE.configure(
-        MmioTransport::new(limit, DEVICE_ID, VIRTIO_F_VERSION_1, config).with_queue_count(2),
+        MmioTransport::new(
+            limit,
+            DEVICE_ID,
+            VIRTIO_F_VERSION_1,
+            config.as_bytes().into(),
+        )
+        .with_queue_count(2),
     );
     Ok(())
 }
@@ -243,7 +250,7 @@ pub fn mmio_write(offset: u64, width: u8, value: u64) -> Result<(), DeviceError>
         && let Some(state) = lock_state().as_mut()
     {
         // Reset can skip DESTROY. Only the writers still need a shutdown flush.
-        state.handles.retain(|_, open| open.is_writable);
+        state.handles.retain(|_, open| open.kind.is_writable());
         *state = State {
             handles: std::mem::take(&mut state.handles),
             ..State::default()
@@ -262,7 +269,7 @@ pub async fn close() -> Result<(), DeviceError> {
             state
                 .handles
                 .values()
-                .filter(|handle| handle.is_writable)
+                .filter(|handle| handle.kind.is_writable())
                 .map(|handle| host::sync(&handle.opened)),
         )
         .await;

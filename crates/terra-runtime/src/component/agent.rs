@@ -15,11 +15,10 @@ use bindings::AgentBindings;
 pub use bindings::AgentEvent;
 pub use host::{AgentHost, AgentHostService, agent_component_linker};
 use std::{io::Write, num::NonZeroUsize, sync::Arc, time::Duration};
+use terra_limits::MAX_LOG_FILE_BYTES;
 use terra_platform::local_socket::{LocalListener as UnixListener, LocalStream as UnixStream};
 use tokio_util::sync::CancellationToken;
 
-#[cfg(test)]
-const MAX_DIAGNOSTIC_FILE_BYTES: u64 = terra_limits::MAX_LOG_FILE_BYTES;
 const MAX_DIAGNOSTIC_BATCH_BYTES: usize = 65536;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -40,7 +39,7 @@ impl DiagnosticSink {
                         terra_platform::filesystem::append_capped(
                             &mut output,
                             &bytes,
-                            terra_limits::MAX_LOG_FILE_BYTES,
+                            MAX_LOG_FILE_BYTES,
                         )
                     })
                     .and_then(|()| output.flush());
@@ -273,23 +272,20 @@ mod tests {
     async fn diagnostic_flood_drains_after_reaching_file_limit() {
         let output = tempfile::NamedTempFile::new().unwrap();
         let sink = DiagnosticSink::new(output.reopen().unwrap()).unwrap();
-        for _ in 0..=(MAX_DIAGNOSTIC_FILE_BYTES / 4096) {
+        for _ in 0..=(MAX_LOG_FILE_BYTES / 4096) {
             sink.sender.send(vec![b'x'; 4096]).await.unwrap();
         }
         sink.finish().await.unwrap();
         assert_eq!(
             output.as_file().metadata().unwrap().len(),
-            MAX_DIAGNOSTIC_FILE_BYTES
+            MAX_LOG_FILE_BYTES
         );
     }
 
     #[tokio::test]
     async fn restarting_diagnostics_does_not_reset_the_file_budget() {
         let output = tempfile::NamedTempFile::new().unwrap();
-        output
-            .as_file()
-            .set_len(MAX_DIAGNOSTIC_FILE_BYTES - 1)
-            .unwrap();
+        output.as_file().set_len(MAX_LOG_FILE_BYTES - 1).unwrap();
         for _ in 0..2 {
             let file = std::fs::OpenOptions::new()
                 .read(true)
@@ -302,7 +298,7 @@ mod tests {
         }
         assert_eq!(
             output.as_file().metadata().unwrap().len(),
-            MAX_DIAGNOSTIC_FILE_BYTES
+            MAX_LOG_FILE_BYTES
         );
     }
 

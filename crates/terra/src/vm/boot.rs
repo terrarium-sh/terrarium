@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 /// command line and takes its boot off stdin.
 pub const VM_PROCESS_FLAG_ARG: &str = "__vm";
 
-const DETACH_READY_DEADLINE: Duration =
+pub(super) const VM_STARTUP_TIMEOUT: Duration =
     Duration::from_secs(terra_runtime::orchestration::GUEST_BOOT_TIMEOUT.as_secs() + 30);
 const CONSOLE_DRAIN_WAIT: Duration = Duration::from_secs(2);
 const MAX_BOOT_SPEC_BYTES: u64 = 64 << 20;
@@ -129,7 +129,7 @@ async fn wait_for_setup_vm(
     LaunchedVm { mut child, _guard }: LaunchedVm,
     timeout: Option<Duration>,
 ) -> Result<()> {
-    let deadline = Instant::now() + DETACH_READY_DEADLINE;
+    let deadline = Instant::now() + VM_STARTUP_TIMEOUT;
     let mut opened_console = false;
     let output = async {
         let stream =
@@ -150,31 +150,34 @@ async fn wait_for_setup_vm(
         crate::process::exited(&child)?.await;
         anyhow::Ok(())
     };
-    let timeout = timeout.unwrap_or(Duration::MAX);
-    let Ok(output) = tokio::time::timeout(timeout, output).await else {
-        kill_and_reap_vm(child).context("stopping the setup VM after its --timeout")?;
-        anyhow::bail!(
-            "setup did not finish within --timeout {} - retry `{}` \
-             with a longer timeout or omit --timeout",
-            humantime::format_duration(timeout),
-            bx.build_box_command("setup"),
-        );
+    let output = if let Some(timeout) = timeout {
+        let Ok(output) = tokio::time::timeout(timeout, output).await else {
+            kill_and_reap_vm(child).context("stopping the setup VM after its --timeout")?;
+            anyhow::bail!(
+                "setup did not finish within --timeout {} - retry `{}` \
+                 with a longer timeout or omit --timeout",
+                humantime::format_duration(timeout),
+                bx.build_box_command("setup"),
+            );
+        };
+        output
+    } else {
+        output.await
     };
-    let status = if output.is_err() {
+    let exit = if output.is_err() {
         kill_and_reap_vm(child).context("stopping the setup VM after a console error")?
     } else {
-        child.wait().context("waiting for the setup VM")?
+        VmExit::Exited(child.wait().context("waiting for the setup VM")?)
     };
-    if status.success() && output.is_ok() {
+    if exit.status().success() && output.is_ok() {
         return Ok(());
     }
-    // Checked first: losing the console kills the VM above, so its signal is this command's own.
     let advice = if opened_console && output.is_err() {
         format!(
             "lost the setup VM console - retry `{}`",
             bx.build_box_command("setup")
         )
-    } else if let Some(signal) = sys::find_terminating_signal(status) {
+    } else if let Some(signal) = exit.external_signal() {
         format!(
             "the setup VM was killed (signal {signal}) - retry `{}`",
             bx.build_box_command("setup")
@@ -282,7 +285,7 @@ async fn spawn_and_attach(
     // keep the box reading as running, VM or no VM.
     drop(run_lock);
 
-    let deadline = Instant::now() + DETACH_READY_DEADLINE;
+    let deadline = Instant::now() + VM_STARTUP_TIMEOUT;
     let joined = session::wait_for_agent(
         bx,
         terra_protocol::AgentService::Session,
@@ -322,7 +325,7 @@ async fn spawn_and_attach(
 async fn spawn_detached(bx: &BoxRef, spec: &BootSpec, run_lock: File) -> Result<ExitCode> {
     let LaunchedVm { child, _guard } = spawn_vm_process(bx, spec, &run_lock)?;
     drop(run_lock);
-    wait_for_detached_agent(bx, child, DETACH_READY_DEADLINE).await
+    wait_for_detached_agent(bx, child, VM_STARTUP_TIMEOUT).await
 }
 
 async fn wait_for_detached_agent(
@@ -368,7 +371,7 @@ async fn wait_for_detached_agent(
     };
     let status = match status {
         Some(status) => Ok(status),
-        None => kill_and_reap_vm(child),
+        None => kill_and_reap_vm(child).map(VmExit::status),
     };
     eprintln!("terra: {bx} {failure}; {}", describe_boot_logs(bx));
     let status = status?;
@@ -442,7 +445,7 @@ async fn spawn_foreground(
             return Err(error);
         }
     };
-    let deadline = tokio::time::Instant::now() + DETACH_READY_DEADLINE;
+    let deadline = tokio::time::Instant::now() + VM_STARTUP_TIMEOUT;
     let vm = async {
         tokio::pin!(exited);
         tokio::select! {
@@ -568,13 +571,34 @@ fn read_vm_startup(mut reader: impl Read) -> Result<VmStartup> {
     }
 }
 
-fn kill_and_reap_vm(mut child: Child) -> Result<ExitStatus> {
-    if let Some(status) = child.try_wait().context("checking on the VM")? {
-        return Ok(status);
+#[derive(Clone, Copy)]
+enum VmExit {
+    Exited(ExitStatus),
+    KillRequested(ExitStatus),
+}
+
+impl VmExit {
+    fn status(self) -> ExitStatus {
+        match self {
+            Self::Exited(status) | Self::KillRequested(status) => status,
+        }
     }
-    sys::kill_vm_child(&mut child).context("killing the VM")?;
+
+    fn external_signal(self) -> Option<i32> {
+        #[cfg(unix)]
+        if let Self::KillRequested(status) = self {
+            return sys::find_terminating_signal(status).filter(|&signal| signal != libc::SIGKILL);
+        }
+        sys::find_terminating_signal(self.status())
+    }
+}
+
+fn kill_and_reap_vm(mut child: Child) -> Result<VmExit> {
+    if let Some(status) = sys::kill_vm_child(&mut child).context("killing the VM")? {
+        return Ok(VmExit::Exited(status));
+    }
     if let Some(status) = wait_for_child_exit(&mut child, KILL_REAP_WAIT)? {
-        return Ok(status);
+        return Ok(VmExit::KillRequested(status));
     }
     let pid = child.id();
     std::thread::spawn(move || {
@@ -856,6 +880,90 @@ mod tests {
         assert!(!error.contains("LOG_CONTENT_SENTINEL"), "{error}");
     }
 
+    #[cfg(unix)]
+    mod setup_signals {
+        use super::*;
+        use std::os::unix::process::ExitStatusExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        #[test]
+        fn cleanup_only_suppresses_the_signal_terra_requested() {
+            let killed = ExitStatus::from_raw(libc::SIGKILL);
+            let terminated = ExitStatus::from_raw(libc::SIGTERM);
+            assert_eq!(
+                VmExit::Exited(killed).external_signal(),
+                Some(libc::SIGKILL)
+            );
+            assert_eq!(VmExit::KillRequested(killed).external_signal(), None);
+            assert_eq!(
+                VmExit::KillRequested(terminated).external_signal(),
+                Some(libc::SIGTERM)
+            );
+        }
+
+        #[tokio::test]
+        async fn setup_reports_a_console_open_failure_when_terra_kills_the_vm() {
+            let dir = tempfile::tempdir().unwrap();
+            let bx = BoxRef::from_state_dir(dir.path().to_path_buf(), dir.path());
+            let listener =
+                tokio::net::UnixListener::bind(dir.path().join(crate::state::AGENT_SOCKET))
+                    .unwrap();
+            let console = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream
+                    .write_all(&[0; terra_protocol::AGENT_HELLO.len()])
+                    .await
+                    .unwrap();
+            });
+            let child = std::process::Command::new("sleep")
+                .arg("600")
+                .spawn()
+                .unwrap();
+            let vm = LaunchedVm {
+                child,
+                _guard: None,
+            };
+
+            let error = wait_for_setup_vm(&bx, vm, Some(Duration::from_secs(5)))
+                .await
+                .unwrap_err();
+            tokio::time::timeout(Duration::from_secs(5), console)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("could not open the setup VM console"),
+                "{error:#}"
+            );
+        }
+
+        #[tokio::test]
+        async fn setup_reports_a_signal_that_killed_the_vm_before_console_open() {
+            let dir = tempfile::tempdir().unwrap();
+            let bx = BoxRef::from_state_dir(dir.path().to_path_buf(), dir.path());
+            let child = std::process::Command::new("sh")
+                .args(["-c", "kill -KILL $$"])
+                .spawn()
+                .unwrap();
+            let vm = LaunchedVm {
+                child,
+                _guard: None,
+            };
+
+            let error = wait_for_setup_vm(&bx, vm, Some(Duration::from_secs(5)))
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("the setup VM was killed (signal 9)"),
+                "{error:#}"
+            );
+        }
+    }
+
     struct FailingReader;
 
     impl Read for FailingReader {
@@ -884,7 +992,7 @@ mod tests {
         let docs = include_str!("../../../../README.dev.md");
         assert!(docs.contains(&format!(
             "bounded to {} seconds",
-            DETACH_READY_DEADLINE.as_secs()
+            VM_STARTUP_TIMEOUT.as_secs()
         )));
         assert!(docs.contains(&format!("{} seconds for reaping", KILL_REAP_WAIT.as_secs())));
     }

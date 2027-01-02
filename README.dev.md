@@ -377,10 +377,11 @@ open file and open directory takes one place and returns it when it closes.
 Lookups and changes take none. The handles one operation opens for itself come
 out of the reserve.
 
-Each mount can track up to 8,192 nodes, 2,048 open files, and 2,048 open
-directories, with directory snapshots limited to 4 MiB and paths of new names to
-8 KiB below the root. The guest sees `ENFILE` when the budget is used up and
-`EMFILE` when a mount reaches one of its own limits.
+A single mount can use all remaining places in the VM's descriptor budget.
+Each mount tracks up to 8,192 nodes and holds up to 4 MiB of directory snapshots.
+Paths of new names can span up to 8 KiB below the root. The guest sees `ENFILE`
+when the shares exhaust their common budget and `EMFILE` when a mount runs out
+of room for nodes or directory snapshots.
 
 ## Guest kernel and images
 

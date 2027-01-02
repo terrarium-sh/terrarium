@@ -55,7 +55,8 @@ answer that a name is missing. Linux keeps an unused name that is still valid,
 and every cached name holds a node here. Past three quarters of the node table,
 new names are therefore sent with no lifetime, and the guest drops them after
 their last use. The device frees a node when the guest forgets it and no open
-handle, running request or child node needs it.
+handle or child node needs it. If that happens during an open, the request
+returns `ENOENT` when it tries to register the handle.
 
 A listing sends each name with its attributes (`READDIRPLUS`), so the guest need
 not look it up. The guest may never use those names, so listings add nodes only

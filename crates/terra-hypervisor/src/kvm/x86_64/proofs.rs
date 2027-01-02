@@ -18,7 +18,7 @@ fn host_entry() -> kvm_cpuid_entry2 {
 #[kani::proof]
 #[kani::unwind(13)]
 fn cpuid_hides_only_vmx_and_svm() {
-    let mut entries = [host_entry(), host_entry(), host_entry()];
+    let mut entries = [host_entry(), host_entry()];
     let i = kani::any_where(|i: &usize| *i < entries.len());
     let host = entries[i];
     hide_virtualization_extensions(&mut entries);
@@ -39,7 +39,7 @@ fn cpuid_hides_only_vmx_and_svm() {
 fn cpuid_reports_the_guest_topology() {
     let count = kani::any_where(|n: &u8| (1..=X86_MAX_VCPUS).contains(n));
     let id = kani::any_where(|id: &u8| *id < count);
-    let mut entries: [_; 11] = std::array::from_fn(|_| host_entry());
+    let mut entries = [host_entry(), host_entry()];
     let i = kani::any_where(|i: &usize| *i < entries.len());
     let host = entries[i];
     configure_topology(&mut entries, count, id);

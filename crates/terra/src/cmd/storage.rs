@@ -2,13 +2,13 @@
 
 use crate::approval::{ApplyEffect, ApprovalMode, review_recipe};
 use crate::cli::{StorageArgs, StorageCmd, StorageFileArgs, StorageImportArgs, TrustArgs};
-use crate::cmd::setup::report_unused_volume_images;
 use crate::recipe::resolve;
 use crate::recipe::{MAX_RECIPE_BYTES, Recipe};
 use crate::render::{escape_printable, escape_printable_path, finish_stdout_write};
 use crate::staging::StagedFile;
 use crate::state::{
-    BoxRef, BoxSetupState, BoxState, RECIPE_FILE, ROOTFS_FILE, list_required_images,
+    AppliedRecipeFile, BoxRef, BoxSetupState, BoxState, RECIPE_FILE, ROOTFS_FILE,
+    list_required_images,
 };
 use crate::vm::image::{self, BYTES_PER_MIB};
 use anyhow::{Context, Result};
@@ -174,11 +174,11 @@ fn export(bx: &BoxRef, to: &Path) -> Result<()> {
         "cannot export: {}",
         bx.describe_missing_setup()
     );
-    let recipe = bx.read_applied_recipe()?;
-    if let Some(reason) = bx.describe_missing_volume_image(&recipe.volumes) {
+    let applied = bx.read_applied_recipe_file()?;
+    if let Some(reason) = bx.describe_missing_volume_image(&applied.recipe.volumes) {
         anyhow::bail!("cannot export: {reason}");
     }
-    crate::staging::staged_write(to, |out| write_artifact(bx, &recipe, out))
+    crate::staging::staged_write(to, |out| write_artifact(bx, &applied, out))
         .with_context(|| format!("writing {}", escape_printable_path(to)))?;
     eprintln!("terra: wrote {}", escape_printable_path(to));
     Ok(())
@@ -202,18 +202,16 @@ fn refuse_a_destination_inside_box_state(bx: &BoxRef, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_artifact(bx: &BoxRef, recipe: &Recipe, to: &mut File) -> Result<()> {
-    let recipe_path = bx.get_dir().join(RECIPE_FILE);
-    let recipe_bytes = std::fs::read(&recipe_path)
-        .with_context(|| format!("reading {}", escape_printable_path(&recipe_path)))?;
+fn write_artifact(bx: &BoxRef, applied: &AppliedRecipeFile, to: &mut File) -> Result<()> {
+    let recipe_bytes = applied.text.as_bytes();
     // `fast`: the images are mostly the zeros a sparse file reads as, which
     // compress the same at any level, and a multi-GiB box should not spend
     // minutes on the rest.
     let mut gz = GzEncoder::new(BufWriter::new(to), Compression::fast());
     gz.write_all(STORAGE_ARTIFACT_MAGIC)?;
     write_entry_header(&mut gz, RECIPE_FILE, recipe_bytes.len() as u64)?;
-    gz.write_all(&recipe_bytes)?;
-    for (name, limit) in list_required_images(recipe) {
+    gz.write_all(recipe_bytes)?;
+    for (name, limit) in list_required_images(&applied.recipe) {
         let image = bx.get_dir().join(&name);
         let printable = escape_printable_path(&image);
         let mut file = File::open(&image).with_context(|| format!("opening {printable}"))?;
@@ -316,6 +314,8 @@ fn read_artifact_recipe(artifact: &mut impl Read, from: &Path) -> Result<String>
 }
 
 fn import(bx: &BoxRef, from: &Path, trust: &TrustArgs, is_at_a_terminal: bool) -> Result<()> {
+    bx.ensure_project_dir_exists()?;
+    let held = bx.lock_if_present()?;
     let file = crate::sys::open_regular_file(from)
         .with_context(|| format!("opening {}", escape_printable_path(from)))?;
     let mut artifact = GzDecoder::new(BufReader::new(file));
@@ -323,7 +323,6 @@ fn import(bx: &BoxRef, from: &Path, trust: &TrustArgs, is_at_a_terminal: bool) -
         std::path::absolute(from).context("resolving the artifact path")?,
         read_artifact_recipe(&mut artifact, from)?,
     )?;
-    let held = bx.lock_if_present()?;
     let target = resolve::ResolvedRecipe {
         bx: bx.clone(),
         source: resolve::Source::Artifact(recipe),
@@ -347,7 +346,7 @@ fn import(bx: &BoxRef, from: &Path, trust: &TrustArgs, is_at_a_terminal: bool) -
         .try_for_each(StagedFile::commit)
         .and_then(|()| bx.write_setup_stamp())
         .with_context(|| format!("{bx} is only partly imported - import the artifact again"))?;
-    report_unused_volume_images(bx, &approved.recipe.volumes)?;
+    bx.report_unused_volume_images(&approved.recipe.volumes)?;
     eprintln!(
         "terra: imported into {bx} - `{}` boots it",
         bx.build_box_command("")
@@ -427,10 +426,20 @@ mod tests {
     };
     use crate::sys::TestHome;
 
+    struct InterruptedOnce(bool);
+
+    impl Read for InterruptedOnce {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::replace(&mut self.0, false) {
+                Err(std::io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(0)
+            }
+        }
+    }
+
     #[test]
     fn sparse_import_retries_interrupted_reads() {
-        use crate::cmd::InterruptedOnce;
-
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("disk.img");
         let payload = [1, 0, 0, 2, 0, 0];
@@ -1190,7 +1199,8 @@ mod tests {
 
         let running = bx.lock_run().unwrap();
         BoxRef::mark_running(&running).unwrap();
-        for refused in [export(&bx, &artifact), import(&bx, &artifact)] {
+        let missing_artifact = dir.path().join("missing.terra");
+        for refused in [export(&bx, &artifact), import(&bx, &missing_artifact)] {
             assert!(
                 refused.unwrap_err().to_string().contains("is running"),
                 "a box a VM is holding was operated on"
@@ -1198,6 +1208,18 @@ mod tests {
         }
         drop(running);
         import(&bx, &artifact).unwrap();
+    }
+
+    #[test]
+    fn import_checks_the_project_before_opening_the_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = TestHome::new();
+        let bx = BoxRef::resolve(&dir.path().join("missing-project"), "dev").unwrap();
+        let error = import(&bx, &dir.path().join("missing.terra"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is not a directory"), "{error}");
+        assert!(!bx.get_dir().exists());
     }
 
     #[test]

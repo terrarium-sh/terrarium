@@ -36,8 +36,7 @@ unsafe extern "C" {
 }
 
 #[allow(unsafe_code)]
-fn read_verified_token(pid: i32, published_start_time: Option<u64>) -> Option<AuditToken> {
-    let published = published_start_time?;
+fn read_verified_token(pid: i32, published_start_time: u64) -> Option<AuditToken> {
     let mut info = std::mem::MaybeUninit::<ProcessInfo>::uninit();
     let size = i32::try_from(std::mem::size_of::<ProcessInfo>()).ok()?;
     // SAFETY: the C layout and buffer size match PROC_PIDT_BSDINFOWITHUNIQID.
@@ -60,7 +59,7 @@ fn read_verified_token(pid: i32, published_start_time: Option<u64>) -> Option<Au
         .pbi_start_tvsec
         .checked_mul(1_000_000)?
         .checked_add(info.bsd.pbi_start_tvusec)?;
-    if started != published || info.bsd.pbi_pid != pid.cast_unsigned() {
+    if started != published_start_time || info.bsd.pbi_pid != pid.cast_unsigned() {
         return None;
     }
     let mut token = AuditToken { values: [0; 8] };
@@ -79,10 +78,7 @@ fn terminate_token(mut token: AuditToken) -> io::Result<SignalResult> {
     }
 }
 
-pub(super) fn terminate_process(
-    pid: i32,
-    published_start_time: Option<u64>,
-) -> io::Result<SignalResult> {
+pub(super) fn terminate_process(pid: i32, published_start_time: u64) -> io::Result<SignalResult> {
     let Some(token) = read_verified_token(pid, published_start_time) else {
         return Ok(SignalResult::IdentityUnknown);
     };
@@ -100,7 +96,7 @@ mod tests {
     fn a_replaced_process_generation_is_not_signalled() {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let pid = child.id();
-        let identity = crate::sys::read_process_start_time(pid);
+        let identity = crate::sys::read_process_start_time(pid).unwrap();
         let mut token = read_verified_token(i32::try_from(pid).unwrap(), identity).unwrap();
         token.values[7] = token.values[7].wrapping_add(1);
         let result = terminate_token(token).unwrap();
@@ -117,7 +113,7 @@ mod tests {
         let pid = child.id();
         let token = read_verified_token(
             i32::try_from(pid).unwrap(),
-            crate::sys::read_process_start_time(pid),
+            crate::sys::read_process_start_time(pid).unwrap(),
         )
         .unwrap();
         child.kill().unwrap();

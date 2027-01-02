@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::assert_matches;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1723,7 +1725,6 @@ fn run_boot_suite() {
     // the sockets exist.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let files = s.get_box_files_path("server");
         let mode = std::fs::metadata(&files).unwrap().permissions().mode() & 0o777;
         assert_eq!(
@@ -1938,6 +1939,15 @@ fn run_mount_boot_suite() {
 
     // == a guest repository keeps Git metadata, links, mmap writes, and atomic replaces ==
     let repository = s.create_project_dir("shared-repository");
+    #[cfg(unix)]
+    let setgid = if cfg!(target_os = "linux") { 0o2000 } else { 0 };
+    #[cfg(unix)]
+    {
+        let shared = repository.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let mode = PermissionsExt::from_mode(0o775 | setgid);
+        std::fs::set_permissions(&shared, mode).unwrap();
+    }
     let out = s.boot_with_repository_mount(
         "mount-repository",
         &repository,
@@ -2050,7 +2060,7 @@ echo REPOSITORY_OK
             if cfg!(windows) {
                 "os.chmod(path, 0o400)\nassert os.stat(path).st_mode & 0o7777 == 0o555\nos.chmod(path, 0o600)\nassert os.stat(path).st_mode & 0o7777 == 0o755\nos.mkdir('/work/modes')\nunsupported('chmod directory', lambda: os.chmod('/work/modes', 0o700))\nos.rmdir('/work/modes')"
             } else {
-                "os.chmod(path, 0o600)\nassert os.stat(path).st_mode & 0o7777 == 0o600"
+                "os.chmod(path, 0o600)\nassert os.stat(path).st_mode & 0o7777 == 0o600\nos.umask(0)\nos.close(os.open('/work/shared/file', os.O_CREAT, 0o666))\nassert os.stat('/work/shared/file').st_mode & 0o7777 == 0o666\nos.unlink('/work/shared/file')\nos.mkdir('/work/shared/made', 0o777)"
             },
         ),
     );
@@ -2058,6 +2068,11 @@ echo REPOSITORY_OK
     assert!(out.contains("UNSUPPORTED_MOUNT_OPERATIONS_OK"), "{out}");
     assert!(repository.join(".git/objects/pack").is_dir());
     assert_eq!(std::fs::read(repository.join("mapped")).unwrap(), b"mm");
+    #[cfg(unix)]
+    {
+        let made = std::fs::metadata(repository.join("shared/made")).unwrap();
+        assert_eq!(made.permissions().mode() & 0o7777, 0o777 | setgid);
+    }
     let out = s.boot_with_repository_mount(
         "mount-repo-ro",
         &repository,

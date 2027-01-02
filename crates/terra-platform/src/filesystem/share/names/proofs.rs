@@ -163,12 +163,18 @@ fn path_leaf_model(name: &str, rules: LeafRules) -> Result<(), FileError> {
 #[kani::stub(crate::filesystem::share::names::validate_leaf_for, path_leaf_model)]
 #[kani::unwind(10)]
 fn paths_are_checked_leaf_by_leaf() {
-    let paths = ["x", "ax", "a/ax", "/ax", "a/x"];
-    let lengths = [0, 1, 3, 2, 2];
-    let choice = kani::any_where(|choice: &usize| *choice < paths.len());
-    // Sliced from a longer string: CBMC runs out of memory on an empty leaf at the end of an
-    // allocation.
-    let path: &str = &paths[choice][..lengths[choice]];
+    // Sliced from longer strings: CBMC runs out of memory on an empty leaf at the end of an
+    // allocation. Each path is a case of its own, which keeps the search in it concrete.
+    match kani::any_where(|choice: &u8| *choice < 5) {
+        0 => check_path(&"x"[..0]),
+        1 => check_path(&"ax"[..1]),
+        2 => check_path(&"a/ax"[..3]),
+        3 => check_path(&"/ax"[..2]),
+        _ => check_path(&"a/x"[..2]),
+    }
+}
+
+fn check_path(path: &str) {
     PATH_ADDRESS.store(path.as_ptr() as usize, Ordering::Relaxed);
     let result = validate_path_for(path, LeafRules::Windows);
     if IS_LEAF_REFUSED.load(Ordering::Relaxed) {
@@ -177,9 +183,12 @@ fn paths_are_checked_leaf_by_leaf() {
     } else {
         assert!(result == Ok(()));
         assert!(NEXT_LEAF_OFFSET.load(Ordering::Relaxed) == path.len() + 1);
-        kani::cover!(choice == 0, "an empty path is checked as one leaf");
-        kani::cover!(choice == 2, "a multi-leaf path is checked leaf by leaf");
-        kani::cover!(choice == 4, "a trailing separator leaves an empty leaf");
+        kani::cover!(path.is_empty(), "an empty path is checked as one leaf");
+        kani::cover!(path.len() == 3, "a multi-leaf path is checked leaf by leaf");
+        kani::cover!(
+            path.ends_with('/'),
+            "a trailing separator leaves an empty leaf"
+        );
     }
 }
 

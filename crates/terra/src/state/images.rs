@@ -72,6 +72,18 @@ impl BoxRef {
             .collect())
     }
 
+    pub(crate) fn report_unused_volume_images(&self, recipe_volumes: &[Volume]) -> Result<()> {
+        for image in self.list_unused_volume_images(recipe_volumes)? {
+            eprintln!(
+                "terra: {} holds a volume the recipe no longer names - kept \
+                 (`{}` removes it)",
+                image.display(),
+                self.build_box_command("storage prune")
+            );
+        }
+        Ok(())
+    }
+
     /// Why a box with these volumes cannot boot or be exported, naming the first image it lacks.
     pub(crate) fn describe_missing_volume_image(&self, volumes: &[Volume]) -> Option<String> {
         volumes
@@ -109,7 +121,7 @@ fn to_volume_image_name(volume: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::resolve_box_ref;
+    use crate::state::tests::resolve_box_ref;
     use crate::state::{LOG_FILE, RECIPE_FILE};
     use crate::sys::TestHome;
 

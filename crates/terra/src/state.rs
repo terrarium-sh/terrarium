@@ -9,7 +9,7 @@ mod images;
 mod lock;
 mod setup_state;
 
-pub(crate) use applied::PinnedPaths;
+pub(crate) use applied::{AppliedRecipeFile, PinnedPaths};
 pub use applied::{PINNED_PATHS_FILE, RECIPE_FILE};
 pub(crate) use images::{ROOTFS_FILE, list_required_images};
 pub(crate) use lock::{HOST_PID_FILE, PID_FILE, SUPERVISOR_PID_FILE};
@@ -357,17 +357,15 @@ fn decode_origin(bytes: &[u8]) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-/// Every test here holds a [`TestHome`] before it resolves anything:
-/// resolution settles a box's directory under the home there and then, so
-/// one taken afterwards would be a box in the developer's real `~/.terra`.
-fn resolve_box_ref(project_dir: &Path) -> BoxRef {
-    BoxRef::resolve(project_dir, "dev").unwrap()
-}
-
-#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::sys::TestHome;
+
+    /// Hold a [`TestHome`] first: resolving settles the box's directory at once, and without one
+    /// that is the developer's real `~/.terra`.
+    pub(super) fn resolve_box_ref(project_dir: &Path) -> BoxRef {
+        BoxRef::resolve(project_dir, "dev").unwrap()
+    }
 
     /// Publishes `pid` where the supervisor publishes its VM's.
     pub(crate) fn publish_host_pid(bx: &BoxRef, pid: u32) {

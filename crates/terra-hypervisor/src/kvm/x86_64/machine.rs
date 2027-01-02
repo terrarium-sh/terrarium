@@ -2,9 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use super::super::{
-    KvmError, exchange, exchange_and_reenter, read_mmio, unexpected_action, write_mmio,
-};
+use super::super::{KvmError, exchange, exchange_and_reenter, read_mmio, write_mmio};
 
 use crate::memory::GuestMemory;
 use crate::vcpus::Stop;
@@ -161,7 +159,7 @@ fn dispatch_kernel_exit(
                 }),
             )?;
             if !matches!(action, VcpuAction::PioZero) {
-                return Err(unexpected_action("pio-zero"));
+                return Err(KvmError::UnexpectedAction("pio-zero"));
             }
             data.fill(0);
         }

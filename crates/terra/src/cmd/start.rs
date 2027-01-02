@@ -1,5 +1,4 @@
-//! `terra [BOX]` - the bare form: what one invocation of it decides, and the
-//! doing of it.
+//! Start a stopped box or join its running workload.
 
 use crate::cli::BootArgs;
 use crate::recipe::resolve;
@@ -156,10 +155,6 @@ mod tests {
         (bx, lock, home)
     }
 
-    /// Every mode is asked for. The background VM child is not among them: it
-    /// never parses a command line (see [`crate::run`]), which is what keeps a
-    /// boot from forking forever. (`-d --foreground` together never reaches
-    /// this either: clap refuses the pair, which `cli::tests` pins.)
     #[test]
     fn a_boot_detaches_joins_runs_here_or_asks() {
         // `-d` asked for no terminal, so it never joins - even from one.
@@ -168,7 +163,6 @@ mod tests {
                 choose_boot_mode(&build_boot_args(&["-d"]), is_at_a_terminal).unwrap(),
                 BootMode::Detached
             );
-            // `--foreground` runs the VM in this process, terminal or not.
             assert_eq!(
                 choose_boot_mode(&build_boot_args(&["--foreground"]), is_at_a_terminal).unwrap(),
                 BootMode::Foreground
@@ -188,9 +182,6 @@ mod tests {
         assert!(err.contains("--foreground"), "{err}");
     }
 
-    /// A box that is down is [`StartPlan::Boot`] whatever the flags say - which way
-    /// it runs is [`boot_mode`]'s, and is asked only once a recipe has been
-    /// approved (see [`boot_mode`]'s own note).
     #[test]
     fn a_box_that_is_not_up_is_booted_however_it_was_asked_for() {
         let dir = tempfile::tempdir().unwrap();
@@ -252,12 +243,7 @@ mod tests {
         assert!(build_start_plan(&bx, &build_boot_args(&["-d"]), false).is_err());
     }
 
-    /// `--root` and `--foreground` each shape a boot, and a box that is already
-    /// up booted without them: attaching anyway used to hand back a session
-    /// running the workload as `terri`, the flag dropped without a word.
-    ///
-    /// `--foreground` is the same drop by a different route - it asks for the
-    /// VM in *this* process, and attaching joins one running elsewhere.
+    /// Attaching would silently discard the requested boot flags.
     #[test]
     fn boot_flags_are_refused_rather_than_dropped_on_a_running_box() {
         let dir = tempfile::tempdir().unwrap();

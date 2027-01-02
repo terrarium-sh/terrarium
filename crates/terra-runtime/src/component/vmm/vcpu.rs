@@ -91,14 +91,6 @@ struct Rendezvous {
 
 pub struct Vcpu(Option<Rendezvous>);
 
-impl PlatformHost {
-    #[cfg(test)]
-    pub(crate) fn add_test_vcpu(&mut self) -> (NativeVcpu, Resource<Vcpu>) {
-        let (native, vcpu) = vcpu_channel();
-        (native, self.table.push(vcpu).unwrap())
-    }
-}
-
 pub(super) fn vcpu_channel() -> (NativeVcpu, Vcpu) {
     let (sender, exits) = tokio::sync::mpsc::channel(1);
     (
@@ -174,6 +166,13 @@ mod tests {
     use std::assert_matches;
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
+
+    impl PlatformHost {
+        pub(crate) fn add_test_vcpu(&mut self) -> (NativeVcpu, Resource<Vcpu>) {
+            let (native, vcpu) = vcpu_channel();
+            (native, self.table.push(vcpu).unwrap())
+        }
+    }
 
     #[test]
     fn dropping_platform_disconnects_pending_vcpu_completion() {

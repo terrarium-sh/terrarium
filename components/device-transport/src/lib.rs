@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use futures::task::AtomicWaker;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 pub use bindings::terra::{host::interrupt, host::memory, mmio::types};
 pub use memory::GuestRange;
@@ -344,11 +345,12 @@ fn complete_split_ring_entry(
         return Err(DeviceError::BadQueue);
     }
     let index = read(ring_address(used_ring, 2)?)?;
-    let slot = ring_address(used_ring, 4 + u64::from(index % size) * 8)?;
-    let mut entry = [0; 8];
-    entry[..4].copy_from_slice(&u32::from(head).to_le_bytes());
-    entry[4..].copy_from_slice(&len.to_le_bytes());
-    write(slot, &entry)?;
+    let offset = 4 + u64::from(index % size) * SPLIT_RING_USED_ENTRY_BYTES;
+    let entry = SplitRingUsedEntry {
+        head: head.into(),
+        len,
+    };
+    write(ring_address(used_ring, offset)?, entry.as_bytes())?;
     write(
         ring_address(used_ring, 2)?,
         &index.wrapping_add(1).to_le_bytes(),
@@ -361,16 +363,27 @@ pub fn ring_address(base: u64, offset: u64) -> Result<u64, DeviceError> {
 
 /// Most entries of a queue; each driver uses that many.
 pub const QUEUE_SIZE: u16 = 256;
-pub const SPLIT_RING_DESCRIPTOR_BYTES: usize = 16;
+pub const SPLIT_RING_DESCRIPTOR_BYTES: u64 = size_of::<SplitRingDescriptor>() as u64;
+pub const SPLIT_RING_USED_ENTRY_BYTES: u64 = size_of::<SplitRingUsedEntry>() as u64;
 pub const SPLIT_RING_DESC_F_NEXT: u16 = 1;
 pub const SPLIT_RING_DESC_F_WRITE: u16 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The kernel's `vring_desc`. The guest and Wasm are both little-endian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
 pub struct SplitRingDescriptor {
     pub addr: u64,
     pub len: u32,
     pub flags: u16,
     pub next: u16,
+}
+
+/// The kernel's `vring_used_elem`: a finished chain and how many bytes the guest got.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+pub struct SplitRingUsedEntry {
+    pub head: u32,
+    pub len: u32,
 }
 
 pub fn parse_split_ring_descriptor(
@@ -381,39 +394,15 @@ pub fn parse_split_ring_descriptor(
     if index >= size {
         return Err(DeviceError::BadLen);
     }
-    let offset = usize::from(index) * SPLIT_RING_DESCRIPTOR_BYTES;
-    let bytes: &[u8; SPLIT_RING_DESCRIPTOR_BYTES] = table
-        .get(offset..offset + SPLIT_RING_DESCRIPTOR_BYTES)
-        .and_then(|bytes| bytes.try_into().ok())
+    let offset = usize::from(index) * size_of::<SplitRingDescriptor>();
+    let (descriptor, _) = table
+        .get(offset..)
+        .and_then(|bytes| SplitRingDescriptor::read_from_prefix(bytes).ok())
         .ok_or(DeviceError::BadLen)?;
-    let &[
-        a0,
-        a1,
-        a2,
-        a3,
-        a4,
-        a5,
-        a6,
-        a7,
-        l0,
-        l1,
-        l2,
-        l3,
-        f0,
-        f1,
-        n0,
-        n1,
-    ] = bytes;
-    let flags = u16::from_le_bytes([f0, f1]);
-    if flags & !(SPLIT_RING_DESC_F_NEXT | SPLIT_RING_DESC_F_WRITE) != 0 {
+    if descriptor.flags & !(SPLIT_RING_DESC_F_NEXT | SPLIT_RING_DESC_F_WRITE) != 0 {
         return Err(DeviceError::BadLen);
     }
-    Ok(SplitRingDescriptor {
-        addr: u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
-        len: u32::from_le_bytes([l0, l1, l2, l3]),
-        flags,
-        next: u16::from_le_bytes([n0, n1]),
-    })
+    Ok(descriptor)
 }
 
 pub fn split_ring_chain(
@@ -707,9 +696,9 @@ impl MmioTransport {
         let r = self.selected_regs_mut()?;
         let size = u64::from(r.num);
         let rings = [
-            (r.desc, 16, size * SPLIT_RING_DESCRIPTOR_BYTES as u64),
+            (r.desc, 16, size * SPLIT_RING_DESCRIPTOR_BYTES),
             (r.avail, 2, 4 + size * 2),
-            (r.used, 4, 4 + size * 8),
+            (r.used, 4, 4 + size * SPLIT_RING_USED_ENTRY_BYTES),
         ];
         if r.num == 0
             || rings

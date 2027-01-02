@@ -32,7 +32,6 @@ fn objects_and_times_cross_the_boundary_unchanged() {
             high: kani::any(),
             low: kani::any(),
         },
-        generation: kani::any(),
         kind: any_kind(),
         mode: kani::any(),
         link_count: kani::any(),

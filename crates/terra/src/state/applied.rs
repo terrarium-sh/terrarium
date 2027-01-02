@@ -1,7 +1,8 @@
 //! A box's applied recipe: the recipe it was set up from, and the host paths that recipe was approved for.
 
 use super::BoxRef;
-use crate::recipe::{Recipe, read_recipe_text};
+use crate::recipe::{Recipe, parse_recipe, read_recipe_text};
+use crate::render::escape_printable_path;
 use crate::staging::{StagedFile, stage_file};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,11 @@ use std::path::PathBuf;
 pub const RECIPE_FILE: &str = "recipe.yaml";
 
 pub const PINNED_PATHS_FILE: &str = "pinned-paths.yaml";
+
+pub(crate) struct AppliedRecipeFile {
+    pub(crate) text: String,
+    pub(crate) recipe: Recipe,
+}
 
 /// The host paths a boot shares. Setup mounts are not here: every setup asks about them again.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,6 +44,20 @@ impl PinnedPaths {
 impl BoxRef {
     pub(crate) fn has_applied_recipe(&self) -> bool {
         self.get_dir().join(RECIPE_FILE).exists()
+    }
+
+    pub(crate) fn read_applied_recipe(&self) -> Result<Recipe> {
+        self.read_applied_recipe_file()
+            .map(|file| file.recipe)
+            .with_context(|| format!("reading {self}'s applied recipe"))
+    }
+
+    pub(crate) fn read_applied_recipe_file(&self) -> Result<AppliedRecipeFile> {
+        let path = self.get_dir().join(RECIPE_FILE);
+        let text = read_recipe_text(&path)
+            .with_context(|| format!("reading {}", escape_printable_path(&path)))?;
+        let recipe = parse_recipe(&text, &path)?;
+        Ok(AppliedRecipeFile { text, recipe })
     }
 
     pub(crate) fn load_pinned_paths(&self) -> Result<Option<PinnedPaths>> {

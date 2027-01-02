@@ -233,7 +233,7 @@ pub fn spawn_without_standard_handles(command: &mut Command) -> Result<std::proc
     restored.and(spawned)
 }
 
-pub fn kill_vm_child(child: &mut std::process::Child) -> Result<()> {
+pub(super) fn signal_vm_child(child: &mut std::process::Child) -> Result<()> {
     child.kill()
 }
 

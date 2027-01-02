@@ -1,7 +1,7 @@
 //! `terra setup`: apply an approved recipe, then build the guest filesystem from scratch.
 
 use crate::approval::{ApplyEffect, ApprovalMode, ApprovedRecipe, review_recipe};
-use crate::recipe::{Volume, resolve};
+use crate::recipe::resolve;
 use crate::state::BoxRef;
 use crate::sys::KILL_REAP_WAIT;
 use crate::vm::boot;
@@ -58,7 +58,7 @@ fn prepare_box(approved: &ApprovedRecipe, growth: &[ImageGrowth]) -> Result<()> 
     let bx = &approved.bx;
     bx.prepare_state_dir()?;
     let recipe = &approved.recipe;
-    report_unused_volume_images(bx, &recipe.volumes)?;
+    bx.report_unused_volume_images(&recipe.volumes)?;
     eprintln!(
         "terra: building {bx} from scratch ({} MiB root)",
         recipe.hw.rootfs_mib
@@ -81,18 +81,6 @@ fn prepare_box(approved: &ApprovedRecipe, growth: &[ImageGrowth]) -> Result<()> 
         }
     }
     approved.apply(growth)
-}
-
-pub(crate) fn report_unused_volume_images(bx: &BoxRef, recipe_volumes: &[Volume]) -> Result<()> {
-    for img in bx.list_unused_volume_images(recipe_volumes)? {
-        eprintln!(
-            "terra: {} holds a volume the recipe no longer names - kept \
-             (`{}` removes it)",
-            img.display(),
-            bx.build_box_command("storage prune")
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]

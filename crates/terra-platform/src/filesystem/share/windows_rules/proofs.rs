@@ -392,9 +392,9 @@ fn modes_map_exactly_and_chmod_changes_only_regular_files() {
     kani::cover!(mode_of(kind, attributes).is_none());
 }
 
-/// Any FILETIME converts into whole 100 ns ticks below one second, and any guest time converts
-/// without panicking (refusing nanoseconds >= 1e9). CBMC cannot decide the seconds of every
-/// FILETIME within minutes, so fixed ones show that they floor, out to both extremes.
+/// Any FILETIME converts into whole 100 ns ticks below one second, and guest times before the first
+/// settable tick are refused. CBMC cannot decide the seconds of every FILETIME within minutes, so
+/// fixed ones show that they floor, out to both extremes.
 #[kani::proof]
 #[kani::unwind(9)]
 fn windows_times_convert_without_panicking() {
@@ -417,10 +417,10 @@ fn windows_times_convert_without_panicking() {
     }
     let time = Time {
         seconds: kani::any(),
-        nanoseconds: kani::any(),
+        nanoseconds: kani::any_where(|value: &u32| *value < 1_000_000_000),
     };
     let converted = system_time_from_time(time);
-    if time.nanoseconds >= 1_000_000_000 {
+    if time.seconds < -EPOCH_SECONDS || (time.seconds == -EPOCH_SECONDS && time.nanoseconds < 100) {
         assert!(converted == Err(FileError(EINVAL)));
     }
     kani::cover!(filetime.nanoseconds > 0);
@@ -479,11 +479,10 @@ fn check_wsl_symlink_data<const N: usize>() {
     );
 }
 
-/// Reparse headers and symlink/junction path slices stay inside their buffers, and only the
-/// WSL symlink, symlink and mount-point tags are readable.
+/// Reparse headers and symlink/junction path slices stay inside their buffers.
 #[kani::proof]
 #[kani::unwind(5)]
-fn reparse_buffers_stay_inside_bounds_and_link_tags() {
+fn reparse_buffers_stay_inside_bounds() {
     let bytes: [u8; 24] = kani::any();
     let buffer = any_buffer(&bytes);
     let header_length = if kani::any() { 8 } else { 12 };
@@ -512,15 +511,8 @@ fn reparse_buffers_stay_inside_bounds_and_link_tags() {
             buffer[REPARSE_HEADER_BYTES..].as_ptr()
         ));
     }
-    let mut header = [0_u8; REPARSE_HEADER_BYTES];
-    let tag: u32 = kani::any();
-    header[..4].copy_from_slice(&tag.to_le_bytes());
-    let is_known_tag = REPARSE_TAGS.contains(&tag);
-    assert!(parse_reparse_target(&header) == Err(FileError(EINVAL)));
     kani::cover!(path.is_ok() && !path.unwrap().is_empty());
     kani::cover!(parsed.is_ok());
-    kani::cover!(is_known_tag);
-    kani::cover!(!is_known_tag);
 }
 
 static ACCEPTED_TARGET: AtomicUsize = AtomicUsize::new(0);
@@ -539,10 +531,10 @@ fn validate_target_model(target: &str) -> Result<(), FileError> {
     }
 }
 
-/// `readlink` hands a guest exactly the target `validate_target` accepted, whichever link tag the
-/// buffer carries. std's UTF-16 decoding of symlink and junction targets is stubbed with any
+/// `readlink` hands a guest exactly the target `validate_target` accepted, and only for a WSL
+/// symlink, symlink or mount-point tag. std's UTF-16 decoding of symlink and junction targets is stubbed with any
 /// short text. A header claiming one byte more than the buffer holds is refused; other claims
-/// are `reparse_buffers_stay_inside_bounds_and_link_tags`'s.
+/// are `reparse_buffers_stay_inside_bounds`'s.
 #[kani::proof]
 #[kani::stub(parse_reparse_path, any_utf16_path)]
 #[kani::stub(
@@ -570,6 +562,7 @@ fn check_readlink<const N: usize>() {
     );
     let result = readlink_target(&buffer);
     if let Ok(target) = &result {
+        assert!(REPARSE_TAGS.contains(&tag));
         assert!(target.as_ptr() as usize == ACCEPTED_TARGET.load(Ordering::Relaxed));
         assert!(target.len() == ACCEPTED_TARGET_BYTES.load(Ordering::Relaxed));
     }
@@ -660,7 +653,7 @@ fn check_request<const N: usize>() {
     kani::cover!(request.is_ok(), "a request is read");
 }
 
-/// A request cut short anywhere, a failing channel and text past the two-byte length field are
+/// A request cut short anywhere, a failing channel and text past the maximum link target are
 /// refused.
 #[kani::proof]
 #[kani::unwind(13)]
@@ -672,7 +665,12 @@ fn broker_refuses_cut_and_overlong_requests() {
     }
     assert!(SymlinkRequest::read(&mut FailingChannel).is_err());
 
-    const TOO_LONG: usize = u16::MAX as usize + 1;
+    const TOO_LONG: usize = MAX_LINK_TARGET_BYTES + 1;
+    let oversized = u16::try_from(TOO_LONG).unwrap().to_le_bytes();
+    assert!(
+        read_text(&mut oversized.as_slice())
+            .is_err_and(|error| error.kind() == io::ErrorKind::InvalidData)
+    );
     static TEXT: [u8; TOO_LONG] = [b'a'; TOO_LONG];
     // SAFETY: every byte is ASCII.
     let text = unsafe { std::str::from_utf8_unchecked(&TEXT) };

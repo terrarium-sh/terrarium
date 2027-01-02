@@ -16,13 +16,16 @@ pub fn run(
 ) -> Result<ExitCode> {
     let target = resolve::resolve_project_recipe(name, project_dir)?;
     let _lock = target.bx.lock_finished()?;
-    let (written, hashes) = target.read_for_review()?;
-    let applied = target.read_applied_recipe_or_reuse(&written)?;
-    let review = RecipeReview::new(target, written, hashes, Some(&applied))?;
-    let growth = match review.bx.plan_recipe_update(&applied, &review.written)? {
+    let loaded = target.load()?;
+    let applied = loaded.read_applied_recipe_if_external()?;
+    let growth = match loaded
+        .bx
+        .plan_recipe_update(applied.as_ref().unwrap_or(&loaded.written), &loaded.written)?
+    {
         RecipeUpdate::Reconfigure(growth) => growth,
         RecipeUpdate::Setup(reason) => bail!(reason),
     };
+    let review = RecipeReview::new(loaded, applied.as_ref())?;
     let approved = review.approve(
         ApprovalMode::Apply,
         args,
@@ -185,6 +188,26 @@ volumes:
     }
 
     #[test]
+    fn setup_changes_are_reported_before_resolving_workload_mounts() {
+        let _home = TestHome::new();
+        let dir = make_project();
+        let project = dir.path();
+        let bx = set_up_box(project, RECIPE);
+        std::fs::remove_dir(project.join("first")).unwrap();
+        let before = snapshot(&bx);
+        edit_recipe(project, "run: [make]", "run: [install]");
+
+        let error = reconfigure("dev", project, &TRUST_ANY)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!("`setup.run` changed - {}", bx.describe_setup_fix())
+        );
+        assert_eq!(snapshot(&bx), before);
+    }
+
+    #[test]
     fn shrinking_an_image_suggests_setup_only_when_setup_can_recreate_it() {
         let _home = TestHome::new();
         let dir = make_project();
@@ -329,14 +352,16 @@ volumes:
             .replace("rootfs_mib: 256", "rootfs_mib: 300");
         std::fs::write(project.join("dev.yaml"), &text).unwrap();
         let applied = bx.read_applied_recipe().unwrap();
-        let target = resolve::resolve_project_recipe(Some("dev"), project).unwrap();
-        let (written, hashes) = target.read_for_review().unwrap();
-        let review = RecipeReview::new(target, written, hashes, Some(&applied)).unwrap();
+        let loaded = resolve::resolve_project_recipe(Some("dev"), project)
+            .unwrap()
+            .load()
+            .unwrap();
         let Ok(RecipeUpdate::Reconfigure(growth)) =
-            bx.plan_recipe_update(&applied, &review.written)
+            bx.plan_recipe_update(&applied, &loaded.written)
         else {
             panic!("the edit applies in place")
         };
+        let review = RecipeReview::new(loaded, Some(&applied)).unwrap();
         let approved = review
             .approve(ApprovalMode::Apply, &TRUST_ANY, ApplyEffect::Update, false)
             .unwrap();

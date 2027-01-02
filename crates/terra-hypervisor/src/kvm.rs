@@ -29,6 +29,7 @@ pub enum KvmError {
     #[cfg(target_arch = "aarch64")]
     InvalidInterruptController,
     UnexpectedExit(&'static str),
+    UnexpectedAction(&'static str),
     /// Entry/hardware failure or an exit newer than this crate release.
     #[cfg(target_arch = "x86_64")]
     FatalExit(&'static str, u64),
@@ -65,6 +66,9 @@ impl fmt::Display for KvmError {
                 formatter.write_str("ARM interrupt controller required")
             }
             Self::UnexpectedExit(exit) => write!(formatter, "unexpected KVM exit {exit}"),
+            Self::UnexpectedAction(expected) => {
+                write!(formatter, "vCPU handler: vCPU action must be {expected}")
+            }
             #[cfg(target_arch = "x86_64")]
             Self::FatalExit(exit, code) => write!(formatter, "fatal KVM exit {exit} ({code:#x})"),
             #[cfg(target_arch = "x86_64")]
@@ -99,6 +103,7 @@ impl error::Error for KvmError {
             Self::BadVcpuCount(_)
             | Self::Memory(_)
             | Self::UnexpectedExit(_)
+            | Self::UnexpectedAction(_)
             | Self::UnsupportedExitSize
             | Self::Handler(_) => None,
         }
@@ -110,12 +115,11 @@ fn exchange(handler: &mut dyn VcpuHandler, exit: VcpuExit) -> Result<VcpuAction,
 }
 
 fn exchange_and_reenter(handler: &mut dyn VcpuHandler, exit: VcpuExit) -> Result<(), KvmError> {
-    matches!(exchange(handler, exit)?, VcpuAction::Reenter)
-        .ok_or_else(|| unexpected_action("reenter"))
-}
-
-fn unexpected_action(expected: &'static str) -> KvmError {
-    KvmError::Handler(format!("vCPU action must be {expected}"))
+    if matches!(exchange(handler, exit)?, VcpuAction::Reenter) {
+        Ok(())
+    } else {
+        Err(KvmError::UnexpectedAction("reenter"))
+    }
 }
 
 fn mmio_width(length: usize) -> Result<u8, KvmError> {
@@ -132,7 +136,7 @@ fn read_mmio(handler: &mut dyn VcpuHandler, address: u64, data: &mut [u8]) -> Re
     let width = mmio_width(data.len())?;
     let exit = VcpuExit::MmioRead(MmioRead { address, width });
     let VcpuAction::MmioRead(value) = exchange(handler, exit)? else {
-        return Err(unexpected_action("mmio-read"));
+        return Err(KvmError::UnexpectedAction("mmio-read"));
     };
     data.copy_from_slice(&value.to_le_bytes()[..data.len()]);
     Ok(())

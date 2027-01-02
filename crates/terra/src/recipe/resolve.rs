@@ -548,10 +548,10 @@ pub(crate) mod tests {
         let target = resolve_project_recipe(Some("dev"), dir.path()).unwrap();
         std::fs::write(&manifest_path, "boxes: {}\n").unwrap();
         std::fs::write(&recipe_path, "{}").unwrap();
-        let (written, hashes) = target.read_for_review().unwrap();
-        assert_eq!(written.hw.cpus, 4);
-        assert_eq!(hashes.recipe_hash, hash_file(recipe));
-        assert_eq!(hashes.manifest_hash, Some(hash_file(manifest)));
+        let loaded = target.load().unwrap();
+        assert_eq!(loaded.written.hw.cpus, 4);
+        assert_eq!(loaded.hashes.recipe_hash, hash_file(recipe));
+        assert_eq!(loaded.hashes.manifest_hash, Some(hash_file(manifest)));
     }
 
     /// Two boxes share one recipe and differ only by their manifest vars.
@@ -571,7 +571,7 @@ pub(crate) mod tests {
         );
         let cpus = |name| {
             let resolved = resolve_project_recipe(Some(name), dir.path()).unwrap();
-            resolved.read_for_review().unwrap().0.hw.cpus
+            resolved.load().unwrap().written.hw.cpus
         };
         assert_eq!((cpus("small"), cpus("big")), (1, 4));
     }

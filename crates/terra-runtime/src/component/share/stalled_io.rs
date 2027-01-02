@@ -287,9 +287,10 @@ impl IoGate {
 }
 
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
 
+    use wasmtime::Engine;
     use wasmtime::component::{Component, HasSelf};
 
     use super::super::ShareGrant;
@@ -301,8 +302,8 @@ mod tests {
     use crate::engine::{device_engine, device_store};
     use crate::memory::GuestRam;
     use crate::test_support::fuse::{
-        self, CREATE, ENFILE, ENODEV, FORGET, FSYNC, GETATTR, LOOKUP, MountedShare, O_RDONLY,
-        O_RDWR, OPEN, OPENDIR, PendingRequest, READ, READDIR, RENAME, RMDIR, ROOT, Share,
+        self, CREATE, ENFILE, ENODEV, ENOENT, FORGET, FSYNC, GETATTR, LOOKUP, MountedShare,
+        O_RDONLY, O_RDWR, OPEN, OPENDIR, PendingRequest, READ, READDIR, RENAME, RMDIR, ROOT, Share,
         ShareLayout, WRITE, open_shares,
     };
     use terra_platform::filesystem::share::MIN_OPEN_FILES;
@@ -313,11 +314,15 @@ mod tests {
     type MetadataRequest = fn(u64, u64) -> (u32, u64, Vec<u8>);
 
     async fn mount(share: Share, gate: Option<(Arc<IoGate>, GateMode)>) -> MountedShare {
-        let engine = device_engine().unwrap();
-        let component = Component::new(&engine, crate::test_fixtures::wasm::SHARE).unwrap();
+        static SHARE_COMPONENT: OnceLock<(Engine, Component)> = OnceLock::new();
+        let (engine, component) = SHARE_COMPONENT.get_or_init(|| {
+            let engine = device_engine().unwrap();
+            let component = Component::new(&engine, crate::test_fixtures::wasm::SHARE).unwrap();
+            (engine, component)
+        });
         let mut mounted = MountedShare::mount_with_linker(
-            &component,
-            &engine,
+            component,
+            engine,
             share,
             "test",
             ShareLayout::RING_128,
@@ -591,11 +596,6 @@ mod tests {
 
         gate.release.notify_one();
         assert_eq!(fuse::reply_error(&mounted.receive(old_open).await), ENODEV);
-        let forget = mounted
-            .submit_forget(FORGET, fast_node, &1_u64.to_le_bytes())
-            .unwrap();
-        assert_eq!(mounted.receive(forget).await, b"");
-        mounted.request(GETATTR, fast_node, &[], 0).await;
         gate.release.notify_one();
         let reply = mounted.receive(new_open).await;
         assert_eq!(fuse::reply_error(&reply), 0);
@@ -604,6 +604,23 @@ mod tests {
             .request(READ, fast_node, &read_body(handle, 0), 0)
             .await;
         assert_eq!(&read[16..], b"f");
+        mounted.close();
+        mounted.abort_and_join().await;
+    }
+
+    /// Linux never forgets a node it is opening.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_forgotten_during_its_open_is_gone() {
+        let (_root, mut mounted, gate) = mount_gated(Operation::Open).await;
+        let node = mounted.lookup(ROOT, "slow").await;
+        gate.arm(1);
+        let open = mounted.submit(0, OPEN, node, &fuse::open_body(O_RDONLY));
+        gate.wait_started(1).await;
+        let forget = mounted.submit_forget(FORGET, node, &1_u64.to_le_bytes());
+        assert_eq!(mounted.receive(forget.unwrap()).await, b"");
+        gate.release.notify_one();
+        let reply = mounted.receive(open).await;
+        assert_eq!(fuse::reply_error(&reply), ENOENT);
         mounted.close();
         mounted.abort_and_join().await;
     }

@@ -17,32 +17,22 @@ use crate::component::context::DeviceContext;
 
 pub struct ShareHost {
     pub device: DeviceContext,
-    root: Arc<ShareHandle>,
+    root: Arc<Opened>,
     open_files: OpenFiles,
     pub(super) resources: ResourceTable,
 }
 
-/// The directory or file a [`HeldLocation`] keeps open while an operation runs on another thread.
-enum HeldStart {
-    Root(Arc<ShareHandle>),
-    Opened(Arc<Opened>),
-}
-
 /// A [`Location`] that keeps its handle open while an operation runs on another thread.
 struct HeldLocation {
-    start: HeldStart,
+    start: Arc<Opened>,
     path: String,
     object: ObjectId,
 }
 
 impl HeldLocation {
     fn at(&self) -> Location<'_> {
-        let start = match &self.start {
-            HeldStart::Root(root) => &**root,
-            HeldStart::Opened(opened) => &**opened,
-        };
         Location {
-            start,
+            start: &self.start,
             path: &self.path,
             object: self.object,
         }
@@ -79,8 +69,8 @@ impl ShareHost {
 
     fn hold(&self, at: wit::Location) -> Result<HeldLocation, i32> {
         let start = match at.base {
-            Some(base) => HeldStart::Opened(self.opened(&base)?),
-            None => HeldStart::Root(Arc::clone(&self.root)),
+            Some(base) => self.opened(&base)?,
+            None => Arc::clone(&self.root),
         };
         Ok(HeldLocation {
             start,
@@ -95,8 +85,9 @@ impl wit::Host for ShareHost {}
 impl wit::HostOpened for ShareHost {
     /// Closes a file's host descriptor off the device worker, since a close can block.
     fn drop(&mut self, resource: Resource<Arc<Opened>>) -> wasmtime::Result<()> {
-        let opened = self.resources.delete(resource)?;
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        if let Some(opened) = Arc::into_inner(self.resources.delete(resource)?)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
             drop(runtime.spawn_blocking(move || drop(opened)));
         }
         Ok(())
@@ -152,8 +143,14 @@ async fn run_between<T: Send + 'static, R: Send + 'static, W: From<R>>(
     other: wit::Location,
     operation: impl FnOnce(Location<'_>, &Location<'_>) -> Result<R, FileError> + Send + 'static,
 ) -> Result<W, i32> {
-    let other = accessor.with(|mut access| access.get().hold(other))?;
-    run_at(accessor, at, move |at| operation(at, &other.at())).await
+    let (held, other) = accessor.with(|mut access| {
+        let host = access.get();
+        let other = host.hold(other)?;
+        Ok::<_, i32>((host.hold(at)?, other))
+    })?;
+    run_blocking(move || operation(held.at(), &other.at()))
+        .await
+        .map(W::from)
 }
 
 /// Runs `open` on a blocking thread if the handle it returns has a place in the budget.
@@ -162,9 +159,11 @@ async fn run_open<T: Send + 'static, R: Send + 'static>(
     at: wit::Location,
     open: impl FnOnce(Location<'_>) -> Result<(R, ShareHandle), FileError> + Send + 'static,
 ) -> Result<(R, Resource<Arc<Opened>>), i32> {
-    let open_files = accessor.with(|mut access| access.get().open_files.clone());
-    let opened = run_at(accessor, at, move |at| open_files.open(|| open(at))).await;
-    let (result, opened): (R, Opened) = opened?;
+    let (held, open_files) = accessor.with(|mut access| {
+        let host = access.get();
+        Ok::<_, i32>((host.hold(at)?, host.open_files.clone()))
+    })?;
+    let (result, opened) = run_blocking(move || open_files.open(|| open(held.at()))).await?;
     accessor.with(|mut access| {
         let resource = access.get().resources.push(Arc::new(opened));
         Ok((result, resource.map_err(|_| EMFILE)?))
@@ -188,10 +187,13 @@ async fn run_transfer<T: Send + 'static, R: Send + 'static>(
     ranges: Vec<GuestRange>,
     operation: impl FnOnce(&ShareHandle, &[&[AtomicU8]]) -> Result<R, FileError> + Send + 'static,
 ) -> Result<R, i32> {
-    let ram = accessor.with(|mut access| access.get().device.guest_ram().clone());
-    run_on_opened(accessor, opened, move |opened| {
+    let (opened, ram) = accessor.with(|mut access| {
+        let host = access.get();
+        Ok::<_, i32>((host.opened(&opened)?, host.device.guest_ram().clone()))
+    })?;
+    run_blocking(move || {
         let guest = ram.resolve_runs(&ranges).ok_or(FileError(EINVAL))?;
-        operation(opened, &guest)
+        operation(&opened, &guest)
     })
     .await
 }
@@ -412,7 +414,6 @@ impl From<wit::Object> for ObjectId {
         let wit::Identity { volume, high, low } = object.identity;
         Self {
             file: FileId { volume, high, low },
-            generation: object.generation,
             kind: object.kind.into(),
         }
     }
@@ -428,7 +429,6 @@ impl From<ObjectId> for wit::Object {
     fn from(object: ObjectId) -> Self {
         Self {
             identity: object.file.into(),
-            generation: object.generation,
             kind: object.kind.into(),
         }
     }

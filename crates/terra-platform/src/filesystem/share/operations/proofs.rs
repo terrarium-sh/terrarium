@@ -34,7 +34,6 @@ fn object_of(low: u64, kind: Kind) -> ObjectId {
             high: 2,
             low,
         },
-        generation: 4,
         kind,
     }
 }
@@ -50,7 +49,6 @@ fn expected() -> ObjectId {
 fn stat_of(object: ObjectId) -> Stat {
     Stat {
         identity: object.file,
-        generation: object.generation,
         kind: object.kind,
         mode: kani::any(),
         link_count: 1,
@@ -197,7 +195,7 @@ fn change_metadata_at_model(
     directory: &File,
     _name: &str,
     changed: ObjectId,
-    _changes: &MetadataChanges,
+    _changes: &PreparedMetadataChanges,
 ) -> Result<Stat, FileError> {
     mutate(directory);
     assert!(
@@ -238,17 +236,13 @@ fn rename_at_model(
     outcome(())
 }
 
-fn set_mode_file_model(file: &File, _mode: u32) -> Result<(), FileError> {
-    change_expected(file);
+fn set_mode_file_model(object: &Object, _mode: u32) -> Result<(), FileError> {
+    change_expected(object);
     handle_outcome(())
 }
 
-fn set_times_file_model(
-    file: &File,
-    _accessed: Option<Time>,
-    _modified: Option<Time>,
-) -> Result<(), FileError> {
-    change_expected(file);
+fn set_times_file_model(object: &Object, _times: &native::FileTimes) -> Result<(), FileError> {
+    change_expected(object);
     handle_outcome(())
 }
 
@@ -523,20 +517,29 @@ location_proof! {
 }
 
 location_proof! {
-    /// A size changes only on the expected object of a writable share, and sizing a directory
-    /// changes nothing.
+    /// A size changes only on the expected object of a writable share. Malformed timestamps, sizes
+    /// no host can set and attempts to size directories with a kept handle change nothing.
     fn a_size_changes_only_on_the_expected_object(at) {
         let changes = any_changes();
-        let result = at.set_attributes(Some(kani::any()), &changes);
+        let invalid = |time: Option<Time>| time.is_some_and(|time| time.nanoseconds >= 1_000_000_000);
+        let size: u64 = kani::any();
+        let result = at.set_attributes(Some(size), &changes);
         assert_gone_is_stale(&result);
         if at.start.access().is_read_only() {
             assert!(is_refused(&result, EROFS));
             kani::cover!(result.is_err(), "a read-only share keeps its sizes");
+        } else if invalid(changes.accessed) || invalid(changes.modified) {
+            assert!(is_refused(&result, EINVAL));
+            kani::cover!(changes.mode.is_some(), "invalid timestamps prevent an attribute change");
+        } else if size > i64::MAX.cast_unsigned() {
+            assert!(is_refused(&result, EINVAL));
+            kani::cover!(changes.mode.is_some(), "an impossible size changes no mode");
         } else if at.path.is_empty() && matches!(at.start.object, Object::Directory(_)) {
             assert!(is_refused(&result, EISDIR));
             kani::cover!(changes.mode.is_some(), "sizing a directory changes no mode");
         }
         kani::cover!(result.is_ok() && at.path.is_empty(), "an open file is sized");
+        kani::cover!(result.is_ok() && size == i64::MAX.cast_unsigned(), "the largest size is set");
         kani::cover!(result.is_ok() && at.path.len() == 3, "a file is sized");
     }
 }
@@ -578,28 +581,24 @@ native_models_proof! {
         };
         let directory = object_of(EXPECTED_LOW, Kind::Directory);
         let is_link = kani::any();
-        match kani::any_where(|case: &u8| *case < 4) {
+        match kani::any_where(|case: &u8| *case < 5) {
             0 => check(locate(&first, "", expected()), &locate(&second, "", directory), is_link),
             1 => check(locate(&first, "a", expected()), &locate(&second, "", directory), is_link),
             2 => check(locate(&first, "a", expected()), &locate(&second, "b", directory), is_link),
-            _ => check(locate(&first, "a/b", expected()), &locate(&second, "c/d", directory), is_link),
+            3 => check(locate(&first, "a/b", expected()), &locate(&second, "c/d", directory), is_link),
+            _ => {
+                let parent = locate(&first, "a/b", directory);
+                let result = parent.rename("m", &parent, "n");
+                assert!(HANDLES.load(Ordering::Relaxed) <= STARTS + 1);
+                kani::cover!(result.is_ok(), "a same-parent rename resolves the parent once");
+            }
         }
     }
 }
 
-/// A path of `LENGTH` bytes: names of 255 letters, the most a leaf holds.
-const fn long_path<const LENGTH: usize>() -> [u8; LENGTH] {
-    let mut bytes = [b'a'; LENGTH];
-    let mut at = 255;
-    while at < LENGTH {
-        bytes[at] = b'/';
-        at += 256;
-    }
-    bytes
-}
-
-const THREE_PIECE_BYTES: usize = 2 * (MAX_NATIVE_PATH_BYTES + 1) + 200;
-static THREE_PIECE_PATH: [u8; THREE_PIECE_BYTES] = long_path();
+/// Two pieces of exactly `MAX_NATIVE_PATH_BYTES` and a rest.
+const THREE_PIECE_PATH: &str = "aaa/aaa/bbb/bbb/cc";
+const _: () = assert!(MAX_NATIVE_PATH_BYTES == "aaa/aaa".len());
 static OVERLONG_PATH: [u8; MAX_SHARE_PATH_BYTES + 1] = [b'a'; MAX_SHARE_PATH_BYTES + 1];
 
 #[allow(unsafe_code)]
@@ -622,7 +621,7 @@ fn piece_model(directory: &File, piece: &str) -> Result<File, FileError> {
     assert!(!piece.is_empty() && piece.len() <= MAX_NATIVE_PATH_BYTES);
     let end = offset + piece.len();
     assert!(
-        end == THREE_PIECE_BYTES || THREE_PIECE_PATH[end] == b'/',
+        end == THREE_PIECE_PATH.len() || THREE_PIECE_PATH.as_bytes()[end] == b'/',
         "a piece ends where a name does"
     );
     NEXT_PIECE_OFFSET.store(end + 1, Ordering::Relaxed);
@@ -632,16 +631,15 @@ fn piece_model(directory: &File, piece: &str) -> Result<File, FileError> {
 /// A path of three native pieces is opened piece by piece with the real split, each below
 /// the handle the last one returned, the pieces joined by `/` being the whole path.
 #[kani::proof]
-#[kani::unwind(1026)]
+#[kani::unwind(10)]
 #[kani::stub(<std::os::fd::OwnedFd as std::ops::Drop>::drop, close_model)]
 #[kani::stub(crate::filesystem::share::unix::open_directory_beneath, piece_model)]
 fn a_long_path_opens_piece_by_piece_below_the_previous_one() {
     let start = start(0, any_access_mode(), ShareId::mint(), false);
-    let path = ascii(&THREE_PIECE_PATH);
-    let result = locate(&start, path, expected()).directory_at(path);
+    let result = locate(&start, THREE_PIECE_PATH, expected()).directory_at(THREE_PIECE_PATH);
     if let Ok(directory) = &result {
         assert!(calls() == 3);
-        assert!(NEXT_PIECE_OFFSET.load(Ordering::Relaxed) == THREE_PIECE_BYTES + 1);
+        assert!(NEXT_PIECE_OFFSET.load(Ordering::Relaxed) == THREE_PIECE_PATH.len() + 1);
         assert!(directory.as_raw_fd() == FIRST_DESCRIPTOR + (STARTS + 2) as i32);
     }
     kani::cover!(result.is_ok(), "every piece opens");
@@ -691,35 +689,28 @@ fn an_overlong_path_is_refused_before_any_open() {
 /// A path of up to `MAX_NATIVE_PATH_BYTES` stays whole, and a longer one is cut at its last `/`
 /// that leaves a first piece within the limit, or not at all without one.
 #[kani::proof]
-#[kani::unwind(1030)]
+#[kani::unwind(13)]
 fn native_path_pieces_are_cut_only_at_a_separator_within_the_limit() {
     const LIMIT: usize = MAX_NATIVE_PATH_BYTES;
-    let mut bytes = [b'a'; LIMIT + 4];
-    let (piece, rest) = split_native_path(ascii(&bytes[..LIMIT + 4]));
-    assert!(piece.len() == LIMIT + 4 && rest.is_none());
-    kani::cover!(rest.is_none(), "a name past the limit stays whole");
-
-    bytes[255] = b'/';
-    let (piece, rest) = split_native_path(ascii(&bytes[..LIMIT]));
-    assert!(piece.len() == LIMIT && rest.is_none());
-    kani::cover!(rest.is_none(), "the longest whole path");
-
-    bytes[LIMIT + 1] = b'/';
-    let path = ascii(&bytes[..LIMIT + 4]);
+    let is_separator: [bool; LIMIT + 4] = kani::any();
+    let bytes = is_separator.map(|is_separator| if is_separator { b'/' } else { b'a' });
+    let length = kani::any_where(|length: &usize| *length <= bytes.len());
+    let path = ascii(&bytes[..length]);
+    let cut = (0..=LIMIT).rev().find(|at| is_separator[*at]);
     let (piece, rest) = split_native_path(path);
-    assert!(piece.as_ptr() == path.as_ptr() && piece.len() == 255);
-    let rest = rest.unwrap();
-    assert!(rest.as_ptr() == path[256..].as_ptr() && rest.len() == path.len() - 256);
-    kani::cover!(!rest.is_empty(), "a separator past the limit is not cut at");
-
-    bytes[LIMIT] = b'/';
-    let path = ascii(&bytes[..LIMIT + 1]);
-    let (piece, rest) = split_native_path(path);
-    assert!(piece.as_ptr() == path.as_ptr() && piece.len() == LIMIT);
-    let rest = rest.unwrap();
-    assert!(rest.is_empty());
-    kani::cover!(
-        piece.len() == LIMIT,
-        "the longest piece, at the last of two separators"
-    );
+    assert!(piece.as_ptr() == path.as_ptr());
+    match cut {
+        Some(cut) if length > LIMIT => {
+            let rest = rest.unwrap_or("none");
+            assert!(piece.len() == cut && rest.len() == length - cut - 1);
+            assert!(rest.as_ptr() as usize == path.as_ptr() as usize + cut + 1);
+            kani::cover!(cut == LIMIT, "the longest piece");
+            kani::cover!(rest.is_empty(), "a separator at the end");
+        }
+        _ => {
+            assert!(piece.len() == length && rest.is_none());
+            kani::cover!(length == LIMIT, "the longest whole path");
+            kani::cover!(length > LIMIT, "a name past the limit stays whole");
+        }
+    }
 }

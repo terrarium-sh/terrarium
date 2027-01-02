@@ -1,40 +1,20 @@
 //! FUSE wire layout adapted from `containers/libkrun` (`src/devices/src/virtio/fs/fuse.rs`).
 
-pub const HEADER: usize = 40;
-pub const OUT_HEADER: usize = 16;
-pub const INIT: u32 = 26;
-pub const FORGET: u32 = 2;
-pub const LOOKUP: u32 = 1;
-pub const GETATTR: u32 = 3;
-pub const SETATTR: u32 = 4;
-pub const READLINK: u32 = 5;
-pub const SYMLINK: u32 = 6;
-pub const MKDIR: u32 = 9;
-pub const UNLINK: u32 = 10;
-pub const RMDIR: u32 = 11;
-pub const RENAME: u32 = 12;
-pub const LINK: u32 = 13;
-pub const OPEN: u32 = 14;
-pub const READ: u32 = 15;
-pub const WRITE: u32 = 16;
-pub const STATFS: u32 = 17;
-pub const RELEASE: u32 = 18;
-pub const FSYNC: u32 = 20;
-pub const OPENDIR: u32 = 27;
-pub const READDIR: u32 = 28;
-pub const RELEASEDIR: u32 = 29;
-pub const FSYNCDIR: u32 = 30;
-pub const GETLK: u32 = 31;
-pub const SETLKW: u32 = 33;
-pub const CREATE: u32 = 35;
-pub const DESTROY: u32 = 38;
-pub const BATCH_FORGET: u32 = 42;
-pub const FALLOCATE: u32 = 43;
-pub const READDIRPLUS: u32 = 44;
-pub const RENAME2: u32 = 45;
-pub const LSEEK: u32 = 46;
-pub const SYNCFS: u32 = 50;
-pub const INIT_OUT: usize = 64;
+mod messages;
+
+pub use messages::*;
+use zerocopy::{FromBytes, IntoBytes};
+
+pub const HEADER: usize = size_of::<InHeader>();
+pub const OUT_HEADER: usize = size_of::<OutHeader>();
+pub const FATTR_MODE: u32 = 1 << 0;
+pub const FATTR_UID: u32 = 1 << 1;
+pub const FATTR_GID: u32 = 1 << 2;
+pub const FATTR_SIZE: u32 = 1 << 3;
+pub const FATTR_ATIME: u32 = 1 << 4;
+pub const FATTR_MTIME: u32 = 1 << 5;
+pub const RENAME_NOREPLACE: u32 = 1 << 0;
+pub const RENAME_EXCHANGE: u32 = 1 << 1;
 pub use terra_limits::errno::*;
 const ASYNC_READ: u32 = 1 << 0;
 const ATOMIC_O_TRUNC: u32 = 1 << 3;
@@ -60,18 +40,17 @@ pub const MAX_TRANSFER_PAGES: u16 = terra_limits::MAX_GUEST_TRANSFER_RANGES as u
 pub const MAX_TRANSFER: u32 = terra_limits::MAX_GUEST_TRANSFER_BYTES as u32;
 /// The kernel's `FUSE_NAME_MAX`: no request it sends holds a longer name.
 pub const MAX_NAME_BYTES: usize = 1024;
-/// `struct fuse_write_in`, which precedes a WRITE's payload.
-pub const WRITE_IN: usize = 40;
-const BATCH_FORGET_HEADER_BYTES: usize = 8;
-const BATCH_FORGET_ENTRY_BYTES: usize = 16;
+/// What precedes a WRITE's payload.
+pub const WRITE_IN: usize = size_of::<TransferIn>();
 const MAX_BATCH_FORGETS: usize = 4096;
 const _: () = assert!(
-    (BATCH_FORGET_HEADER_BYTES + MAX_BATCH_FORGETS * BATCH_FORGET_ENTRY_BYTES) as u64
+    (size_of::<BatchForgetIn>() + MAX_BATCH_FORGETS * size_of::<ForgetOne>()) as u64
         <= WRITE_IN as u64 + terra_limits::MAX_GUEST_COPY_BYTES
 );
 
 pub struct Request<'a> {
-    pub opcode: u32,
+    /// `None` is an operation this server does not know.
+    pub opcode: Option<Opcode>,
     pub unique: u64,
     pub node: u64,
     pub body: &'a [u8],
@@ -79,42 +58,31 @@ pub struct Request<'a> {
     pub payload_len: usize,
 }
 
-pub(crate) fn u32_at(bytes: &[u8], start: usize) -> Result<u32, i32> {
-    let end = start.checked_add(4).ok_or(EINVAL)?;
-    bytes
-        .get(start..end)
-        .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
-        .ok_or(EINVAL)
+/// Copies the structure that `bytes` start with, and returns what follows it.
+pub fn take<T: FromBytes>(bytes: &[u8]) -> Result<(T, &[u8]), i32> {
+    T::read_from_prefix(bytes).map_err(|_| EINVAL)
 }
 
-pub(crate) fn u64_at(bytes: &[u8], start: usize) -> Result<u64, i32> {
-    let end = start.checked_add(8).ok_or(EINVAL)?;
-    bytes
-        .get(start..end)
-        .and_then(|b| b.try_into().ok())
-        .map(u64::from_le_bytes)
-        .ok_or(EINVAL)
-}
-
-pub fn opcode(bytes: &[u8]) -> Result<u32, i32> {
-    u32_at(bytes, 4)
+pub fn opcode(bytes: &[u8]) -> Option<Opcode> {
+    let (header, _) = take::<InHeader>(bytes).ok()?;
+    zerocopy::try_transmute!(header.opcode).ok()
 }
 
 /// Parses the request that starts with `bytes` and holds up to `sent_len` bytes in guest RAM.
 pub fn request(bytes: &[u8], sent_len: usize) -> Result<Request<'_>, i32> {
-    let len = u32_at(bytes, 0)?;
-    let len = usize::try_from(len).map_err(|_| EINVAL)?;
-    if len < HEADER || len > sent_len {
+    let (header, received) = take::<InHeader>(bytes)?;
+    let len = usize::try_from(header.len).map_err(|_| EINVAL)?;
+    if len > sent_len {
         return Err(EINVAL);
     }
-    let body = bytes.get(HEADER..len.min(bytes.len())).ok_or(EINVAL)?;
+    let body_len = len.checked_sub(HEADER).ok_or(EINVAL)?;
+    let body = &received[..body_len.min(received.len())];
     Ok(Request {
-        opcode: opcode(bytes)?,
-        unique: u64_at(bytes, 8)?,
-        node: u64_at(bytes, 16)?,
+        opcode: opcode(bytes),
+        unique: header.unique,
+        node: header.node,
         body,
-        payload_len: len - HEADER - body.len(),
+        payload_len: body_len - body.len(),
     })
 }
 
@@ -122,27 +90,21 @@ pub fn for_each_forget(request: &Request<'_>, mut forget: impl FnMut(u64, u64)) 
     if request.payload_len != 0 {
         return Err(EINVAL);
     }
-    if request.opcode == FORGET {
-        let count = request.body.try_into().map_err(|_| EINVAL)?;
-        forget(request.node, u64::from_le_bytes(count));
+    if request.opcode == Some(Opcode::Forget) {
+        let ForgetIn { lookups } = ForgetIn::read_from_bytes(request.body).map_err(|_| EINVAL)?;
+        forget(request.node, lookups);
         return Ok(());
     }
-    let (header, body) = request
-        .body
-        .split_first_chunk::<BATCH_FORGET_HEADER_BYTES>()
-        .ok_or(EINVAL)?;
-    let count = usize::try_from(u32_at(header, 0)?).map_err(|_| EINVAL)?;
-    let (entries, trailing) = body.as_chunks::<BATCH_FORGET_ENTRY_BYTES>();
-    if request.opcode != BATCH_FORGET
-        || count != entries.len()
-        || count > MAX_BATCH_FORGETS
-        || !trailing.is_empty()
+    let (BatchForgetIn { count, .. }, entries) = take(request.body)?;
+    let entries = <[ForgetOne]>::ref_from_bytes(entries).map_err(|_| EINVAL)?;
+    if request.opcode != Some(Opcode::BatchForget)
+        || usize::try_from(count) != Ok(entries.len())
+        || entries.len() > MAX_BATCH_FORGETS
     {
         return Err(EINVAL);
     }
     for entry in entries {
-        let (node, count) = entry.split_first_chunk::<8>().ok_or(EINVAL)?;
-        forget(u64::from_le_bytes(*node), u64_at(count, 0)?);
+        forget(entry.node.get(), entry.lookups.get());
     }
     Ok(())
 }
@@ -150,34 +112,33 @@ pub fn for_each_forget(request: &Request<'_>, mut forget: impl FnMut(u64, u64)) 
 /// Encodes a reply, whose header also counts `in_guest` bytes that follow `body` in guest RAM.
 #[must_use]
 pub fn reply(unique: u64, error: i32, body: &[u8], in_guest: usize) -> Vec<u8> {
-    let len = OUT_HEADER + body.len();
-    let mut out = Vec::with_capacity(len);
-    let len = u32::try_from(len.saturating_add(in_guest)).unwrap_or(u32::MAX);
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&error.wrapping_neg().to_le_bytes());
-    out.extend_from_slice(&unique.to_le_bytes());
-    out.extend_from_slice(body);
-    out
+    let len = (OUT_HEADER + body.len()).saturating_add(in_guest);
+    let header = OutHeader {
+        len: u32::try_from(len).unwrap_or(u32::MAX),
+        error: error.wrapping_neg(),
+        unique,
+    };
+    [header.as_bytes(), body].concat()
 }
 
 pub fn init(body: &[u8]) -> Result<Vec<u8>, i32> {
-    let major = u32_at(body, 0)?;
-    if major != 7 {
+    let (offered, _) = take::<InitIn>(body)?;
+    if offered.major != 7 {
         return Err(EINVAL);
     }
-    let minor = u32_at(body, 4)?;
-    let flags = u32_at(body, 12)?;
-    let mut out = vec![0; INIT_OUT];
-    out[0..4].copy_from_slice(&7_u32.to_le_bytes());
-    out[4..8].copy_from_slice(&minor.min(40).to_le_bytes());
-    out[8..12].copy_from_slice(&MAX_TRANSFER.to_le_bytes());
-    out[12..16].copy_from_slice(&(flags & SERVED_FEATURES).to_le_bytes());
-    out[16..18].copy_from_slice(&64_u16.to_le_bytes());
-    out[18..20].copy_from_slice(&48_u16.to_le_bytes());
-    out[20..24].copy_from_slice(&MAX_TRANSFER.to_le_bytes());
-    out[24..28].copy_from_slice(&1_u32.to_le_bytes());
-    out[28..30].copy_from_slice(&MAX_TRANSFER_PAGES.to_le_bytes());
-    Ok(out)
+    let accepted = InitOut {
+        major: 7,
+        minor: offered.minor.min(40),
+        max_readahead: MAX_TRANSFER,
+        flags: offered.flags & SERVED_FEATURES,
+        max_background: 64,
+        congestion_threshold: 48,
+        max_write: MAX_TRANSFER,
+        time_granularity_nanos: 1,
+        max_pages: MAX_TRANSFER_PAGES,
+        ..InitOut::default()
+    };
+    Ok(accepted.as_bytes().to_vec())
 }
 
 #[cfg(kani)]
@@ -190,9 +151,9 @@ mod tests {
     #[test]
     fn error_reply_keeps_request_identity() {
         let reply = reply(17, ENOSYS, &[], 0);
-        assert_eq!(u32_at(&reply, 0), Ok(u32::try_from(OUT_HEADER).unwrap()));
-        assert_eq!(i32::from_le_bytes(reply[4..8].try_into().unwrap()), -ENOSYS);
-        assert_eq!(u64_at(&reply, 8), Ok(17));
+        assert_eq!(reply[..4], 16_u32.to_le_bytes());
+        assert_eq!(reply[4..8], (-ENOSYS).to_le_bytes());
+        assert_eq!(reply[8..], 17_u64.to_le_bytes());
     }
 
     #[test]
@@ -205,7 +166,7 @@ mod tests {
         let accepted = body(MAX_BATCH_FORGETS);
         let refused = body(MAX_BATCH_FORGETS + 1);
         let mut request = Request {
-            opcode: BATCH_FORGET,
+            opcode: Some(Opcode::BatchForget),
             unique: 1,
             node: 0,
             body: &accepted,

@@ -537,6 +537,7 @@ dependencies = [
  "terra-device-transport",
  "terra-limits",
  "wit-bindgen",
+ "zerocopy",
 ]
 
 [[package]]
@@ -555,6 +556,7 @@ dependencies = [
  "futures",
  "terra-limits",
  "wit-bindgen",
+ "zerocopy",
 ]
 
 [[package]]
@@ -596,6 +598,7 @@ dependencies = [
  "terra-device-transport",
  "terra-limits",
  "wit-bindgen",
+ "zerocopy",
 ]
 
 [[package]]
@@ -613,6 +616,7 @@ version = "0.0.1"
 dependencies = [
  "terra-protocol",
  "virtio-vsock",
+ "zerocopy",
 ]
 
 [[package]]
@@ -625,6 +629,7 @@ dependencies = [
  "terra-protocol",
  "terra-vsock-device",
  "wit-bindgen",
+ "zerocopy",
 ]
 
 [[package]]

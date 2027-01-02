@@ -1,5 +1,6 @@
 //! The kernel and rustix are trusted to implement their operations. Models record the directory
 //! handles, validated leaf names, open flags and permission modes supplied by Terra.
+use super::super::MetadataChanges;
 use super::super::proofs::{close_model, kind_from};
 use super::*;
 use rustix::fd::{AsFd, AsRawFd, FromRawFd as _, OwnedFd, RawFd};
@@ -25,17 +26,10 @@ static TARGET_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 static TARGET_LENGTH: AtomicUsize = AtomicUsize::new(usize::MAX);
 static OPENED: AtomicBool = AtomicBool::new(false);
 static OPEN_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
-static MAY_CREATE: AtomicBool = AtomicBool::new(false);
-static MAY_OPEN_EXISTING: AtomicBool = AtomicBool::new(false);
-static CREATE_FOUND_EXISTING: AtomicBool = AtomicBool::new(false);
-static OPEN_CREATED: AtomicBool = AtomicBool::new(false);
-static EXPECTED_ACCESS_BITS: AtomicU32 = AtomicU32::new(0);
 static EXPECTED_OPEN_FLAGS: AtomicU32 = AtomicU32::new(0);
 static REQUESTED_MODE: AtomicU32 = AtomicU32::new(0);
 static STATTED_DESCRIPTOR: AtomicI32 = AtomicI32::new(-1);
 static STATTED_MODE: AtomicU32 = AtomicU32::new(0);
-static CHMOD_DESCRIPTOR: AtomicI32 = AtomicI32::new(-1);
-static STATTED_BY_NAME: AtomicBool = AtomicBool::new(false);
 static STATTED_LEAF_MODE: AtomicU32 = AtomicU32::new(0);
 static UNLINK_FLAGS: AtomicU32 = AtomicU32::new(0);
 
@@ -167,37 +161,15 @@ fn open_beneath_leaf_model(
 ) -> Result<File, FileError> {
     assert!(directory.as_raw_fd() == DIRECTORY);
     assert_leaf(path, 0);
-    let attempt = OPEN_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-    let creating_flags = OFlags::CREATE | OFlags::EXCL;
-    let expected_flags = OFlags::from_bits_retain(
-        EXPECTED_ACCESS_BITS.load(Ordering::Relaxed) | EXPECTED_OPEN_FLAGS.load(Ordering::Relaxed),
-    );
-    assert!(flags.difference(creating_flags) == expected_flags);
-    let is_creating = flags.contains(OFlags::CREATE);
-    if is_creating {
-        assert!(MAY_CREATE.load(Ordering::Relaxed) && attempt == 0);
-        assert!(flags.contains(OFlags::EXCL));
-        assert!(mode.as_raw_mode() == REQUESTED_MODE.load(Ordering::Relaxed) & 0o777);
-        OPEN_CREATED.store(true, Ordering::Relaxed);
+    assert!(OPEN_ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0);
+    assert!(flags.bits() == EXPECTED_OPEN_FLAGS.load(Ordering::Relaxed));
+    let permissions = if flags.contains(OFlags::CREATE) {
+        REQUESTED_MODE.load(Ordering::Relaxed) & 0o777
     } else {
-        assert!(!flags.contains(OFlags::EXCL) && mode.is_empty());
-        assert!(if MAY_CREATE.load(Ordering::Relaxed) {
-            attempt == 1
-                && MAY_OPEN_EXISTING.load(Ordering::Relaxed)
-                && CREATE_FOUND_EXISTING.load(Ordering::Relaxed)
-        } else {
-            attempt == 0
-        });
-    }
-    let opened = any_opened_file();
-    if let Err(error) = &opened {
-        OPEN_CREATED.store(false, Ordering::Relaxed);
-        CREATE_FOUND_EXISTING.store(
-            is_creating && *error == FileError(EEXIST),
-            Ordering::Relaxed,
-        );
-    }
-    opened
+        0
+    };
+    assert!(mode.as_raw_mode() == permissions);
+    any_opened_file()
 }
 
 fn open_beneath_dir_model(
@@ -245,7 +217,6 @@ fn statx_model<P: rustix::path::Arg, Fd: AsFd>(
     if by_name {
         assert_leaf(path, 0);
         assert_not_following(flags);
-        STATTED_BY_NAME.store(true, Ordering::Relaxed);
     } else {
         assert!(path.is_empty());
         assert!(flags.difference(AtFlags::NO_AUTOMOUNT) == AtFlags::EMPTY_PATH);
@@ -260,7 +231,8 @@ fn statx_model<P: rustix::path::Arg, Fd: AsFd>(
     stat.stx_ino = kani::any();
     stat.stx_dev_major = kani::any();
     stat.stx_dev_minor = kani::any();
-    stat.stx_btime.tv_sec = kani::any();
+    // The solver cannot compare two products of a full 64-bit time.
+    stat.stx_btime.tv_sec = kani::any::<i8>().into();
     stat.stx_btime.tv_nsec = kani::any();
     if by_name {
         STATTED_LEAF_MODE.store(u32::from(stat.stx_mode), Ordering::Relaxed);
@@ -287,7 +259,6 @@ fn assert_stat_of_statx(stat: &Stat, mode: u32) {
                 STATX_DEVICE_MINOR.load(Ordering::Relaxed),
             )
     );
-    assert!(stat.identity.high == 0);
     assert!(stat.identity.low == STATX_INODE.load(Ordering::Relaxed));
     assert!((stat.kind == Kind::RegularFile) == (file_type == FileType::RegularFile));
     assert!((stat.kind == Kind::Directory) == (file_type == FileType::Directory));
@@ -304,7 +275,7 @@ fn assert_stat_of_statx(stat: &Stat, mode: u32) {
     } else {
         0
     };
-    assert!(stat.generation == expected);
+    assert!(stat.identity.high == expected);
 }
 
 fn mkdirat_model<P: rustix::path::Arg, Fd: AsFd>(
@@ -315,20 +286,6 @@ fn mkdirat_model<P: rustix::path::Arg, Fd: AsFd>(
     assert!(directory.as_fd().as_raw_fd() == DIRECTORY);
     assert_leaf(path_text(&path), 0);
     assert!(mode.as_raw_mode() == REQUESTED_MODE.load(Ordering::Relaxed) & 0o777);
-    if kani::any() { Ok(()) } else { Err(errno()) }
-}
-
-fn created_fchmod_model<Fd: AsFd>(file: Fd, mode: Mode) -> rustix::io::Result<()> {
-    let descriptor = file.as_fd().as_raw_fd();
-    assert!(descriptor == OPENED_DESCRIPTOR && OPENED.load(Ordering::Relaxed));
-    assert!(OPEN_CREATED.load(Ordering::Relaxed));
-    assert_masked(mode);
-    assert!(
-        STATTED_DESCRIPTOR.load(Ordering::Relaxed) == descriptor
-            && FileType::from_raw_mode(STATTED_MODE.load(Ordering::Relaxed))
-                == FileType::RegularFile
-    );
-    CHMOD_DESCRIPTOR.store(descriptor, Ordering::Relaxed);
     if kani::any() { Ok(()) } else { Err(errno()) }
 }
 
@@ -460,10 +417,6 @@ fn sync_model(file: &std::fs::File) -> io::Result<()> {
     }
 }
 
-fn without_path_handles() -> Option<OFlags> {
-    None
-}
-
 const fn packed(bytes: &[u8]) -> u128 {
     let mut value = 0;
     let mut at = 0;
@@ -499,14 +452,12 @@ fn name_of(bytes: &[u8; 2]) -> &str {
     name.unwrap_or_default()
 }
 
-fn any_expected_access() -> Access {
-    let (access, bits) = match kani::any_where(|choice: &u8| *choice < 3) {
+fn any_access() -> (Access, OFlags) {
+    match kani::any_where(|choice: &u8| *choice < 3) {
         0 => (Access::Read, OFlags::RDONLY),
         1 => (Access::Write, OFlags::WRONLY),
         _ => (Access::ReadWrite, OFlags::RDWR),
-    };
-    EXPECTED_ACCESS_BITS.store(bits.bits(), Ordering::Relaxed);
-    access
+    }
 }
 
 fn any_time() -> Option<Time> {
@@ -518,7 +469,7 @@ fn any_time() -> Option<Time> {
 
 syscall_proof! {
     /// `stat_file` stats only its handle, and `stat_at` stats one validated leaf without
-    /// following a link; both report the identity, kind and generation from `statx`.
+    /// following a link; both report the identity and kind from `statx`.
     #[kani::stub(rustix::fs::statx::statx, statx_model)]
     #[cfg(target_os = "linux")]
     #[kani::unwind(5)]
@@ -540,12 +491,12 @@ syscall_proof! {
                 },
             );
             kani::cover!(
-                !by_name && stat.kind == Kind::Directory && stat.generation != 0,
-                "a directory has a generation on a block device"
+                !by_name && stat.kind == Kind::Directory && stat.identity.high != 0,
+                "a directory is identified by its birth time on a block device"
             );
             kani::cover!(
-                by_name && stat.kind == Kind::RegularFile && stat.generation == 0,
-                "a file has none elsewhere"
+                by_name && stat.kind == Kind::RegularFile && stat.identity.high == 0,
+                "a file is not elsewhere"
             );
         }
         kani::cover!(by_name && result.is_ok(), "a validated leaf stats");
@@ -554,34 +505,28 @@ syscall_proof! {
 }
 
 syscall_proof! {
-    /// `create_open_at`, for every access and disposition, opens one validated leaf via
-    /// `open_beneath`, creates with permission bits only, adjusts the mode only of its own
-    /// created descriptor, and returns `Ok` only for a regular file.
+    /// `create_open_at` makes one open of one validated leaf via `open_beneath`, with the flags of
+    /// its access and disposition and, to create, permission bits only, and returns `Ok` only for
+    /// a regular file.
     #[kani::stub(crate::filesystem::share::unix::open_beneath, open_beneath_leaf_model)]
     #[kani::stub(rustix::fs::statx::statx, statx_model)]
-    #[kani::stub(rustix::fs::fchmod, created_fchmod_model)]
     #[kani::unwind(5)]
     #[cfg(target_os = "linux")]
     fn create_open_at_opens_a_validated_regular_file_with_masked_mode() {
         let bytes = kani::any();
-        let access = any_expected_access();
-        let disposition = match kani::any_where(|choice: &u8| *choice < 3) {
-            0 => Disposition::Open,
-            1 => Disposition::Create,
-            _ => Disposition::Exclusive,
+        let (access, access_flags) = any_access();
+        let (disposition, creation) = match kani::any_where(|choice: &u8| *choice < 3) {
+            0 => (Disposition::Open, OFlags::empty()),
+            1 => (Disposition::Create, OFlags::CREATE),
+            _ => (Disposition::Exclusive, OFlags::CREATE | OFlags::EXCL),
         };
-        MAY_CREATE.store(disposition != Disposition::Open, Ordering::Relaxed);
-        MAY_OPEN_EXISTING.store(disposition == Disposition::Create, Ordering::Relaxed);
-        EXPECTED_OPEN_FLAGS.store(OFlags::NONBLOCK.bits(), Ordering::Relaxed);
+        let flags = access_flags | creation | OFlags::NONBLOCK;
+        EXPECTED_OPEN_FLAGS.store(flags.bits(), Ordering::Relaxed);
         let mode = kani::any();
         REQUESTED_MODE.store(mode, Ordering::Relaxed);
         let result = create_open_at(&file(DIRECTORY), name_of(&bytes), access, disposition, mode);
-        let chmodded = CHMOD_DESCRIPTOR.load(Ordering::Relaxed);
-        assert!(chmodded == -1 || chmodded == OPENED_DESCRIPTOR);
-        if !OPEN_CREATED.load(Ordering::Relaxed) {
-            assert!(chmodded == -1);
-        }
-        if let Ok((_, stat)) = &result {
+        if let Ok((opened, stat)) = &result {
+            assert!(opened.as_raw_fd() == OPENED_DESCRIPTOR);
             assert!(stat.kind == Kind::RegularFile);
             assert!(STATTED_DESCRIPTOR.load(Ordering::Relaxed) == OPENED_DESCRIPTOR);
             assert!(
@@ -590,17 +535,10 @@ syscall_proof! {
             );
         }
         kani::cover!(result.is_ok() && disposition == Disposition::Open, "open");
-        kani::cover!(
-            result.is_ok() && CREATE_FOUND_EXISTING.load(Ordering::Relaxed),
-            "an ordinary create opens an existing file without changing its mode"
-        );
+        kani::cover!(result.is_ok() && disposition == Disposition::Create, "create");
         kani::cover!(
             result.is_ok() && disposition == Disposition::Exclusive,
             "exclusive create"
-        );
-        kani::cover!(
-            chmodded == OPENED_DESCRIPTOR,
-            "a created file adjusts its mode"
         );
     }
 }
@@ -696,7 +634,6 @@ syscall_proof! {
 static EXPECTED_VOLUME: AtomicU64 = AtomicU64::new(0);
 static EXPECTED_HIGH: AtomicU64 = AtomicU64::new(0);
 static EXPECTED_LOW: AtomicU64 = AtomicU64::new(0);
-static EXPECTED_GENERATION: AtomicU64 = AtomicU64::new(0);
 static EXPECTED_KIND: AtomicU8 = AtomicU8::new(0);
 static IS_STATTED: AtomicBool = AtomicBool::new(false);
 static IS_EXPECTED_OBJECT: AtomicBool = AtomicBool::new(false);
@@ -711,13 +648,11 @@ fn any_expected_object() -> ObjectId {
             high: kani::any(),
             low: kani::any(),
         },
-        generation: kani::any(),
         kind: kind_from(kind),
     };
     EXPECTED_VOLUME.store(object.file.volume, Ordering::Relaxed);
     EXPECTED_HIGH.store(object.file.high, Ordering::Relaxed);
     EXPECTED_LOW.store(object.file.low, Ordering::Relaxed);
-    EXPECTED_GENERATION.store(object.generation, Ordering::Relaxed);
     EXPECTED_KIND.store(kind, Ordering::Relaxed);
     object
 }
@@ -732,7 +667,6 @@ fn checked_stat() -> Result<Stat, FileError> {
             high: kani::any(),
             low: kani::any(),
         },
-        generation: kani::any(),
         kind: kind_from(kani::any_where(|kind: &u8| *kind < 8)),
         mode: None,
         link_count: 1,
@@ -745,7 +679,6 @@ fn checked_stat() -> Result<Stat, FileError> {
         let is_expected = stat.identity.volume == EXPECTED_VOLUME.load(Ordering::Relaxed)
             && stat.identity.high == EXPECTED_HIGH.load(Ordering::Relaxed)
             && stat.identity.low == EXPECTED_LOW.load(Ordering::Relaxed)
-            && stat.generation == EXPECTED_GENERATION.load(Ordering::Relaxed)
             && stat.kind == kind_from(EXPECTED_KIND.load(Ordering::Relaxed));
         IS_EXPECTED_OBJECT.store(is_expected, Ordering::Relaxed);
     }
@@ -835,14 +768,19 @@ fn named_utimensat_model<P: rustix::path::Arg, Fd: AsFd>(
     if kani::any() { Ok(()) } else { Err(errno()) }
 }
 
-fn check_change_metadata_at() {
+fn check_change_metadata_at(
+    change: impl FnOnce(&File, &str, ObjectId, &PreparedMetadataChanges) -> Result<Stat, FileError>,
+) {
     let bytes = kani::any();
-    let changes = MetadataChanges {
+    let requested = MetadataChanges {
         mode: kani::any(),
         accessed: any_time(),
         modified: any_time(),
     };
-    let result = change_metadata_at(
+    let Ok(changes) = requested.prepare() else {
+        return;
+    };
+    let result = change(
         &file(DIRECTORY),
         name_of(&bytes),
         any_expected_object(),
@@ -858,7 +796,7 @@ fn check_change_metadata_at() {
         assert!(IS_EXPECTED_OBJECT.load(Ordering::Relaxed));
     }
     kani::cover!(
-        result.is_ok() && changes.mode.is_some() && changes.has_times(),
+        result.is_ok() && changes.mode.is_some() && changes.times.is_some(),
         "the expected object changes"
     );
     kani::cover!(is_stale, "another object is stale");
@@ -874,22 +812,20 @@ syscall_proof! {
     #[kani::unwind(5)]
     #[cfg(target_os = "linux")]
     fn change_metadata_at_changes_only_the_handle_that_showed_the_expected_object() {
-        EXPECTED_ACCESS_BITS.store(OFlags::PATH.bits(), Ordering::Relaxed);
-        EXPECTED_OPEN_FLAGS.store(0, Ordering::Relaxed);
-        check_change_metadata_at();
+        EXPECTED_OPEN_FLAGS.store(OFlags::PATH.bits(), Ordering::Relaxed);
+        check_change_metadata_at(change_metadata_at);
     }
 }
 
 syscall_proof! {
     /// Without `O_PATH` (macOS), `change_metadata_at` changes by name, without following a link,
     /// only the name whose stat showed the expected object.
-    #[kani::stub(crate::filesystem::share::unix::path_handle_flag, without_path_handles)]
     #[kani::stub(crate::filesystem::share::unix::stat_at, name_stat_model)]
     #[kani::stub(rustix::fs::chmodat, named_chmodat_model)]
     #[kani::stub(rustix::fs::utimensat, named_utimensat_model)]
     #[kani::unwind(5)]
     fn change_metadata_at_by_name_changes_only_the_name_that_showed_the_expected_object() {
-        check_change_metadata_at();
+        check_change_metadata_at(change_named_metadata_at);
     }
 }
 
@@ -908,9 +844,20 @@ syscall_proof! {
             0 => {
                 let mode = kani::any();
                 REQUESTED_MODE.store(mode, Ordering::Relaxed);
-                set_mode_file(&file(DIRECTORY), mode).is_ok()
+                set_mode_file(&Object::Directory(file(DIRECTORY)), mode).is_ok()
             }
-            1 => set_times_file(&file(DIRECTORY), any_time(), any_time()).is_ok(),
+            1 => {
+                let requested = MetadataChanges {
+                    accessed: any_time(),
+                    modified: any_time(),
+                    ..MetadataChanges::default()
+                };
+                requested.prepare().is_ok_and(|changes| {
+                    changes.times.is_some_and(|times| {
+                        set_times_file(&Object::Directory(file(DIRECTORY)), &times).is_ok()
+                    })
+                })
+            }
             2 => statfs(&file(DIRECTORY)).is_ok(),
             3 => sync_data(&file(DIRECTORY)).is_ok(),
             _ => sync_directory(&file(DIRECTORY)).is_ok(),
@@ -923,48 +870,12 @@ syscall_proof! {
     }
 }
 
-fn created_stat_at_model(directory: &File, name: &str) -> Result<Stat, FileError> {
-    assert_eq!(directory.as_raw_fd(), DIRECTORY);
-    assert_leaf(name, 0);
-    CHECKED_NAME_ADDRESS.store(name.as_ptr() as usize, Ordering::Relaxed);
-    checked_stat()
-}
-
-fn created_change_metadata_at_model(
-    directory: &File,
-    name: &str,
-    expected: ObjectId,
-    changes: &MetadataChanges,
-) -> Result<Stat, FileError> {
-    assert_eq!(directory.as_raw_fd(), DIRECTORY);
-    assert_leaf(name, 0);
-    assert!(expected.kind == Kind::Directory);
-    assert!(changes.mode == Some(REQUESTED_MODE.load(Ordering::Relaxed)));
-    assert!(!changes.has_times());
-    if kani::any() {
-        Ok(Stat {
-            identity: expected.file,
-            generation: expected.generation,
-            kind: Kind::Directory,
-            mode: changes.mode,
-            link_count: 1,
-            size: 0,
-            accessed: None,
-            modified: None,
-            changed: None,
-        })
-    } else {
-        Err(map_errno(errno()))
-    }
-}
-
 syscall_proof! {
     /// Directory leaf syscalls accept only validated leaves (and validated link targets), read a
     /// link only after its name showed the expected object, mask `mkdirat` mode, return a
     /// directory stat for `create_directory_at` and a symlink stat for `symlink_at`, never follow
     /// links on `linkat`, and pass `REMOVEDIR` only for `rmdir`.
-    #[kani::stub(crate::filesystem::share::unix::stat_at, created_stat_at_model)]
-    #[kani::stub(crate::filesystem::share::unix::change_metadata_at, created_change_metadata_at_model)]
+    #[kani::stub(crate::filesystem::share::unix::stat_at, name_stat_model)]
     #[kani::stub(rustix::fs::mkdirat, mkdirat_model)]
     #[kani::stub(rustix::fs::readlinkat, readlinkat_model)]
     #[kani::stub(rustix::fs::symlinkat, symlinkat_model)]
@@ -1044,31 +955,6 @@ syscall_proof! {
     }
 }
 
-syscall_proof! {
-    /// `known_kind` keeps a listed kind, and stats only an unknown one, through the listed
-    /// directory, by the listed name, without following a link.
-    #[kani::stub(rustix::fs::statx::statx, statx_model)]
-    #[kani::unwind(5)]
-    #[cfg(target_os = "linux")]
-    fn an_unknown_entry_is_statted_only_by_its_own_name() {
-        let bytes = kani::any();
-        let name = name_of(&bytes);
-        LEAF_ADDRESS[0].store(name.as_ptr() as usize, Ordering::Relaxed);
-        LEAF_LENGTH[0].store(name.len(), Ordering::Relaxed);
-        LEAVES_ACCEPTED.store(1, Ordering::Relaxed);
-        let listed = kind_from(kani::any_where(|kind: &u8| *kind < 8));
-        let kind = known_kind(&file(DIRECTORY), name, listed);
-        let is_statted = STATTED_BY_NAME.load(Ordering::Relaxed);
-        assert!(is_statted == (listed == Kind::Other));
-        if listed != Kind::Other {
-            assert!(kind == listed);
-        }
-        kani::cover!(is_statted && kind == Kind::Directory, "an unknown kind is found");
-        kani::cover!(is_statted && kind == Kind::Other, "an unknown kind stays unknown");
-        kani::cover!(!is_statted, "a known kind is kept");
-    }
-}
-
 #[kani::proof]
 #[kani::unwind(2)]
 fn host_file_types_map_to_their_own_kind() {
@@ -1138,22 +1024,26 @@ fn open_root_model<Fd: AsFd, P: rustix::path::Arg>(
 #[kani::stub(<std::os::fd::OwnedFd as std::ops::Drop>::drop, close_model)]
 #[cfg(target_os = "linux")]
 fn open_share_root_opens_only_a_plain_absolute_source_once() {
-    let choice = kani::any_where(|choice: &usize| *choice < 7);
-    let (source, is_plain) = [
-        ("/", true),
-        ("/a/b", true),
-        ("/a..", true),
-        ("", false),
-        ("a/b", false),
-        ("/..", false),
-        ("/a/../b", false),
-    ][choice];
+    // Each source is a case of its own, which keeps the search in it concrete.
+    match kani::any_where(|choice: &u8| *choice < 7) {
+        0 => check_root_source("/", true),
+        1 => check_root_source("/a/b", true),
+        2 => check_root_source("/a..", true),
+        3 => check_root_source("", false),
+        4 => check_root_source("a/b", false),
+        5 => check_root_source("/..", false),
+        _ => check_root_source("/a/../b", false),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_root_source(source: &str, is_plain: bool) {
     PATH_ADDRESS.store(source.as_ptr() as usize, Ordering::Relaxed);
     PATH_LENGTH.store(source.len(), Ordering::Relaxed);
     let result = crate::filesystem::share::open_share_root(Path::new(source));
     assert!(ROOT_OPENS.load(Ordering::Relaxed) == usize::from(is_plain));
     assert!(is_plain || result.is_err());
-    kani::cover!(result.is_ok() && choice == 1, "a plain source opens");
+    kani::cover!(result.is_ok() && source.len() == 4, "a plain source opens");
     kani::cover!(result.is_err() && is_plain, "a refused open ends the call");
-    kani::cover!(choice == 6, "a `..` segment is refused");
+    kani::cover!(source.len() == 7, "a `..` segment is refused");
 }

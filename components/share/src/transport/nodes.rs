@@ -3,24 +3,19 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use super::{MAX_DIRECTORIES, MAX_HANDLES, QUEUE_SIZE, State};
-use terra_limits::{MAX_DIRECTORY_LISTING_BYTES, MAX_SHARE_PATH_BYTES};
+use super::State;
+use terra_limits::{MAX_DIRECTORY_LISTING_BYTES, MAX_SHARE_PATH_BYTES, MAX_VM_OPEN_FILES};
 
 use crate::terra::share::host;
 use crate::wire;
 
 pub(super) const ROOT: u64 = 1;
 
-pub(super) type NodeKey = ((u64, u64, u64), u64, host::FileKind);
-const _: () = assert!(MAX_DIRECTORIES + MAX_HANDLES + 2 * QUEUE_SIZE as usize <= u16::MAX as usize);
+pub(super) type NodeKey = ((u64, u64, u64), host::FileKind);
 
 pub(super) fn node_key(object: &host::Object) -> NodeKey {
     let identity = &object.identity;
-    (
-        (identity.volume, identity.high, identity.low),
-        object.generation,
-        object.kind,
-    )
+    ((identity.low, identity.high, identity.volume), object.kind)
 }
 
 /// The name a node was last seen under. Paths follow these links, so a renamed directory takes the
@@ -41,12 +36,15 @@ pub(super) struct NodeRecord {
     /// `None` for the root, and for a node whose last known name is gone.
     place: Option<Place>,
     pub lookups: u64,
+    /// The guest's open handles on this node.
     holds: u16,
     /// The nodes whose place names this one; they keep it in the table.
     children: u32,
     /// [`State::namespace_changes`] when a rename or removal last changed this node's names.
     renamed_at: u64,
 }
+
+const _: () = assert!(MAX_VM_OPEN_FILES <= u16::MAX as usize);
 
 impl NodeRecord {
     pub fn new(object: host::Object) -> Self {
@@ -74,7 +72,7 @@ impl NodeRecord {
 pub(super) struct Location {
     base: Option<Arc<host::Opened>>,
     path: String,
-    object: host::Object,
+    pub object: host::Object,
 }
 
 impl Location {
@@ -99,11 +97,8 @@ pub(super) fn locate(state: &State, id: u64) -> Result<Location, i32> {
     let mut current = id;
     while current != ROOT {
         let record = state.nodes.get(&current).ok_or(wire::ESTALE)?;
-        if record.holds > 0
-            && let Some(directory) = state
-                .directories
-                .values()
-                .find(|directory| directory.node == current)
+        if record.object.kind == host::FileKind::Directory
+            && let Some(directory) = open_handle_on(state, current, record, HandleAccess::Any)
         {
             base = Some(Arc::clone(&directory.opened));
             break;
@@ -124,27 +119,41 @@ pub(super) fn locate(state: &State, id: u64) -> Result<Location, i32> {
     })
 }
 
-/// Returns a file handle that `suits` on the node, which outlives its names, or else where the node
-/// was last seen.
-pub(super) fn locate_opened(
-    state: &State,
-    id: u64,
-    suits: impl Fn(&OpenHandle) -> bool,
-) -> Result<Location, i32> {
+#[derive(Clone, Copy)]
+pub(super) enum HandleAccess {
+    Any,
+    Writable,
+}
+
+pub(super) fn locate_opened(state: &State, id: u64, access: HandleAccess) -> Result<Location, i32> {
     let record = state.nodes.get(&id).ok_or(wire::ENOENT)?;
-    if record.holds > 0
-        && let Some(file) = state
-            .handles
-            .values()
-            .find(|file| file.node == id && suits(file))
-    {
+    if let Some(open) = open_handle_on(state, id, record, access) {
         return Ok(Location {
-            base: Some(Arc::clone(&file.opened)),
+            base: Some(Arc::clone(&open.opened)),
             path: String::new(),
             object: record.object,
         });
     }
     locate(state, id)
+}
+
+fn open_handle_on<'a>(
+    state: &'a State,
+    node: u64,
+    record: &NodeRecord,
+    access: HandleAccess,
+) -> Option<&'a OpenHandle> {
+    if record.holds == 0 {
+        return None;
+    }
+    state
+        .handles
+        .range((node, 0)..=(node, u64::MAX))
+        .map(|(_, handle)| handle)
+        .find(|handle| match access {
+            HandleAccess::Any => true,
+            HandleAccess::Writable => handle.kind.is_writable(),
+        })
 }
 
 /// Refuses a new `name` in `parent` that [`locate`] could not return once no directory above it is
@@ -165,17 +174,29 @@ pub(super) fn ensure_reachable(state: &State, parent: u64, name: &str) -> Result
     Ok(())
 }
 
+/// An open file or directory.
 pub(super) struct OpenHandle {
-    pub node: u64,
-    pub is_writable: bool,
     pub opened: Arc<host::Opened>,
+    pub kind: OpenKind,
 }
 
-#[derive(Clone)]
-pub(super) struct OpenDirectory {
-    pub node: u64,
-    pub opened: Arc<host::Opened>,
-    pub snapshot: Arc<futures::lock::Mutex<Option<DirectoryListing>>>,
+pub(super) enum OpenKind {
+    File { is_writable: bool },
+    Directory(Arc<futures::lock::Mutex<Option<DirectoryListing>>>),
+}
+
+impl OpenKind {
+    pub fn is_writable(&self) -> bool {
+        matches!(self, Self::File { is_writable: true })
+    }
+
+    pub fn matches_entry_type(&self, entry_type: host::EntryType) -> bool {
+        matches!(
+            (self, entry_type),
+            (Self::File { .. }, host::EntryType::NonDirectory)
+                | (Self::Directory(_), host::EntryType::Directory)
+        )
+    }
 }
 
 static DIRECTORY_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -251,7 +272,7 @@ pub(super) fn intern_node(
         }
         return Ok(id);
     }
-    if !state.has_room_for(1) {
+    if !state.has_room_for_a_node() {
         return Err(wire::EMFILE);
     }
     let id = take_id(&mut state.next_node);
@@ -392,15 +413,8 @@ pub(super) fn clear_runtime(state: &mut State) {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
-
-    pub(in crate::transport) fn listing(entries: Vec<host::DirectoryEntry>) -> DirectoryListing {
-        DirectoryListing {
-            entries,
-            reserved_bytes: 0,
-        }
-    }
 
     #[test]
     fn directory_cache_budget_is_shared() {
@@ -423,7 +437,6 @@ pub(super) mod tests {
                 high: 0,
                 low,
             },
-            generation: 0,
             kind,
         }
     }
@@ -468,28 +481,26 @@ pub(super) mod tests {
     #[test]
     fn a_new_node_does_not_take_a_reserved_slot() {
         let mut state = mounted(2);
-        state.reserved.nodes = 1;
+        state.reserved_nodes = 1;
         assert_eq!(
             intern_node(&mut state, ROOT, "a", &file(2), 0),
             Err(wire::EMFILE)
         );
-        state.reserved.nodes = 0;
+        state.reserved_nodes = 0;
         assert!(intern_node(&mut state, ROOT, "a", &file(2), 0).is_ok());
     }
 
     /// A host inode reused by another kind of file, or by a later regular file, gets its own node.
     #[test]
-    fn a_reused_identity_of_another_kind_or_generation_is_not_the_old_node() {
+    fn a_reused_number_of_another_kind_or_birth_time_is_not_the_old_node() {
         let mut state = mounted(8);
         let old = intern(&mut state, ROOT, "a", file(2));
         let other_kind = intern(&mut state, ROOT, "a", directory(2));
-        let later = host::Object {
-            generation: 1,
-            ..file(2)
-        };
-        let other_generation = intern(&mut state, ROOT, "a", later);
+        let mut later = file(2);
+        later.identity.high = 1;
+        let other_birth_time = intern(&mut state, ROOT, "a", later);
         assert_ne!(old, other_kind);
-        assert_ne!(old, other_generation);
+        assert_ne!(old, other_birth_time);
         assert_eq!(intern(&mut state, ROOT, "a", file(2)), old);
     }
 

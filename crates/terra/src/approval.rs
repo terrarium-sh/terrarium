@@ -2,8 +2,10 @@
 
 use crate::cli::TrustArgs;
 use crate::policy::mount;
-use crate::recipe::resolve::{FileHashes, ResolvedRecipe, Source};
-use crate::recipe::{Recipe, SHA256_HEX_LEN, build_review_value, merge_env_file};
+use crate::recipe::resolve::{FileHashes, ResolvedRecipe};
+use crate::recipe::{
+    ExternalRecipeFile, LoadedRecipe, Recipe, SHA256_HEX_LEN, build_review_value, merge_env_file,
+};
 use crate::render::{Note, build_review_notes, escape_printable_path, render_review_yaml};
 use crate::staging::StagedFile;
 use crate::state::{self, BoxRef, PinnedPaths};
@@ -74,7 +76,7 @@ pub(crate) struct RecipeReview {
     pub(crate) bx: BoxRef,
     pub(crate) written: Recipe,
     recipe: Recipe,
-    source: Source,
+    file: Option<ExternalRecipeFile>,
     is_recipe_changed: bool,
     previous_paths: Option<PinnedPaths>,
     hashes: FileHashes,
@@ -82,30 +84,25 @@ pub(crate) struct RecipeReview {
 
 /// Review a recipe that replaces the applied one, whatever that is.
 pub(crate) fn review_recipe(target: ResolvedRecipe) -> Result<RecipeReview> {
-    let (written, hashes) = target.read_for_review()?;
-    RecipeReview::new(target, written, hashes, None)
+    RecipeReview::new(target.load()?, None)
 }
 
 impl RecipeReview {
-    /// `applied` is the recipe the box keeps if `written` equals it. With `None`, a recipe from a
-    /// file always counts as changed.
-    pub(crate) fn new(
-        target: ResolvedRecipe,
-        written: Recipe,
-        hashes: FileHashes,
-        applied: Option<&Recipe>,
-    ) -> Result<Self> {
-        let ResolvedRecipe { bx, source, .. } = target;
-        let is_recipe_changed = match &source {
-            Source::Applied => false,
-            Source::File(_) | Source::Artifact(_) => applied != Some(&written),
-        };
+    /// With `applied` set, an equivalent recipe keeps the box's saved text.
+    pub(crate) fn new(loaded: LoadedRecipe, applied: Option<&Recipe>) -> Result<Self> {
+        let LoadedRecipe {
+            bx,
+            written,
+            hashes,
+            file,
+        } = loaded;
+        let is_recipe_changed = file.is_some() && applied != Some(&written);
         Ok(Self {
             recipe: bx.resolve_workload_paths(written.clone())?,
             previous_paths: bx.load_pinned_paths()?,
             bx,
             written,
-            source,
+            file,
             is_recipe_changed,
             hashes,
         })
@@ -141,12 +138,10 @@ impl RecipeReview {
         Ok(ApprovedRecipe {
             bx: self.bx,
             recipe: self.recipe,
-            changed_recipe: match self.source {
-                Source::File(file) | Source::Artifact(file) if self.is_recipe_changed => {
-                    Some(file.text)
-                }
-                Source::Applied | Source::File(_) | Source::Artifact(_) => None,
-            },
+            changed_recipe: self
+                .file
+                .filter(|_| self.is_recipe_changed)
+                .map(|file| file.text),
             changed_paths: are_paths_changed.then_some(paths),
             hashes: self.hashes,
         })
@@ -243,9 +238,9 @@ impl RecipeReview {
         is_at_a_terminal: bool,
     ) -> Result<String> {
         let bx = &self.bx;
-        let mut page = match &self.source {
-            Source::Applied => format!("reviewing {bx}'s saved recipe:\n"),
-            Source::File(file) | Source::Artifact(file) => {
+        let mut page = match &self.file {
+            None => format!("reviewing {bx}'s saved recipe:\n"),
+            Some(file) => {
                 format!(
                     "reviewing {} for {bx}:\n",
                     escape_printable_path(&file.from)
@@ -774,9 +769,7 @@ workload: {network: {enabled: false}, mounts: ['./link:/share:ro']}
         approved.apply(&[]).unwrap();
         let approve_applied = |effect| {
             let applied = bx.read_applied_recipe().unwrap();
-            let target = target(reviewed);
-            let (written, hashes) = target.read_for_review()?;
-            RecipeReview::new(target, written, hashes, Some(&applied))?.approve(
+            RecipeReview::new(target(reviewed).load()?, Some(&applied))?.approve(
                 ApprovalMode::Apply,
                 &NO_TRUST,
                 effect,

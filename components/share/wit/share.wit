@@ -22,17 +22,15 @@ interface host {
         nanoseconds: u32,
     }
 
+    /// Tells one host object from every other and, where the host can, from an earlier one.
     record identity {
         volume: u64,
         high: u64,
         low: u64,
     }
 
-    /// One host object. The generation tells a file or directory from an earlier one that had the
-    /// same identity; it is 0 where the host cannot tell.
     record object {
         identity: identity,
-        generation: u64,
         kind: file-kind,
     }
 

@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+pub(crate) use load::{ExternalRecipeFile, LoadedRecipe};
 use terra_runtime::component::AccessMode;
 pub(crate) use validate::validate;
 use validate::validate_env;

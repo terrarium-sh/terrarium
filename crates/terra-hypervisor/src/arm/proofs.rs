@@ -1,6 +1,8 @@
 use super::psci::PsciAction::{PowerOffCaller, Return, StartCpu, StopMachine};
 use super::psci::{PsciCall, decide};
-use super::{ArmDebugOsAccess, ArmMmioAccess, MmioRead, MmioWrite, VcpuAction, VcpuExit};
+use super::{
+    ArmDebugOsAccess, ArmMmioAccess, ArmMmioError, MmioRead, MmioWrite, VcpuAction, VcpuExit,
+};
 use terra_limits::ARM_MAX_VCPUS;
 
 /// Only the four debug OS registers trap as ignored writes or zero reads.
@@ -97,14 +99,9 @@ fn psci_only_starts_an_offline_cpu_at_a_valid_entry() {
     kani::cover!(action == Return(0));
 }
 
-fn ignore_error_text(_: std::fmt::Arguments<'_>) -> String {
-    String::new()
-}
-
 /// Only HVC and decodable data aborts can resume. Stores read and mask the source register,
 /// loads extend to the destination width, and neither touches register 31.
 #[kani::proof]
-#[kani::stub(std::fmt::format, ignore_error_text)]
 #[kani::unwind(6)]
 fn mmio_aborts_check_register_access() {
     let syndrome: u64 = kani::any();
@@ -116,7 +113,15 @@ fn mmio_aborts_check_register_access() {
     let access = ArmMmioAccess::decode(syndrome);
     assert!(matches!(access, Ok(None)) == (exception == 0x16));
     assert!(matches!(access, Ok(Some(_))) == is_valid);
-    kani::cover!(access.is_err());
+    let expected_error = match exception {
+        0x16 => None,
+        0x24 | 0x25 if is_valid => None,
+        0x24 | 0x25 => Some(ArmMmioError::UndecodableDataAbort(syndrome)),
+        _ => Some(ArmMmioError::UnexpectedException(syndrome)),
+    };
+    assert!(access.err() == expected_error);
+    kani::cover!(matches!(access, Err(ArmMmioError::UndecodableDataAbort(_))));
+    kani::cover!(matches!(access, Err(ArmMmioError::UnexpectedException(_))));
     kani::cover!(matches!(access, Ok(None)));
     let Ok(Some(access)) = access else {
         return;
@@ -148,12 +153,16 @@ fn mmio_aborts_check_register_access() {
         assert!(exit == VcpuExit::MmioWrite(write));
         let done = resume.unwrap();
         assert!(done.value == 0 && done.register.is_none());
-        assert!(load.is_err());
+        assert!(
+            load == Err(ArmMmioError::UnexpectedCompletion(VcpuAction::MmioRead(
+                data
+            )))
+        );
         kani::cover!(register == 31);
         kani::cover!(register < 31 && value != 0);
     } else {
         assert!(exit == VcpuExit::MmioRead(MmioRead { address, width }));
-        assert!(resume.is_err());
+        assert!(resume == Err(ArmMmioError::UnexpectedCompletion(VcpuAction::Reenter)));
         let is_signed = syndrome & (1 << 21) != 0;
         let is_negative = is_signed && low > (mask >> 1);
         let extended = if is_negative { low | !mask } else { low };

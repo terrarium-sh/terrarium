@@ -158,18 +158,26 @@ pub(crate) fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
 }
 
 pub fn create_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let file = open_regular_file_for_write(path, true)?;
+    let file = open_regular_file_for_write(path, WriteOpen::CreateIfMissing)?;
     file.set_len(0)?;
     Ok(file)
 }
 
-/// `create` permits an absent path; existing files retain their contents.
+#[derive(Clone, Copy)]
+pub(crate) enum WriteOpen {
+    Existing,
+    CreateIfMissing,
+}
+
+/// Existing files retain their contents.
 pub(crate) fn open_regular_file_for_write(
     path: &Path,
-    create: bool,
+    mode: WriteOpen,
 ) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(create);
+    options
+        .write(true)
+        .create(matches!(mode, WriteOpen::CreateIfMissing));
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     open_regular_file_no_follow(path, &mut options)
@@ -202,41 +210,23 @@ pub(crate) fn open_regular_file_no_follow(
     Ok(file)
 }
 
-pub(crate) fn reserve_staging_directory(parent: &Path, prefix: &str) -> anyhow::Result<PathBuf> {
-    use anyhow::Context;
-    let mut attempt = 0_u64;
-    loop {
-        let path = parent.join(format!(".{prefix}.{}.{attempt}", std::process::id()));
-        match std::fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                attempt = attempt
-                    .checked_add(1)
-                    .context("too many staging directories")?;
-            }
-            Err(error) => return Err(error).context("creating staging directory"),
-        }
-    }
-}
-
 #[cfg(test)]
-pub(crate) fn build_test_child_command() -> std::process::Command {
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", "sys::tests::wait_for_test_input"])
-        .env("TERRA_TEST_CHILD", "1")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    command
-}
-
-#[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::assert_matches;
     use std::fs::TryLockError;
     use std::io::Write as _;
+
+    pub(crate) fn build_test_child_command() -> std::process::Command {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "sys::tests::wait_for_test_input"])
+            .env("TERRA_TEST_CHILD", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    }
 
     /// Parallel spawns retain forked lock descriptors until exec closes them.
     fn wait_for_lock_release(mut probe_lock: impl FnMut() -> Result<(), TryLockError>) {
@@ -495,18 +485,16 @@ mod tests {
         let mut child = build_test_child_command().spawn().unwrap();
         let pid = child.id();
         let started = read_process_start_time(pid).unwrap();
-        for identity in [None, Some(started + 1)] {
-            assert_eq!(
-                terminate_process(pid, identity).unwrap(),
-                SignalResult::IdentityUnknown
-            );
-            assert!(child.try_wait().unwrap().is_none());
-        }
-        let result = terminate_process(pid, Some(started)).unwrap();
+        assert_eq!(
+            terminate_process(pid, started.wrapping_add(1)).unwrap(),
+            SignalResult::IdentityUnknown
+        );
+        assert!(child.try_wait().unwrap().is_none());
+        let result = terminate_process(pid, started).unwrap();
         assert_eq!(result, SignalResult::Sent);
         assert!(!child.wait().unwrap().success());
         assert_eq!(
-            terminate_process(pid, Some(started)).unwrap(),
+            terminate_process(pid, started).unwrap(),
             SignalResult::IdentityUnknown
         );
     }

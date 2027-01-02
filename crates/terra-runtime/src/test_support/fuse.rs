@@ -40,7 +40,6 @@ pub const STATFS: u32 = 17;
 pub const RELEASE: u32 = 18;
 pub const FSYNC: u32 = 20;
 pub const SETXATTR: u32 = 21;
-pub const FLUSH: u32 = 25;
 pub const INIT: u32 = 26;
 pub const OPENDIR: u32 = 27;
 pub const READDIR: u32 = 28;
@@ -190,7 +189,7 @@ pub fn link_body(node: u64, name: &str) -> Vec<u8> {
 /// SETATTR of the mode and the size, whichever are given.
 #[must_use]
 pub fn setattr_body(mode: Option<u32>, size: Option<u64>) -> Vec<u8> {
-    let mut body = vec![0; 84];
+    let mut body = vec![0; 88];
     let valid = u32::from(mode.is_some()) | (u32::from(size.is_some()) << 3);
     body[..4].copy_from_slice(&valid.to_le_bytes());
     body[16..24].copy_from_slice(&size.unwrap_or(0).to_le_bytes());

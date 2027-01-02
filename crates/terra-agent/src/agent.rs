@@ -179,9 +179,7 @@ impl Agent {
             self.diagnostic.record(b"terra: running setup...\n");
         }
         // Only the host's `setup --timeout` bounds setup.
-        console
-            .run_hooks(&plan.setup, Duration::MAX, &self.stop)
-            .await?;
+        console.run_hooks(&plan.setup, None, &self.stop).await?;
         self.diagnostic.record_boot_stage("workload_ready");
         Ok(())
     }
@@ -194,7 +192,7 @@ impl Agent {
         let started = async {
             enter_workdir(plan)?;
             console
-                .run_hooks(&plan.on_start, HOOK_TIMEOUT, &self.stop)
+                .run_hooks(&plan.on_start, Some(HOOK_TIMEOUT), &self.stop)
                 .await
         }
         .await;
@@ -263,7 +261,7 @@ impl Console {
     async fn run_hooks(
         &self,
         lines: &[String],
-        timeout: Duration,
+        timeout: Option<Duration>,
         cancellation: &CancellationToken,
     ) -> Result<()> {
         for line in lines {
@@ -275,7 +273,9 @@ impl Console {
     /// Runs every hook, reporting a failure on the console instead of stopping at it.
     async fn run_stop_hooks(&self, lines: &[String], cancellation: &CancellationToken) {
         for line in lines {
-            if let Err(error) = run_hook(line, self.pts.as_fd(), HOOK_TIMEOUT, cancellation).await {
+            if let Err(error) =
+                run_hook(line, self.pts.as_fd(), Some(HOOK_TIMEOUT), cancellation).await
+            {
                 self.say(&format!("terra-agent: stop hook failed: {error:#}"))
                     .await;
             }
@@ -357,7 +357,7 @@ fn enter_workdir(plan: &Plan) -> Result<()> {
 async fn run_hook(
     line: &str,
     terminal: BorrowedFd<'_>,
-    timeout: Duration,
+    timeout: Option<Duration>,
     cancellation: &CancellationToken,
 ) -> Result<()> {
     let mut command = crate::recipe_shell_command(line, terminal)?;
@@ -542,7 +542,7 @@ mod tests {
         console
             .run_hooks(
                 &["printf 'hook\\nlast'".to_string()],
-                HOOK_TIMEOUT,
+                Some(HOOK_TIMEOUT),
                 &CancellationToken::new(),
             )
             .await
@@ -633,7 +633,7 @@ mod tests {
             run_hook(
                 "printf 'start\\n'; sleep 1; printf 'stop\\n' >&2",
                 pts.as_fd(),
-                HOOK_TIMEOUT,
+                Some(HOOK_TIMEOUT),
                 &CancellationToken::new(),
             )
             .await
@@ -653,7 +653,7 @@ mod tests {
         let error = run_hook(
             "printf 'stopping\\n' >&2; exit 7",
             pts.as_fd(),
-            HOOK_TIMEOUT,
+            Some(HOOK_TIMEOUT),
             &CancellationToken::new(),
         )
         .await
@@ -669,7 +669,7 @@ mod tests {
         run_hook(
             "sleep 3 & printf done",
             pts.as_fd(),
-            HOOK_TIMEOUT,
+            Some(HOOK_TIMEOUT),
             &CancellationToken::new(),
         )
         .await
@@ -689,9 +689,10 @@ mod tests {
         let line = format!("echo $$ > {}; exec sleep 600", pid_file.display());
         let worker_cancellation = cancellation.clone();
         let (_terminal, pts) = open_terminal();
-        let worker = tokio::spawn(async move {
-            run_hook(&line, pts.as_fd(), HOOK_TIMEOUT, &worker_cancellation).await
-        });
+        let worker =
+            tokio::spawn(
+                async move { run_hook(&line, pts.as_fd(), None, &worker_cancellation).await },
+            );
         let pid = crate::read_pid_file(&pid_file).await;
         cancellation.cancel();
         let error = tokio::time::timeout(Duration::from_secs(3), worker)

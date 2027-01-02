@@ -299,7 +299,7 @@ mod tests {
         let (bx, _home) = create_box_in(dir.path());
         let lock = bx.lock_run().unwrap();
         BoxRef::mark_setting_up(&lock).unwrap();
-        let mut child = sys::build_test_child_command().spawn().unwrap();
+        let mut child = sys::tests::build_test_child_command().spawn().unwrap();
         publish_host_pid(&bx, child.id());
         assert_matches!(bx.get_holder().unwrap(), Holder::SettingUp);
         let error = stop_and_wait(&bx, Duration::ZERO, SetupAction::Refuse)

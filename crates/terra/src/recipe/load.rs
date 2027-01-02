@@ -1,43 +1,66 @@
 //! Reading a box's recipe, with its host paths resolved.
 
 use super::resolve::{FileHashes, RecipeFile, ResolvedRecipe, Source};
-use super::{Recipe, merge_env_file, read_recipe_text, resolve_env_file, resolve_host_paths};
+use super::{Recipe, hash_file, merge_env_file, resolve_env_file, resolve_host_paths};
 use crate::policy::mount;
-use crate::state::{BoxRef, RECIPE_FILE};
-use anyhow::{Context as _, Result};
+use crate::state::BoxRef;
+use anyhow::Result;
+use std::path::PathBuf;
+
+pub(crate) struct LoadedRecipe {
+    pub(crate) bx: BoxRef,
+    pub(crate) written: Recipe,
+    pub(crate) hashes: FileHashes,
+    pub(crate) file: Option<ExternalRecipeFile>,
+}
+
+pub(crate) struct ExternalRecipeFile {
+    pub(crate) from: PathBuf,
+    pub(crate) text: String,
+}
 
 impl ResolvedRecipe {
-    pub(crate) fn read_for_review(&self) -> Result<(Recipe, FileHashes)> {
-        let applied;
-        let file = match &self.source {
+    pub(crate) fn load(self) -> Result<LoadedRecipe> {
+        let Self {
+            bx,
+            source,
+            manifest_hash,
+        } = self;
+        let (written, recipe_hash, file) = match source {
             Source::Applied => {
-                applied = read_applied_recipe_file(&self.bx)?;
-                &applied
+                let applied = bx.read_applied_recipe_file()?;
+                (applied.recipe, hash_file(&applied.text), None)
             }
-            Source::File(file) | Source::Artifact(file) => file,
+            Source::File(file) | Source::Artifact(file) => {
+                let RecipeFile {
+                    from,
+                    text,
+                    raw_hash,
+                    recipe,
+                } = file;
+                (recipe, raw_hash, Some(ExternalRecipeFile { from, text }))
+            }
         };
-        Ok((
-            file.recipe.clone(),
-            FileHashes {
-                recipe_hash: file.raw_hash.clone(),
-                manifest_hash: self.manifest_hash.clone(),
+        Ok(LoadedRecipe {
+            bx,
+            written,
+            hashes: FileHashes {
+                recipe_hash,
+                manifest_hash,
             },
-        ))
-    }
-
-    pub(crate) fn read_applied_recipe_or_reuse(&self, written: &Recipe) -> Result<Recipe> {
-        match self.source {
-            Source::Applied => Ok(written.clone()),
-            Source::File(_) | Source::Artifact(_) => self.bx.read_applied_recipe(),
-        }
+            file,
+        })
     }
 }
 
-fn read_applied_recipe_file(bx: &BoxRef) -> Result<RecipeFile> {
-    let path = bx.get_dir().join(RECIPE_FILE);
-    let text = read_recipe_text(&path)
-        .with_context(|| format!("reading {}", crate::render::escape_printable_path(&path)))?;
-    RecipeFile::new(path, text)
+impl LoadedRecipe {
+    /// With no external file, `written` already contains the applied recipe.
+    pub(crate) fn read_applied_recipe_if_external(&self) -> Result<Option<Recipe>> {
+        self.file
+            .as_ref()
+            .map(|_| self.bx.read_applied_recipe())
+            .transpose()
+    }
 }
 
 impl BoxRef {
@@ -133,7 +156,7 @@ mod tests {
         let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
         // Two opens in a row would be reported as one, so the closes between them are watched too.
         let flags = inotify::WatchFlags::OPEN | inotify::WatchFlags::CLOSE_NOWRITE;
-        inotify::add_watch(&watch, bx.get_dir().join(RECIPE_FILE), flags).unwrap();
+        inotify::add_watch(&watch, bx.get_dir().join(state::RECIPE_FILE), flags).unwrap();
         let count_opens = || {
             let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
             let mut events = inotify::Reader::new(&watch, &mut buffer);

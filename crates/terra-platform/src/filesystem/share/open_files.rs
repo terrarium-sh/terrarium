@@ -19,7 +19,18 @@ pub struct OpenFiles(Arc<Semaphore>);
 /// place in the budget is free.
 pub struct Opened {
     handle: ShareHandle,
-    _permit: OwnedSemaphorePermit,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Opened {
+    /// A share root, whose place [`OpenFiles`] has set aside from the start.
+    #[must_use]
+    pub const fn root(handle: ShareHandle) -> Self {
+        Self {
+            handle,
+            _permit: None,
+        }
+    }
 }
 
 impl Deref for Opened {
@@ -70,7 +81,7 @@ impl OpenFiles {
         let (result, handle) = open()?;
         let opened = Opened {
             handle,
-            _permit: permit,
+            _permit: Some(permit),
         };
         Ok((result, opened))
     }

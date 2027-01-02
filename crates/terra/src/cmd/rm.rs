@@ -1,5 +1,4 @@
-//! `terra rm` - throw a box away. The recipe is kept unless `--purge`, and
-//! `--force` takes the box from a running VM.
+//! Remove box state, preserving the recipe unless the caller requests a purge.
 
 use crate::cmd::stop::{SetupAction, stop_and_wait};
 use crate::recipe::resolve;
@@ -44,7 +43,7 @@ pub(crate) fn remove_locked_box(bx: &BoxRef, recipe_fate: RecipeFate) -> Result<
     let kept_recipe =
         recipe_fate == RecipeFate::Keep && state_dir.join(state::RECIPE_FILE).exists();
     let paths = list_removable_paths(state_dir, kept_recipe)?;
-    let removed_dir = crate::sys::reserve_staging_directory(state_dir, "removing")?;
+    let removed_dir = reserve_staging_directory(state_dir)?;
     stage_removal(&paths, &removed_dir)?;
     std::fs::remove_dir_all(&removed_dir).with_context(|| {
         format!(
@@ -63,6 +62,22 @@ pub(crate) fn remove_locked_box(bx: &BoxRef, recipe_fate: RecipeFate) -> Result<
         sweep_project_state_dir(project_state_dir);
     }
     Ok(())
+}
+
+fn reserve_staging_directory(parent: &Path) -> Result<PathBuf> {
+    let mut attempt = 0_u64;
+    loop {
+        let path = parent.join(format!(".removing.{}.{attempt}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt = attempt
+                    .checked_add(1)
+                    .context("too many staging directories")?;
+            }
+            Err(error) => return Err(error).context("creating staging directory"),
+        }
+    }
 }
 
 /// The setup stamp comes first, so a box whose removal is killed midway needs setup.
@@ -211,7 +226,9 @@ mod tests {
         std::fs::write(bx.get_dir().join(state::ROOTFS_FILE), b"image").unwrap();
         let lock = bx.lock_run().unwrap();
         BoxRef::mark_running(&lock).unwrap();
-        let mut child = crate::sys::build_test_child_command().spawn().unwrap();
+        let mut child = crate::sys::tests::build_test_child_command()
+            .spawn()
+            .unwrap();
         publish_host_pid(&bx, child.id());
 
         let args = crate::cli::RmArgs {
@@ -268,7 +285,7 @@ mod tests {
         std::fs::write(bx.get_dir().join(state::ROOTFS_FILE), b"image").unwrap();
         let lock = bx.lock_run().unwrap();
         BoxRef::mark_running(&lock).unwrap();
-        let mut command = crate::sys::build_test_child_command();
+        let mut command = crate::sys::tests::build_test_child_command();
         let inheritance = crate::sys::pass_lock(&mut command, &lock).unwrap();
         let mut child = command.spawn().unwrap();
         drop(inheritance);
@@ -299,10 +316,8 @@ mod tests {
         child.wait().unwrap();
     }
 
-    /// A setup-marked box aborts `--force` as well: the mark says the box's own
-    /// setup still owns it.
     #[test]
-    fn force_never_deletes_mid_setup() {
+    fn force_preserves_setup_without_a_published_pid() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::sys::TestHome::new();
         let bx = BoxRef::resolve(dir.path(), "dev").unwrap();
@@ -384,10 +399,8 @@ mod tests {
         );
     }
 
-    /// A box name with nothing on disk behind it is a typo far more often than
-    /// it is an idempotent second `rm`, and `terra rm dve` used to print a line
-    /// about a box nobody has and exit 0 - so a cleanup step in CI passed while
-    /// the box it was aimed at stayed exactly where it was.
+    /// The name is more likely a typo than a second `rm`, and success would let a CI cleanup step
+    /// pass while the intended box stays.
     #[test]
     fn removing_a_box_that_was_never_there_fails_rather_than_reporting_success() {
         let dir = tempfile::tempdir().unwrap();
@@ -405,8 +418,7 @@ mod tests {
         assert!(err.contains("no box 'dve'"), "{err}");
         assert!(err.contains("terra ls"), "the way to look: {err}");
 
-        // A box with state - even one whose setup died before applying a recipe,
-        // which is what lenient resolution is for - is still removed.
+        // A failed setup can leave images without an applied recipe.
         std::fs::create_dir_all(bx.get_dir()).unwrap();
         std::fs::write(bx.get_dir().join(state::ROOTFS_FILE), b"image").unwrap();
         assert_eq!(

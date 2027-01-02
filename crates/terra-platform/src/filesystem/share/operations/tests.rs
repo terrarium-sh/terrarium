@@ -668,6 +668,35 @@ fn truncation_needs_write_access() {
 }
 
 #[test]
+fn malformed_timestamps_leave_modes_and_file_contents_unchanged() {
+    let mounted = Mounted::new(AccessMode::ReadWrite);
+    mounted.write("file", "data");
+    let named = mounted.location("file");
+    let opened = kept(mounted.open("file", Access::ReadWrite));
+    let before = snapshot(&mounted.base);
+    let invalid = Time {
+        nanoseconds: 1_000_000_000,
+        ..OLD_TIME
+    };
+    for location in [&named, &opened] {
+        for size in [None, Some(0)] {
+            for (accessed, modified) in [(Some(invalid), None), (None, Some(invalid))] {
+                let changes = MetadataChanges {
+                    mode: Some(0o400),
+                    accessed,
+                    modified,
+                };
+                assert_eq!(
+                    location.at().set_attributes(size, &changes),
+                    Err(Error(EINVAL))
+                );
+            }
+        }
+    }
+    assert_eq!(snapshot(&mounted.base), before);
+}
+
+#[test]
 fn rename_unlink_and_rmdir_report_what_the_names_held() {
     let mounted = Mounted::new(AccessMode::ReadWrite);
     let root = &mounted.root;
@@ -945,23 +974,6 @@ mod unix {
         set_permissions(path, Permissions::from_mode(mode)).unwrap();
     }
 
-    /// The host's umask takes permissions from a new entry that the guest, which has already applied
-    /// its own, asked for.
-    #[test]
-    fn a_new_entry_has_the_mode_the_guest_asked_for() {
-        let mounted = Mounted::new(AccessMode::ReadWrite);
-        let root = mounted.root.at();
-        let (file, _) = root
-            .create("file", Access::Write, Disposition::Exclusive, false, 0o666)
-            .unwrap();
-        let directory = root.mkdir("directory", 0o777).unwrap();
-        for (name, stat, mode) in [("file", file, 0o666), ("directory", directory, 0o777)] {
-            let metadata = std::fs::metadata(mounted.base.join(name)).unwrap();
-            assert_eq!(metadata.permissions().mode() & 0o777, mode, "{name}");
-            assert_eq!(stat.mode.unwrap() & 0o777, mode, "{name}");
-        }
-    }
-
     #[test]
     fn metadata_and_names_need_no_read_permission() {
         let mounted = Mounted::new(AccessMode::ReadWrite);
@@ -1070,19 +1082,20 @@ mod linux {
     use std::time::Duration;
 
     use super::*;
+    use crate::filesystem::share::FileId;
 
     /// Longer than one tick of the coarsest kernel clock, so two files get two birth times.
     const PAST_ONE_TICK: Duration = Duration::from_millis(15);
 
     /// A file recreated under the inode number of a removed one is another object. Whether the
-    /// file system reuses numbers is its own choice, so the generation check is also driven
+    /// file system reuses numbers is its own choice, so the birth time check is also driven
     /// directly.
     #[test]
     fn a_file_reusing_an_inode_number_is_another_object() {
         let mounted = Mounted::new(AccessMode::ReadWrite);
         mounted.write("file", "data");
-        if mounted.location("file").object.generation == 0 {
-            eprintln!("files have no generation here");
+        if mounted.location("file").object.file.high == 0 {
+            eprintln!("files have no birth time here");
             return;
         }
         let path = mounted.base.join("file");
@@ -1095,7 +1108,7 @@ mod linux {
             mounted.write("file", "replacement");
             let new = mounted.location("file");
             assert_ne!(old.object, new.object);
-            if old.object.file == new.object.file {
+            if old.object.file.low == new.object.file.low {
                 reused += 1;
                 let before = snapshot(&mounted.base);
                 assert_all(
@@ -1113,7 +1126,10 @@ mod linux {
         let file = mounted.location("file");
         let earlier = Place {
             object: ObjectId {
-                generation: file.object.generation - 1,
+                file: FileId {
+                    high: file.object.file.high - 1,
+                    ..file.object.file
+                },
                 ..file.object
             },
             ..file
@@ -1121,7 +1137,7 @@ mod linux {
         assert_all(
             file_operations(&mounted.root, &earlier),
             Error(ESTALE),
-            "other generation",
+            "other birth time",
         );
     }
 
@@ -1135,15 +1151,15 @@ mod linux {
         let source = mounted.location("source");
         mounted.mkdir("d");
         let old = mounted.location("d");
-        if old.object.generation == 0 {
-            eprintln!("directories have no generation here");
+        if old.object.file.high == 0 {
+            eprintln!("directories have no birth time here");
             return;
         }
         std::fs::remove_dir(mounted.base.join("d")).unwrap();
         std::thread::sleep(PAST_ONE_TICK);
         let reusing = (0..256).map(|index| format!("new-{index}")).find(|name| {
             mounted.mkdir(name);
-            mounted.location(name).object.file == old.object.file
+            mounted.location(name).object.file.low == old.object.file.low
         });
         let Some(reusing) = reusing else {
             eprintln!("inode number not reused");

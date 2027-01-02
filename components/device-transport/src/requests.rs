@@ -121,7 +121,7 @@ impl RequestDevice {
         // An unaddressable ring cannot be served; wait for another doorbell.
         let head = read_split_ring_available(available_ring, size, next, read_u16).ok()??;
         *next = next.wrapping_add(1);
-        let descriptors = read(table, u64::from(size) * SPLIT_RING_DESCRIPTOR_BYTES as u64)
+        let descriptors = read(table, u64::from(size) * SPLIT_RING_DESCRIPTOR_BYTES)
             .ok()
             .and_then(|table| split_ring_chain(&table, head, size, MAX_REQUEST_DESCRIPTORS).ok());
         Some((head, descriptors.unwrap_or_default()))

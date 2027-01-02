@@ -11,12 +11,13 @@ use terra_limits::errno::{
 
 use super::{
     Access, Disposition, EntryType, FileError, Kind, MetadataChanges, Object, ObjectId,
-    ShareHandle, Stat, ensure_regular_file, native,
+    PreparedMetadataChanges, ShareHandle, Stat, ensure_regular_file, native,
 };
 use crate::filesystem::FilesystemStat;
 
 /// The longest path one native open gets: macOS takes the fewest bytes, 1,024 with the NUL.
-const MAX_NATIVE_PATH_BYTES: usize = 1023;
+/// Under Kani it is short, so that the proofs reach every cut.
+const MAX_NATIVE_PATH_BYTES: usize = if cfg!(kani) { 7 } else { 1023 };
 
 /// Where the device last saw an object: its path below the share root or a directory that is open.
 /// An empty path is the handle it starts at, whose object is not checked again.
@@ -92,9 +93,10 @@ impl<'a> Location<'a> {
     /// of a handle that is already open.
     fn parent(&self) -> Result<(Directory<'a>, &'a str), FileError> {
         self.ensure_path_fits()?;
-        let (parent, name) = match self.path.rsplit_once('/') {
-            Some(("", _)) => return Err(FileError(EINVAL)),
-            Some(names) => names,
+        // The proofs run out of memory on `rsplit_once`.
+        let (parent, name) = match self.path.as_bytes().iter().rposition(|byte| *byte == b'/') {
+            Some(0) => return Err(FileError(EINVAL)),
+            Some(end) => (&self.path[..end], &self.path[end + 1..]),
             None => ("", self.path),
         };
         Ok((self.directory_at(parent)?, name))
@@ -198,30 +200,29 @@ impl<'a> Location<'a> {
         changes: &MetadataChanges,
     ) -> Result<Stat, FileError> {
         self.start.ensure_writable()?;
+        let mut changes = changes.prepare()?;
+        if size.is_some_and(|size| i64::try_from(size).is_err()) {
+            return Err(FileError(EINVAL));
+        }
         if let Some(handle) = self.kept_handle() {
-            return change_opened(&handle.object, size, changes);
+            return change_opened(&handle.object, size, &changes);
         }
         if size.is_none() {
-            return self.change_metadata(changes);
+            return self.change_metadata(&changes);
         }
-        let mut remaining = *changes;
         let writer = match self.open_file(Access::Write) {
             Err(FileError(EACCES)) if changes.mode.is_some_and(is_owner_writable) => {
-                let mode = MetadataChanges {
-                    mode: changes.mode,
-                    ..MetadataChanges::default()
-                };
-                self.change_metadata(&mode)?;
-                remaining.mode = None;
+                let mode = changes.mode.take();
+                self.change_metadata(&PreparedMetadataChanges { mode, times: None })?;
                 self.open_file(Access::Write)?
             }
             opened => opened?,
         };
-        change_opened(&Object::File(writer), size, &remaining)
+        change_opened(&Object::File(writer), size, &changes)
     }
 
     /// The caller has checked that the share is writable.
-    fn change_metadata(&self, changes: &MetadataChanges) -> Result<Stat, FileError> {
+    fn change_metadata(&self, changes: &PreparedMetadataChanges) -> Result<Stat, FileError> {
         let (directory, name) = self.parent()?;
         native::change_metadata_at(&directory, name, self.object, changes).map_err(stale_if_missing)
     }
@@ -260,14 +261,22 @@ impl<'a> Location<'a> {
     ) -> Result<RenameOutcome, FileError> {
         self.start.ensure_same_share(new_parent.start)?;
         let directory = self.writable_directory()?;
-        let new_directory = new_parent.writable_directory()?;
+        let resolved_new_parent = if std::ptr::eq(self.start, new_parent.start)
+            && self.path == new_parent.path
+            && self.object == new_parent.object
+        {
+            None
+        } else {
+            Some(new_parent.writable_directory()?)
+        };
+        let new_directory = resolved_new_parent.as_deref().unwrap_or(&directory);
         let moved = native::stat_at(&directory, name)?.object();
-        let replaced = match native::stat_at(&new_directory, new_name) {
+        let replaced = match native::stat_at(new_directory, new_name) {
             Ok(stat) => Some(stat),
             Err(FileError(ENOENT)) => None,
             Err(error) => return Err(error),
         };
-        native::rename_at(&directory, name, &new_directory, new_name)?;
+        native::rename_at(&directory, name, new_directory, new_name)?;
         Ok(RenameOutcome { moved, replaced })
     }
 
@@ -291,7 +300,7 @@ const fn ensure_may_truncate(access: Access, truncate: bool) -> Result<(), FileE
 fn change_opened(
     object: &Object,
     size: Option<u64>,
-    changes: &MetadataChanges,
+    changes: &PreparedMetadataChanges,
 ) -> Result<Stat, FileError> {
     if size.is_some() && matches!(object, Object::Directory(_)) {
         return Err(FileError(EISDIR));
@@ -302,8 +311,8 @@ fn change_opened(
     if let Some(size) = size {
         object.set_len(size).map_err(native::map_io)?;
     }
-    if changes.has_times() {
-        native::set_times_file(object, changes.accessed, changes.modified)?;
+    if let Some(times) = &changes.times {
+        native::set_times_file(object, times)?;
     }
     native::stat_file(object)
 }

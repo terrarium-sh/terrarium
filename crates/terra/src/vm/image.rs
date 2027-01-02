@@ -174,7 +174,8 @@ impl ImageGrowth {
         &self,
         sync: impl FnOnce(&File) -> std::io::Result<()>,
     ) -> std::io::Result<bool> {
-        let image = crate::sys::open_regular_file_for_write(&self.path, false)?;
+        let image =
+            crate::sys::open_regular_file_for_write(&self.path, crate::sys::WriteOpen::Existing)?;
         let grew = image.metadata()?.len() < self.target_bytes;
         if grew {
             crate::sys::make_sparse(&image)?;

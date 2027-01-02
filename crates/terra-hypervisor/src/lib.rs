@@ -14,7 +14,10 @@ compile_error!(
     "terra runs VMs only on Linux x86_64/aarch64 (KVM), macOS aarch64 (HVF), and Windows x86_64/aarch64 (WHP)"
 );
 
-#[cfg(any(all(target_arch = "aarch64", not(target_os = "linux")), kani))]
+#[cfg_attr(
+    not(any(all(target_arch = "aarch64", not(target_os = "linux")), kani)),
+    allow(dead_code)
+)]
 mod arm;
 #[cfg(target_os = "macos")]
 mod hvf;

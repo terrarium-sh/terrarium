@@ -127,7 +127,7 @@ fn when_posix_is_unsupported(
 }
 
 #[allow(unsafe_code)]
-fn set_information<T: ?Sized>(
+pub(super) fn set_information<T: ?Sized>(
     file: &File,
     class: FILE_INFORMATION_CLASS,
     information: &T,

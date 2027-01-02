@@ -11,7 +11,7 @@ use crate::guest_runs::total_len;
 use names::{LeafRules, validate_leaf_for, validate_path_for, validate_target};
 use terra_limits::MAX_DIRECTORY_LISTING_BYTES;
 use terra_limits::errno::{
-    EISDIR, ELOOP, EMFILE, ENOTDIR, EOPNOTSUPP, EOVERFLOW, EROFS, ESTALE, EXDEV,
+    EINVAL, EISDIR, ELOOP, EMFILE, ENOTDIR, EOPNOTSUPP, EOVERFLOW, EROFS, ESTALE, EXDEV,
 };
 
 /// Opens the directory at `root`, and refuses a path that is relative or has `..`, and any link on
@@ -51,7 +51,8 @@ pub use native::file_identity;
 pub use open_files::{MIN_OPEN_FILES, OpenFiles, Opened};
 pub use operations::{Location, RenameOutcome};
 
-/// A file's identity on its host: the volume and the file's number on it.
+/// A file's identity on its host: the volume and the file's number on it. On Linux, where numbers
+/// are reused, `high` is a file's or directory's birth time, or 0 if that is no steady sign.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId {
     pub volume: u64,
@@ -102,16 +103,12 @@ pub enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectId {
     pub file: FileId,
-    pub generation: u64,
     pub kind: Kind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stat {
     pub identity: FileId,
-    /// Tells a file or directory from an earlier one that had the same identity; 0 where the host
-    /// cannot tell.
-    pub generation: u64,
     pub kind: Kind,
     pub mode: Option<u32>,
     pub link_count: u64,
@@ -126,7 +123,6 @@ impl Stat {
     pub const fn object(&self) -> ObjectId {
         ObjectId {
             file: self.identity,
-            generation: self.generation,
             kind: self.kind,
         }
     }
@@ -148,8 +144,35 @@ pub struct MetadataChanges {
 }
 
 impl MetadataChanges {
-    const fn has_times(&self) -> bool {
-        self.accessed.is_some() || self.modified.is_some()
+    fn prepare(&self) -> Result<PreparedMetadataChanges, FileError> {
+        let times = match (self.accessed, self.modified) {
+            (None, None) => None,
+            (accessed, modified) => {
+                // Two values past a second are the kernel's `UTIME_NOW` and `UTIME_OMIT` markers,
+                // which would silently change what the guest asked for.
+                for time in [accessed, modified].into_iter().flatten() {
+                    if time.nanoseconds >= 1_000_000_000 {
+                        return Err(FileError(EINVAL));
+                    }
+                }
+                Some(native::prepare_file_times(accessed, modified)?)
+            }
+        };
+        Ok(PreparedMetadataChanges {
+            mode: self.mode,
+            times,
+        })
+    }
+}
+
+struct PreparedMetadataChanges {
+    mode: Option<u32>,
+    times: Option<native::FileTimes>,
+}
+
+impl PreparedMetadataChanges {
+    const fn is_empty(&self) -> bool {
+        self.mode.is_none() && self.times.is_none()
     }
 }
 
@@ -319,7 +342,7 @@ impl ShareHandle {
         }
     }
 
-    /// Lists the directory from its start; one past [`MAX_DIRECTORY_LISTING_BYTES`] is refused.
+    /// Lists names and file types up to [`MAX_DIRECTORY_LISTING_BYTES`].
     pub fn read_directory(&self) -> Result<Vec<DirectoryEntry>, FileError> {
         collect_listing(
             native::entries(self.directory()?)?,

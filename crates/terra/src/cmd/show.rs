@@ -23,7 +23,7 @@ pub fn run(
     if args.diff {
         let target = resolve::resolve_project_recipe(name, project_dir)?;
         ensure_recipe_is_applied(&target.bx)?;
-        let diff = RecipeDiff::compare(&target)?;
+        let diff = RecipeDiff::compare(target)?;
         return print_review(&diff, args.json, || diff.render());
     }
     let bx = resolve::resolve_box(name, project_dir, Existence::MayBeMissing)?;
@@ -88,11 +88,13 @@ enum PendingAction {
 }
 
 impl RecipeDiff {
-    fn compare(target: &ResolvedRecipe) -> Result<Self> {
-        let bx = &target.bx;
-        let (written, hashes) = target.read_for_review()?;
-        let applied = target.read_applied_recipe_or_reuse(&written)?;
-        let (action, advice) = match bx.plan_recipe_update(&applied, &written)? {
+    fn compare(target: ResolvedRecipe) -> Result<Self> {
+        let loaded = target.load()?;
+        let bx = &loaded.bx;
+        let written = &loaded.written;
+        let applied = loaded.read_applied_recipe_if_external()?;
+        let applied = applied.as_ref().unwrap_or(written);
+        let (action, advice) = match bx.plan_recipe_update(applied, written)? {
             RecipeUpdate::Setup(reason) => (PendingAction::Setup, reason),
             RecipeUpdate::Reconfigure(growth) if growth.is_empty() && applied == written => (
                 PendingAction::None,
@@ -108,9 +110,9 @@ impl RecipeDiff {
         };
         Ok(Self {
             action,
-            changes: list_field_changes(&applied, &written)?,
+            changes: list_field_changes(applied, written)?,
             advice,
-            hashes,
+            hashes: loaded.hashes,
         })
     }
 
@@ -134,7 +136,7 @@ mod tests {
     use crate::state;
 
     fn preview(bx: &BoxRef, text: &str) -> Result<RecipeDiff> {
-        RecipeDiff::compare(&ResolvedRecipe::from_text(bx, text))
+        RecipeDiff::compare(ResolvedRecipe::from_text(bx, text))
     }
 
     /// The diff reads the box without its lock, so it also answers for a running one.

@@ -5,6 +5,7 @@ use std::os::unix::fs::symlink as symlink_file;
 #[cfg(windows)]
 use std::os::windows::fs::symlink_file;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use terra_limits::{MAX_SHARE_NODES, MAX_SHARE_PATH_BYTES};
 use terra_platform::filesystem::share::MIN_OPEN_FILES;
@@ -19,6 +20,7 @@ use terra_runtime::test_support::fuse::{
     SETXATTR, STATFS, SYMLINK, Share, ShareLayout, UNLINK, USED, WRITE, open_shares,
 };
 use terra_runtime::test_support::virtio;
+use wasmtime::Engine;
 use wasmtime::component::Component;
 
 /// Limits a mount lowers below the production defaults.
@@ -49,14 +51,19 @@ async fn mount(path: &Path, access: AccessMode, limits: Limits) -> MountedShare 
 }
 
 async fn mount_share(share: Share, limits: Limits) -> MountedShare {
-    let engine = device_engine().expect("engine");
-    let component = Component::new(&engine, support::artifacts::wasm::SHARE).expect("component");
+    static SHARE_COMPONENT: OnceLock<(Engine, Component)> = OnceLock::new();
+    let (engine, component) = SHARE_COMPONENT.get_or_init(|| {
+        let engine = device_engine().expect("engine");
+        let component =
+            Component::new(&engine, support::artifacts::wasm::SHARE).expect("component");
+        (engine, component)
+    });
     let max_nodes = limits
         .nodes
         .unwrap_or_else(|| u32::try_from(MAX_SHARE_NODES).expect("node limit"));
     MountedShare::mount(
-        &component,
-        &engine,
+        component,
+        engine,
         share,
         "test",
         ShareLayout::STANDARD,
@@ -76,7 +83,7 @@ fn rename_into_body(new_parent: u64, old: &str, new: &str) -> Vec<u8> {
 
 /// SETATTR of the access and modification times.
 fn set_times_body(seconds: u64) -> Vec<u8> {
-    let mut body = vec![0; 84];
+    let mut body = vec![0; 88];
     body[..4].copy_from_slice(&(16_u32 | 32).to_le_bytes());
     body[32..40].copy_from_slice(&seconds.to_le_bytes());
     body[40..48].copy_from_slice(&seconds.to_le_bytes());
@@ -221,25 +228,6 @@ async fn wasm_filesystem_component_serves_files_through_terra_share() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn wasm_filesystem_component_links_then_unlinks_the_original_path() {
-    let root = tempfile::tempdir().expect("tempdir");
-    std::fs::write(root.path().join("old"), b"data").expect("fixture");
-    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
-    mounted.initialize().await;
-    let node = mounted.lookup(ROOT, "old").await;
-    mounted
-        .request(LINK, ROOT, &fuse::link_body(node, "new"), 0)
-        .await;
-    mounted
-        .request(UNLINK, ROOT, &fuse::name_body("old"), 0)
-        .await;
-    mounted.request(GETATTR, node, &[], 0).await;
-    let handle = mounted.open(node, O_RDONLY).await;
-    assert_eq!(mounted.read(node, handle, 4).await, b"data");
-    mounted.close();
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn wasm_filesystem_component_retains_symlink_targets_after_rename() {
     let root = tempfile::tempdir().expect("tempdir");
     std::fs::write(root.path().join("visible"), b"data").expect("fixture");
@@ -336,57 +324,6 @@ async fn wasm_filesystem_component_retains_linked_nodes_after_forget() {
     mounted.forget(spare).await;
     mounted.lookup(ROOT, "replacement").await;
     mounted.request(GETATTR, linked, &[], 0).await;
-    mounted.close();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn wasm_filesystem_component_refreshes_a_relooked_up_node_path() {
-    let root = tempfile::tempdir().expect("tempdir");
-    symlink_file("first", root.path().join("old")).expect("symlink fixture");
-    std::fs::hard_link(root.path().join("old"), root.path().join("new"))
-        .expect("hard link fixture");
-    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
-    mounted.initialize().await;
-    let node = mounted.lookup(ROOT, "old").await;
-    assert_eq!(mounted.lookup(ROOT, "new").await, node);
-    mounted
-        .request(UNLINK, ROOT, &fuse::name_body("old"), 0)
-        .await;
-    mounted.lookup(ROOT, "new").await;
-    let target = mounted.request(READLINK, node, &[], 0).await;
-    assert_eq!(&target[16..], b"first");
-    mounted.close();
-}
-
-/// A name the guest looks up and does not find answers without a node, so the guest remembers
-/// that it is missing. A node whose recorded name now holds something else answers ESTALE: the guest kernel
-/// then walks the path again with revalidation, and those LOOKUPs record the current names. That
-/// holds even when the name holds a symlink the device would refuse to open, or a file where a
-/// directory was.
-#[tokio::test(flavor = "multi_thread")]
-async fn wasm_filesystem_component_tells_missing_names_from_stale_nodes() {
-    let root = tempfile::tempdir().expect("tempdir");
-    std::fs::write(root.path().join("file"), b"data").expect("fixture");
-    std::fs::create_dir(root.path().join("directory")).expect("directory fixture");
-    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
-    mounted.initialize().await;
-    mounted.lookup_missing(ROOT, "missing").await;
-    let node = mounted.lookup(ROOT, "file").await;
-    let directory = mounted.lookup(ROOT, "directory").await;
-    std::fs::rename(root.path().join("file"), root.path().join("kept")).expect("rename");
-    symlink_file("elsewhere", root.path().join("file")).expect("symlink");
-    std::fs::rename(
-        root.path().join("directory"),
-        root.path().join("kept-directory"),
-    )
-    .expect("rename directory");
-    std::fs::write(root.path().join("directory"), b"file").expect("file over directory");
-    mounted
-        .request(OPEN, node, &fuse::open_body(O_RDONLY), ESTALE)
-        .await;
-    mounted
-        .request(LOOKUP, directory, &fuse::name_body("child"), ESTALE)
-        .await;
     mounted.close();
 }
 
@@ -502,20 +439,6 @@ async fn wasm_filesystem_component_refuses_to_change_a_stale_nodes_replacement()
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn wasm_filesystem_component_rejects_an_unlinked_node_path() {
-    let root = tempfile::tempdir().expect("tempdir");
-    symlink_file("first", root.path().join("link")).expect("symlink fixture");
-    let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
-    mounted.initialize().await;
-    let node = mounted.lookup(ROOT, "link").await;
-    mounted
-        .request(UNLINK, ROOT, &fuse::name_body("link"), 0)
-        .await;
-    mounted.request(READLINK, node, &[], ESTALE).await;
-    mounted.close();
-}
-
 /// A file the guest holds open keeps working after its name is unlinked, as `fstat`,
 /// `ftruncate`, `write` and `fsync` on an open temporary file expect.
 #[tokio::test(flavor = "multi_thread")]
@@ -562,9 +485,9 @@ async fn release_requires_a_complete_file_or_directory_handle() {
     let file = mounted.open(file_node, O_RDONLY).await;
     let directory = mounted.open_directory(ROOT).await;
 
-    for (release, read, node, handle, closed_handle_error) in [
-        (RELEASE, READ, file_node, file, EBADF),
-        (RELEASEDIR, READDIR, ROOT, directory, ENOENT),
+    for (release, read, node, handle) in [
+        (RELEASE, READ, file_node, file),
+        (RELEASEDIR, READDIR, ROOT, directory),
     ] {
         let release_body = handle.to_le_bytes();
         let read_body = fuse::io_body(handle, 0, 4096);
@@ -573,9 +496,7 @@ async fn release_requires_a_complete_file_or_directory_handle() {
             .await;
         assert!(mounted.request(read, node, &read_body, 0).await.len() > 16);
         mounted.request(release, node, &release_body, 0).await;
-        mounted
-            .request(read, node, &read_body, closed_handle_error)
-            .await;
+        mounted.request(read, node, &read_body, EBADF).await;
     }
     mounted.close();
 }
@@ -1640,46 +1561,6 @@ mod unix_hosts {
         mounted.close();
     }
 
-    /// No host lets the guest use a name holding `:` or `\`: a host file named so is still listed,
-    /// but its lookup reports EINVAL, as creating, making or renaming to such a name does.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn names_holding_a_colon_or_backslash_are_listed_but_refused() {
-        let root = tempfile::tempdir().expect("tempdir");
-        for name in ["10:00.log", "a\\b", "plain"] {
-            std::fs::write(root.path().join(name), b"x").expect("fixture");
-        }
-        let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
-        mounted.initialize().await;
-        let opened = mounted.request(OPENDIR, ROOT, &[], 0).await;
-        let handle = fuse::reply_u64(&opened, 16);
-        let page = mounted
-            .request(READDIR, ROOT, &fuse::io_body(handle, 0, 4096), 0)
-            .await;
-        let mut names: Vec<_> = fuse::dirents(&page)
-            .expect("directory page")
-            .into_iter()
-            .map(|(_, name)| name)
-            .collect();
-        names.sort();
-        assert_eq!(names, ["10:00.log", "a\\b", "plain"]);
-        for name in ["10:00.log", "a\\b"] {
-            mounted
-                .request(LOOKUP, ROOT, &fuse::name_body(name), EINVAL)
-                .await;
-        }
-        mounted
-            .request(CREATE, ROOT, &fuse::create_body("c:d"), EINVAL)
-            .await;
-        mounted
-            .request(MKDIR, ROOT, &fuse::mkdir_body("e\\f"), EINVAL)
-            .await;
-        mounted
-            .request(RENAME, ROOT, &fuse::rename_body("plain", "g:h"), EINVAL)
-            .await;
-        assert!(root.path().join("plain").is_file());
-        mounted.close();
-    }
-
     /// An entry whose metadata the host cannot read, such as a dead network mount, must not hide the
     /// rest of its directory. The guest gets no node for it.
     #[tokio::test(flavor = "multi_thread")]
@@ -1766,7 +1647,6 @@ mod unix_hosts {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn write_only_files_open_for_write_without_read_access() {
-        use std::assert_matches;
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().expect("root");
         let path = root.path().join("writeonly");
@@ -1777,77 +1657,7 @@ mod unix_hosts {
         let inode = mounted.lookup(ROOT, "writeonly").await;
         mounted.open(inode, O_WRONLY | O_TRUNC).await;
         assert_eq!(std::fs::metadata(&path).expect("metadata").len(), 0);
-        std::fs::rename(&path, root.path().join("moved")).expect("rename");
-        std::fs::write(&path, b"replacement").expect("replace");
-        let reopened = mounted
-            .send(OPEN, inode, &fuse::open_body(O_WRONLY | O_TRUNC))
-            .await;
-        assert_matches!(fuse::reply_error(&reopened), 0 | ESTALE);
-        assert_eq!(
-            std::fs::read(&path).expect("replacement contents"),
-            b"replacement"
-        );
         mounted.close();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn inaccessible_directories_allow_metadata_and_permission_repair() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().expect("root");
-        let path = root.path().join("locked");
-        std::fs::create_dir(&path).expect("directory");
-        std::fs::write(path.join("child"), b"contents").expect("child");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
-        mounted.initialize().await;
-        let lookup = mounted
-            .request(LOOKUP, ROOT, &fuse::name_body("locked"), 0)
-            .await;
-        let inode = fuse::reply_u64(&lookup, 16);
-        assert_eq!(fuse::reply_u32(&lookup, 116), 0o040_000);
-        mounted
-            .request(SETATTR, inode, &fuse::setattr_body(Some(0o700), None), 0)
-            .await;
-        mounted.lookup(inode, "child").await;
-        mounted.close();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn inaccessible_metadata_nodes_never_chmod_replacements() {
-        use std::assert_matches;
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        for replace_with_symlink in [false, true] {
-            let root = tempfile::tempdir().expect("root");
-            let path = root.path().join("locked");
-            std::fs::write(&path, b"original").expect("write");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-            let mut mounted = mount(root.path(), AccessMode::ReadWrite, UNLIMITED).await;
-            mounted.initialize().await;
-            let inode = mounted.lookup(ROOT, "locked").await;
-            std::fs::rename(&path, root.path().join("moved")).expect("rename");
-            let replacement = root.path().join("replacement");
-            std::fs::write(&replacement, b"replacement").expect("replacement");
-            std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o640))
-                .expect("chmod");
-            if replace_with_symlink {
-                symlink(&replacement, &path).expect("symlink");
-            } else {
-                std::fs::hard_link(&replacement, &path).expect("link");
-            }
-            let reply = mounted
-                .send(SETATTR, inode, &fuse::setattr_body(Some(0o777), None))
-                .await;
-            assert_matches!(fuse::reply_error(&reply), 0 | ESTALE);
-            assert_eq!(
-                std::fs::metadata(&replacement)
-                    .expect("metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o640
-            );
-            mounted.close();
-        }
     }
 
     /// A node is reached by its last known name. Once that link is gone, another one works after

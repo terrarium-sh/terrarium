@@ -334,6 +334,12 @@ struct StdinKeys {
     pending: Vec<u8>,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct ReceivedKeys {
+    bytes: Vec<u8>,
+    detaches: bool,
+}
+
 impl StdinKeys {
     fn new(detach_key: Option<u8>) -> Self {
         Self {
@@ -342,24 +348,32 @@ impl StdinKeys {
         }
     }
 
-    /// Returns the bytes to forward and whether to detach after sending them.
-    fn receive(&mut self, mut keys: Vec<u8>) -> (Vec<u8>, bool) {
+    fn receive(&mut self, mut bytes: Vec<u8>) -> ReceivedKeys {
         let Some(key) = self.detach_key else {
-            return (keys, false);
+            return ReceivedKeys {
+                bytes,
+                detaches: false,
+            };
         };
         if self.has_pending() {
-            self.pending.append(&mut keys);
-            keys = std::mem::take(&mut self.pending);
+            self.pending.append(&mut bytes);
+            bytes = std::mem::take(&mut self.pending);
         }
-        match find_control_key(&keys, key) {
+        match find_control_key(&bytes, key) {
             Some(ControlKey::Press(at)) => {
-                keys.truncate(at);
-                return (keys, true);
+                bytes.truncate(at);
+                return ReceivedKeys {
+                    bytes,
+                    detaches: true,
+                };
             }
-            Some(ControlKey::Partial(at)) => self.pending = keys.split_off(at),
+            Some(ControlKey::Partial(at)) => self.pending = bytes.split_off(at),
             None => {}
         }
-        (keys, false)
+        ReceivedKeys {
+            bytes,
+            detaches: false,
+        }
     }
 
     fn has_pending(&self) -> bool {
@@ -398,7 +412,7 @@ fn spawn_stdin_reader(escape: Option<u8>, sender: tokio::sync::mpsc::Sender<Inpu
             if sender.is_closed() {
                 return;
             }
-            let (keys, detaches) = if is_ready {
+            let ReceivedKeys { bytes, detaches } = if is_ready {
                 match read_input(&mut stdin) {
                     Ok(input) if input.is_empty() => break,
                     Ok(input) => stdin_keys.receive(input),
@@ -406,9 +420,12 @@ fn spawn_stdin_reader(escape: Option<u8>, sender: tokio::sync::mpsc::Sender<Inpu
                     Err(_) => break,
                 }
             } else {
-                (stdin_keys.flush(), false)
+                ReceivedKeys {
+                    bytes: stdin_keys.flush(),
+                    detaches: false,
+                }
             };
-            if !send_keys(&sender, keys) {
+            if !send_keys(&sender, bytes) {
                 return;
             }
             if detaches {
@@ -1135,12 +1152,18 @@ mod tests {
                 } else {
                     format!("a\x1b[A{first}")
                 };
-                let (keys, detaches) = stdin_keys.receive(input.into_bytes());
-                assert_eq!(keys, b"a\x1b[A", "{press:?} split at {split}");
+                let ReceivedKeys { bytes, detaches } = stdin_keys.receive(input.into_bytes());
+                assert_eq!(bytes, b"a\x1b[A", "{press:?} split at {split}");
                 assert_eq!(detaches, rest.is_empty(), "{press:?} split at {split}");
                 if !rest.is_empty() {
                     let input = format!("{rest}b");
-                    assert_eq!(stdin_keys.receive(input.into_bytes()), (Vec::new(), true));
+                    assert_eq!(
+                        stdin_keys.receive(input.into_bytes()),
+                        ReceivedKeys {
+                            bytes: Vec::new(),
+                            detaches: true,
+                        }
+                    );
                 }
             }
         }
@@ -1179,12 +1202,15 @@ mod tests {
             for split in 0..=other.len() {
                 let mut stdin_keys = StdinKeys::new(Some(DETACH_KEY));
                 let (first, rest) = other.as_bytes().split_at(split);
-                let (mut output, detached_first) = stdin_keys.receive(first.to_vec());
-                let (rest, detached_rest) = stdin_keys.receive(rest.to_vec());
-                output.extend(rest);
+                let ReceivedKeys {
+                    bytes: mut output,
+                    detaches: detached_first,
+                } = stdin_keys.receive(first.to_vec());
+                let rest = stdin_keys.receive(rest.to_vec());
+                output.extend(rest.bytes);
                 output.extend(stdin_keys.flush());
                 assert!(
-                    !detached_first && !detached_rest,
+                    !detached_first && !rest.detaches,
                     "{other:?} split at {split}"
                 );
                 assert_eq!(output, other.as_bytes(), "{other:?} split at {split}");
@@ -1199,10 +1225,19 @@ mod tests {
             let mut stdin_keys = StdinKeys::new(Some(DETACH_KEY));
             assert_eq!(
                 stdin_keys.receive(format!("input{suffix}").into_bytes()),
-                (b"input".to_vec(), false)
+                ReceivedKeys {
+                    bytes: b"input".to_vec(),
+                    detaches: false,
+                }
             );
             assert_eq!(stdin_keys.flush(), suffix.as_bytes());
-            assert_eq!(stdin_keys.receive(b"u".to_vec()), (b"u".to_vec(), false));
+            assert_eq!(
+                stdin_keys.receive(b"u".to_vec()),
+                ReceivedKeys {
+                    bytes: b"u".to_vec(),
+                    detaches: false,
+                }
+            );
             assert_eq!(stdin_keys.flush(), b"");
         }
     }
@@ -1212,9 +1247,21 @@ mod tests {
         let mut stdin_keys = StdinKeys::new(Some(DETACH_KEY));
         let mut sequence = b"\x1b[92;5;".to_vec();
         sequence.resize(MAX_EXTENDED_KEY_BYTES - 1, b'1');
-        assert_eq!(stdin_keys.receive(sequence.clone()), (Vec::new(), false));
+        assert_eq!(
+            stdin_keys.receive(sequence.clone()),
+            ReceivedKeys {
+                bytes: Vec::new(),
+                detaches: false,
+            }
+        );
         sequence.push(b'1');
-        assert_eq!(stdin_keys.receive(b"1".to_vec()), (sequence, false));
+        assert_eq!(
+            stdin_keys.receive(b"1".to_vec()),
+            ReceivedKeys {
+                bytes: sequence,
+                detaches: false,
+            }
+        );
         assert_eq!(stdin_keys.flush(), b"");
     }
 
@@ -1222,7 +1269,13 @@ mod tests {
     fn input_without_a_detach_key_passes_through_immediately() {
         let mut stdin_keys = StdinKeys::new(None);
         let input = b"\x1c\x1b[92;5u\x1b".to_vec();
-        assert_eq!(stdin_keys.receive(input.clone()), (input, false));
+        assert_eq!(
+            stdin_keys.receive(input.clone()),
+            ReceivedKeys {
+                bytes: input,
+                detaches: false,
+            }
+        );
         assert_eq!(stdin_keys.flush(), b"");
     }
 

@@ -1,12 +1,12 @@
 use std::{io, path::Path, sync::Arc};
 
-use terra_platform::filesystem::share::ShareHandle;
+use terra_platform::filesystem::share::{Opened, ShareHandle};
 
 use crate::component::AccessMode;
 
 #[derive(Clone)]
 pub struct ShareGrant {
-    pub(super) root: Arc<ShareHandle>,
+    pub(super) root: Arc<Opened>,
 }
 
 impl ShareGrant {
@@ -32,7 +32,7 @@ impl ShareGrant {
 
     fn from_file(file: std::fs::File, access: AccessMode) -> Self {
         Self {
-            root: Arc::new(ShareHandle::share_root(file, access)),
+            root: Arc::new(Opened::root(ShareHandle::share_root(file, access))),
         }
     }
 }

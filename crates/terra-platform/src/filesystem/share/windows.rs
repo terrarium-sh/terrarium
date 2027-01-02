@@ -2,13 +2,20 @@ use std::{fs::File, io, os::windows::io::AsRawHandle as _, ptr::null_mut};
 
 use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
-use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo};
+use windows_sys::Win32::Foundation::{
+    STATUS_ACCESS_DENIED, STATUS_DELETE_PENDING, STATUS_FILE_DELETED,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_STANDARD_INFO, FileAttributeTagInfo,
+    FileBasicInfo, FileStandardInfo,
+};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use crate::filesystem::FilesystemStat;
 use terra_limits::errno::{
     EACCES, EBADF, EBUSY, EDQUOT, EEXIST, EFBIG, EINVAL, EIO, EISDIR, ELOOP, EMLINK, ENAMETOOLONG,
-    ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENOTEMPTY, EOPNOTSUPP, EOVERFLOW, EPERM, EXDEV,
+    ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENOTEMPTY, EOPNOTSUPP, EOVERFLOW, EPERM, ESTALE, EXDEV,
 };
 
 use self::symlink_broker::SymlinkBroker;
@@ -19,8 +26,8 @@ use super::windows_rules::{
     readonly_after_chmod, system_time_from_time, time_from_filetime, wsl_symlink_buffer,
 };
 use super::{
-    Access, DirectoryEntry, Disposition, EntryType, FileError, FileId, Kind, MetadataChanges,
-    Object, ObjectId, Stat, Time, validate_target,
+    Access, DirectoryEntry, Disposition, EntryType, FileError, FileId, Kind, Object, ObjectId,
+    PreparedMetadataChanges, Stat, Time, validate_target,
 };
 
 mod mutations;
@@ -144,11 +151,26 @@ pub fn file_identity(file: &File) -> io::Result<FileId> {
 struct NtError(i32);
 
 impl NtError {
+    fn from_open(parent: &File, status: i32) -> Self {
+        // A relative open can report access denied after the directory was unlinked.
+        if status == STATUS_ACCESS_DENIED
+            && standard_info(parent).is_ok_and(|info| {
+                info.Directory != 0 && (info.DeletePending != 0 || info.NumberOfLinks == 0)
+            })
+        {
+            return Self(STATUS_DELETE_PENDING);
+        }
+        Self(status)
+    }
+
     fn into_io(self) -> io::Error {
         io::Error::from_raw_os_error(i32::try_from(dos_error(self.0)).unwrap_or(i32::MAX))
     }
 
     fn into_file_error(self) -> FileError {
+        if matches!(self.0, STATUS_DELETE_PENDING | STATUS_FILE_DELETED) {
+            return FileError(ENOENT);
+        }
         map_win32_error_code(dos_error(self.0))
     }
 }
@@ -211,7 +233,7 @@ fn nt_open_child_raw(
         )
     };
     if result < 0 {
-        return Err(NtError(result));
+        return Err(NtError::from_open(parent, result));
     }
     // SAFETY: a successful NtCreateFile returns one owned handle.
     Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
@@ -424,20 +446,31 @@ pub(super) fn stat_file(file: &File) -> Result<Stat, FileError> {
 }
 
 fn stat_without_link_size(file: &File) -> Result<Stat, FileError> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_BASIC_INFO, FILE_STANDARD_INFO, FileBasicInfo, FileStandardInfo,
+    stat_with_basic_info(file, &file_basic_info(file)?)
+}
+
+fn file_basic_info(file: &File) -> Result<FILE_BASIC_INFO, FileError> {
+    query_file_info(file, FileBasicInfo).map_err(map_io)
+}
+
+fn standard_info(file: &File) -> io::Result<FILE_STANDARD_INFO> {
+    query_file_info(file, FileStandardInfo)
+}
+
+fn stat_with_basic_info(file: &File, basic: &FILE_BASIC_INFO) -> Result<Stat, FileError> {
+    let standard = standard_info(file).map_err(map_io)?;
+    let attributes = basic.FileAttributes;
+    let tag = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        attribute_tag(file).map_err(map_io)?.ReparseTag
+    } else {
+        0
     };
-    let standard = query_file_info::<FILE_STANDARD_INFO>(file, FileStandardInfo).map_err(map_io)?;
-    let basic = query_file_info::<FILE_BASIC_INFO>(file, FileBasicInfo).map_err(map_io)?;
-    let tag = attribute_tag(file).map_err(map_io)?;
     let identity = file_identity(file).map_err(map_io)?;
-    let kind = classify_kind(tag.FileAttributes, tag.ReparseTag, standard.Directory != 0);
+    let kind = classify_kind(attributes, tag, standard.Directory != 0);
     Ok(Stat {
         identity,
-        // An NTFS file ID already carries a sequence number.
-        generation: 0,
         kind,
-        mode: mode_of(kind, tag.FileAttributes),
+        mode: mode_of(kind, attributes),
         link_count: u64::from(standard.NumberOfLinks),
         size: u64::try_from(standard.EndOfFile).unwrap_or(0),
         accessed: Some(time_from_filetime(basic.LastAccessTime)),
@@ -477,15 +510,16 @@ pub(super) fn create_open_at(
         }
         Err(error) => return Err(map_open_error(error)),
     };
-    let mut stat = stat_file(&file)?;
+    let basic = file_basic_info(&file)?;
+    let mut stat = stat_with_basic_info(&file, &basic)?;
     super::ensure_regular_file(stat.kind)?;
     if created && readonly_after_chmod(stat.kind, mode)? == Some(true) {
-        if access.writes() {
-            set_readonly(&file, true)?;
-        } else {
-            set_readonly(&reopen_attributes(&file)?, true)?;
-        }
-        stat = stat_file(&file)?;
+        let reopened = (!access.writes())
+            .then(|| reopen_attributes(&file))
+            .transpose()?;
+        let writer = reopened.as_ref().unwrap_or(&file);
+        set_readonly(writer, basic.FileAttributes, true).map_err(map_io)?;
+        stat = stat_without_link_size(&file)?;
     }
     Ok((file, stat))
 }
@@ -524,13 +558,22 @@ pub(super) fn create_directory_at(
         RelativeName::validated(name)?,
         NtOpen::new_directory(),
     )?;
-    stat_file(&created)
+    stat_without_link_size(&created)
 }
 
-fn set_readonly(file: &File, is_readonly: bool) -> Result<(), FileError> {
-    let mut permissions = file.metadata().map_err(map_io)?.permissions();
-    permissions.set_readonly(is_readonly);
-    file.set_permissions(permissions).map_err(map_io)
+fn set_readonly(file: &File, attributes: u32, is_readonly: bool) -> io::Result<()> {
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_BASIC_INFORMATION, FileBasicInformation};
+    let attributes = attributes & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_READONLY);
+    let attributes = match (is_readonly, attributes) {
+        (true, attributes) => attributes | FILE_ATTRIBUTE_READONLY,
+        (false, 0) => FILE_ATTRIBUTE_NORMAL,
+        (false, attributes) => attributes,
+    };
+    let info = FILE_BASIC_INFORMATION {
+        FileAttributes: attributes,
+        ..Default::default()
+    };
+    mutations::set_information(file, FileBasicInformation, &info).map_err(NtError::into_io)
 }
 
 pub(super) fn set_mode_file(object: &Object, mode: u32) -> Result<(), FileError> {
@@ -539,7 +582,10 @@ pub(super) fn set_mode_file(object: &Object, mode: u32) -> Result<(), FileError>
         Object::File(_) => Kind::RegularFile,
     };
     if let Some(is_readonly) = readonly_after_chmod(kind, mode)? {
-        set_readonly(&reopen_attributes(object)?, is_readonly)?;
+        let attributes = file_basic_info(object)?.FileAttributes;
+        with_reopen_on_access_denied(object, reopen_attributes, |handle| {
+            set_readonly(handle, attributes, is_readonly)
+        })?;
     }
     Ok(())
 }
@@ -603,19 +649,17 @@ pub(super) fn statfs(file: &File) -> Result<FilesystemStat, FileError> {
     })
 }
 
-pub(super) fn set_times_file(
+fn with_reopen_on_access_denied(
     file: &File,
-    accessed: Option<Time>,
-    modified: Option<Time>,
+    reopen: impl FnOnce(&File) -> Result<File, FileError>,
+    operation: impl Fn(&File) -> io::Result<()>,
 ) -> Result<(), FileError> {
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-    let times = file_times(accessed, modified)?;
-    match file.set_times(times) {
-        Ok(()) => Ok(()),
+    match operation(file) {
         Err(error) if win32_error_code(&error) == Some(ERROR_ACCESS_DENIED) => {
-            reopen_attributes(file)?.set_times(times).map_err(map_io)
+            operation(&reopen(file)?).map_err(map_io)
         }
-        Err(error) => Err(map_io(error)),
+        result => result.map_err(map_io),
     }
 }
 
@@ -623,11 +667,17 @@ fn reopen_attributes(file: &File) -> Result<File, FileError> {
     nt_open_child_raw(file, None, NtOpen::write_attributes()).map_err(NtError::into_file_error)
 }
 
-fn file_times(
+pub(super) type FileTimes = std::fs::FileTimes;
+
+pub(super) fn set_times_file(object: &Object, times: &FileTimes) -> Result<(), FileError> {
+    with_reopen_on_access_denied(object, reopen_attributes, |handle| handle.set_times(*times))
+}
+
+pub(super) fn prepare_file_times(
     accessed: Option<Time>,
     modified: Option<Time>,
-) -> Result<std::fs::FileTimes, FileError> {
-    let mut times = std::fs::FileTimes::new();
+) -> Result<FileTimes, FileError> {
+    let mut times = FileTimes::new();
     if let Some(accessed) = accessed {
         times = times.set_accessed(system_time_from_time(accessed)?);
     }
@@ -642,24 +692,35 @@ pub(super) fn change_metadata_at(
     directory: &File,
     name: &str,
     expected: ObjectId,
-    changes: &MetadataChanges,
+    changes: &PreparedMetadataChanges,
 ) -> Result<Stat, FileError> {
+    if changes.is_empty() {
+        let stat = stat_at(directory, name)?;
+        stat.ensure_is(expected)?;
+        return Ok(stat);
+    }
     let name = RelativeName::validated(name)?;
     let file = open_child(directory, name, NtOpen::write_attributes())?;
-    stat_without_link_size(&file)?.ensure_is(expected)?;
-    if let Some(mode) = changes.mode
-        && let Some(is_readonly) = readonly_after_chmod(expected.kind, mode)?
-    {
-        set_readonly(&file, is_readonly)?;
+    let basic = file_basic_info(&file)?;
+    let stat = stat_with_basic_info(&file, &basic)?;
+    stat.ensure_is(expected)?;
+    let is_readonly = changes
+        .mode
+        .map(|mode| readonly_after_chmod(stat.kind, mode))
+        .transpose()?
+        .flatten();
+    if let Some(is_readonly) = is_readonly {
+        set_readonly(&file, basic.FileAttributes, is_readonly).map_err(map_io)?;
     }
-    if changes.has_times() {
+    if let Some(times) = changes.times {
         if expected.kind == Kind::SymbolicLink {
             return Err(FileError(EACCES));
         }
-        file.set_times(file_times(changes.accessed, changes.modified)?)
-            .map_err(map_io)?;
+        file.set_times(times).map_err(map_io)?;
+    } else if is_readonly.is_none() {
+        return Ok(stat);
     }
-    stat_file(&file)
+    stat_without_link_size(&file)
 }
 
 pub(super) fn readlink_at(
@@ -669,7 +730,13 @@ pub(super) fn readlink_at(
 ) -> Result<String, FileError> {
     let name = RelativeName::validated(name)?;
     let link = open_child(directory, name, NtOpen::read_attributes())?;
-    stat_without_link_size(&link)?.ensure_is(expected)?;
+    let tag = attribute_tag(&link).map_err(map_io)?;
+    if expected.kind != Kind::SymbolicLink
+        || !is_name_surrogate(tag.FileAttributes, tag.ReparseTag)
+        || file_identity(&link).map_err(map_io)? != expected.file
+    {
+        return Err(FileError(ESTALE));
+    }
     read_link(&link)
 }
 
@@ -724,26 +791,22 @@ pub(super) fn remove_at(
 }
 
 pub(super) fn sync_data(file: &File) -> Result<(), FileError> {
-    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-    match file.sync_data() {
-        Ok(()) => Ok(()),
-        Err(error) if win32_error_code(&error) == Some(ERROR_ACCESS_DENIED) => nt_open_child_raw(
-            file,
-            None,
-            NtOpen::file(Access::Write, Opening::OpenExisting),
-        )
-        .map_err(NtError::into_file_error)?
-        .sync_data()
-        .map_err(map_io),
-        Err(error) => Err(map_io(error)),
-    }
+    with_reopen_on_access_denied(
+        file,
+        |handle| {
+            nt_open_child_raw(
+                handle,
+                None,
+                NtOpen::file(Access::Write, Opening::OpenExisting),
+            )
+            .map_err(NtError::into_file_error)
+        },
+        File::sync_data,
+    )
 }
 
-/// See [`NtOpen::directory_flush`]; `ReOpenFile` would refuse a directory with access denied. A
-/// removed directory has nothing to flush and syncs as on Linux; access denied stays an error,
-/// since rights other than the flush's may have changed the directory.
+/// A removed directory has nothing to flush. See [`NtOpen::directory_flush`].
 pub(super) fn sync_directory(directory: &File) -> Result<(), FileError> {
-    use windows_sys::Win32::Foundation::{STATUS_DELETE_PENDING, STATUS_FILE_DELETED};
     match nt_open_child_raw(directory, None, NtOpen::directory_flush()) {
         Ok(flushable) => flushable.sync_all().map_err(map_io),
         Err(NtError(STATUS_DELETE_PENDING | STATUS_FILE_DELETED)) => Ok(()),
@@ -751,33 +814,25 @@ pub(super) fn sync_directory(directory: &File) -> Result<(), FileError> {
     }
 }
 
+/// Lists the directory from its start, without names that are not UTF-8.
 pub(super) fn entries(
     directory: &File,
-) -> Result<impl Iterator<Item = Result<DirectoryEntry, FileError>> + '_, FileError> {
+) -> Result<impl Iterator<Item = Result<DirectoryEntry, FileError>>, FileError> {
     let entries = read_base_dir(directory).map_err(map_io)?;
     Ok(entries.filter_map(|entry| match entry {
-        Ok(entry) => listed_entry(&entry).transpose(),
+        Ok(entry) => {
+            use std::os::windows::fs::MetadataExt as _;
+            let name = entry.file_name().into_string().ok()?;
+            let kind = entry.metadata().map_or(Kind::Other, |metadata| {
+                kind_of_find_data(
+                    metadata.file_attributes(),
+                    metadata.file_type().is_symlink(),
+                )
+            });
+            Some(Ok(DirectoryEntry { name, kind }))
+        }
         Err(error) => Some(Err(map_io(error))),
     }))
-}
-
-/// `None` for a name that is not UTF-8, and for an entry that is already gone.
-fn listed_entry(entry: &std::fs::DirEntry) -> Result<Option<DirectoryEntry>, FileError> {
-    use std::os::windows::fs::MetadataExt as _;
-    let Ok(name) = entry.file_name().into_string() else {
-        return Ok(None);
-    };
-    match entry.metadata().map_err(map_io) {
-        Ok(metadata) => {
-            let kind = kind_of_find_data(
-                metadata.file_attributes(),
-                metadata.file_type().is_symlink(),
-            );
-            Ok(Some(DirectoryEntry { name, kind }))
-        }
-        Err(FileError(ENOENT)) => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 #[cfg(test)]
@@ -787,7 +842,7 @@ mod tests {
         self,
         tests::{guest_bytes, host_bytes},
     };
-    use terra_limits::errno::ESTALE;
+    use crate::filesystem::share::MetadataChanges;
 
     fn open_at(directory: &File, name: &str, access: Access) -> Result<(File, Stat), FileError> {
         create_open_at(directory, name, access, Disposition::Open, 0)
@@ -796,6 +851,23 @@ mod tests {
     fn open_entry(directory: &File, name: &str) -> File {
         let name = RelativeName::validated(name).unwrap();
         open_child(directory, name, NtOpen::read_attributes()).unwrap()
+    }
+
+    #[test]
+    fn access_denied_only_means_missing_after_directory_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("directory");
+        std::fs::create_dir(&path).unwrap();
+        let root = open_share_root(&temp.path().canonicalize().unwrap()).unwrap();
+        let directory = open_directory_beneath(&root, "directory").unwrap();
+        let denied = || NtError::from_open(&directory, STATUS_ACCESS_DENIED).into_file_error();
+        assert_eq!(denied(), FileError(EACCES));
+        std::fs::remove_dir(path).unwrap();
+        assert_eq!(denied(), FileError(ENOENT));
+        assert_eq!(
+            NtError(STATUS_FILE_DELETED).into_file_error(),
+            FileError(ENOENT)
+        );
     }
 
     fn make_junction(link: &Path, target: &Path) {
@@ -825,7 +897,7 @@ mod tests {
         std::fs::create_dir(outside.path().join("child")).unwrap();
         std::fs::create_dir_all(temp.path().join("nested/child")).unwrap();
         std::fs::write(temp.path().join("nested/file"), b"").unwrap();
-        make_junction(&temp.path().join("nested/junction"), outside.path());
+        make_junction(&temp.path().join("nested").join("junction"), outside.path());
         let root = open_share_root(&temp.path().canonicalize().unwrap()).unwrap();
 
         let child = open_directory_beneath(&root, "nested/child").unwrap();
@@ -1023,7 +1095,8 @@ mod tests {
         std::fs::write(temp.path().join("source"), b"new").unwrap();
         std::fs::write(temp.path().join("destination"), b"old").unwrap();
         let (destination, _) = open_at(&root, "destination", Access::ReadWrite).unwrap();
-        set_readonly(&destination, true).unwrap();
+        let attributes = file_basic_info(&destination).unwrap().FileAttributes;
+        set_readonly(&destination, attributes, true).unwrap();
         assert_eq!(stat_file(&destination).unwrap().mode, Some(0o100_555));
 
         rename_at(&root, "source", &root, "destination").unwrap();
@@ -1139,6 +1212,7 @@ mod tests {
         set_size(&file, 2).unwrap();
         assert_eq!(stat_file(&file).unwrap().size, 2);
 
+        let file = Object::File(file);
         let accessed = Time {
             seconds: 1_700_000_000,
             nanoseconds: 123_456_700,
@@ -1147,7 +1221,8 @@ mod tests {
             seconds: 1_700_000_100,
             nanoseconds: 0,
         };
-        set_times_file(&file, Some(accessed), Some(modified)).unwrap();
+        let times = prepare_file_times(Some(accessed), Some(modified)).unwrap();
+        set_times_file(&file, &times).unwrap();
         let after_times = stat_file(&file).unwrap();
         assert_eq!(after_times.accessed.unwrap().seconds, accessed.seconds);
         assert_eq!(after_times.modified.unwrap().seconds, modified.seconds);
@@ -1159,7 +1234,8 @@ mod tests {
             accessed: Some(accessed_at),
             ..MetadataChanges::default()
         };
-        let after_times_at = change_metadata_at(&root, "file", stat.object(), &times).unwrap();
+        let prepared = times.prepare().unwrap();
+        let after_times_at = change_metadata_at(&root, "file", stat.object(), &prepared).unwrap();
         assert_eq!(
             after_times_at.accessed.unwrap().seconds,
             accessed_at.seconds
@@ -1171,9 +1247,10 @@ mod tests {
         drop(read_open);
 
         create_directory_at(&root, "dir ", 0o755).unwrap();
-        let metadata = open_directory_beneath(&root, "dir ").unwrap();
+        let metadata = Object::Directory(open_directory_beneath(&root, "dir ").unwrap());
         assert_eq!(stat_file(&metadata).unwrap().kind, Kind::Directory);
-        set_times_file(&metadata, None, Some(modified)).unwrap();
+        let times = prepare_file_times(None, Some(modified)).unwrap();
+        set_times_file(&metadata, &times).unwrap();
         assert_eq!(stat_file(&metadata).unwrap().modified, Some(modified));
         sync_directory(&metadata).unwrap();
         let inside = create_open_at(
@@ -1222,7 +1299,9 @@ mod tests {
         let writable = MetadataChanges {
             mode: Some(0o644),
             ..MetadataChanges::default()
-        };
+        }
+        .prepare()
+        .unwrap();
         let readonly = stat_at(&root, "readonly").unwrap().object();
         assert_eq!(
             change_metadata_at(&root, "readonly", stat.object(), &writable),

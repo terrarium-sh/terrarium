@@ -1,9 +1,41 @@
 //! ARM guest exits that reach userspace undecoded: MMIO data aborts and PSCI calls.
 
 use crate::vm::{MmioRead, MmioWrite, VcpuAction, VcpuExit};
+use std::fmt;
 
 #[cfg(kani)]
 mod proofs;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArmMmioError {
+    UnexpectedException(u64),
+    UndecodableDataAbort(u64),
+    UnexpectedCompletion(VcpuAction),
+}
+
+impl fmt::Display for ArmMmioError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnexpectedException(syndrome) => {
+                write!(
+                    formatter,
+                    "unexpected ARM exception (syndrome {syndrome:#x})"
+                )
+            }
+            Self::UndecodableDataAbort(syndrome) => {
+                write!(
+                    formatter,
+                    "undecodable ARM data abort (syndrome {syndrome:#x})"
+                )
+            }
+            Self::UnexpectedCompletion(action) => {
+                write!(formatter, "unexpected ARM MMIO completion {action:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ArmMmioError {}
 
 /// A load or store that faulted on device memory, decoded from its ARM data-abort syndrome into
 /// the MMIO exit KVM and WHP on x86 already deliver decoded.
@@ -18,7 +50,7 @@ pub(crate) struct ArmMmioAccess {
 
 impl ArmMmioAccess {
     /// `Ok(None)` identifies an HVC call for the platform to handle.
-    pub fn decode(syndrome: u64) -> Result<Option<Self>, String> {
+    pub fn decode(syndrome: u64) -> Result<Option<Self>, ArmMmioError> {
         const EC: u64 = 0b11_1111 << 26;
         const DATA_ABORT_LOWER: u64 = 0x24 << 26;
         const DATA_ABORT_SAME: u64 = 0x25 << 26;
@@ -34,14 +66,12 @@ impl ArmMmioAccess {
             return Ok(None);
         }
         if !matches!(syndrome & EC, DATA_ABORT_LOWER | DATA_ABORT_SAME) {
-            return Err(format!("unexpected ARM exception (syndrome {syndrome:#x})"));
+            return Err(ArmMmioError::UnexpectedException(syndrome));
         }
         let width = 1_u8 << ((syndrome & SAS) >> 22);
         let is_64_bit_register = syndrome & SF != 0;
         if syndrome & ISV == 0 || (!is_64_bit_register && width == 8) {
-            return Err(format!(
-                "undecodable ARM data abort (syndrome {syndrome:#x})"
-            ));
+            return Err(ArmMmioError::UndecodableDataAbort(syndrome));
         }
         Ok(Some(Self {
             width,
@@ -78,7 +108,7 @@ impl ArmMmioAccess {
 
     /// The guest register write that completes the access; the caller then steps past the
     /// faulting instruction.
-    pub fn complete(self, action: VcpuAction) -> Result<ArmRegisterWrite, String> {
+    pub fn complete(self, action: VcpuAction) -> Result<ArmRegisterWrite, ArmMmioError> {
         match action {
             VcpuAction::Reenter if self.is_write => Ok(ArmRegisterWrite {
                 register: None,
@@ -92,9 +122,7 @@ impl ArmMmioAccess {
             | VcpuAction::Reenter
             | VcpuAction::MmioRead(_)
             | VcpuAction::PioZero
-            | VcpuAction::IoApicValue(_) => {
-                Err(format!("unexpected ARM MMIO completion {action:?}"))
-            }
+            | VcpuAction::IoApicValue(_) => Err(ArmMmioError::UnexpectedCompletion(action)),
         }
     }
 
@@ -127,13 +155,13 @@ pub(crate) struct ArmRegisterWrite {
 /// An EL1 access to a debug OS register (`OSLAR_EL1`, `OSLSR_EL1`, `OSDLR_EL1`, `DBGPRCR_EL1`)
 /// that Hypervisor.framework traps to the host through `MDCR_EL2.TDOSA`. Nothing in a VM without
 /// a host debugger observes their state, so a completed access writes no register and reads zero.
-#[cfg(any(target_os = "macos", kani))]
+#[cfg_attr(not(any(target_os = "macos", kani)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ArmDebugOsAccess {
     read_register: Option<u8>,
 }
 
-#[cfg(any(target_os = "macos", kani))]
+#[cfg_attr(not(any(target_os = "macos", kani)), allow(dead_code))]
 impl ArmDebugOsAccess {
     /// `None` for exceptions that are not a trapped debug OS-register access.
     pub fn decode(syndrome: u64) -> Option<Self> {
@@ -168,7 +196,7 @@ impl ArmDebugOsAccess {
 }
 
 /// ARM PSCI calls for hypervisors that exit to userspace on HVC.
-#[cfg(any(target_os = "macos", kani))]
+#[cfg_attr(not(any(target_os = "macos", kani)), allow(dead_code))]
 pub(crate) mod psci {
     const VERSION: u64 = 0x8400_0000;
     const CPU_OFF: u64 = 0x8400_0002;

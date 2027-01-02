@@ -31,8 +31,8 @@ const FILE_ADD_FILE: u32 = 0x2;
 const FILE_READ_DATA: u32 = 0x1;
 const FILE_WRITE_DATA: u32 = 0x2;
 const FILE_TRAVERSE: u32 = 0x20;
-pub(super) const FILE_READ_ATTRIBUTES: u32 = 0x80;
-pub(super) const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 const DELETE: u32 = 0x1_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
 
@@ -40,7 +40,7 @@ const FILE_SHARE_READ: u32 = 0x1;
 const FILE_SHARE_WRITE: u32 = 0x2;
 const FILE_SHARE_DELETE: u32 = 0x4;
 const SHARE_READ_WRITE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
-pub(super) const SHARE_READ_WRITE_DELETE: u32 = SHARE_READ_WRITE | FILE_SHARE_DELETE;
+const SHARE_READ_WRITE_DELETE: u32 = SHARE_READ_WRITE | FILE_SHARE_DELETE;
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -62,6 +62,7 @@ const WSL_SYMLINK_VERSION: u32 = 2;
 /// `ReparseTag`, `ReparseDataLength` and `Reserved` precede the reparse data.
 const REPARSE_HEADER_BYTES: usize = 8;
 const WINDOWS_TO_UNIX_EPOCH_SECONDS: i64 = 11_644_473_600;
+const _: () = assert!(MAX_LINK_TARGET_BYTES <= u16::MAX as usize);
 
 /// One child of a directory handle: a validated leaf name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +127,7 @@ pub(super) const fn object_attributes(name: Option<ObjectName<'_>>) -> u32 {
 }
 
 /// Everything `NtCreateFile` is told about a child except the handle and name, built only by the
-/// constructors below; see `child_opens_never_follow_links`.
+/// constructors below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct NtOpen {
     access: u32,
@@ -338,6 +339,9 @@ impl SymlinkRequest {
 }
 
 pub(super) fn write_text(bytes: &mut Vec<u8>, text: &str) -> io::Result<()> {
+    if text.len() > MAX_LINK_TARGET_BYTES {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let length =
         u16::try_from(text.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     bytes.extend(length.to_le_bytes());
@@ -348,7 +352,11 @@ pub(super) fn write_text(bytes: &mut Vec<u8>, text: &str) -> io::Result<()> {
 pub(super) fn read_text(channel: &mut impl Read) -> io::Result<String> {
     let mut length = [0; 2];
     channel.read_exact(&mut length)?;
-    let mut text = vec![0; usize::from(u16::from_le_bytes(length))];
+    let length = usize::from(u16::from_le_bytes(length));
+    if length > MAX_LINK_TARGET_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut text = vec![0; length];
     channel.read_exact(&mut text)?;
     String::from_utf8(text).map_err(|_| io::ErrorKind::InvalidData.into())
 }
@@ -451,7 +459,8 @@ pub(super) fn time_from_filetime(ticks: i64) -> Time {
 }
 
 pub(super) fn system_time_from_time(time: Time) -> Result<SystemTime, FileError> {
-    if time.nanoseconds >= 1_000_000_000 {
+    // SetFileTime reserves zero; the first representable timestamp is one 100 ns tick later.
+    if (time.seconds, time.nanoseconds) < (-WINDOWS_TO_UNIX_EPOCH_SECONDS, 100) {
         return Err(FileError(EINVAL));
     }
     let seconds = Duration::from_secs(time.seconds.unsigned_abs());
@@ -549,6 +558,42 @@ pub(super) fn readlink_target(buffer: &[u8]) -> Result<String, FileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symlink_text_frames_fit_the_target_limit() {
+        let target = "a".repeat(MAX_LINK_TARGET_BYTES);
+        let mut frame = Vec::new();
+        write_text(&mut frame, &target).unwrap();
+        assert_eq!(read_text(&mut frame.as_slice()).unwrap(), target);
+
+        let too_long = u16::try_from(MAX_LINK_TARGET_BYTES + 1)
+            .unwrap()
+            .to_le_bytes();
+        let error = read_text(&mut too_long.as_slice()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(write_text(&mut Vec::new(), &format!("{target}a")).is_err());
+    }
+
+    #[test]
+    fn a_settable_filetime_starts_one_tick_after_the_windows_epoch() {
+        let epoch = -WINDOWS_TO_UNIX_EPOCH_SECONDS;
+        for (seconds, nanoseconds) in [(epoch - 1, 999_999_999), (epoch, 0), (epoch, 99)] {
+            assert_eq!(
+                system_time_from_time(Time {
+                    seconds,
+                    nanoseconds
+                }),
+                Err(FileError(EINVAL))
+            );
+        }
+        assert!(
+            system_time_from_time(Time {
+                seconds: epoch,
+                nanoseconds: 100
+            })
+            .is_ok()
+        );
+    }
 
     /// The launcher's symlink requests are a gate in `scripts/checks/boundary-gates.json`, keyed by
     /// the request type's name, and the record names no other symlink broker gate.

@@ -194,10 +194,7 @@ impl Session {
             }
         }
         if !failed.is_empty() {
-            self.inner
-                .lock()
-                .await
-                .remove_clients(|client| failed.contains(&client.id));
+            self.inner.lock().await.drop_clients(&failed);
         }
     }
 
@@ -235,10 +232,7 @@ impl Session {
         if let Some(output) = output
             && conn.write_out_chunks(output.as_bytes()).await.is_err()
         {
-            self.inner
-                .lock()
-                .await
-                .remove_clients(|client| client.id == id);
+            let _ = self.inner.lock().await.remove_client(id);
             return None;
         }
         if let Some(code) = exit
@@ -254,12 +248,7 @@ impl Session {
 
     pub(crate) async fn detach_client(&self, id: u64) -> DetachOutcome {
         let _delivery = self.delivery.lock().await;
-        let removed = self
-            .inner
-            .lock()
-            .await
-            .remove_clients(|client| client.id == id)
-            .pop();
+        let removed = self.inner.lock().await.remove_client(id);
         let Some(client) = removed else {
             return DetachOutcome::Missing;
         };
@@ -271,7 +260,7 @@ impl Session {
     /// Returns how many clients were detached.
     pub(crate) async fn detach_all_clients(&self) -> u64 {
         let _delivery = self.delivery.lock().await;
-        let clients = self.inner.lock().await.remove_clients(|_| true);
+        let clients = self.inner.lock().await.take_all_clients();
         let detached = clients.len() as u64;
         for client in clients {
             let _ = client.conn.write(&AgentOutput::Detached).await;
@@ -332,15 +321,28 @@ async fn close_on_cancellation(session: Weak<Session>, cancellation: Cancellatio
 }
 
 impl Inner {
-    fn remove_clients(&mut self, is_removed: impl Fn(&Client) -> bool) -> Vec<Client> {
-        let removed: Vec<_> = self
-            .clients
-            .extract_if(.., |client| is_removed(client))
-            .collect();
-        if !removed.is_empty() {
+    fn remove_client(&mut self, id: u64) -> Option<Client> {
+        let index = self.clients.iter().position(|client| client.id == id)?;
+        let client = self.clients.remove(index);
+        self.apply_shared_size();
+        Some(client)
+    }
+
+    fn take_all_clients(&mut self) -> Vec<Client> {
+        let clients = std::mem::take(&mut self.clients);
+        if !clients.is_empty() {
             self.apply_shared_size();
         }
-        removed
+        clients
+    }
+
+    fn drop_clients(&mut self, client_ids: &[u64]) {
+        let client_count = self.clients.len();
+        self.clients
+            .retain(|client| !client_ids.contains(&client.id));
+        if self.clients.len() != client_count {
+            self.apply_shared_size();
+        }
     }
 
     /// Fits the parser and its terminal to the smallest client, under one lock so they agree.

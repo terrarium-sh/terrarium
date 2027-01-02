@@ -89,7 +89,6 @@ fn any_identity() -> FileId {
 fn any_stat() -> Stat {
     Stat {
         identity: any_identity(),
-        generation: kani::any(),
         kind: any_kind(),
         mode: None,
         link_count: kani::any(),
@@ -330,21 +329,19 @@ fn a_granted_share_root_is_the_pinned_directory() {
     kani::cover!(calls() == 1 && !is_pinned, "another directory is refused");
 }
 
-/// `ensure_is` accepts a stat exactly when identity, generation and kind all equal the
-/// expected object's, and answers `ESTALE` otherwise.
+/// `ensure_is` accepts a stat exactly when identity and kind equal the expected object's, and
+/// answers `ESTALE` otherwise.
 #[kani::proof]
 #[kani::unwind(2)]
 fn ensure_is_accepts_exactly_the_same_object() {
     let stat = any_stat();
     let expected = ObjectId {
         file: any_identity(),
-        generation: kani::any(),
         kind: any_kind(),
     };
     let is_same = stat.identity.volume == expected.file.volume
         && stat.identity.high == expected.file.high
         && stat.identity.low == expected.file.low
-        && stat.generation == expected.generation
         && stat.kind == expected.kind;
     let answer = if is_same {
         Ok(())
@@ -354,8 +351,8 @@ fn ensure_is_accepts_exactly_the_same_object() {
     assert!(stat.ensure_is(expected) == answer);
     kani::cover!(is_same, "the expected object");
     kani::cover!(
-        stat.identity == expected.file && stat.generation != expected.generation,
-        "a reused identity is stale"
+        stat.identity == expected.file && stat.kind != expected.kind,
+        "a reused identity of another kind is stale"
     );
 }
 

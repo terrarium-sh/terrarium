@@ -50,7 +50,7 @@ pub fn run(args: &crate::cli::LsArgs, project_dir: Option<&Path>) -> Result<Exit
             .map(|(bx, box_state)| {
                 let (pid, process_identity) = if *box_state == BoxState::Running {
                     bx.read_vm_process()
-                        .map_or((None, None), |vm| (Some(vm.pid), vm.process_identity))
+                        .map_or((None, None), |vm| (Some(vm.pid), Some(vm.process_identity)))
                 } else {
                     (None, None)
                 };

@@ -8,8 +8,6 @@ use tokio_util::sync::CancellationToken;
 use wasmtime::Engine;
 use wasmtime::component::StreamReader;
 
-#[cfg(test)]
-use super::MAX_BOX_COMPONENTS;
 use super::store::{BoxHost, StoreHost, StoreState, create_store};
 use super::{
     BoxIdentity, BoxRuntime, ComponentLoop, DeviceWorker, MAX_BOX_COMPONENT_LOOPS,
@@ -72,19 +70,6 @@ impl BoxRuntime {
             identity,
             component_loops: Vec::new(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn attach_child<H: StoreHost>(
-        &mut self,
-        child: DeviceWorker<H>,
-    ) -> wasmtime::Result<()> {
-        wasmtime::ensure!(
-            self.component_count() < MAX_BOX_COMPONENTS,
-            "box has too many components"
-        );
-        let child = child.prepare(self.shutdown_token());
-        self.attach_worker(child)
     }
 
     pub(crate) fn attach_worker(&mut self, child: WorkerTask) -> wasmtime::Result<()> {
@@ -357,7 +342,22 @@ pub(crate) async fn within_setup_timeout<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::box_runtime::MAX_BOX_COMPONENTS;
     use crate::component::interrupts::InterruptLines;
+
+    impl BoxRuntime {
+        pub(crate) fn attach_child<H: StoreHost>(
+            &mut self,
+            child: DeviceWorker<H>,
+        ) -> wasmtime::Result<()> {
+            wasmtime::ensure!(
+                self.component_count() < MAX_BOX_COMPONENTS,
+                "box has too many components"
+            );
+            let child = child.prepare(self.shutdown_token());
+            self.attach_worker(child)
+        }
+    }
 
     struct NotifyDrop(Option<tokio::sync::oneshot::Sender<()>>);
 

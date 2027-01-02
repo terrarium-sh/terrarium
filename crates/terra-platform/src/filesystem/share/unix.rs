@@ -1,33 +1,29 @@
 use std::fs::File;
 use std::io;
-use std::os::fd::AsFd;
 use std::path::Path;
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawMode, Timespec, Timestamps};
-use terra_limits::errno::{EACCES, EEXIST, EINVAL, EIO, EOPNOTSUPP, EPERM, ESTALE};
-#[cfg(target_os = "macos")]
-use terra_limits::errno::{EDQUOT, ELOOP, ENAMETOOLONG, ENOTEMPTY, EOVERFLOW};
+use terra_limits::errno::{EACCES, EINVAL, EIO, EOPNOTSUPP, ESTALE};
 
 pub(super) use super::open_share_root as open_granted_directory;
 use super::{
-    Access, DirectoryEntry, Disposition, EntryType, FileError, FileId, Kind, LeafRules,
-    MetadataChanges, ObjectId, Stat, Time, validate_leaf_for, validate_path_for,
+    Access, DirectoryEntry, Disposition, EntryType, FileError, FileId, Kind, LeafRules, Object,
+    ObjectId, PreparedMetadataChanges, Stat, Time, validate_leaf_for, validate_path_for,
 };
 use crate::filesystem::FilesystemStat;
 
+pub(super) use os::change_metadata_at;
+use os::{SEARCH_ONLY, map_errno, raw_stat_at, raw_stat_file};
+
 const PERMISSION_BITS: u32 = 0o777;
+pub(super) type FileTimes = Timestamps;
 
 /// Only the last directory needs read permission.
 pub(super) fn open_share_root(root: &Path) -> io::Result<File> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    #[cfg(target_os = "linux")]
-    let opened = {
-        use rustix::fs::{CWD, ResolveFlags};
-        rustix::fs::openat2(CWD, root, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)
-    };
-    #[cfg(target_os = "macos")]
-    let opened = rustix::fs::open(root, flags | OFlags::NOFOLLOW_ANY, Mode::empty());
-    Ok(File::from(opened?))
+    os::open_root(root, flags)
+        .map(File::from)
+        .map_err(Into::into)
 }
 
 pub fn file_identity(file: &File) -> io::Result<FileId> {
@@ -36,33 +32,6 @@ pub fn file_identity(file: &File) -> io::Result<FileId> {
 
 fn validate_leaf(name: &str) -> Result<(), FileError> {
     validate_leaf_for(name, LeafRules::Unix)
-}
-
-/// Opening a socket, or a FIFO nobody reads, for writing gives `ENXIO`. The guest kernel takes
-/// `ENOSYS` for a request that never works.
-#[cfg(target_os = "linux")]
-fn map_errno(error: rustix::io::Errno) -> FileError {
-    FileError(match error.raw_os_error() {
-        libc::ENXIO | libc::ENOSYS => EOPNOTSUPP,
-        number => number,
-    })
-}
-
-/// The first 34 numbers are also Linux's, except `EDEADLK`.
-#[cfg(target_os = "macos")]
-fn map_errno(error: rustix::io::Errno) -> FileError {
-    FileError(match error.raw_os_error() {
-        libc::ENXIO | libc::ENOSYS | libc::ENOTSUP | libc::EOPNOTSUPP => EOPNOTSUPP,
-        libc::ELOOP => ELOOP,
-        libc::ENAMETOOLONG => ENAMETOOLONG,
-        libc::ENOTEMPTY => ENOTEMPTY,
-        libc::EDQUOT => EDQUOT,
-        libc::ESTALE => ESTALE,
-        libc::EOVERFLOW => EOVERFLOW,
-        libc::EDEADLK => EIO,
-        number @ 1..=34 => number,
-        _ => EIO,
-    })
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -84,100 +53,6 @@ fn kind_of(file_type: FileType) -> Kind {
         FileType::Socket => Kind::Socket,
         FileType::Unknown => Kind::Other,
     }
-}
-
-#[cfg(target_os = "linux")]
-fn raw_stat_file(file: impl AsFd) -> rustix::io::Result<Stat> {
-    raw_stat_at(file, "", AtFlags::EMPTY_PATH)
-}
-
-#[cfg(target_os = "linux")]
-fn raw_stat_at(directory: impl AsFd, name: &str, flags: AtFlags) -> rustix::io::Result<Stat> {
-    use rustix::fs::{StatxFlags, StatxTimestamp};
-
-    let wanted = StatxFlags::BASIC_STATS | StatxFlags::BTIME;
-    // Otherwise listing a directory would mount everything autofs offers there.
-    let flags = flags | AtFlags::NO_AUTOMOUNT;
-    let stat = rustix::fs::statx(directory, name, flags, wanted)?;
-    let kind = kind_of(FileType::from_raw_mode(stat.stx_mode.into()));
-    let time = |time: StatxTimestamp| {
-        Some(Time {
-            seconds: time.tv_sec,
-            nanoseconds: time.tv_nsec,
-        })
-    };
-    // overlayfs, which has no block device, gives an object a new birth time when it copies it up
-    // for its first change.
-    let has_generation = matches!(kind, Kind::RegularFile | Kind::Directory)
-        && stat.stx_dev_major != 0
-        && stat.stx_mask & StatxFlags::BTIME.bits() != 0;
-    Ok(Stat {
-        identity: FileId {
-            volume: rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor),
-            high: 0,
-            low: stat.stx_ino,
-        },
-        generation: if has_generation {
-            generation_of(stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)
-        } else {
-            0
-        },
-        kind,
-        mode: Some(stat.stx_mode.into()),
-        link_count: stat.stx_nlink.into(),
-        size: stat.stx_size,
-        accessed: time(stat.stx_atime),
-        modified: time(stat.stx_mtime),
-        changed: time(stat.stx_ctime),
-    })
-}
-
-/// The birth time in nanoseconds; only equality matters, so a time out of range may wrap.
-#[cfg(target_os = "linux")]
-const fn generation_of(seconds: i64, nanoseconds: u32) -> u64 {
-    seconds
-        .cast_unsigned()
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(nanoseconds as u64)
-}
-
-/// APFS never reuses an inode number, and setting an old modification time moves the birth time.
-#[cfg(target_os = "macos")]
-fn stat_of(stat: &rustix::fs::Stat) -> Stat {
-    Stat {
-        identity: FileId {
-            volume: i64::from(stat.st_dev).cast_unsigned(),
-            high: 0,
-            low: stat.st_ino,
-        },
-        generation: 0,
-        kind: kind_of(FileType::from_raw_mode(stat.st_mode)),
-        mode: Some(stat.st_mode.into()),
-        link_count: stat.st_nlink.into(),
-        size: u64::try_from(stat.st_size).unwrap_or(0),
-        accessed: Some(Time {
-            seconds: stat.st_atime,
-            nanoseconds: u32::try_from(stat.st_atime_nsec).unwrap_or(0),
-        }),
-        modified: Some(Time {
-            seconds: stat.st_mtime,
-            nanoseconds: u32::try_from(stat.st_mtime_nsec).unwrap_or(0),
-        }),
-        changed: Some(Time {
-            seconds: stat.st_ctime,
-            nanoseconds: u32::try_from(stat.st_ctime_nsec).unwrap_or(0),
-        }),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn raw_stat_file(file: impl AsFd) -> rustix::io::Result<Stat> {
-    rustix::fs::fstat(file).map(|stat| stat_of(&stat))
-}
-
-#[cfg(target_os = "macos")]
-fn raw_stat_at(directory: impl AsFd, name: &str, flags: AtFlags) -> rustix::io::Result<Stat> {
-    rustix::fs::statat(directory, name, flags).map(|stat| stat_of(&stat))
 }
 
 pub(super) fn stat_file(file: &File) -> Result<Stat, FileError> {
@@ -202,14 +77,7 @@ fn open_beneath(
     mode: Mode,
 ) -> Result<File, FileError> {
     let flags = flags | OFlags::CLOEXEC;
-    #[cfg(target_os = "linux")]
-    let opened = {
-        use rustix::fs::ResolveFlags;
-        let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
-        rustix::fs::openat2(directory, path, flags | OFlags::NOFOLLOW, mode, resolve)
-    };
-    #[cfg(target_os = "macos")]
-    let opened = rustix::fs::openat(directory, path, flags | OFlags::NOFOLLOW_ANY, mode);
+    let opened = os::open_beneath(directory, path, flags, mode);
     opened.map(File::from).map_err(|error| match error {
         // The object was moved out of `directory` meanwhile.
         rustix::io::Errno::XDEV => FileError(ESTALE),
@@ -233,64 +101,23 @@ pub(super) fn create_open_at(
     mode: u32,
 ) -> Result<(File, Stat), FileError> {
     validate_leaf(name)?;
-    let flags = access_flags(access) | OFlags::NONBLOCK;
-    let create = || {
-        let flags = flags | OFlags::CREATE | OFlags::EXCL;
-        open_beneath(directory, name, flags, permissions(mode))
+    let (creation, mode) = match disposition {
+        Disposition::Open => (OFlags::empty(), Mode::empty()),
+        Disposition::Create => (OFlags::CREATE, permissions(mode)),
+        Disposition::Exclusive => (OFlags::CREATE | OFlags::EXCL, permissions(mode)),
     };
-    let open_existing = || open_beneath(directory, name, flags, Mode::empty());
-    let (file, created) = match disposition {
-        Disposition::Open => (open_existing()?, false),
-        Disposition::Exclusive => (create()?, true),
-        Disposition::Create => match create() {
-            Ok(file) => (file, true),
-            Err(FileError(EEXIST)) => (open_existing()?, false),
-            Err(error) => return Err(error),
-        },
-    };
-    let mut stat = stat_file(&file)?;
+    let flags = access_flags(access) | OFlags::NONBLOCK | creation;
+    let file = open_beneath(directory, name, flags, mode)?;
+    let stat = stat_file(&file)?;
     super::ensure_regular_file(stat.kind)?;
-    if created
-        && stat
-            .mode
-            .is_some_and(|current| current & PERMISSION_BITS != mode & PERMISSION_BITS)
-    {
-        match rustix::fs::fchmod(&file, permissions(mode)).map_err(map_errno) {
-            Ok(()) => {
-                stat.mode = stat
-                    .mode
-                    .map(|current| (current & !PERMISSION_BITS) | (mode & PERMISSION_BITS));
-            }
-            Err(FileError(EOPNOTSUPP | EPERM)) => {}
-            Err(error) => return Err(error),
-        }
-    }
     Ok((file, stat))
 }
 
 pub(super) fn open_directory_beneath(directory: &File, path: &str) -> Result<File, FileError> {
     validate_path_for(path, LeafRules::Unix)?;
+    // Naming entries in a directory must not need read permission on it.
     let flags = SEARCH_ONLY | OFlags::DIRECTORY;
     open_beneath(directory, path, flags, Mode::empty())
-}
-
-/// Opens a directory to name entries in it, which needs no read permission.
-#[cfg(target_os = "linux")]
-const SEARCH_ONLY: OFlags = OFlags::PATH;
-#[cfg(target_os = "macos")]
-const SEARCH_ONLY: OFlags = OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned());
-
-/// `O_PATH`, where the system has it: a handle on metadata alone, which needs no read
-/// permission.
-#[cfg(target_os = "linux")]
-#[allow(clippy::unnecessary_wraps)]
-fn path_handle_flag() -> Option<OFlags> {
-    Some(OFlags::PATH)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn path_handle_flag() -> Option<OFlags> {
-    None
 }
 
 pub(super) fn create_directory_at(
@@ -304,38 +131,7 @@ pub(super) fn create_directory_at(
     if stat.kind != Kind::Directory {
         return Err(FileError(ESTALE));
     }
-    if stat
-        .mode
-        .is_some_and(|current| current & PERMISSION_BITS == mode & PERMISSION_BITS)
-    {
-        return Ok(stat);
-    }
-    // The guest already applied its umask.
-    let changes = MetadataChanges {
-        mode: Some(mode),
-        ..MetadataChanges::default()
-    };
-    match change_metadata_at(directory, name, stat.object(), &changes) {
-        Err(FileError(EOPNOTSUPP | EPERM)) => Ok(stat),
-        result => result,
-    }
-}
-
-/// An `O_PATH` handle refuses `fchmod`; its `/proc/self/fd` link reaches the same inode.
-fn chmod_through_proc_link(file: &impl AsFd, mode: u32) -> Result<(), FileError> {
-    use std::os::unix::ffi::OsStrExt as _;
-    const PROC_FD_DIRECTORY: &[u8] = b"/proc/self/fd/";
-    let digits = rustix::path::DecInt::from_fd(file);
-    let mut link = [0_u8; PROC_FD_DIRECTORY.len() + 20];
-    let (directory, rest) = link.split_at_mut(PROC_FD_DIRECTORY.len());
-    directory.copy_from_slice(PROC_FD_DIRECTORY);
-    rest[..digits.as_bytes().len()].copy_from_slice(digits.as_bytes());
-    let length = PROC_FD_DIRECTORY.len() + digits.as_bytes().len();
-    std::fs::set_permissions(
-        Path::new(std::ffi::OsStr::from_bytes(&link[..length])),
-        std::os::unix::fs::PermissionsExt::from_mode(mode & PERMISSION_BITS),
-    )
-    .map_err(map_io)
+    Ok(stat)
 }
 
 fn ensure_mode_changeable(kind: Kind) -> Result<(), FileError> {
@@ -348,8 +144,8 @@ fn ensure_mode_changeable(kind: Kind) -> Result<(), FileError> {
     }
 }
 
-pub(super) fn set_mode_file(file: &File, mode: u32) -> Result<(), FileError> {
-    rustix::fs::fchmod(file, permissions(mode)).map_err(map_errno)
+pub(super) fn set_mode_file(object: &Object, mode: u32) -> Result<(), FileError> {
+    rustix::fs::fchmod(&**object, permissions(mode)).map_err(map_errno)
 }
 
 pub(super) fn statfs(file: &File) -> Result<FilesystemStat, FileError> {
@@ -373,71 +169,47 @@ pub(super) fn statfs(file: &File) -> Result<FilesystemStat, FileError> {
     })
 }
 
-/// Refuses nanoseconds past a second: two such values are the kernel's `UTIME_NOW` and
-/// `UTIME_OMIT` markers, which would silently change what the guest asked for.
-fn timespec(time: Option<Time>) -> Result<Timespec, FileError> {
+fn timespec(time: Option<Time>) -> Timespec {
     match time {
-        Some(time) if time.nanoseconds >= 1_000_000_000 => Err(FileError(EINVAL)),
-        Some(time) => Ok(Timespec {
+        Some(time) => Timespec {
             tv_sec: time.seconds,
             tv_nsec: time.nanoseconds.into(),
-        }),
-        None => Ok(Timespec {
+        },
+        None => Timespec {
             tv_sec: 0,
             tv_nsec: rustix::fs::UTIME_OMIT,
-        }),
+        },
     }
 }
 
-fn timestamps(accessed: Option<Time>, modified: Option<Time>) -> Result<Timestamps, FileError> {
+#[allow(clippy::unnecessary_wraps)]
+pub(super) fn prepare_file_times(
+    accessed: Option<Time>,
+    modified: Option<Time>,
+) -> Result<FileTimes, FileError> {
     Ok(Timestamps {
-        last_access: timespec(accessed)?,
-        last_modification: timespec(modified)?,
+        last_access: timespec(accessed),
+        last_modification: timespec(modified),
     })
 }
 
-/// An `O_PATH` handle refuses `futimens`; an empty path names the handle itself.
-#[cfg(target_os = "linux")]
-fn utimens_empty_path(file: impl AsFd, times: &Timestamps) -> rustix::io::Result<()> {
-    rustix::fs::utimensat(file, "", times, AtFlags::EMPTY_PATH)
+pub(super) fn set_times_file(object: &Object, times: &FileTimes) -> Result<(), FileError> {
+    rustix::fs::futimens(&**object, times).map_err(map_errno)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn utimens_empty_path(_file: impl AsFd, _times: &Timestamps) -> rustix::io::Result<()> {
-    Err(rustix::io::Errno::BADF)
-}
-
-pub(super) fn set_times_file(
-    file: &File,
-    accessed: Option<Time>,
-    modified: Option<Time>,
-) -> Result<(), FileError> {
-    rustix::fs::futimens(file, &timestamps(accessed, modified)?).map_err(map_errno)
-}
-
-/// Checks and changes one handle on the object. Without handles on metadata alone, the check and
-/// the changes each find the object by name.
-pub(super) fn change_metadata_at(
+/// macOS has no metadata-only handle, so the check and each change find the object by name.
+#[cfg(any(target_os = "macos", kani))]
+pub(super) fn change_named_metadata_at(
     directory: &File,
     name: &str,
     expected: ObjectId,
-    changes: &MetadataChanges,
+    changes: &PreparedMetadataChanges,
 ) -> Result<Stat, FileError> {
-    if let Some(path_handle) = path_handle_flag() {
-        validate_leaf(name)?;
-        let object = open_beneath(directory, name, path_handle, Mode::empty())?;
-        stat_file(&object)?.ensure_is(expected)?;
-        if let Some(mode) = changes.mode {
-            ensure_mode_changeable(expected.kind)?;
-            chmod_through_proc_link(&object, mode)?;
-        }
-        if changes.has_times() {
-            let times = timestamps(changes.accessed, changes.modified)?;
-            utimens_empty_path(&object, &times).map_err(map_errno)?;
-        }
-        return stat_file(&object);
+    let stat = stat_at(directory, name)?;
+    stat.ensure_is(expected)?;
+    if changes.is_empty() {
+        return Ok(stat);
     }
-    stat_at(directory, name)?.ensure_is(expected)?;
     if let Some(mode) = changes.mode {
         ensure_mode_changeable(expected.kind)?;
         rustix::fs::chmodat(
@@ -448,9 +220,8 @@ pub(super) fn change_metadata_at(
         )
         .map_err(map_errno)?;
     }
-    if changes.has_times() {
-        let times = timestamps(changes.accessed, changes.modified)?;
-        rustix::fs::utimensat(directory, name, &times, AtFlags::SYMLINK_NOFOLLOW)
+    if let Some(times) = &changes.times {
+        rustix::fs::utimensat(directory, name, times, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(map_errno)?;
     }
     stat_at(directory, name)
@@ -541,7 +312,7 @@ pub(super) fn reopen_directory(directory: &File) -> Result<File, FileError> {
 /// Lists the directory from its start, without names that are not UTF-8.
 pub(super) fn entries(
     directory: &File,
-) -> Result<impl Iterator<Item = Result<DirectoryEntry, FileError>> + '_, FileError> {
+) -> Result<impl Iterator<Item = Result<DirectoryEntry, FileError>>, FileError> {
     let entries = rustix::fs::Dir::read_from(directory).map_err(map_errno)?;
     Ok(entries.filter_map(|entry| match entry {
         Ok(entry) => {
@@ -549,22 +320,229 @@ pub(super) fn entries(
             if matches!(name, "." | "..") {
                 return None;
             }
-            let kind = known_kind(directory, name, kind_of(entry.file_type()));
             Some(Ok(DirectoryEntry {
                 name: name.to_owned(),
-                kind,
+                kind: kind_of(entry.file_type()),
             }))
         }
         Err(error) => Some(Err(map_errno(error))),
     }))
 }
 
-/// Some filesystems list names without their kind.
-fn known_kind(directory: &File, name: &str, listed: Kind) -> Kind {
-    if listed == Kind::Other {
-        raw_stat_at(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_or(listed, |stat| stat.kind)
-    } else {
-        listed
+#[cfg(target_os = "linux")]
+mod os {
+    use super::{
+        FileError, FileId, Kind, ObjectId, PERMISSION_BITS, PreparedMetadataChanges, Stat, Time,
+        ensure_mode_changeable, kind_of, map_io, stat_file, validate_leaf,
+    };
+    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags};
+    use std::fs::File;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::path::Path;
+    use terra_limits::errno::EOPNOTSUPP;
+
+    pub(super) const SEARCH_ONLY: OFlags = OFlags::PATH;
+
+    pub(super) fn open_root(root: &Path, flags: OFlags) -> rustix::io::Result<OwnedFd> {
+        rustix::fs::openat2(CWD, root, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)
+    }
+
+    /// Opening a socket, or a FIFO nobody reads, for writing gives `ENXIO`. The guest kernel takes
+    /// `ENOSYS` for a request that never works.
+    pub(super) fn map_errno(error: rustix::io::Errno) -> FileError {
+        FileError(match error.raw_os_error() {
+            libc::ENXIO | libc::ENOSYS => EOPNOTSUPP,
+            number => number,
+        })
+    }
+
+    pub(super) fn raw_stat_file(file: impl AsFd) -> rustix::io::Result<Stat> {
+        raw_stat_at(file, "", AtFlags::EMPTY_PATH)
+    }
+
+    pub(super) fn raw_stat_at(
+        directory: impl AsFd,
+        name: &str,
+        flags: AtFlags,
+    ) -> rustix::io::Result<Stat> {
+        use rustix::fs::{StatxFlags, StatxTimestamp};
+
+        let wanted = StatxFlags::BASIC_STATS | StatxFlags::BTIME;
+        // Otherwise listing a directory would mount everything autofs offers there.
+        let flags = flags | AtFlags::NO_AUTOMOUNT;
+        let stat = rustix::fs::statx(directory, name, flags, wanted)?;
+        let kind = kind_of(FileType::from_raw_mode(stat.stx_mode.into()));
+        let time = |time: StatxTimestamp| {
+            Some(Time {
+                seconds: time.tv_sec,
+                nanoseconds: time.tv_nsec,
+            })
+        };
+        // overlayfs, which has no block device, gives an object a new birth time when it copies it up
+        // for its first change.
+        let has_steady_birth_time = matches!(kind, Kind::RegularFile | Kind::Directory)
+            && stat.stx_dev_major != 0
+            && stat.stx_mask & StatxFlags::BTIME.bits() != 0;
+        Ok(Stat {
+            identity: FileId {
+                volume: rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+                high: if has_steady_birth_time {
+                    wrapping_nanoseconds(stat.stx_btime)
+                } else {
+                    0
+                },
+                low: stat.stx_ino,
+            },
+            kind,
+            mode: Some(stat.stx_mode.into()),
+            link_count: stat.stx_nlink.into(),
+            size: stat.stx_size,
+            accessed: time(stat.stx_atime),
+            modified: time(stat.stx_mtime),
+            changed: time(stat.stx_ctime),
+        })
+    }
+
+    const fn wrapping_nanoseconds(time: rustix::fs::StatxTimestamp) -> u64 {
+        time.tv_sec
+            .cast_unsigned()
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(time.tv_nsec as u64)
+    }
+
+    pub(super) fn open_beneath(
+        directory: &File,
+        path: &str,
+        flags: OFlags,
+        mode: Mode,
+    ) -> rustix::io::Result<OwnedFd> {
+        let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
+        rustix::fs::openat2(directory, path, flags | OFlags::NOFOLLOW, mode, resolve)
+    }
+
+    /// An `O_PATH` handle refuses `fchmod`; its `/proc/self/fd` link reaches the same inode.
+    fn chmod_through_proc_link(file: &impl AsFd, mode: u32) -> Result<(), FileError> {
+        use std::os::unix::ffi::OsStrExt as _;
+        const PROC_FD_DIRECTORY: &[u8] = b"/proc/self/fd/";
+        let digits = rustix::path::DecInt::from_fd(file);
+        let mut link = [0_u8; PROC_FD_DIRECTORY.len() + 20];
+        let (directory, rest) = link.split_at_mut(PROC_FD_DIRECTORY.len());
+        directory.copy_from_slice(PROC_FD_DIRECTORY);
+        rest[..digits.as_bytes().len()].copy_from_slice(digits.as_bytes());
+        let length = PROC_FD_DIRECTORY.len() + digits.as_bytes().len();
+        std::fs::set_permissions(
+            Path::new(std::ffi::OsStr::from_bytes(&link[..length])),
+            std::os::unix::fs::PermissionsExt::from_mode(mode & PERMISSION_BITS),
+        )
+        .map_err(map_io)
+    }
+
+    pub(in super::super) fn change_metadata_at(
+        directory: &File,
+        name: &str,
+        expected: ObjectId,
+        changes: &PreparedMetadataChanges,
+    ) -> Result<Stat, FileError> {
+        validate_leaf(name)?;
+        let object = super::open_beneath(directory, name, OFlags::PATH, Mode::empty())?;
+        let stat = stat_file(&object)?;
+        stat.ensure_is(expected)?;
+        if changes.is_empty() {
+            return Ok(stat);
+        }
+        if let Some(mode) = changes.mode {
+            ensure_mode_changeable(expected.kind)?;
+            chmod_through_proc_link(&object, mode)?;
+        }
+        if let Some(times) = &changes.times {
+            // An `O_PATH` handle refuses `futimens`; an empty path names the handle itself.
+            rustix::fs::utimensat(&object, "", times, AtFlags::EMPTY_PATH).map_err(map_errno)?;
+        }
+        stat_file(&object)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod os {
+    use super::{FileError, FileId, Stat, Time, kind_of};
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    use std::fs::File;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::path::Path;
+    use terra_limits::errno::{
+        EDQUOT, EIO, ELOOP, ENAMETOOLONG, ENOTEMPTY, EOPNOTSUPP, EOVERFLOW, ESTALE,
+    };
+
+    pub(in super::super) use super::change_named_metadata_at as change_metadata_at;
+
+    pub(super) const SEARCH_ONLY: OFlags = OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned());
+
+    pub(super) fn open_root(root: &Path, flags: OFlags) -> rustix::io::Result<OwnedFd> {
+        rustix::fs::open(root, flags | OFlags::NOFOLLOW_ANY, Mode::empty())
+    }
+
+    /// The first 34 numbers are also Linux's, except `EDEADLK`.
+    pub(super) fn map_errno(error: rustix::io::Errno) -> FileError {
+        FileError(match error.raw_os_error() {
+            libc::ENXIO | libc::ENOSYS | libc::ENOTSUP | libc::EOPNOTSUPP => EOPNOTSUPP,
+            libc::ELOOP => ELOOP,
+            libc::ENAMETOOLONG => ENAMETOOLONG,
+            libc::ENOTEMPTY => ENOTEMPTY,
+            libc::EDQUOT => EDQUOT,
+            libc::ESTALE => ESTALE,
+            libc::EOVERFLOW => EOVERFLOW,
+            libc::EDEADLK => EIO,
+            number @ 1..=34 => number,
+            _ => EIO,
+        })
+    }
+
+    /// APFS never reuses an inode number, and setting an old modification time moves the birth time.
+    fn stat_of(stat: &rustix::fs::Stat) -> Stat {
+        Stat {
+            identity: FileId {
+                volume: i64::from(stat.st_dev).cast_unsigned(),
+                high: 0,
+                low: stat.st_ino,
+            },
+            kind: kind_of(FileType::from_raw_mode(stat.st_mode)),
+            mode: Some(stat.st_mode.into()),
+            link_count: stat.st_nlink.into(),
+            size: u64::try_from(stat.st_size).unwrap_or(0),
+            accessed: Some(Time {
+                seconds: stat.st_atime,
+                nanoseconds: u32::try_from(stat.st_atime_nsec).unwrap_or(0),
+            }),
+            modified: Some(Time {
+                seconds: stat.st_mtime,
+                nanoseconds: u32::try_from(stat.st_mtime_nsec).unwrap_or(0),
+            }),
+            changed: Some(Time {
+                seconds: stat.st_ctime,
+                nanoseconds: u32::try_from(stat.st_ctime_nsec).unwrap_or(0),
+            }),
+        }
+    }
+
+    pub(super) fn raw_stat_file(file: impl AsFd) -> rustix::io::Result<Stat> {
+        rustix::fs::fstat(file).map(|stat| stat_of(&stat))
+    }
+
+    pub(super) fn raw_stat_at(
+        directory: impl AsFd,
+        name: &str,
+        flags: AtFlags,
+    ) -> rustix::io::Result<Stat> {
+        rustix::fs::statat(directory, name, flags).map(|stat| stat_of(&stat))
+    }
+
+    pub(super) fn open_beneath(
+        directory: &File,
+        path: &str,
+        flags: OFlags,
+        mode: Mode,
+    ) -> rustix::io::Result<OwnedFd> {
+        rustix::fs::openat(directory, path, flags | OFlags::NOFOLLOW_ANY, mode)
     }
 }
 
@@ -573,8 +551,9 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
+    use super::super::MetadataChanges;
     use super::*;
-    use terra_limits::errno::{EISDIR, ELOOP, ENOTDIR};
+    use terra_limits::errno::{EISDIR, ELOOP, ENOTDIR, EPERM};
 
     fn open_root(path: &Path) -> File {
         open_share_root(path).expect("open root")
@@ -634,7 +613,9 @@ mod tests {
             let mode = MetadataChanges {
                 mode: Some(0o600),
                 ..MetadataChanges::default()
-            };
+            }
+            .prepare()
+            .unwrap();
             for (name, expected_error) in
                 [("abs", FileError(EACCES)), ("fifo", FileError(EOPNOTSUPP))]
             {
@@ -707,7 +688,9 @@ mod tests {
         let restore = MetadataChanges {
             mode: Some(0o600),
             ..MetadataChanges::default()
-        };
+        }
+        .prepare()
+        .unwrap();
         let moved = base.join("moved");
         std::fs::rename(&original, &moved).expect("rename original");
         std::fs::write(&original, b"replacement").expect("replace original");
@@ -739,7 +722,9 @@ mod tests {
             mode: Some(0o700),
             accessed: Some(time),
             modified: Some(time),
-        };
+        }
+        .prepare()
+        .unwrap();
         let stat = change_metadata_at(&root, "dir", directory_object, &directory_changes)
             .expect("change metadata-only directory");
         assert_eq!(stat.mode.expect("Unix mode") & 0o777, 0o700);
@@ -759,14 +744,24 @@ mod tests {
         let root = open_root(&base);
         let (file, _) =
             create_open_at(&root, "file", Access::Read, Disposition::Open, 0).expect("open file");
+        let object = Object::File(file);
         for seconds in [-5, i64::MIN] {
             let time = Time {
                 seconds,
                 nanoseconds: 0,
             };
-            set_times_file(&file, Some(time), Some(time)).expect("set times");
+            let times = MetadataChanges {
+                accessed: Some(time),
+                modified: Some(time),
+                ..MetadataChanges::default()
+            }
+            .prepare()
+            .unwrap()
+            .times
+            .unwrap();
+            set_times_file(&object, &times).expect("set times");
             let named = stat_at(&root, "file").expect("stat name");
-            assert_eq!(stat_file(&file).expect("stat handle"), named);
+            assert_eq!(stat_file(&object).expect("stat handle"), named);
             assert!(named.modified.is_some_and(|time| time.seconds < 0));
         }
     }
@@ -776,7 +771,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn chmod_failures_keep_their_errno() {
-        let file = File::open("/proc/self/environ").expect("procfs file");
-        assert_eq!(set_mode_file(&file, 0o777), Err(FileError(EPERM)));
+        let object = Object::File(File::open("/proc/self/environ").expect("procfs file"));
+        assert_eq!(set_mode_file(&object, 0o777), Err(FileError(EPERM)));
     }
 }

@@ -1,6 +1,6 @@
 //! How far a box's setup got, and the state `terra ls` reports for it.
-use super::{BoxRef, Holder, RECIPE_FILE, ROOTFS_FILE};
-use crate::recipe::{self, Mount, Recipe, Setup, Volume, VolumeLifetime, Workload};
+use super::{BoxRef, Holder, ROOTFS_FILE};
+use crate::recipe::{Mount, Recipe, Setup, Volume, VolumeLifetime, Workload};
 use crate::vm::image::{ImageGrowth, ImageResize};
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -202,14 +202,6 @@ impl BoxRef {
         Ok(RecipeUpdate::Reconfigure(growth))
     }
 
-    pub(crate) fn read_applied_recipe(&self) -> Result<Recipe> {
-        let path = self.dir.join(RECIPE_FILE);
-        recipe::read_recipe_text(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|text| recipe::parse_recipe(&text, &path))
-            .with_context(|| format!("reading {self}'s applied recipe"))
-    }
-
     pub(crate) fn describe_missing_setup(&self) -> String {
         format!("{self} is not set up - {}", self.describe_setup_fix())
     }
@@ -251,7 +243,7 @@ pub(crate) fn is_project_dir_gone(project_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{RECIPE_FILE, resolve_box_ref};
+    use crate::state::{RECIPE_FILE, tests::resolve_box_ref};
     use crate::sys::TestHome;
     use std::assert_matches;
     use std::time::{Duration, Instant};
@@ -276,7 +268,7 @@ mod tests {
     }
 
     fn parse(text: &str) -> Recipe {
-        recipe::parse_recipe(text, "dev.yaml".as_ref()).unwrap()
+        crate::recipe::parse_recipe(text, "dev.yaml".as_ref()).unwrap()
     }
 
     fn needs_new_root(baked: &str, wanted: &str) -> bool {

@@ -1,9 +1,8 @@
 use crate::terra::share::host;
-use crate::wire;
+use crate::wire::{self, Attr, AttrOut, Dirent, EntryOut, OpenOut, StatfsOut};
+use zerocopy::IntoBytes;
 
 const ATTRIBUTE_TTL_SECS: u64 = 1;
-const ATTR_BYTES: usize = 88;
-pub(super) const ENTRY_BYTES: usize = 40 + ATTR_BYTES;
 const FIXED_OWNER: u32 = 1000;
 
 const O_ACCMODE: u32 = 3;
@@ -28,8 +27,8 @@ pub(super) fn guest_inode(identity: &host::Identity) -> u64 {
     }
 }
 
-pub(super) fn dirent_size(entry: &host::DirectoryEntry) -> usize {
-    (24 + entry.name.len()).next_multiple_of(8)
+pub(super) fn dirent_size(name: &str) -> usize {
+    (size_of::<Dirent>() + name.len()).next_multiple_of(8)
 }
 
 pub(super) fn push_dirent(
@@ -42,14 +41,13 @@ pub(super) fn push_dirent(
         Some(stat) => (guest_inode(&stat.object.identity), stat.object.kind),
         None => (u64::MAX, entry.kind),
     };
-    out.extend_from_slice(&inode.to_le_bytes());
-    out.extend_from_slice(&next.to_le_bytes());
-    out.extend_from_slice(
-        &u32::try_from(entry.name.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    out.extend_from_slice(&(kind_mode(kind) >> 12).to_le_bytes());
+    let header = Dirent {
+        inode,
+        next_offset: next,
+        name_len: u32::try_from(entry.name.len()).unwrap_or(u32::MAX),
+        kind: kind_mode(kind) >> 12,
+    };
+    out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(entry.name.as_bytes());
     out.resize(out.len().next_multiple_of(8), 0);
 }
@@ -86,71 +84,61 @@ pub(super) fn kind_mode(kind: host::FileKind) -> u32 {
     }
 }
 
-fn attr(stat: &host::FileStat) -> [u8; ATTR_BYTES] {
-    let mut out = [0; ATTR_BYTES];
-    out[0..8].copy_from_slice(&guest_inode(&stat.object.identity).to_le_bytes());
-    out[8..16].copy_from_slice(&stat.size.to_le_bytes());
-    out[16..24].copy_from_slice(&stat.size.div_ceil(512).to_le_bytes());
-    for (index, time) in [stat.accessed, stat.modified, stat.changed]
-        .into_iter()
-        .enumerate()
-    {
-        let (seconds, nanoseconds) = time.map_or((0, 0), |time| (time.seconds, time.nanoseconds));
-        out[24 + 8 * index..32 + 8 * index].copy_from_slice(&seconds.to_le_bytes());
-        out[48 + 4 * index..52 + 4 * index].copy_from_slice(&nanoseconds.to_le_bytes());
+fn attr(stat: &host::FileStat) -> Attr {
+    let parts =
+        |time: Option<host::Instant>| time.map_or((0, 0), |time| (time.seconds, time.nanoseconds));
+    let (accessed_secs, accessed_nanos) = parts(stat.accessed);
+    let (modified_secs, modified_nanos) = parts(stat.modified);
+    let (changed_secs, changed_nanos) = parts(stat.changed);
+    Attr {
+        inode: guest_inode(&stat.object.identity),
+        size: stat.size,
+        blocks: stat.size.div_ceil(512),
+        accessed_secs,
+        modified_secs,
+        changed_secs,
+        accessed_nanos,
+        modified_nanos,
+        changed_nanos,
+        mode: stat.mode.unwrap_or_else(|| kind_mode(stat.object.kind)),
+        link_count: u32::try_from(stat.link_count).unwrap_or(u32::MAX),
+        uid: FIXED_OWNER,
+        gid: FIXED_OWNER,
+        ..Attr::default()
     }
-    let mode = stat.mode.unwrap_or_else(|| kind_mode(stat.object.kind));
-    out[60..64].copy_from_slice(&mode.to_le_bytes());
-    out[64..68].copy_from_slice(
-        &u32::try_from(stat.link_count)
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    out[68..72].copy_from_slice(&FIXED_OWNER.to_le_bytes());
-    out[72..76].copy_from_slice(&FIXED_OWNER.to_le_bytes());
-    out
 }
 
-pub(super) fn attr_out(stat: &host::FileStat) -> Vec<u8> {
-    let mut out = vec![0; 16 + ATTR_BYTES];
-    out[..8].copy_from_slice(&ATTRIBUTE_TTL_SECS.to_le_bytes());
-    out[16..].copy_from_slice(&attr(stat));
-    out
+pub(super) fn attr_out(stat: &host::FileStat) -> AttrOut {
+    AttrOut {
+        attr_ttl_secs: ATTRIBUTE_TTL_SECS,
+        attr: attr(stat),
+        ..AttrOut::default()
+    }
 }
 
-pub(super) fn entry_out(stat: &host::FileStat, node: u64, entry_ttl_secs: u64) -> Vec<u8> {
-    let mut out = nodeless_entry_out(entry_ttl_secs);
-    out[..8].copy_from_slice(&node.to_le_bytes());
-    out[24..32].copy_from_slice(&ATTRIBUTE_TTL_SECS.to_le_bytes());
-    out[40..].copy_from_slice(&attr(stat));
-    out
+pub(super) fn entry_out(stat: &host::FileStat, node: u64, entry_ttl_secs: u64) -> EntryOut {
+    EntryOut {
+        node,
+        attr_ttl_secs: ATTRIBUTE_TTL_SECS,
+        attr: attr(stat),
+        ..nodeless_entry_out(entry_ttl_secs)
+    }
 }
 
 /// For a LOOKUP, the name is missing and the guest remembers that for `entry_ttl_secs`. In a
 /// listing, the guest looks the name up when it needs it.
-pub(super) fn nodeless_entry_out(entry_ttl_secs: u64) -> Vec<u8> {
-    let mut out = vec![0; ENTRY_BYTES];
-    out[16..24].copy_from_slice(&entry_ttl_secs.to_le_bytes());
-    out
-}
-
-pub(super) fn timestamp(seconds: u64, nanoseconds: u32) -> host::Instant {
-    host::Instant {
-        seconds: seconds.cast_signed(),
-        nanoseconds,
+pub(super) fn nodeless_entry_out(entry_ttl_secs: u64) -> EntryOut {
+    EntryOut {
+        entry_ttl_secs,
+        ..EntryOut::default()
     }
 }
 
-pub(super) fn open_out(handle: u64) -> Vec<u8> {
-    let mut out = vec![0; 16];
-    out[..8].copy_from_slice(&handle.to_le_bytes());
-    out
-}
-
-pub(super) fn write_out(size: u32) -> Vec<u8> {
-    let mut out = vec![0; 8];
-    out[..4].copy_from_slice(&size.to_le_bytes());
-    out
+pub(super) fn open_out(handle: u64) -> OpenOut {
+    OpenOut {
+        handle,
+        ..OpenOut::default()
+    }
 }
 
 fn access_from(flags: u32, accepted: u32) -> Result<host::Access, i32> {
@@ -184,17 +172,18 @@ pub(super) fn open_flags(flags: u32) -> Result<(host::Access, bool), i32> {
     ))
 }
 
-pub(super) fn statfs_out(stat: &host::FilesystemStat) -> Vec<u8> {
-    let mut out = vec![0; 80];
-    out[0..8].copy_from_slice(&stat.blocks.to_le_bytes());
-    out[8..16].copy_from_slice(&stat.blocks_free.to_le_bytes());
-    out[16..24].copy_from_slice(&stat.blocks_available.to_le_bytes());
-    out[24..32].copy_from_slice(&stat.files.to_le_bytes());
-    out[32..40].copy_from_slice(&stat.files_free.to_le_bytes());
-    out[40..44].copy_from_slice(&stat.block_size.to_le_bytes());
-    out[44..48].copy_from_slice(&stat.name_max.to_le_bytes());
-    out[48..52].copy_from_slice(&stat.block_size.to_le_bytes());
-    out
+pub(super) fn statfs_out(stat: &host::FilesystemStat) -> StatfsOut {
+    StatfsOut {
+        blocks: stat.blocks,
+        blocks_free: stat.blocks_free,
+        blocks_available: stat.blocks_available,
+        files: stat.files,
+        files_free: stat.files_free,
+        block_size: stat.block_size,
+        name_max: stat.name_max,
+        fragment_size: stat.block_size,
+        ..StatfsOut::default()
+    }
 }
 
 #[cfg(test)]
@@ -209,7 +198,6 @@ mod tests {
                     high: 0,
                     low: ino,
                 },
-                generation: 0,
                 kind: host::FileKind::RegularFile,
             },
             mode: Some(mode),
@@ -224,6 +212,7 @@ mod tests {
     #[test]
     fn attr_out_has_its_cache_timeout_prefix() {
         let out = attr_out(&stat(9, 0));
+        let out = out.as_bytes();
         assert_eq!(out.len(), 104);
         assert_eq!(&out[..8], &ATTRIBUTE_TTL_SECS.to_le_bytes());
         assert_eq!(&out[8..16], &[0; 8]);
@@ -233,8 +222,8 @@ mod tests {
     #[test]
     fn entry_out_reports_the_node_handle_apart_from_the_stat_inode() {
         let stat = stat(99, 0o120_777);
-        let entry_for_node_2 = entry_out(&stat, 2, 0);
-        let entry_for_node_3 = entry_out(&stat, 3, 1);
+        let entries = [entry_out(&stat, 2, 0), entry_out(&stat, 3, 1)];
+        let [entry_for_node_2, entry_for_node_3] = entries.each_ref().map(EntryOut::as_bytes);
         assert_eq!(&entry_for_node_2[..8], &2_u64.to_le_bytes());
         assert_eq!(&entry_for_node_3[..8], &3_u64.to_le_bytes());
         assert_eq!(&entry_for_node_2[40..48], &99_u64.to_le_bytes());
@@ -257,17 +246,27 @@ mod tests {
     }
 
     #[test]
-    fn sized_replies_include_the_kernel_padding() {
-        assert_eq!(write_out(3), [3, 0, 0, 0, 0, 0, 0, 0]);
-    }
-
-    #[test]
     fn fixed_owner_requests_do_not_need_host_mutation() {
         assert!(fixed_owner(Some(FIXED_OWNER), Some(FIXED_OWNER)));
         assert!(fixed_owner(None, Some(FIXED_OWNER)));
         assert!(fixed_owner(Some(FIXED_OWNER), None));
         assert!(!fixed_owner(Some(0), Some(FIXED_OWNER)));
         assert!(!fixed_owner(Some(FIXED_OWNER), Some(0)));
+    }
+
+    #[test]
+    fn a_fresh_stat_overrides_the_listed_type_when_available() {
+        let entry = host::DirectoryEntry {
+            name: "item".to_owned(),
+            kind: host::FileKind::Directory,
+        };
+        let file = stat(9, 0o100_644);
+        for (metadata, inode, kind) in [(None, u64::MAX, 4_u32), (Some(&file), 9, 8)] {
+            let mut out = Vec::new();
+            push_dirent(&mut out, &entry, metadata, 1);
+            assert_eq!(&out[..8], &inode.to_le_bytes());
+            assert_eq!(&out[20..24], &kind.to_le_bytes());
+        }
     }
 
     /// The directory entry types are the kernel's `DT_*` values.

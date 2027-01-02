@@ -686,11 +686,7 @@ mod tests {
         }
     }
 
-    /// The boot flags shape a boot, and a verb is not one. clap's
-    /// `args_conflicts_with_subcommands` used to say so, but it also forbids the
-    /// box a verb now needs, so [`Cli::validate`] says it instead. Without this the
-    /// flag is silently dropped, which is the failure `cmd::start::plan` refuses on
-    /// its own side once a box is already up.
+    /// clap's `args_conflicts_with_subcommands` would also reject the box before a verb.
     #[test]
     fn a_boot_flag_with_a_verb_is_refused_not_dropped() {
         for argv in [
